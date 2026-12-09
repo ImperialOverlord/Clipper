@@ -1,0 +1,2579 @@
+// blend.h - "Frame blend clips": high-fps HEVC clip -> 60 fps by averaging frames (box filter, no interpolation),
+// like Blur / Teknos / Resolve frame blending. NVDEC decode -> CPU blend -> NVENC encode. Audio is copied untouched.
+#pragma once
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cmath>
+#include <functional>
+#include <chrono>
+#include <string>
+#include <vector>
+#include <deque>
+#include <memory>
+#include <atomic>
+#include <algorithm>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <map>
+#include "mkv.h"
+
+// ------------------------------------------------------------------ minimal Matroska reader (block index + on-demand reads)
+struct MkvTrackInfo {
+    uint64_t num = 0, type = 0, w = 0, h = 0, defDur = 0, ch = 0, bits = 0;
+    double rate = 0; std::string codec, name; std::vector<uint8_t> priv;
+};
+struct MkvBlockRef { uint32_t track; int64_t t; bool key; int64_t off; uint32_t size; };
+
+struct MkvReader {
+    FILE* f = nullptr; int64_t fsize = 0; uint64_t timescale = 1000000;
+    std::vector<MkvTrackInfo> tracks; std::vector<MkvBlockRef> blocks;
+    struct Att { std::string name; int64_t off = 0; uint64_t size = 0; }; std::vector<Att> atts;
+    ~MkvReader() { if (f) fclose(f); }
+    bool rd(void* p, size_t n) { return fread(p, 1, n, f) == n; }
+    bool readId(uint32_t& id, int64_t& pos) {
+        uint8_t b; if (!rd(&b, 1)) return false;
+        int len = b & 0x80 ? 1 : b & 0x40 ? 2 : b & 0x20 ? 3 : b & 0x10 ? 4 : 0;
+        if (!len) return false;
+        id = b; for (int i = 1; i < len; i++) { if (!rd(&b, 1)) return false; id = (id << 8) | b; }
+        pos += len; return true;
+    }
+    bool readSize(uint64_t& v, bool& unknown, int64_t& pos) {
+        uint8_t b; if (!rd(&b, 1)) return false;
+        int len = 1; while (len <= 8 && !(b & (0x80 >> (len - 1)))) len++;
+        if (len > 8) return false;
+        v = b & (0xFF >> len); bool allOnes = v == (uint64_t)(0xFF >> len);
+        for (int i = 1; i < len; i++) { if (!rd(&b, 1)) return false; v = (v << 8) | b; allOnes = allOnes && b == 0xFF; }
+        unknown = allOnes; pos += len; return true;
+    }
+    uint64_t uval(uint64_t n) { uint64_t v = 0; uint8_t b; for (uint64_t i = 0; i < n && i < 8; i++) { if (!rd(&b, 1)) return 0; v = (v << 8) | b; } return v; }
+    double fval(uint64_t n) {
+        if (n == 4) { uint32_t x = (uint32_t)uval(4); float fl; memcpy(&fl, &x, 4); return fl; }
+        if (n == 8) { uint64_t x = uval(8); double d; memcpy(&d, &x, 8); return d; }
+        return 0;
+    }
+    std::string sval(uint64_t n) { std::string s(n, 0); if (n && !rd(&s[0], n)) return {}; while (!s.empty() && !s.back()) s.pop_back(); return s; }
+    // ctx: 0 top, 1 segment, 2 info, 3 tracks, 4 trackentry, 5 video, 6 audio, 7 cluster, 8 blockgroup, 9 attachments, 10 attachedfile
+    bool parse(int64_t pos, int64_t end, int ctx, MkvTrackInfo* tr, int64_t& clusterT) {
+        while (pos < end) {
+            MKV_FSEEK(f, pos, SEEK_SET);
+            uint32_t id; uint64_t sz; bool unk;
+            int64_t p = pos;
+            if (!readId(id, p) || !readSize(sz, unk, p)) return pos > 0;
+            int64_t dataEnd = unk ? end : std::min<int64_t>(end, p + (int64_t)sz);
+            bool master = false; int sub = -1;
+            switch (ctx) {
+            case 0: if (id == 0x18538067) { master = true; sub = 1; } break;
+            case 1:
+                if (id == 0x1549A966) { master = true; sub = 2; }
+                else if (id == 0x1654AE6B) { master = true; sub = 3; }
+                else if (id == 0x1F43B675) { master = true; sub = 7; clusterT = 0; }
+                else if (id == 0x1941A469) { master = true; sub = 9; }
+                break;
+            case 9: if (id == 0x61A7) { atts.emplace_back(); master = true; sub = 10; } break;
+            case 10:
+                if (id == 0x466E && !atts.empty() && sz < 4096) atts.back().name = sval(sz);
+                else if (id == 0x465C && !atts.empty()) { atts.back().off = p; atts.back().size = sz; }
+                break;
+            case 2: if (id == 0x2AD7B1) timescale = uval(sz); break;
+            case 3: if (id == 0xAE) { tracks.emplace_back(); parse(p, dataEnd, 4, &tracks.back(), clusterT); } break;
+            case 4:
+                if (id == 0xD7) tr->num = uval(sz); else if (id == 0x83) tr->type = uval(sz);
+                else if (id == 0x86 && sz < 256) tr->codec = sval(sz); else if (id == 0x536E && sz < 4096) tr->name = sval(sz);
+                else if (id == 0x23E383) tr->defDur = uval(sz);
+                else if (id == 0x63A2 && sz < (16u << 20)) { tr->priv.resize(sz); if (sz) rd(tr->priv.data(), sz); }
+                else if (id == 0xE0) { master = true; sub = 5; } else if (id == 0xE1) { master = true; sub = 6; }
+                break;
+            case 5: if (id == 0xB0) tr->w = uval(sz); else if (id == 0xBA) tr->h = uval(sz); break;
+            case 6: if (id == 0xB5) tr->rate = fval(sz); else if (id == 0x9F) tr->ch = uval(sz); else if (id == 0x6264) tr->bits = uval(sz); break;
+            case 7:
+                if (id == 0xE7) clusterT = (int64_t)uval(sz);
+                else if (id == 0xA3) addBlock(p, sz, clusterT, true, true);
+                else if (id == 0xA0) { master = true; sub = 8; }
+                break;
+            case 8:
+                if (id == 0xA1) addBlock(p, sz, clusterT, false, true);
+                else if (id == 0xFB && !blocks.empty()) blocks.back().key = false;      // ReferenceBlock => not a keyframe
+                break;
+            }
+            if (master && sub >= 0) parse(p, dataEnd, sub, tr, clusterT);
+            if (unk && ctx == 1 && id == 0x1F43B675) return true;   // unknown-size cluster: give up on the rest (not produced by Clipper)
+            pos = dataEnd;
+        }
+        return true;
+    }
+    void addBlock(int64_t p, uint64_t sz, int64_t clusterT, bool simple, bool) {
+        int64_t q = p; uint64_t tn; bool unk;
+        if (!readSize(tn, unk, q)) return;
+        uint8_t h[3]; if (!rd(h, 3)) return;
+        int16_t rel = (int16_t)((h[0] << 8) | h[1]);
+        if (h[2] & 0x06) return;                                   // laced blocks not supported (Clipper never laces)
+        int64_t hdr = (q - p) + 3;
+        if ((int64_t)sz < hdr) return;
+        MkvBlockRef b; b.track = (uint32_t)tn; b.key = simple ? (h[2] & 0x80) != 0 : true;
+        b.t = (int64_t)(((clusterT + rel) * (double)timescale) / 1e6 + 0.5);
+        b.off = p + hdr; b.size = (uint32_t)(sz - hdr);
+        blocks.push_back(b);
+    }
+    // ---- MP4 / MOV (ISO base media): read into the same track / block lists as Matroska. Video H.264 / HEVC (codec ids as in
+    // Matroska, CodecPrivate = avcC / hvcC), audio AAC / AC-3 / raw PCM. Block times in ms, presentation order (dts + ctts), with
+    // the edit list's start offset applied. Samples are referenced in place (no copying).
+    bool isMp4 = false; uint64_t mvTimescale = 1000;
+    struct Mp4Trk { uint32_t id = 0; uint32_t ts = 0; std::string hdlr; MkvTrackInfo info; bool ok = false; int pcmBytes = 0;
+                    std::vector<uint32_t> sttsN, sttsD, cttsN, stscFirst, stscPer, sizes; std::vector<int32_t> cttsO; std::vector<uint64_t> chunks;
+                    std::vector<uint32_t> sync; uint32_t fixedSize = 0, nSamples = 0; int64_t editShift = 0, emptyEditMs = 0; };
+    uint32_t be32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
+    uint64_t be64(const uint8_t* p) { return ((uint64_t)be32(p) << 32) | be32(p + 4); }
+    bool readBox(int64_t pos, int64_t end, uint32_t& type, int64_t& hdr, int64_t& size) {
+        if (pos + 8 > end) return false;
+        uint8_t b[16]; MKV_FSEEK(f, pos, SEEK_SET); if (!rd(b, 8)) return false;
+        uint64_t sz = be32(b); type = be32(b + 4); hdr = 8;
+        if (sz == 1) { if (!rd(b + 8, 8)) return false; sz = be64(b + 8); hdr = 16; }
+        else if (sz == 0) sz = (uint64_t)(end - pos);
+        if (sz < (uint64_t)hdr || pos + (int64_t)sz > end) return false;
+        size = (int64_t)sz; return true;
+    }
+    bool loadBox(int64_t pos, int64_t n, std::vector<uint8_t>& out) {   // a leaf box's payload (tables), capped
+        if (n < 0 || n > (256 << 20)) return false;
+        out.resize((size_t)n); MKV_FSEEK(f, pos, SEEK_SET); return n == 0 || rd(out.data(), (size_t)n);
+    }
+    static uint32_t fcc(const char* c) { return ((uint32_t)c[0] << 24) | ((uint32_t)c[1] << 16) | ((uint32_t)c[2] << 8) | (uint32_t)c[3]; }
+    void mp4Walk(int64_t pos, int64_t end, std::vector<Mp4Trk>& trs, int depth) {
+        if (depth > 12) return;
+        while (pos < end) {
+            uint32_t t; int64_t hdr, size; if (!readBox(pos, end, t, hdr, size)) return;
+            int64_t body = pos + hdr, blen = size - hdr; std::vector<uint8_t> d;
+            if (t == fcc("moov") || t == fcc("mdia") || t == fcc("minf") || t == fcc("stbl") || t == fcc("edts")) mp4Walk(body, body + blen, trs, depth + 1);
+            else if (t == fcc("trak")) { trs.emplace_back(); mp4Walk(body, body + blen, trs, depth + 1); }
+            else if (t == fcc("mvhd") && loadBox(body, std::min<int64_t>(blen, 32), d) && d.size() >= 20) mvTimescale = d[0] == 1 ? be32(&d[20]) : be32(&d[12]);
+            else if (!trs.empty()) {
+                Mp4Trk& k = trs.back();
+                if (t == fcc("tkhd") && loadBox(body, std::min<int64_t>(blen, 32), d) && d.size() >= 24) k.id = d[0] == 1 ? be32(&d[20]) : be32(&d[12]);
+                else if (t == fcc("mdhd") && loadBox(body, std::min<int64_t>(blen, 32), d) && d.size() >= 24) k.ts = d[0] == 1 ? be32(&d[20]) : be32(&d[12]);
+                else if (t == fcc("hdlr") && k.hdlr.empty() && loadBox(body, std::min<int64_t>(blen, 12), d) && d.size() >= 12) k.hdlr.assign((const char*)&d[8], 4);   // the media handler (MOV adds a data handler inside minf: ignored)
+                else if (t == fcc("elst") && loadBox(body, blen, d) && d.size() >= 8) {
+                    uint32_t n = be32(&d[4]); size_t q = 8; int v = d[0];
+                    for (uint32_t e = 0; e < n && q + (v == 1 ? 20 : 12) <= d.size(); e++) {
+                        int64_t dur = v == 1 ? (int64_t)be64(&d[q]) : be32(&d[q]); int64_t mt = v == 1 ? (int64_t)be64(&d[q + 8]) : (int32_t)be32(&d[q + 4]);
+                        q += v == 1 ? 20 : 12;
+                        if (mt == -1) { k.emptyEditMs += mvTimescale ? dur * 1000 / (int64_t)mvTimescale : 0; continue; }
+                        k.editShift = mt; break;
+                    }
+                }
+                else if (t == fcc("stsd") && loadBox(body, std::min<int64_t>(blen, 1 << 20), d) && d.size() >= 16) mp4Stsd(k, d);
+                else if (t == fcc("stts") && loadBox(body, blen, d) && d.size() >= 8) { uint32_t n = be32(&d[4]); for (uint32_t e = 0; e < n && 8 + 8 * (size_t)e + 8 <= d.size(); e++) { k.sttsN.push_back(be32(&d[8 + 8 * e])); k.sttsD.push_back(be32(&d[12 + 8 * e])); } }
+                else if (t == fcc("ctts") && loadBox(body, blen, d) && d.size() >= 8) { uint32_t n = be32(&d[4]); for (uint32_t e = 0; e < n && 8 + 8 * (size_t)e + 8 <= d.size(); e++) { k.cttsN.push_back(be32(&d[8 + 8 * e])); k.cttsO.push_back((int32_t)be32(&d[12 + 8 * e])); } }
+                else if (t == fcc("stsc") && loadBox(body, blen, d) && d.size() >= 8) { uint32_t n = be32(&d[4]); for (uint32_t e = 0; e < n && 8 + 12 * (size_t)e + 12 <= d.size(); e++) { k.stscFirst.push_back(be32(&d[8 + 12 * e])); k.stscPer.push_back(be32(&d[12 + 12 * e])); } }
+                else if (t == fcc("stsz") && loadBox(body, blen, d) && d.size() >= 12) { k.fixedSize = be32(&d[4]); k.nSamples = be32(&d[8]);
+                    if (!k.fixedSize) for (uint32_t e = 0; e < k.nSamples && 12 + 4 * (size_t)e + 4 <= d.size(); e++) k.sizes.push_back(be32(&d[12 + 4 * e])); }
+                else if (t == fcc("stco") && loadBox(body, blen, d) && d.size() >= 8) { uint32_t n = be32(&d[4]); for (uint32_t e = 0; e < n && 8 + 4 * (size_t)e + 4 <= d.size(); e++) k.chunks.push_back(be32(&d[8 + 4 * e])); }
+                else if (t == fcc("co64") && loadBox(body, blen, d) && d.size() >= 8) { uint32_t n = be32(&d[4]); for (uint32_t e = 0; e < n && 8 + 8 * (size_t)e + 8 <= d.size(); e++) k.chunks.push_back(be64(&d[8 + 8 * e])); }
+                else if (t == fcc("stss") && loadBox(body, blen, d) && d.size() >= 8) { uint32_t n = be32(&d[4]); for (uint32_t e = 0; e < n && 8 + 4 * (size_t)e + 4 <= d.size(); e++) k.sync.push_back(be32(&d[8 + 4 * e])); }
+            }
+            pos += size;
+        }
+    }
+    void mp4Stsd(Mp4Trk& k, const std::vector<uint8_t>& d) {          // first sample description
+        if (d.size() < 16) return;
+        size_t e = 8; uint32_t esz = be32(&d[e]), et = be32(&d[e + 4]); if (esz < 16 || e + esz > d.size()) return;
+        auto child = [&](size_t from, uint32_t want, size_t& off, size_t& len) -> bool {
+            for (size_t q = from; q + 8 <= e + esz;) { uint32_t cs = be32(&d[q]), ct = be32(&d[q + 4]); if (cs < 8 || q + cs > e + esz) return false;
+                if (ct == want) { off = q + 8; len = cs - 8; return true; } q += cs; }
+            return false; };
+        size_t off, len;
+        if (k.hdlr == "vide") {
+            if (e + 8 + 78 > d.size()) return;
+            k.info.type = 1; k.info.w = (d[e + 32] << 8) | d[e + 33]; k.info.h = (d[e + 34] << 8) | d[e + 35];
+            if ((et == fcc("avc1") || et == fcc("avc3")) && child(e + 86, fcc("avcC"), off, len)) { k.info.codec = "V_MPEG4/ISO/AVC"; k.info.priv.assign(d.begin() + off, d.begin() + off + len); k.ok = true; }
+            else if ((et == fcc("hvc1") || et == fcc("hev1")) && child(e + 86, fcc("hvcC"), off, len)) { k.info.codec = "V_MPEGH/ISO/HEVC"; k.info.priv.assign(d.begin() + off, d.begin() + off + len); k.ok = true; }
+            else k.info.codec = std::string("unsupported:") + std::string((const char*)&d[e + 4], 4);
+        } else if (k.hdlr == "soun") {
+            if (e + 8 + 28 > d.size()) return;
+            k.info.type = 2; int ver = (d[e + 16] << 8) | d[e + 17];
+            k.info.ch = (d[e + 24] << 8) | d[e + 25]; k.info.bits = (d[e + 26] << 8) | d[e + 27]; k.info.rate = be32(&d[e + 32]) / 65536.0;
+            size_t kids = e + 36 + (ver == 1 ? 16 : ver == 2 ? 36 : 0);
+            if (ver == 2 && e + 8 + 64 <= d.size()) { uint64_t r = be64(&d[e + 40]); double rr; memcpy(&rr, &r, 8); k.info.rate = rr; k.info.ch = be32(&d[e + 48]); }
+            if (et == fcc("mp4a")) {
+                size_t eo, el; bool found = child(kids, fcc("esds"), eo, el);
+                if (!found) { size_t wo, wl; if (child(kids, fcc("wave"), wo, wl)) { for (size_t q = wo; q + 8 <= wo + wl;) { uint32_t cs = be32(&d[q]), ct = be32(&d[q + 4]); if (cs < 8) break; if (ct == fcc("esds")) { eo = q + 8; el = cs - 8; found = true; break; } q += cs; } } }
+                if (found) {                                            // AudioSpecificConfig: descriptor tag 5 inside the ES descriptor
+                    for (size_t q = eo + 4; q + 2 < eo + el; q++) if (d[q] == 0x05) {
+                        size_t r = q + 1, n = 0; for (int b = 0; b < 4 && r < eo + el; b++) { n = (n << 7) | (d[r] & 0x7F); if (!(d[r++] & 0x80)) break; }
+                        if (n > 0 && n < 64 && r + n <= eo + el) { k.info.codec = "A_AAC"; k.info.priv.assign(d.begin() + r, d.begin() + r + n); k.ok = true; }
+                        break;
+                    }
+                }
+            } else if (et == fcc("ac-3")) { k.info.codec = "A_AC3"; k.ok = true; }
+            else if (et == fcc("sowt") || et == fcc("twos") || et == fcc("in24") || et == fcc("in32")) {
+                k.info.codec = et == fcc("sowt") ? "A_PCM/INT/LIT" : "A_PCM/INT/BIG";
+                if (et == fcc("in24")) k.info.bits = 24; else if (et == fcc("in32")) k.info.bits = 32; else if (!k.info.bits) k.info.bits = 16;
+                for (size_t q = kids; q + 10 <= e + esz; q++) if (be32(&d[q]) == fcc("enda")) { if (((d[q + 4] << 8) | d[q + 5]) & 1) k.info.codec = "A_PCM/INT/LIT"; break; }   // little-endian flag (QuickTime)
+                k.pcmBytes = (int)(k.info.ch ? k.info.ch : 2) * (k.info.bits / 8); k.ok = k.pcmBytes > 0;
+            }
+            if (!k.ok) k.info.codec = std::string("unsupported:") + std::string((const char*)&d[e + 4], 4);
+        }
+    }
+    bool openMp4() {
+        std::vector<Mp4Trk> trs; mp4Walk(0, fsize, trs, 0);
+        uint64_t tn = 0;
+        for (auto& k : trs) {
+            if (!k.ok || !k.ts || k.chunks.empty() || (k.hdlr != "vide" && k.hdlr != "soun")) continue;
+            k.info.num = ++tn; size_t first = blocks.size();
+            // sample -> chunk / offset (stsc), sizes (stsz), times (stts / ctts)
+            std::vector<uint64_t> off; std::vector<uint32_t> szs; std::vector<uint32_t> perChunk(k.chunks.size(), 0);
+            for (size_t e = 0; e < k.stscFirst.size(); e++) {
+                uint32_t a = k.stscFirst[e], z = e + 1 < k.stscFirst.size() ? k.stscFirst[e + 1] : (uint32_t)k.chunks.size() + 1;
+                for (uint32_t c = a; c < z && c >= 1 && c <= k.chunks.size(); c++) perChunk[c - 1] = k.stscPer[e];
+            }
+            if (k.pcmBytes) {                                          // raw PCM: one block per chunk (a sample is one audio frame)
+                for (size_t c = 0; c < k.chunks.size(); c++) { off.push_back(k.chunks[c]); szs.push_back(perChunk[c] * (uint32_t)k.pcmBytes); }
+            } else {
+                uint32_t si = 0;
+                for (size_t c = 0; c < k.chunks.size() && si < k.nSamples; c++) {
+                    uint64_t o = k.chunks[c];
+                    for (uint32_t j = 0; j < perChunk[c] && si < k.nSamples; j++, si++) {
+                        uint32_t z = k.fixedSize ? k.fixedSize : (si < k.sizes.size() ? k.sizes[si] : 0);
+                        off.push_back(o); szs.push_back(z); o += z;
+                    }
+                }
+            }
+            if (off.empty()) continue;
+            // times (in the track's timescale): dts from stts, + ctts, - edit start; PCM: per chunk from its first sample
+            std::vector<int64_t> dts; int64_t tcur = 0;
+            for (size_t e = 0; e < k.sttsN.size(); e++) for (uint32_t j = 0; j < k.sttsN[e]; j++) { dts.push_back(tcur); tcur += k.sttsD[e]; if (dts.size() > (size_t)k.nSamples + 1 && !k.pcmBytes) break; }
+            size_t ci = 0; uint32_t cl = 0; uint32_t sampleAtChunk = 0;
+            for (size_t i = 0; i < off.size(); i++) {
+                int64_t t;
+                if (k.pcmBytes) { t = sampleAtChunk < dts.size() ? dts[sampleAtChunk] : (int64_t)sampleAtChunk; sampleAtChunk += perChunk[i]; }
+                else {
+                    t = i < dts.size() ? dts[i] : (dts.empty() ? 0 : dts.back());
+                    if (!k.cttsN.empty()) { while (ci < k.cttsN.size() && cl >= k.cttsN[ci]) { ci++; cl = 0; } if (ci < k.cttsN.size()) { t += k.cttsO[ci]; cl++; } }
+                }
+                t -= k.editShift;
+                MkvBlockRef b; b.track = (uint32_t)k.info.num; b.off = (int64_t)off[i]; b.size = szs[i];
+                b.t = (int64_t)std::floor((double)t * 1000.0 / k.ts + 0.5) + k.emptyEditMs;
+                b.key = k.sync.empty() || std::binary_search(k.sync.begin(), k.sync.end(), (uint32_t)(i + 1));
+                if (b.off + (int64_t)b.size <= fsize) blocks.push_back(b);
+            }
+            if (k.hdlr == "vide" && k.sttsN.size() == 1 && k.sttsD[0]) k.info.defDur = (uint64_t)((double)k.sttsD[0] * 1e9 / k.ts + 0.5);   // constant frame rate
+            if (blocks.size() > first) tracks.push_back(k.info);
+        }
+        for (auto& k : trs) if (!k.ok && (k.hdlr == "vide" || k.hdlr == "soun")) { MkvTrackInfo u = k.info; u.num = 0; u.type = k.hdlr == "vide" ? 1 : 2; skippedTracks.push_back(u); }
+        return !tracks.empty();
+    }
+    std::vector<MkvTrackInfo> skippedTracks;                           // tracks in a format this reader can't use (reported, not blended)
+    bool open(const wchar_t* path) {
+#ifdef _WIN32
+        f = _wfopen(path, L"rb");
+#else
+        { std::string s; for (const wchar_t* c = path; *c; c++) s += (char)*c; f = fopen(s.c_str(), "rb"); }
+#endif
+        if (!f) return false;
+        MKV_FSEEK(f, 0, SEEK_END); fsize = MKV_FTELL(f);
+        uint8_t h[8] = {0}; MKV_FSEEK(f, 0, SEEK_SET); if (fsize >= 8) rd(h, 8);
+        uint32_t t4 = be32(h + 4);
+        if (t4 == fcc("ftyp") || t4 == fcc("moov") || t4 == fcc("mdat") || t4 == fcc("free") || t4 == fcc("wide") || t4 == fcc("skip")) { isMp4 = true; return openMp4(); }
+        int64_t ct = 0;
+        return parse(0, fsize, 0, nullptr, ct) && !tracks.empty();
+    }
+    bool readAtt(const std::string& name, std::vector<uint8_t>& out) {
+        for (auto& a : atts) if (a.name == name && a.size < (64u << 20)) {
+            out.resize((size_t)a.size);
+            return MKV_FSEEK(f, a.off, SEEK_SET) == 0 && (a.size == 0 || rd(out.data(), (size_t)a.size));
+        }
+        return false;
+    }
+    bool read(const MkvBlockRef& b, std::vector<uint8_t>& out) {
+        out.resize(b.size);
+        return MKV_FSEEK(f, b.off, SEEK_SET) == 0 && (b.size == 0 || rd(out.data(), b.size));
+    }
+};
+
+// ------------------------------------------------------------------ cursor data stored in clips ("clipper-cursor.bin")
+// little-endian: "CLCU" v1 | srcW srcH encW encH dstX dstY dstW dstH | nShapes | shapes: id w h, w*h BGRA (straight), w*h invert |
+//                nSamples | samples: frame (int64, relative to clip start) x y shape vis [v2: raw mouse x y (int64 running totals)]
+struct CursorData {
+    struct Shape { int id = 0, w = 0, h = 0; std::vector<uint8_t> bgra, inv; };
+    struct Sample { int64_t frame; int x, y, shape, vis; int64_t rx = 0, ry = 0; int lx = INT32_MIN, ly = 0; };   // rx ry: raw mouse counts so far (v2+); lx ly: the live pointer (GetCursorPos, shape top-left) when the frame was taken (v3)
+    int srcW = 0, srcH = 0, encW = 0, encH = 0, dstX = 0, dstY = 0, dstW = 0, dstH = 0; bool hasRaw = false, hasLive = false;
+    std::vector<Shape> shapes; std::vector<Sample> samples;
+    static void put32(std::vector<uint8_t>& b, int32_t v) { for (int i = 0; i < 4; i++) b.push_back(uint8_t((uint32_t)v >> (8 * i))); }
+    static void put64(std::vector<uint8_t>& b, int64_t v) { for (int i = 0; i < 8; i++) b.push_back(uint8_t((uint64_t)v >> (8 * i))); }
+    std::vector<uint8_t> serialize() const {
+        const int ver = hasLive ? 3 : hasRaw ? 2 : 1;
+        std::vector<uint8_t> b = {'C', 'L', 'C', 'U'}; put32(b, ver);
+        for (int v : {srcW, srcH, encW, encH, dstX, dstY, dstW, dstH}) put32(b, v);
+        put32(b, (int)shapes.size());
+        for (auto& s : shapes) { put32(b, s.id); put32(b, s.w); put32(b, s.h); b.insert(b.end(), s.bgra.begin(), s.bgra.end()); b.insert(b.end(), s.inv.begin(), s.inv.end()); }
+        put32(b, (int)samples.size());
+        if (ver == 3) put32(b, hasRaw ? 1 : 0);
+        for (auto& s : samples) { put64(b, s.frame); put32(b, s.x); put32(b, s.y); put32(b, s.shape); put32(b, s.vis); if (ver >= 2) { put64(b, s.rx); put64(b, s.ry); } if (ver == 3) { put32(b, s.lx); put32(b, s.ly); } }
+        return b;
+    }
+    bool parse(const std::vector<uint8_t>& b) {
+        size_t p = 0;
+        auto g32 = [&](int32_t& v) { if (p + 4 > b.size()) return false; uint32_t x = 0; for (int i = 0; i < 4; i++) x |= (uint32_t)b[p + i] << (8 * i); v = (int32_t)x; p += 4; return true; };
+        auto g64 = [&](int64_t& v) { if (p + 8 > b.size()) return false; uint64_t x = 0; for (int i = 0; i < 8; i++) x |= (uint64_t)b[p + i] << (8 * i); v = (int64_t)x; p += 8; return true; };
+        if (b.size() < 8 || memcmp(b.data(), "CLCU", 4)) return false; p = 4;
+        int32_t ver; if (!g32(ver) || ver < 1 || ver > 3) return false; hasRaw = ver >= 2; hasLive = ver == 3;
+        int32_t* f[8] = {&srcW, &srcH, &encW, &encH, &dstX, &dstY, &dstW, &dstH}; for (auto q : f) if (!g32(*q)) return false;
+        int32_t ns; if (!g32(ns) || ns < 0 || ns > 4096) return false;
+        for (int i = 0; i < ns; i++) {
+            Shape s; if (!g32(s.id) || !g32(s.w) || !g32(s.h) || s.w <= 0 || s.h <= 0 || s.w > 1024 || s.h > 1024) return false;
+            size_t n = (size_t)s.w * s.h; if (p + n * 5 > b.size()) return false;
+            s.bgra.assign(b.begin() + p, b.begin() + p + n * 4); p += n * 4; s.inv.assign(b.begin() + p, b.begin() + p + n); p += n;
+            shapes.push_back(std::move(s));
+        }
+        int32_t nsm; if (!g32(nsm) || nsm < 0) return false;
+        if (ver == 3) { int32_t fl; if (!g32(fl)) return false; hasRaw = (fl & 1) != 0; }
+        for (int i = 0; i < nsm; i++) { Sample s; if (!g64(s.frame) || !g32(s.x) || !g32(s.y) || !g32(s.shape) || !g32(s.vis)) return false;
+            if (ver >= 2 && (!g64(s.rx) || !g64(s.ry))) return false; if (ver == 3 && (!g32(s.lx) || !g32(s.ly))) return false; samples.push_back(s); }
+        return srcW > 0 && srcH > 0 && dstW > 0 && dstH > 0;
+    }
+    // sprite for the interpolation kernels at video scale: premultiplied Y U V (BT.709 limited), alpha, invert
+    std::vector<uint8_t> sprite(const Shape& s, int& sw, int& sh) const {
+        double sx = (double)dstW / srcW, sy = (double)dstH / srcH;
+        sw = std::max(1, (int)std::ceil(s.w * sx)); sh = std::max(1, (int)std::ceil(s.h * sy));
+        std::vector<uint8_t> o((size_t)sw * sh * 5, 0);
+        for (int y = 0; y < sh; y++) for (int x = 0; x < sw; x++) {
+            double u = (x + 0.5) / sx - 0.5, v = (y + 0.5) / sy - 0.5;     // bilinear, premultiplied
+            int x0 = (int)std::floor(u), y0 = (int)std::floor(v); double fx = u - x0, fy = v - y0;
+            double R = 0, G = 0, B = 0, A = 0, I = 0;
+            for (int k = 0; k < 4; k++) {
+                int xx = x0 + (k & 1), yy = y0 + (k >> 1); double wgt = ((k & 1) ? fx : 1 - fx) * ((k >> 1) ? fy : 1 - fy);
+                if (xx < 0 || yy < 0 || xx >= s.w || yy >= s.h) continue;
+                const uint8_t* q = &s.bgra[4 * ((size_t)yy * s.w + xx)]; double a = q[3] / 255.0;
+                B += wgt * q[0] * a; G += wgt * q[1] * a; R += wgt * q[2] * a; A += wgt * a; I += wgt * s.inv[(size_t)yy * s.w + xx] / 255.0;
+            }
+            uint8_t* d = &o[5 * ((size_t)y * sw + x)];
+            double Yv = 16 * A + 0.183 * R + 0.614 * G + 0.062 * B, Uv = 128 * A - 0.101 * R - 0.339 * G + 0.439 * B, Vv = 128 * A + 0.439 * R - 0.399 * G - 0.040 * B;
+            auto c8 = [](double z) { return (uint8_t)std::min(255.0, std::max(0.0, std::round(z))); };
+            d[0] = c8(Yv); d[1] = c8(Uv); d[2] = c8(Vv); d[3] = c8(A * 255); d[4] = c8(I * 255);
+        }
+        return o;
+    }
+};
+
+// ------------------------------------------------------------------ streaming Matroska writer (clusters patched in place)
+struct MkvStreamWriter {
+    FILE* fp = nullptr; int64_t base = 0, segData = 0, seekPos = 0, durPos = 0, infoPos = 0, tracksPos = 0, clT = -1, clSizePos = 0;
+    std::vector<std::pair<int64_t, int64_t>> cues;
+    bool begin(FILE* f, const EB& tracksBody) {
+        fp = f;
+        EB hd, e;
+        e.u(0x4286, 1); e.u(0x42F7, 1); e.u(0x42F2, 4); e.u(0x42F3, 8); e.s(0x4282, "matroska"); e.u(0x4287, 4); e.u(0x4285, 2);
+        hd.el(0x1A45DFA3, e);
+        hd.id(0x18538067); size_t segSizeOff = hd.b.size();
+        for (int i = 0; i < 8; i++) hd.b.push_back(i ? 0 : 1);
+        base = MKV_FTELL(fp); segSizeOffAbs = base + (int64_t)segSizeOff;
+        if (fwrite(hd.b.data(), 1, hd.b.size(), fp) != hd.b.size()) return false;
+        segData = base + (int64_t)hd.b.size();
+        seekPos = MKV_FTELL(fp);
+        { uint8_t v[128] = {0xEC, 0xFE}; fwrite(v, 1, 128, fp); }
+        infoPos = MKV_FTELL(fp) - segData;
+        { EB i, o; i.u(0x2AD7B1, 1000000); i.s(0x4D80, "Clipper"); i.s(0x5741, "Clipper (frame blend)"); i.f(0x4489, 0.0);
+          o.el(0x1549A966, i); durPos = MKV_FTELL(fp) + (int64_t)o.b.size() - 8; fwrite(o.b.data(), 1, o.b.size(), fp); }
+        tracksPos = MKV_FTELL(fp) - segData;
+        { EB o; o.el(0x1654AE6B, tracksBody); fwrite(o.b.data(), 1, o.b.size(), fp); }
+        return !ferror(fp);
+    }
+    int64_t segSizeOffAbs = 0;
+    bool endCluster() {
+        if (clT < 0) return true;
+        int64_t endp = MKV_FTELL(fp); uint64_t sz = (uint64_t)(endp - clSizePos - 8);
+        uint8_t v[8]; v[0] = 1; for (int i = 1; i < 8; i++) v[i] = uint8_t(sz >> (8 * (7 - i)));
+        MKV_FSEEK(fp, clSizePos, SEEK_SET); fwrite(v, 1, 8, fp); MKV_FSEEK(fp, endp, SEEK_SET);
+        clT = -1; return !ferror(fp);
+    }
+    bool block(uint32_t track, int64_t t, bool key, bool videoKey, const uint8_t* d, size_t n) {
+        if (clT < 0 || videoKey || t - clT > 30000 || t < clT) {
+            if (!endCluster()) return false;
+            clT = t;
+            int64_t pos = MKV_FTELL(fp);
+            if (videoKey) cues.push_back({t, pos - segData});
+            EB o; o.id(0x1F43B675); clSizePos = pos + (int64_t)o.b.size();
+            for (int i = 0; i < 8; i++) o.b.push_back(0);
+            o.u(0xE7, (uint64_t)clT);
+            fwrite(o.b.data(), 1, o.b.size(), fp);
+        }
+        EB tn, h; tn.vint(track);
+        h.id(0xA3); h.vint(tn.b.size() + 3 + n); h.raw(tn.b.data(), tn.b.size());
+        int16_t rel = int16_t(t - clT);
+        h.b.push_back(uint8_t(rel >> 8)); h.b.push_back(uint8_t(rel)); h.b.push_back(key ? 0x80 : 0x00);
+        fwrite(h.b.data(), 1, h.b.size(), fp);
+        return fwrite(d, 1, n, fp) == n;
+    }
+    bool finish(double durMs) {
+        if (!endCluster()) return false;
+        const int64_t cuesPos = MKV_FTELL(fp) - segData;
+        { EB c, o;
+          for (auto& q : cues) { EB cp, tp; cp.u(0xB3, q.first); tp.u(0xF7, 1); tp.u(0xF1, q.second); cp.el(0xB7, tp); c.el(0xBB, cp); }
+          o.el(0x1C53BB6B, c); fwrite(o.b.data(), 1, o.b.size(), fp); }
+        const int64_t end = MKV_FTELL(fp);
+        { uint64_t sz = end - segData; uint8_t v[8]; v[0] = 1; for (int i = 1; i < 8; i++) v[i] = uint8_t(sz >> (8 * (7 - i)));
+          MKV_FSEEK(fp, segSizeOffAbs, SEEK_SET); fwrite(v, 1, 8, fp); }
+        { uint64_t x; memcpy(&x, &durMs, 8); uint8_t v[8]; for (int i = 0; i < 8; i++) v[i] = uint8_t(x >> (8 * (7 - i)));
+          MKV_FSEEK(fp, durPos, SEEK_SET); fwrite(v, 1, 8, fp); }
+        { EB sh, o;
+          auto seek = [&](uint32_t idv, int64_t pos) { EB s, idb; idb.id(idv); s.bin(0x53AB, idb.b); s.u(0x53AC, pos); sh.el(0x4DBB, s); };
+          seek(0x1549A966, infoPos); seek(0x1654AE6B, tracksPos); seek(0x1C53BB6B, cuesPos);
+          o.el(0x114D9B74, sh);
+          size_t rem = 128 - o.b.size(); o.b.push_back(0xEC); o.b.push_back(uint8_t(0x80 | (rem - 2))); o.b.resize(128, 0);
+          MKV_FSEEK(fp, seekPos, SEEK_SET); fwrite(o.b.data(), 1, 128, fp); }
+        MKV_FSEEK(fp, end, SEEK_SET);
+        return !ferror(fp);
+    }
+};
+
+// ------------------------------------------------------------------ tiny persistent worker pool (splits each frame into slices)
+struct SlicePool {
+    std::vector<std::thread> th; std::mutex m; std::condition_variable cv, dn;
+    std::function<void(int, int)> job; int n = 1, gen = 0, left = 0; bool quit = false;
+    void start(int threads) {
+        n = std::max(1, threads);
+        for (int i = 1; i < n; i++) th.emplace_back([this, i] {
+#ifdef _WIN32
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+            int seen = 0;
+            for (;;) {
+                std::unique_lock<std::mutex> l(m);
+                cv.wait(l, [&] { return quit || gen != seen; });
+                if (quit) return;
+                seen = gen; auto j = job; l.unlock();
+                j(i, n);
+                l.lock(); if (--left == 0) dn.notify_one();
+            }
+        });
+    }
+    void run(std::function<void(int, int)> f) {                // f(slice, slices); slice 0 runs on the caller
+        if (n == 1) { f(0, 1); return; }
+        { std::lock_guard<std::mutex> l(m); job = f; left = n - 1; gen++; }
+        cv.notify_all();
+        f(0, n);
+        std::unique_lock<std::mutex> l(m); dn.wait(l, [&] { return left == 0; });
+    }
+    ~SlicePool() { { std::lock_guard<std::mutex> l(m); quit = true; } cv.notify_all(); for (auto& t : th) t.join(); }
+};
+
+// ------------------------------------------------------------------ frame blender (box filter over each 1/outFps window)
+// Source frame i covers [i, i+1) in source-frame units, output frame k covers [k*r, (k+1)*r) with r = srcFps/outFps.
+// Integer weights (sum exactly 1024 per output frame) give an exact, Blur-style average with fractional edge frames.
+struct FrameBlender {
+    int w = 0, h = 0; double r = 4; size_t n = 0;               // n = NV12 bytes per frame
+    int64_t nextSrc = 0, outDone = 0;                           // next expected source index, outputs emitted
+    std::vector<uint32_t> acc[2]; int accW[2] = {0, 0};
+    const uint8_t* last = nullptr; std::vector<uint8_t> outBuf;   // last: caller keeps the previous frame alive until the next add()
+    std::function<bool(const uint8_t*, int64_t)> emit;          // (NV12 frame, output index)
+    std::unique_ptr<SlicePool> pool;
+    void forSlices(std::function<void(size_t, size_t)> f) {     // parallel over [0, n)
+        if (!pool) { f(0, n); return; }
+        pool->run([&](int i, int k) { size_t a = n * i / k & ~(size_t)63, b = i + 1 == k ? n : (n * (i + 1) / k & ~(size_t)63); f(a, b); });
+    }
+    void init(int W, int H, double srcFps, double outFps) {
+        unsigned hc = std::thread::hardware_concurrency();
+        int threads = (int)std::min(4u, std::max(1u, hc / 2));
+#ifdef BLEND_FORCE_THREADS
+        threads = BLEND_FORCE_THREADS;
+#endif
+        if (threads > 1 && (size_t)W * H >= 640 * 360) { pool.reset(new SlicePool()); pool->start(threads); }
+        w = W; h = H; r = srcFps / outFps; n = (size_t)W * H * 3 / 2;
+        for (auto& a : acc) a.assign(n, 0);
+        outBuf.resize(n); nextSrc = 0; outDone = 0; accW[0] = accW[1] = 0;
+    }
+    int cum(int64_t k, double x) const {                        // cumulative weight of output k up to source position x
+        double v = (x - k * r) / r; v = std::min(1.0, std::max(0.0, v)); return (int)std::lround(v * 1024);
+    }
+    bool addOne(const uint8_t* fr, int64_t i) {
+        int64_t k0 = (int64_t)std::floor(i / r), k1 = (int64_t)std::floor((i + 1) / r - 1e-9);
+        for (int64_t k = std::max(k0, outDone); k <= k1; k++) {
+            int wt = cum(k, (double)(i + 1)) - cum(k, (double)i);
+            int slot = (int)(k - outDone); if (slot > 1) break;
+            if (wt > 0) {
+                uint32_t* a = acc[slot].data(); uint32_t w32 = (uint32_t)wt;
+                forSlices([&](size_t s0, size_t s1) { for (size_t p = s0; p < s1; p++) a[p] += (uint32_t)fr[p] * w32; });
+                accW[slot] += wt;
+            }
+        }
+        // output frame outDone is complete once source position passes its end
+        while ((double)(i + 1) >= (outDone + 1) * r - 1e-9) {
+            const uint32_t* a = acc[0].data(); uint8_t* o = outBuf.data();
+            if (accW[0] == 1024) forSlices([&](size_t s0, size_t s1) { for (size_t p = s0; p < s1; p++) o[p] = (uint8_t)((a[p] + 512) >> 10); });
+            else if (accW[0] > 0) { uint32_t ww = (uint32_t)accW[0]; for (size_t p = 0; p < n; p++) o[p] = (uint8_t)((a[p] + ww / 2) / ww); }
+            else memcpy(o, fr, n);
+            if (!emit(outBuf.data(), outDone)) return false;
+            std::swap(acc[0], acc[1]);
+            { uint32_t* z = acc[1].data(); forSlices([&](size_t s0, size_t s1) { memset(z + s0, 0, (s1 - s0) * 4); }); }
+            accW[0] = accW[1]; accW[1] = 0; outDone++;
+        }
+        return true;
+    }
+    // Feed a decoded frame with its source index (display order). Missing indices (dropped frames) repeat the last frame.
+    // The previous frame's buffer must stay valid until the next call (callers alternate two buffers).
+    bool add(const uint8_t* fr, int64_t i) {
+        if (i < nextSrc) return true;                           // duplicate / out of order: ignore
+        if (last) for (int64_t g = nextSrc; g < i && g < nextSrc + 1000; g++) if (!addOne(last, g)) return false;
+        if (!addOne(fr, i)) return false;
+        last = fr; nextSrc = i + 1;
+        return true;
+    }
+};
+
+
+// ------------------------------------------------------------------ remux: video track of `vidFile` + every audio track of `audFile`
+// Audio blocks are copied byte-for-byte (FLAC/PCM, names, default flag), so the output keeps the original tracks exactly.
+[[maybe_unused]] static bool mkv_remux_av(const wchar_t* vidFile, const wchar_t* audFile, FILE* out, std::string& err, double* outDurMs = nullptr) {
+    MkvReader v, a;
+    if (!v.open(vidFile)) { err = "can't read the blended video"; return false; }
+    if (!a.open(audFile)) { err = "can't read the original clip"; return false; }
+    const MkvTrackInfo* vt = nullptr;
+    for (auto& t : v.tracks) if (t.type == 1) { vt = &t; break; }
+    if (!vt) { err = "blended file has no video"; return false; }
+    std::vector<const MkvBlockRef*> vids, auds;
+    for (auto& b : v.blocks) if (b.track == vt->num) vids.push_back(&b);
+    if (vids.empty()) { err = "blended file has no frames"; return false; }
+    uint64_t maxTn = 0; for (auto& t : a.tracks) maxTn = std::max(maxTn, t.num);
+    std::vector<uint32_t> map((size_t)maxTn + 1, 0);
+    EB tracks;
+    { EB te, vi; te.u(0xD7, 1); te.u(0x73C5, 0xB1A0ull); te.u(0x83, 1); te.s(0x86, vt->codec);
+      if (!vt->priv.empty()) te.bin(0x63A2, vt->priv);
+      te.u(0x9C, 0); te.u(0x88, 1); te.s(0x22B59C, "und");
+      if (vt->defDur) te.u(0x23E383, vt->defDur);
+      vi.u(0xB0, vt->w); vi.u(0xBA, vt->h); te.el(0xE0, vi); tracks.el(0xAE, te); }
+    uint32_t tn = 2; bool first = true;
+    for (auto& t : a.tracks) {
+        if (t.type != 2) continue;
+        map[t.num] = tn;
+        EB te, au; te.u(0xD7, tn); te.u(0x73C5, 0xA0D10ull + tn); te.u(0x83, 2); te.s(0x86, t.codec);
+        if (!t.priv.empty()) te.bin(0x63A2, t.priv);
+        te.u(0x9C, 0); te.u(0x88, first ? 1 : 0); te.s(0x22B59C, "und"); if (!t.name.empty()) te.s(0x536E, t.name);
+        au.f(0xB5, t.rate); au.u(0x9F, t.ch ? t.ch : 2); if (t.bits) au.u(0x6264, t.bits);
+        te.el(0xE1, au); tracks.el(0xAE, te); first = false; tn++;
+    }
+    for (auto& b : a.blocks) if (b.track < map.size() && map[b.track]) auds.push_back(&b);
+    std::stable_sort(auds.begin(), auds.end(), [](const MkvBlockRef* x, const MkvBlockRef* y) { return x->t < y->t; });
+    MkvStreamWriter w;
+    if (!w.begin(out, tracks)) { err = "write failed"; return false; }
+    std::vector<uint8_t> buf; size_t ai = 0; int64_t maxT = 0;
+    auto audioUpTo = [&](int64_t t) -> bool {
+        while (ai < auds.size() && auds[ai]->t < t) {
+            const MkvBlockRef* b = auds[ai++];
+            if (!a.read(*b, buf) || !w.block(map[b->track], b->t, b->key, false, buf.data(), buf.size())) return false;
+            maxT = std::max(maxT, b->t);
+        }
+        return true;
+    };
+    for (auto* b : vids) {
+        if (!audioUpTo(b->t) || !v.read(*b, buf) || !w.block(1, b->t, b->key, b->key, buf.data(), buf.size())) { err = "write failed (disk full?)"; return false; }
+        maxT = std::max(maxT, b->t);
+    }
+    if (!audioUpTo(INT64_MAX)) { err = "write failed (disk full?)"; return false; }
+    double dur = (double)maxT + (vt->defDur ? vt->defDur / 1e6 : 16.7);
+    if (outDurMs) *outDurMs = dur;
+    if (!w.finish(dur)) { err = "write failed"; return false; }
+    return true;
+}
+
+
+// ------------------------------------------------------------------ Blur-compatible settings (f0e/blur ".blur-config.cfg" format)
+struct BlurSettings {
+    bool blur = true; double amount = 1.0; int outFps = 60; std::string weighting = "equal"; double gamma = 1.0;
+    double gStd = 1.0, gMean = 2.0, gB0 = 0, gB1 = 2; bool triangleReverse = false;
+    bool filters = false; double brightness = 1, saturation = 1, contrast = 1;
+    int quality = 16;
+    bool interpolate = false; std::string interpolatedFps; bool deduplicate = false;
+    bool advanced = false; int dedupRange = 2; double dedupThreshold = 0.001;   // advanced values only count when "advanced: true"
+    int advRange = 2; double advThreshold = 0.001;
+    bool preInterpolate = false; std::string preInterpolatedFps = "360", interpMethod = "svp";
+    bool overlayDebug = false;                       // clipper debug overlay: paint pixels treated as UI magenta
+    int camModel = 1;                                // clipper camera model: auto (default: 60 fps-ish sources) | on | off
+    bool dragLock = true;                            // clipper drag lock: on (default) | off
+    bool gpu = true;                                 // Blur's "gpu": false = Clipper's CPU engine on AMD / Intel (NVIDIA always uses CUDA)
+    bool retime = true;                              // clipper frame timing: motion (default) | even
+    bool hudSharp = false;                           // clipper hud: sharp (UI from the nearest real frame) | blend (default)
+    int linearLight = 0;                             // blend as light: 0 stored values (Blur; keeps perceived brightness), 1 balanced, 2 full
+    // encoder (from quality / custom ffmpeg filters)
+    bool cbr = false; int bitrateMbps = 0, maxrateMbps = 0, cq = -1, preset = 5;
+    std::vector<std::string> notes;                              // things we parsed but can't do
+};
+static inline std::string bl_trim(std::string s) { while (!s.empty() && isspace((unsigned char)s.back())) s.pop_back(); size_t i = 0; while (i < s.size() && isspace((unsigned char)s[i])) i++; return s.substr(i); }
+static inline std::string bl_lower(std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; }
+static inline bool bl_bool(const std::string& v) { std::string l = bl_lower(v); return l == "true" || l == "1" || l == "yes" || l == "on"; }
+static inline double bl_num(const std::string& v, double d) { char* e = nullptr; double x = strtod(v.c_str(), &e); return e && e != v.c_str() ? x : d; }
+static inline int bl_mbps(const std::string& v) {                      // "300M", "50000k", "8000000"
+    double x = bl_num(v, 0); char u = v.empty() ? 0 : (char)tolower((unsigned char)v.back());
+    if (u == 'm') return (int)std::lround(x); if (u == 'k') return (int)std::lround(x / 1000); if (u == 'g') return (int)std::lround(x * 1000);
+    return (int)std::lround(x / 1e6);
+}
+static inline BlurSettings parseBlurConfig(const std::string& text) {
+    BlurSettings s; std::string boundStr;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t e = text.find('\n', pos); if (e == std::string::npos) e = text.size();
+        std::string line = bl_trim(text.substr(pos, e - pos)); pos = e + 1;
+        if (line.empty() || line[0] == '-' || line[0] == '#' || line[0] == '[') continue;
+        size_t c = line.find(':'); if (c == std::string::npos) continue;
+        std::string k = bl_lower(bl_trim(line.substr(0, c))), v = bl_trim(line.substr(c + 1));
+        if (k == "blur") s.blur = bl_bool(v);
+        else if (k == "blur amount") s.amount = bl_num(v, 1);
+        else if (k == "blur output fps") s.outFps = std::max(1, (int)bl_num(v, 60));
+        else if (k == "blur weighting") s.weighting = bl_lower(v);
+        else if (k == "blur gamma") s.gamma = bl_num(v, 1);
+        else if (k == "blur weighting gaussian std dev") s.gStd = bl_num(v, 1);
+        else if (k == "blur weighting gaussian mean") s.gMean = bl_num(v, 2);
+        else if (k == "blur weighting gaussian bound" || k == "blur weighting bound") boundStr = v;
+        else if (k == "blur weighting triangle reverse") s.triangleReverse = bl_bool(v);
+        else if (k == "filters") s.filters = bl_bool(v);
+        else if (k == "brightness") s.brightness = bl_num(v, 1);
+        else if (k == "saturation") s.saturation = bl_num(v, 1);
+        else if (k == "contrast") s.contrast = bl_num(v, 1);
+        else if (k == "quality") s.quality = (int)bl_num(v, 16);
+        else if (k == "interpolate") s.interpolate = bl_bool(v);
+        else if (k == "interpolated fps") s.interpolatedFps = v;
+        else if (k == "deduplicate") s.deduplicate = bl_bool(v);
+        else if (k == "advanced") s.advanced = bl_bool(v);
+        else if (k == "pre-interpolate") s.preInterpolate = bl_bool(v);
+        else if (k == "clipper debug overlay" || k == "debug overlay") s.overlayDebug = bl_bool(v);
+        else if (k == "clipper camera model" || k == "camera model") { std::string l = bl_lower(v); s.camModel = (l == "off" || l == "false" || l == "no") ? 0 : (l == "on" || l == "true" || l == "yes") ? 2 : 1; }
+        else if (k == "gpu") s.gpu = bl_bool(v);
+        else if (k == "clipper drag lock" || k == "drag lock") { std::string l = bl_lower(v); s.dragLock = !(l == "off" || l == "false" || l == "no"); }
+        else if (k == "clipper frame timing" || k == "frame timing") { std::string l = bl_lower(v); s.retime = !(l == "even" || l == "off" || l == "false" || l == "no"); }
+        else if (k == "clipper hud" || k == "hud") { std::string l = bl_lower(v); s.hudSharp = !(l == "blend" || l == "blended" || l == "mix"); }
+        else if (k == "linear light") { std::string l = bl_lower(v); s.linearLight = l == "full" || l == "2" ? 2 : (bl_bool(v) || l == "balanced" || l == "1" ? 1 : 0); }
+        else if (k == "pre-interpolated fps") s.preInterpolatedFps = v;
+        else if (k == "interpolation method" || k == "interpolation program (svp/rife/rife-ncnn)") s.interpMethod = bl_lower(v);
+        else if (k == "deduplicate range") s.advRange = (int)bl_num(v, 2);
+        else if (k == "deduplicate threshold") s.advThreshold = bl_num(v, 0.001);
+        else if (k == "timescale" && bl_bool(v)) s.notes.push_back("timescale");
+        else if (k == "custom ffmpeg filters" || k == "ffmpeg override") {
+            // pick out encoder settings we can honour with NVENC HEVC
+            std::vector<std::string> t; std::string cur;
+            for (char ch : v) { if (isspace((unsigned char)ch)) { if (!cur.empty()) t.push_back(cur), cur.clear(); } else cur += ch; }
+            if (!cur.empty()) t.push_back(cur);
+            for (size_t i = 0; i + 1 < t.size(); i++) {
+                std::string o = bl_lower(t[i]), a = bl_lower(t[i + 1]);
+                if (o == "-b:v") s.bitrateMbps = bl_mbps(a);
+                else if (o == "-maxrate") s.maxrateMbps = bl_mbps(a);
+                else if (o == "-rc") s.cbr = a.find("cbr") != std::string::npos;
+                else if (o == "-cq" || o == "-qp" || o == "-crf" || o == "-global_quality") s.cq = (int)bl_num(a, -1);
+                else if (o == "-preset") {
+                    if (a.size() == 2 && a[0] == 'p' && isdigit((unsigned char)a[1])) s.preset = a[1] - '0';
+                    else if (a == "slow" || a == "hq" || a == "slower" || a == "veryslow") s.preset = 6;
+                    else if (a == "medium" || a == "default") s.preset = 4;
+                    else if (a == "fast" || a == "faster" || a == "veryfast" || a == "hp" || a == "ll" || a == "llhp") s.preset = 2;
+                }
+            }
+        }
+    }
+    if (!boundStr.empty()) {                                           // "[0,2]"
+        std::string b = boundStr; for (auto& ch : b) if (ch == '[' || ch == ']' || ch == ',') ch = ' ';
+        char* e = nullptr; double x0 = strtod(b.c_str(), &e); double x1 = strtod(e, nullptr); s.gB0 = x0; s.gB1 = x1;
+    }
+    s.preset = std::min(7, std::max(1, s.preset));
+    if (s.advanced) { s.dedupRange = s.advRange; s.dedupThreshold = s.advThreshold; }
+    if (!(s.dedupThreshold >= 0)) s.dedupThreshold = 0.001;
+    if (s.dedupRange == 0) s.deduplicate = false;                    // Blur: range 0 turns deduplication off
+    return s;
+}
+
+// Blur's weighting functions (ported from blur/src/vapoursynth/blur/weighting.py)
+static inline std::vector<double> bl_normalize(std::vector<double> w) {
+    double mn = *std::min_element(w.begin(), w.end());
+    if (mn < 0) for (auto& x : w) x = x - mn + 1;
+    double t = 0; for (double x : w) t += x;
+    for (auto& x : w) x /= t;
+    return w;
+}
+static inline std::vector<double> bl_scale_range(int n, double a, double b) {
+    std::vector<double> r; if (n <= 1) { r.assign(n, a); return r; }
+    for (int i = 0; i < n; i++) r.push_back(a + i * (b - a) / (n - 1));
+    return r;
+}
+static inline std::vector<double> bl_gaussian(int n, double mean, double sd, double b0, double b1) {
+    std::vector<double> w; for (double x : bl_scale_range(n, b0, b1)) w.push_back(std::exp(-((x - mean) * (x - mean)) / (2 * sd * sd)));
+    return bl_normalize(w);
+}
+static inline bool blurWeights(const BlurSettings& s, int n, std::vector<double>& out, std::string& err) {
+    const std::string& t = s.weighting;
+    std::vector<double> w;
+    if (t == "equal") w.assign(n, 1.0 / n);
+    else if (t == "ascending" || (t == "triangle" && !s.triangleReverse)) { for (int i = 1; i <= n; i++) w.push_back(i); w = bl_normalize(w); }
+    else if (t == "descending" || (t == "triangle" && s.triangleReverse)) { for (int i = n; i >= 1; i--) w.push_back(i); w = bl_normalize(w); }
+    else if (t == "pyramid" || t == "pyramid_sym") { double h = (n - 1) / 2.0; for (int i = 0; i < n; i++) w.push_back(h - std::fabs(i - h) + 1); w = bl_normalize(w); }
+    else if (t == "gaussian") w = bl_gaussian(n, s.gMean, s.gStd, s.gB0, s.gB1);
+    else if (t == "gaussian_reverse") { w = bl_gaussian(n, s.gMean, s.gStd, s.gB0, s.gB1); std::reverse(w.begin(), w.end()); }
+    else if (t == "gaussian_sym") { double m = std::max(std::fabs(s.gB0), std::fabs(s.gB1)); w = bl_gaussian(n, 0, s.gStd, -m, m); }
+    else if (t == "vegas") { if (n % 2 == 0) { w.push_back(1); for (int i = 0; i < n - 2; i++) w.push_back(2); w.push_back(1); } else w.assign(n, 1); w = bl_normalize(w); }
+    else {                                                             // custom: "1, 2, 3, 2, 1" stretched to n
+        std::vector<double> cw; std::string cur;
+        for (char ch : t + ",") { if (ch == ',') { std::string x = bl_trim(cur); cur.clear(); if (x.empty()) continue;
+                                    char* e = nullptr; long v = strtol(x.c_str(), &e, 10); if (*e) { err = "invalid blur weighting '" + t + "'"; return false; } cw.push_back((double)v); }
+                                  else cur += ch; }
+        if (cw.empty()) { err = "invalid blur weighting '" + t + "'"; return false; }
+        for (double idx : bl_scale_range(n, 0, cw.size() - 0.1)) w.push_back(cw[(size_t)idx]);
+        w = bl_normalize(w);
+    }
+    out = w; return true;
+}
+
+// ------------------------------------------------------------------ Blur-style blender: centred weighted window + ChangeFPS frame pick
+// Output frame k = weighted average of source frames [c-r, c+r] (clamped to the clip), c = floor(k * srcFps / outFps).
+struct BlurBlender {
+    int w = 0, h = 0; size_t n = 0; double F = 60, outFps = 60; int r = 0; std::vector<double> wts; std::vector<uint32_t> wq;
+    BlurSettings st; bool gammaMode = false; float gLut[256]; std::vector<float> facc;
+    std::deque<std::pair<int64_t, std::vector<uint8_t>>> ring; std::vector<std::vector<uint8_t>> spare;
+    int64_t nextOut = 0, lastIdx = -1; bool ended = false;
+    std::vector<uint32_t> acc; std::vector<uint8_t> outBuf;
+    std::unique_ptr<SlicePool> pool;
+    std::function<bool(const uint8_t*, int64_t)> emit;
+    void forSlices(size_t total, std::function<void(size_t, size_t)> f) {
+        if (!pool) { f(0, total); return; }
+        pool->run([&](int i, int k) { size_t a = total * i / k & ~(size_t)63, b = i + 1 == k ? total : (total * (i + 1) / k & ~(size_t)63); f(a, b); });
+    }
+    bool init(int W, int H, double srcFps, const BlurSettings& s, std::string& err) {
+        w = W; h = H; n = (size_t)W * H * 3 / 2; F = srcFps; st = s; outFps = s.outFps;
+        int bf = 1;
+        if (s.blur && s.amount > 0) {
+            int gap = (int)(F / outFps); bf = (int)(gap * s.amount);
+            if (bf < 1) bf = 1;
+            if (bf % 2 == 0) bf += 1;
+        }
+        if (!blurWeights(s, bf, wts, err)) return false;
+        r = bf / 2;
+        // integer weights summing to exactly 65536
+        wq.assign(bf, 0); double cum = 0; uint32_t prev = 0;
+        for (int i = 0; i < bf; i++) { cum += wts[i]; uint32_t c = (uint32_t)std::lround(cum * 65536); if (i == bf - 1) c = 65536; wq[i] = c - prev; prev = c; }
+        gammaMode = std::fabs(s.gamma - 1.0) > 1e-6;
+        if (gammaMode) { for (int i = 0; i < 256; i++) gLut[i] = (float)std::pow(i / 255.0, s.gamma); facc.assign((size_t)W * H * 3, 0.f); }
+        acc.assign(n, 0); outBuf.resize(n);
+        unsigned hc = std::thread::hardware_concurrency();
+        int threads = (int)std::min(4u, std::max(1u, hc / 2));
+#ifdef BLEND_FORCE_THREADS
+        threads = BLEND_FORCE_THREADS;
+#endif
+        if (threads > 1 && (size_t)W * H >= 640 * 360) { pool.reset(new SlicePool()); pool->start(threads); }
+        return true;
+    }
+    const uint8_t* frameAt(int64_t i) {                              // clamped to the clip (Blur pads with first/last frame)
+        if (i < ring.front().first) i = ring.front().first;
+        if (i > lastIdx) i = lastIdx;
+        return ring[(size_t)(i - ring.front().first)].second.data();
+    }
+    void filtersAndOut() {
+        if (!(st.filters && (st.brightness != 1 || st.contrast != 1 || st.saturation != 1))) return;
+        double b = st.brightness - 1, c = st.contrast, sa = st.saturation; uint8_t ly[256], lc[256];
+        for (int i = 0; i < 256; i++) {
+            double y = ((i - 16) / 219.0) * c + b; ly[i] = (uint8_t)std::min(255.0, std::max(0.0, std::round(y * 219 + 16)));
+            double u = (i - 128) * sa + 128; lc[i] = (uint8_t)std::min(255.0, std::max(0.0, std::round(u)));
+        }
+        size_t ys = (size_t)w * h; uint8_t* o = outBuf.data();
+        for (size_t p = 0; p < ys; p++) o[p] = ly[o[p]];
+        for (size_t p = ys; p < n; p++) o[p] = lc[o[p]];
+    }
+    bool emitOne(int64_t k) {
+        int64_t c = (int64_t)std::floor(k * F / outFps);
+        if (!gammaMode) {
+            uint32_t* a = acc.data();
+            forSlices(n, [&](size_t s0, size_t s1) { memset(a + s0, 0, (s1 - s0) * 4); });
+            for (int j = -r; j <= r; j++) {
+                const uint8_t* f = frameAt(c + j); uint32_t wt = wq[j + r];
+                if (!wt) continue;
+                forSlices(n, [&](size_t s0, size_t s1) { for (size_t p = s0; p < s1; p++) a[p] += (uint32_t)f[p] * wt; });
+            }
+            uint8_t* o = outBuf.data();
+            forSlices(n, [&](size_t s0, size_t s1) { for (size_t p = s0; p < s1; p++) o[p] = (uint8_t)((a[p] + 32768) >> 16); });
+        } else {                                                     // "blur gamma": blend in gamma-adjusted RGB like Blur
+            float* fa = facc.data(); size_t np = (size_t)w * h;
+            std::fill(facc.begin(), facc.end(), 0.f);
+            for (int j = -r; j <= r; j++) {
+                const uint8_t* f = frameAt(c + j); float wt = (float)wts[j + r];
+                const uint8_t* uv = f + np;
+                forSlices((size_t)h, [&](size_t y0, size_t y1) {
+                    for (size_t y = y0; y < y1; y++) for (int x = 0; x < w; x++) {
+                        int Y = f[y * w + x] - 16, U = uv[(y / 2) * w + (x & ~1)] - 128, V = uv[(y / 2) * w + (x & ~1) + 1] - 128;
+                        int R = (int)std::lround(1.164 * Y + 1.793 * V), G = (int)std::lround(1.164 * Y - 0.213 * U - 0.533 * V), B = (int)std::lround(1.164 * Y + 2.112 * U);
+                        float* d = fa + (y * w + x) * 3;
+                        d[0] += wt * gLut[std::min(255, std::max(0, R))]; d[1] += wt * gLut[std::min(255, std::max(0, G))]; d[2] += wt * gLut[std::min(255, std::max(0, B))];
+                    }
+                });
+            }
+            uint8_t* o = outBuf.data(); uint8_t* ouv = o + np; float ig = (float)(1.0 / st.gamma);
+            forSlices((size_t)h / 2, [&](size_t y0, size_t y1) {
+                for (size_t yy = y0; yy < y1; yy++) for (int xx = 0; xx < w / 2; xx++) {
+                    double su = 0, sv = 0;
+                    for (int dy = 0; dy < 2; dy++) for (int dx = 0; dx < 2; dx++) {
+                        size_t y = yy * 2 + dy, x = xx * 2 + dx; float* d = fa + (y * w + x) * 3;
+                        double R = 255 * std::pow(std::max(0.f, d[0]), ig), G = 255 * std::pow(std::max(0.f, d[1]), ig), B = 255 * std::pow(std::max(0.f, d[2]), ig);
+                        o[y * w + x] = (uint8_t)std::min(255.0, std::max(0.0, std::round(16 + 0.183 * R + 0.614 * G + 0.062 * B)));
+                        su += 128 - 0.101 * R - 0.339 * G + 0.439 * B; sv += 128 + 0.439 * R - 0.399 * G - 0.040 * B;
+                    }
+                    ouv[yy * w + xx * 2] = (uint8_t)std::min(255.0, std::max(0.0, std::round(su / 4)));
+                    ouv[yy * w + xx * 2 + 1] = (uint8_t)std::min(255.0, std::max(0.0, std::round(sv / 4)));
+                }
+            });
+        }
+        filtersAndOut();
+        return emit(outBuf.data(), k);
+    }
+    bool pump() {                                                     // emit every output whose window is fully available
+        for (;;) {
+            int64_t c = (int64_t)std::floor(nextOut * F / outFps);
+            if (ended) { if ((double)nextOut >= std::floor((lastIdx + 1) * outFps / F)) return true; }
+            else if (c + r > lastIdx) return true;
+            if (!emitOne(nextOut)) return false;
+            nextOut++;
+            int64_t need = (int64_t)std::floor(nextOut * F / outFps) - r;   // oldest frame still needed
+            while (ring.size() > 1 && ring.front().first < need) { spare.push_back(std::move(ring.front().second)); ring.pop_front(); }
+        }
+    }
+    void push(const uint8_t* fr, int64_t i) {
+        std::vector<uint8_t> v; if (!spare.empty()) { v = std::move(spare.back()); spare.pop_back(); }
+        v.resize(n); memcpy(v.data(), fr, n); ring.emplace_back(i, std::move(v)); lastIdx = i;
+    }
+    bool add(const uint8_t* fr, int64_t i) {                          // frames in display order; gaps repeat the previous frame
+        if (i <= lastIdx) return true;
+        if (lastIdx >= 0) for (int64_t g = lastIdx + 1; g < i && g < lastIdx + 1000; g++) { std::vector<uint8_t> prev = ring.back().second; push(prev.data(), g); if (!pump()) return false; }
+        push(fr, i);
+        return pump();
+    }
+    bool finish() { if (lastIdx < 0) return true; ended = true; return pump(); }
+};
+
+#ifdef _WIN32
+// ------------------------------------------------------------------ GPU pipeline: NVDEC (CUDA) decode -> blend -> NVENC encode
+#define FFNV_LOG_FUNC(logctx, msg, ...)
+#define FFNV_DEBUG_LOG_FUNC(logctx, msg, ...)
+#include "audiodec.h"
+#include "ffnvcodec/dynlink_loader.h"
+#include "gpu_mf.h"
+// CUDA (NVIDIA) present and working: the NVDEC / CUDA / NVENC paths. Otherwise (AMD, Intel) Media Foundation + the CPU engine.
+static inline bool cudaUsable() {
+    static int ok = -1; static std::mutex m; std::lock_guard<std::mutex> l(m);
+    if (ok < 0) { CudaFunctions* cu = nullptr; CuvidFunctions* cv = nullptr; ok = 0;
+        if (cuda_load_functions(&cu, nullptr) >= 0 && cuvid_load_functions(&cv, nullptr) >= 0) { CUdevice d = 0; int n = 0;
+            if (cu->cuInit(0) == CUDA_SUCCESS && cu->cuDeviceGetCount(&n) == CUDA_SUCCESS && n > 0 && cu->cuDeviceGet(&d, 0) == CUDA_SUCCESS) ok = 1; }
+        if (cv) cuvid_free_functions(&cv); if (cu) cuda_free_functions(&cu); }
+    return ok == 1;
+}
+
+// ---- AMD Radeon: the same GPU kernels through the HIP runtime that ships with the AMD driver (amdhip64_*.dll) - no ROCm / SDK.
+// The HIP driver API mirrors CUDA's (same arguments, 0 = success), so CudaBackend runs on it through a CudaFunctions table of HIP
+// functions. Code objects for every Radeon generation HIP runs on (gen_hip.py) are embedded below; the driver picks this GPU's.
+#if defined(_WIN32) && defined(__clang__)                 // (build.sh / clang; an MSVC build has no AMD kernels: AMD then blurs on the CPU)
+#define CLIPPER_HIPFB 1
+__asm__(".section .rdata,\"dr\"\n.balign 16\n.globl kHipFb\nkHipFb:\n.incbin \"kernels.hipfb\"\n.globl kHipFbEnd\nkHipFbEnd:\n.byte 0\n.text\n");
+extern "C" const unsigned char kHipFb[], kHipFbEnd[];
+#endif
+struct HipRt {
+    HMODULE dll = nullptr; bool ok = false; int dev = 0; std::string name; size_t mem = 0; std::string why;   // why: not usable (for the summary)
+    CudaFunctions fn{};
+    typedef int (*PInit)(unsigned); typedef int (*PCount)(int*); typedef int (*PSet)(int); typedef int (*PGet)(int*, int); typedef int (*PMem)(size_t*, int);
+    typedef int (*PName)(char*, int, int); typedef int (*PHostMalloc3)(void**, size_t, unsigned); typedef int (*PHostMalloc2)(void**, size_t); typedef int (*PHostFree)(void*);
+    typedef int (*PElapsed)(float*, void*, void*);
+    PSet setDev = nullptr; PHostMalloc3 hostMalloc3 = nullptr; PHostMalloc2 hostMalloc2 = nullptr; PHostFree hostFree = nullptr; PElapsed elapsed = nullptr;
+    bool use() { return ok && setDev && setDev(dev) == 0; }           // per thread: this GPU for HIP calls on the calling thread
+};
+static HipRt& hipRt() {
+    static HipRt R; static std::once_flag once;
+    std::call_once(once, [] {
+        for (const wchar_t* n : {L"amdhip64_7.dll", L"amdhip64_6.dll", L"amdhip64.dll"}) if ((R.dll = LoadLibraryW(n))) break;
+        if (!R.dll) { R.why = "no AMD HIP runtime (update the AMD driver)"; return; }
+        auto f = [](const char* n) { return (void*)GetProcAddress(R.dll, n); };
+        auto init = (HipRt::PInit)f("hipInit"); auto count = (HipRt::PCount)f("hipGetDeviceCount"); auto get = (HipRt::PGet)f("hipDeviceGet");
+        auto mem = (HipRt::PMem)f("hipDeviceTotalMem"); auto name = (HipRt::PName)f("hipDeviceGetName");
+        R.setDev = (HipRt::PSet)f("hipSetDevice"); R.hostMalloc3 = (HipRt::PHostMalloc3)f("hipHostMalloc"); R.hostMalloc2 = (HipRt::PHostMalloc2)f("hipMallocHost");
+        R.hostFree = (HipRt::PHostFree)f("hipHostFree"); R.elapsed = (HipRt::PElapsed)f("hipEventElapsedTime");
+        CudaFunctions& c = R.fn;
+#define HIPF(m, n) c.m = (decltype(c.m))f(n)
+        HIPF(cuMemAlloc, "hipMalloc"); HIPF(cuMemFree, "hipFree"); HIPF(cuMemsetD8Async, "hipMemsetD8Async");
+        HIPF(cuMemcpyDtoHAsync, "hipMemcpyDtoHAsync"); HIPF(cuMemcpyHtoDAsync, "hipMemcpyHtoDAsync");
+        HIPF(cuModuleLoadData, "hipModuleLoadData"); HIPF(cuModuleGetFunction, "hipModuleGetFunction"); HIPF(cuModuleGetGlobal, "hipModuleGetGlobal"); HIPF(cuModuleUnload, "hipModuleUnload");
+        HIPF(cuStreamCreate, "hipStreamCreateWithFlags"); HIPF(cuStreamDestroy, "hipStreamDestroy"); HIPF(cuStreamSynchronize, "hipStreamSynchronize");
+        HIPF(cuEventCreate, "hipEventCreateWithFlags"); HIPF(cuEventDestroy, "hipEventDestroy"); HIPF(cuEventRecord, "hipEventRecord");
+        HIPF(cuEventSynchronize, "hipEventSynchronize"); HIPF(cuEventQuery, "hipEventQuery"); HIPF(cuLaunchKernel, "hipModuleLaunchKernel");
+#undef HIPF
+        if (!init || !count || !get || !R.setDev || !c.cuMemAlloc || !c.cuMemFree || !c.cuMemsetD8Async || !c.cuMemcpyDtoHAsync || !c.cuMemcpyHtoDAsync || !c.cuModuleLoadData
+            || !c.cuModuleGetFunction || !c.cuModuleGetGlobal || !c.cuModuleUnload || !c.cuStreamCreate || !c.cuStreamDestroy || !c.cuStreamSynchronize || !c.cuEventCreate
+            || !c.cuEventDestroy || !c.cuEventRecord || !c.cuEventSynchronize || !c.cuEventQuery || !c.cuLaunchKernel) { R.why = "the AMD HIP runtime is incomplete (update the AMD driver)"; return; }
+        int n = 0;
+        if (init(0) != 0 || count(&n) != 0 || n <= 0) { R.why = "no GPU the AMD HIP runtime can use"; return; }
+        size_t best = 0; int bi = -1;                                   // several AMD GPUs (iGPU + card): the one with the most memory
+        for (int i = 0; i < n; i++) { int d = 0; size_t m = 0; if (get(&d, i) != 0) continue; if (mem) mem(&m, d); if (bi < 0 || m > best) { best = m; bi = i; } }
+        if (bi < 0) { R.why = "no GPU the AMD HIP runtime can use"; return; }
+        R.dev = bi; R.mem = best;
+        if (name) { char b[256] = {}; int d = 0; if (get(&d, bi) == 0 && name(b, (int)sizeof b - 1, d) == 0) R.name = b; }
+        R.ok = true;
+    });
+    return R;
+}
+static HipRt::PHostMalloc3 g_hipHostMalloc3 = nullptr; static HipRt::PHostMalloc2 g_hipHostMalloc2 = nullptr;
+// Host -> GPU copies, CUDA's guarantee on HIP: CUDA has read an ordinary host buffer by the time cuMemcpyHtoDAsync returns, so the
+// caller may change or free it right away (the backend does: the sub-frame list is rewritten for the next frame, the sharp-detail
+// switch is a local). HIP doesn't promise that. So the data is first copied into a slot of our own that stays untouched until an
+// event says the GPU copy is done - the same behaviour as CUDA, and still asynchronous.
+struct HipUpRing {
+    struct Slot { std::vector<uint8_t> buf; CUevent ev = nullptr; bool used = false; };
+    std::mutex m; Slot slots[128]; int next = 0;
+};
+static HipUpRing g_hipUp;
+static tcuMemcpyHtoDAsync_v2* hipH2DRaw() { HipRt& R = hipRt(); static tcuMemcpyHtoDAsync_v2* raw = nullptr; static std::once_flag o;
+    std::call_once(o, [&] { if (R.dll) raw = (tcuMemcpyHtoDAsync_v2*)(void*)GetProcAddress(R.dll, "hipMemcpyHtoDAsync"); }); return raw; }
+static CUresult CUDAAPI hipH2DWrap(CUdeviceptr dst, const void* src, size_t n, CUstream st) {
+    HipRt& R = hipRt(); tcuMemcpyHtoDAsync_v2* raw = hipH2DRaw();
+    if (!raw) return (CUresult)1;
+    if (n > (256u << 10)) {                                            // big (rare here): wait for this copy instead of keeping a copy of it
+        CUresult r = raw(dst, src, n, st); return r != CUDA_SUCCESS ? r : R.fn.cuStreamSynchronize(st);
+    }
+    std::lock_guard<std::mutex> l(g_hipUp.m);
+    HipUpRing::Slot& sl = g_hipUp.slots[g_hipUp.next]; g_hipUp.next = (g_hipUp.next + 1) % 128;
+    if (sl.used && sl.ev && R.fn.cuEventSynchronize(sl.ev) != CUDA_SUCCESS) return (CUresult)1;   // this slot's previous copy has finished
+    if (!sl.ev && R.fn.cuEventCreate(&sl.ev, 2 /*disable timing*/) != CUDA_SUCCESS) { sl.ev = nullptr; }
+    sl.buf.assign((const uint8_t*)src, (const uint8_t*)src + n);
+    CUresult r = raw(dst, sl.buf.data(), n, st);
+    if (r != CUDA_SUCCESS) return r;
+    if (sl.ev && R.fn.cuEventRecord(sl.ev, st) == CUDA_SUCCESS) sl.used = true;
+    else { sl.used = false; if (R.fn.cuStreamSynchronize(st) != CUDA_SUCCESS) return (CUresult)1; }   // no event: wait for the copy itself
+    return CUDA_SUCCESS;
+}
+static CUresult CUDAAPI hipAllocHostWrap(void** p, size_t n) { return (CUresult)(g_hipHostMalloc3 ? g_hipHostMalloc3(p, n, 0) : g_hipHostMalloc2 ? g_hipHostMalloc2(p, n) : 1); }
+static CUresult CUDAAPI hipFreeHostWrap(void* p) { HipRt& R = hipRt(); return (CUresult)(R.hostFree ? R.hostFree(p) : 1); }
+static CUresult CUDAAPI hipElapsedWrap(float* ms, CUevent a, CUevent b) { HipRt& R = hipRt(); return (CUresult)(R.elapsed ? R.elapsed(ms, a, b) : 1); }
+
+// ------------------------------------------------------------------ preview (Trim & preview window): the blurred frames and the
+// original frame at each output moment, rendered to memory at a small size (no file, no encoder)
+struct SmallFrame { int w = 0, h = 0; std::vector<uint8_t> y, uv; };   // y: w*h, uv: (w/2)*(h/2) interleaved U,V
+// NV12 (pitch) -> SmallFrame, box filter of s x s
+static inline void nv12Small(const uint8_t* Y, const uint8_t* UV, int pitch, int W, int H, int s, SmallFrame& o) {
+    s = std::max(1, s); o.w = (W / s) & ~1; o.h = (H / s) & ~1; if (o.w < 2 || o.h < 2) { o.w = o.h = 0; return; }
+    o.y.resize((size_t)o.w * o.h); o.uv.resize((size_t)o.w * o.h / 2);
+    for (int y = 0; y < o.h; y++) for (int x = 0; x < o.w; x++) {
+        unsigned t = 0; for (int yy = 0; yy < s; yy++) { const uint8_t* r = Y + (size_t)(y * s + yy) * pitch + x * s; for (int xx = 0; xx < s; xx++) t += r[xx]; }
+        o.y[(size_t)y * o.w + x] = (uint8_t)((t + s * s / 2) / (s * s));
+    }
+    const int cw = o.w / 2, ch = o.h / 2;                              // chroma: s x s chroma samples per small chroma sample
+    for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) for (int c = 0; c < 2; c++) {
+        unsigned t = 0; int n = 0;
+        for (int yy = 0; yy < s; yy++) { int sy = y * s + yy; if (sy >= H / 2) break; const uint8_t* r = UV + (size_t)sy * pitch;
+            for (int xx = 0; xx < s; xx++) { int sx = x * s + xx; if (sx >= W / 2) break; t += r[2 * sx + c]; n++; } }
+        o.uv[(size_t)y * o.w + 2 * x + c] = (uint8_t)(n ? (t + n / 2) / n : 128);
+    }
+}
+struct PreviewSink {
+    int maxW = 640;                                                  // small frames at most this wide
+    std::vector<SmallFrame> blurred, orig;                           // per output frame of the range, same count
+    double outFps = 60, t0 = 0;                                      // the first frame's time in the clip (s)
+    std::string info;
+};
+struct BlendCfg {
+    BlurSettings blur; std::wstring suffix = L" (blur)";
+    bool fps = false;                                                // first-person game: camera model always on
+    bool autoBlur = false;                                           // best quality, slow (also: sharp detail - bicubic luma)
+    bool autoConfig = false;                                         // blur amount, interpolated fps, dedup from the clip (AutoAnalysis)
+    bool pathDebug = false;                                          // tint every pixel by how it was drawn (ic_path_tint)
+    bool av1 = false;                                                // AV1 output when the GPU can (RTX 40+), else HEVC
+    double tIn = -1, tOut = -1;                                      // trim (s from the clip's start; < 0: from the start / to the end)
+    std::vector<uint64_t> mute;                                      // audio track numbers left out of the output
+    std::vector<uint64_t> mono;                                      // audio track numbers made mono in the output
+    PreviewSink* preview = nullptr;                                  // render to memory instead of a file (tIn..tOut)
+};   // output: "<name><suffix>.mkv"
+
+// ---- AV1 in Matroska: CodecPrivate is av1C (4 bytes + the sequence header OBU); blocks are temporal units of OBUs with sizes,
+// temporal delimiters left out
+struct Av1Bits { const uint8_t* p; size_t n, pos = 0; bool bad = false;
+    uint32_t f(int k) { uint32_t v = 0; for (int i = 0; i < k; i++) { if (pos >= n * 8) { bad = true; return 0; } v = (v << 1) | ((p[pos >> 3] >> (7 - (pos & 7))) & 1); pos++; } return v; }
+    uint32_t uvlc() { int lz = 0; while (!f(1)) { if (bad || ++lz > 31) { bad = true; return 0; } } return lz ? f(lz) + ((1u << lz) - 1) : 0; } };
+static inline bool av1_obu(const uint8_t* p, size_t n, size_t& pos, int& type, size_t& hdr, size_t& len) {   // next OBU at pos
+    if (pos >= n) return false; size_t q = pos; uint8_t h = p[q++]; type = (h >> 3) & 15; bool ext = (h >> 2) & 1, hasSize = (h >> 1) & 1;
+    if (ext) { if (q >= n) return false; q++; }
+    uint64_t sz = 0;
+    if (hasSize) { for (int i = 0; i < 8; i++) { if (q >= n) return false; uint8_t b = p[q++]; sz |= (uint64_t)(b & 0x7F) << (7 * i); if (!(b & 0x80)) break; } }
+    else sz = n - q;
+    if (q + sz > n) return false;
+    hdr = q - pos; len = hdr + (size_t)sz; return true;
+}
+static inline void av1_strip_td(const uint8_t* p, size_t n, std::vector<uint8_t>& o) {
+    o.clear(); size_t pos = 0, hdr, len; int type;
+    while (av1_obu(p, n, pos, type, hdr, len)) { if (type != 2 && type != 15) o.insert(o.end(), p + pos, p + pos + len); pos += len; }   // 2: temporal delimiter, 15: padding
+    if (o.empty()) o.assign(p, p + n);
+}
+static inline std::vector<uint8_t> av1_build_av1c(const uint8_t* p, size_t n) {
+    size_t pos = 0, hdr, len; int type; const uint8_t* sh = nullptr; size_t shLen = 0, shHdr = 0;
+    while (av1_obu(p, n, pos, type, hdr, len)) { if (type == 1) { sh = p + pos; shLen = len; shHdr = hdr; break; } pos += len; }
+    uint8_t profile = 0, level = 8, tier = 0;                          // defaults: Main, level 4.0
+    if (sh) {
+        Av1Bits b{sh + shHdr, shLen - shHdr};
+        profile = (uint8_t)b.f(3); b.f(1); bool reduced = b.f(1);
+        if (reduced) level = (uint8_t)b.f(5);
+        else {
+            bool timing = b.f(1), dmi = false; int bdl = 0;
+            if (timing) { b.f(32); b.f(32); if (b.f(1)) b.uvlc(); dmi = b.f(1); if (dmi) { bdl = (int)b.f(5) + 1; b.f(32); b.f(5); b.f(5); } }
+            bool idd = b.f(1); int ops = (int)b.f(5) + 1;
+            for (int i = 0; i < ops && !b.bad; i++) {
+                b.f(12); uint8_t lv = (uint8_t)b.f(5), tr = lv > 7 ? (uint8_t)b.f(1) : 0;
+                if (i == 0) { level = lv; tier = tr; }
+                if (dmi && b.f(1)) { b.f(bdl); b.f(bdl); b.f(1); }
+                if (idd && b.f(1)) b.f(4);
+            }
+        }
+        if (b.bad) { profile = 0; level = 8; tier = 0; }
+    }
+    std::vector<uint8_t> c = {0x81, (uint8_t)((profile << 5) | (level & 31)), (uint8_t)((tier << 7) | (0 << 6) | (0 << 5) | (0 << 4) | (1 << 3) | (1 << 2) | 0), 0};   // 8-bit 4:2:0
+    if (sh) c.insert(c.end(), sh, sh + shLen);
+    return c;
+}
+
+#include "interp_engine.h"
+#include "kernels_ptx.h"
+
+// ------------------------------------------------------------------ CUDA backend for the interpolation engine (kernels from kernels.cu)
+// where blending time goes (seconds the CPU spent waiting on each engine)
+struct BlendTimes { double gpu = 0, enc = 0, total = 0; };
+struct ScopedTime { double& d; std::chrono::steady_clock::time_point s = std::chrono::steady_clock::now();
+                    ~ScopedTime() { d += std::chrono::duration<double>(std::chrono::steady_clock::now() - s).count(); } };
+struct CudaBackend : ICBackend {
+    CudaFunctions* cu = nullptr; CUmodule mod = nullptr; CUdeviceptr sharpPtr = 0; int sharpSet = -1;   // ic_g_sharp in the module
+    CUfunction fDown = nullptr, fMe = nullptr, fMed = nullptr, fSynth = nullptr, fFinal = nullptr, fDiff = nullptr, fBg = nullptr, fTiles = nullptr, fOccFill = nullptr, fDragSad = nullptr, fDragMask = nullptr, fWideClean = nullptr, fDragExt = nullptr, fCamFix = nullptr, fBlkTex = nullptr, fConf = nullptr, fSmooth = nullptr, fRefine = nullptr, fOvlC = nullptr, fOvlM = nullptr, fOvlF = nullptr, fOvlX = nullptr, fOvlFill = nullptr, fOvlCommit = nullptr, fOvlMerge = nullptr, fOvlDil = nullptr, fOvlMerge2 = nullptr, fBox = nullptr, fSynthF = nullptr, fOvlSelf = nullptr, fOvlScat = nullptr, fOvlBlk = nullptr, fBox2 = nullptr, fOvlLink = nullptr, fOvlScat3 = nullptr, fOvlBlk3 = nullptr, fOvlSharp = nullptr;
+    CUdeviceptr diffBuf = 0; size_t diffCap = 0; std::vector<unsigned> diffHost;
+    // sub-frame lists go through device memory (a by-value kernel argument this big would be copied by every thread)
+    static const int kSlRing = 16; CUdeviceptr slRing = 0; int slNext = 0; CUdeviceptr doneBuf = 0;   // per quad: done by the lean kernel
+    long long leanStat[5] = {}; long long synthN = 0; uint8_t* statHost = nullptr; CUevent statEv = nullptr; bool statPending = false;
+    typedef CUresult (CUDAAPI* PAllocHost)(void**, size_t); typedef CUresult (CUDAAPI* PFreeHost)(void*); PAllocHost allocHost = nullptr; PFreeHost freeHost = nullptr;
+    std::string err;
+    bool amd = false;                                    // running on the AMD HIP runtime (hipRt) instead of CUDA
+    bool load(CudaFunctions* c, bool hip = false) {
+        cu = c; amd = hip;
+#ifdef CLIPPER_HIPFB
+        CUresult r = cu->cuModuleLoadData(&mod, hip ? (const void*)kHipFb : (const void*)kKernelsPtx);
+#else
+        if (hip) { err = "this build has no AMD GPU kernels (built with MSVC: use build.sh)"; return false; }
+        CUresult r = cu->cuModuleLoadData(&mod, kKernelsPtx);
+#endif
+        if (r != CUDA_SUCCESS) { err = hip ? "the GPU kernels don't load on this Radeon (error " + std::to_string((int)r) + ": an older generation, or update the AMD driver)"
+                                           : "GPU kernels failed to load (error " + std::to_string((int)r) + ") - update your NVIDIA driver"; return false; }
+        auto get = [&](CUfunction& f, const char* n) { return cu->cuModuleGetFunction(&f, mod, n) == CUDA_SUCCESS; };
+        if (cu->cuStreamCreate(&side, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS) side = nullptr;
+        if (hip) { HipRt& R = hipRt(); g_hipHostMalloc3 = R.hostMalloc3; g_hipHostMalloc2 = R.hostMalloc2;
+                   cu->cuMemcpyHtoDAsync = hipH2DWrap;                     // host buffers may change right after the call (see hipH2DWrap)
+                   evEl = R.elapsed ? hipElapsedWrap : nullptr; allocHost = (R.hostMalloc3 || R.hostMalloc2) && R.hostFree ? hipAllocHostWrap : nullptr; freeHost = R.hostFree ? hipFreeHostWrap : nullptr; }
+        else if (HMODULE nm = GetModuleHandleW(L"nvcuda.dll")) { evEl = (PEvEl)(void*)GetProcAddress(nm, "cuEventElapsedTime");
+            allocHost = (PAllocHost)(void*)GetProcAddress(nm, "cuMemAllocHost_v2"); freeHost = (PFreeHost)(void*)GetProcAddress(nm, "cuMemFreeHost"); }
+        if (!get(fDown, "k_down") || !get(fMe, "k_me") || !get(fMed, "k_median") || !get(fSynth, "k_synth") || !get(fFinal, "k_final") || !get(fDiff, "k_rowdiff") || !get(fBg, "k_bg") || !get(fTiles, "k_tiles") || !get(fOccFill, "k_occfill") || !get(fDragSad, "k_drag_sad") || !get(fDragMask, "k_drag_mask") || !get(fWideClean, "k_wide_clean") || !get(fDragExt, "k_drag_ext") || !get(fCamFix, "k_cam_fix") || !get(fBlkTex, "k_blk_tex") || !get(fConf, "k_conf") || !get(fSmooth, "k_smooth") || !get(fRefine, "k_refine") || !get(fOvlC, "k_ovl_count") || !get(fOvlM, "k_ovl_mask") || !get(fOvlF, "k_ovl_flag") || !get(fOvlX, "k_ovl_ctx") || !get(fOvlFill, "k_ovl_fill") || !get(fOvlCommit, "k_ovl_commit") || !get(fOvlMerge, "k_ovl_merge") || !get(fOvlDil, "k_ovl_dil") || !get(fOvlMerge2, "k_ovl_merge2") || !get(fBox, "k_box") || !get(fSynthF, "k_synth_fast") || !get(fOvlSelf, "k_ovl_self") || !get(fOvlScat, "k_ovl_scatter") || !get(fOvlBlk, "k_ovl_blkdil") || !get(fBox2, "k_box2") || !get(fOvlLink, "k_ovl_link") || !get(fOvlScat3, "k_ovl_scatter3") || !get(fOvlBlk3, "k_ovl_blkdil3") || !get(fOvlSharp, "k_ovl_sharp")) { err = "GPU kernels missing"; return false; }
+        { size_t sz = 0; if (cu->cuModuleGetGlobal(&sharpPtr, &sz, mod, "ic_g_sharp") != CUDA_SUCCESS || sz != sizeof(int)) sharpPtr = 0; }   // sharp detail switch (0 at load)
+        return true;
+    }
+    CUstream side = nullptr;                             // decoder input + dedup check: doesn't wait for the blending queue
+    double waitGpu = 0;                                  // seconds spent waiting for GPU work
+    ~CudaBackend() { harvest(true); for (auto e : fEv) if (e) { cu->cuEventSynchronize(e); cu->cuEventDestroy(e); } for (auto h : fHost) if (h && freeHost) freeHost(h); for (auto e : evPool) cu->cuEventDestroy(e); if (statEv) cu->cuEventDestroy(statEv); if (statHost && freeHost) freeHost(statHost); if (side) cu->cuStreamDestroy(side); if (slRing) cu->cuMemFree(slRing); if (doneBuf) cu->cuMemFree(doneBuf); if (diffBuf) cu->cuMemFree(diffBuf); if (mod) cu->cuModuleUnload(mod); }
+    // GPU time per stage (timed with GPU events around each launch, collected as they complete: no waiting), shown after a blend
+    typedef CUresult (CUDAAPI* PEvEl)(float*, CUevent, CUevent); PEvEl evEl = nullptr;
+    struct TEv { CUevent a, b; int cat; }; std::deque<TEv> tq; double stage[8] = {}; std::vector<CUevent> evPool;
+    CUevent getEv() { if (!evPool.empty()) { CUevent e = evPool.back(); evPool.pop_back(); return e; } CUevent e = nullptr; return cu->cuEventCreate(&e, 0) == CUDA_SUCCESS ? e : nullptr; }
+    void harvest(bool all) {
+        while (!tq.empty()) {
+            TEv& t = tq.front();
+            if (all) cu->cuEventSynchronize(t.b); else if (cu->cuEventQuery(t.b) != CUDA_SUCCESS) break;
+            float ms = 0; if (evEl && evEl(&ms, t.a, t.b) == CUDA_SUCCESS) stage[t.cat] += ms * 0.001;
+            evPool.push_back(t.a); evPool.push_back(t.b); tq.pop_front();       // reused (creating events per launch costs CPU time)
+        }
+    }
+    int catOf(CUfunction f) const {
+        if (f == fMe || f == fMed) return 0;
+        if (f == fRefine || f == fTiles) return 1;
+        if (f == fOvlC) return 5;
+        if (f == fSynthF) return 6;
+        if (f == fBox || f == fBox2) return 7;
+        if (f == fOvlC || f == fOvlM || f == fOvlF || f == fOvlX || f == fOvlFill || f == fOvlCommit || f == fOvlMerge || f == fOvlDil || f == fOvlMerge2 || f == fOvlSelf || f == fOvlScat || f == fOvlBlk || f == fOvlLink || f == fOvlScat3 || f == fOvlBlk3) return 2;
+        if (f == fSynth || f == fOvlSharp) return 3;
+        return 4;
+    }
+    bool launch(CUfunction f, int nx, int ny, void** args) {
+        unsigned gx = (unsigned)((nx + 15) / 16), gy = (unsigned)((ny + 15) / 16);
+        CUevent e0 = nullptr, e1 = nullptr;
+        if (evEl) { if (tq.size() > 64) harvest(false); e0 = getEv(); if (e0) cu->cuEventRecord(e0, 0); }
+        bool ok = cu->cuLaunchKernel(f, gx ? gx : 1, gy ? gy : 1, 1, 16, 16, 1, 0, 0, args, nullptr) == CUDA_SUCCESS;
+        if (e0) { e1 = getEv(); if (e1) { cu->cuEventRecord(e1, 0); tq.push_back({e0, e1, catOf(f)}); } else evPool.push_back(e0); }
+        return ok;
+    }
+    bool alloc(uint64_t& h, size_t bytes) override {
+        CUdeviceptr d = 0; if (cu->cuMemAlloc(&d, bytes ? bytes : 1) != CUDA_SUCCESS) return false; h = d;
+        // AMD: HIP can hand back memory an earlier blur used; start every buffer at zero like the CPU engine (calloc) does - the
+        // engine expects fresh buffers to be empty (CUDA's fresh allocations are, in practice)
+        // (finished before returning: a buffer can be written next on the side queue, e.g. a decoded frame - a clear still waiting
+        // behind the blending queue would wipe it afterwards)
+        if (amd && (cu->cuMemsetD8Async(d, 0, bytes ? bytes : 1, 0) != CUDA_SUCCESS || cu->cuStreamSynchronize(0) != CUDA_SUCCESS)) { cu->cuMemFree(d); h = 0; return false; }
+        return true;
+    }
+    void release(uint64_t h) override { if (h) cu->cuMemFree((CUdeviceptr)h); }
+    bool zero(uint64_t h, size_t bytes) override { return cu->cuMemsetD8Async((CUdeviceptr)h, 0, bytes, 0) == CUDA_SUCCESS; }
+    // field readback for frame timing: pinned host slots, copied on the main queue right after the field, read when needed
+    std::vector<uint8_t*> fHost; std::vector<CUevent> fEv; std::vector<size_t> fSize;
+    bool fieldCopy(int slot, uint64_t fab, size_t bytes) override {
+        if ((int)fHost.size() <= slot) { fHost.resize(slot + 1, nullptr); fEv.resize(slot + 1, nullptr); fSize.resize(slot + 1, 0); }
+        if (!allocHost) return false;
+        if (fSize[slot] < bytes) { if (fHost[slot] && freeHost) freeHost(fHost[slot]); fHost[slot] = nullptr; if (allocHost((void**)&fHost[slot], bytes) != CUDA_SUCCESS) { fHost[slot] = nullptr; fSize[slot] = 0; return false; } fSize[slot] = bytes; }
+        if (!fEv[slot] && cu->cuEventCreate(&fEv[slot], CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS) { fEv[slot] = nullptr; return false; }
+        if (fEv[slot]) cu->cuEventSynchronize(fEv[slot]);             // the slot's previous copy (long done) is no longer needed
+        return cu->cuMemcpyDtoHAsync(fHost[slot], (CUdeviceptr)fab, bytes, 0) == CUDA_SUCCESS && cu->cuEventRecord(fEv[slot], 0) == CUDA_SUCCESS;
+    }
+    bool fieldRead(int slot, void* dst, size_t bytes) override {
+        if (slot < 0 || slot >= (int)fHost.size() || !fHost[slot] || fSize[slot] < bytes) return false;
+        if (cu->cuEventSynchronize(fEv[slot]) != CUDA_SUCCESS) return false;
+        memcpy(dst, fHost[slot], bytes); return true;
+    }
+    bool ovlSharp(uint64_t accY, uint64_t accUV, uint64_t F, uint64_t fab, int p, int w, int h, int bw, int bh, int lin) override {
+        void* a[] = {&accY, &accUV, &F, &fab, &bw, &bh, &p, &w, &h, &lin}; return launch(fOvlSharp, w / 2, h / 2, a);
+    }
+    bool box(uint64_t src, uint64_t prev, uint64_t dst, int p, int w, int h, int b, int vert) override {
+        if (prev) { void* a[] = {&src, &prev, &dst, &p, &w, &h, &b, &vert}; return launch(fBox2, w, h + h / 2, a); }
+        void* a[] = {&src, &dst, &p, &w, &h, &b, &vert}; return launch(fBox, w, h + h / 2, a);
+    }
+    bool down(uint64_t src, int sp, int sw, int sh, uint64_t dst, int dp, int dw, int dh) override {
+        void* a[] = {&src, &sp, &sw, &sh, &dst, &dp, &dw, &dh}; return launch(fDown, dw, dh, a);
+    }
+    bool me(uint64_t A, uint64_t B, int p, int w, int h, uint64_t par, int pbw, int pbh, uint64_t out, int bw, int bh, int R, int lambda,
+            uint64_t tf, int tbw, int tbh, int ls, float ts, int still, uint64_t ovl) override {
+        void* a[] = {&A, &B, &p, &w, &h, &par, &pbw, &pbh, &out, &bw, &bh, &R, &lambda, &tf, &tbw, &tbh, &ls, &ts, &still, &ovl}; return launch(fMe, bw, bh, a);
+    }
+    bool median(uint64_t in, uint64_t out, int bw, int bh) override { void* a[] = {&in, &out, &bw, &bh}; return launch(fMed, bw, bh, a); }
+    bool refine(uint64_t A, uint64_t B, int p, int w, int h, uint64_t f, uint64_t tiles, int sg, int bw, int bh, uint64_t ovl) override {
+        void* a[] = {&A, &B, &p, &w, &h, &f, &tiles, &sg, &bw, &bh, &ovl}; return launch(fRefine, bw, bh, a);
+    }
+    bool overlay(uint64_t A, uint64_t B, int p, int w, int h, uint64_t fab, int bw, int bh, uint64_t C) override {
+        void* a0[] = {&fab, &bw, &bh, &C, &w, &h}; void* a1[] = {&A, &B, &p, &w, &h, &fab, &bw, &bh, &C}; void* a2[] = {&C, &fab, &bw, &bh, &w, &h};
+        void* a3[] = {&C, &fab, &bw, &bh, &w, &h, &A, &B, &p}; void* a4[] = {&C, &fab, &bw, &bh, &w, &h}; void* a5[] = {&C, &fab, &bw, &bh, &w, &h};
+        (void)a4; return launch(fOvlX, bw, bh, a0) && launch(fOvlC, w, h, a1) && launch(fOvlM, w, h, a2) && launch(fOvlFill, w, h, a3) && launch(fOvlCommit, w, h, a5);
+    }
+    bool ovlLink(uint64_t fabPrev2, uint64_t fabPrev, uint64_t fab, int w, int h, int bw, int bh, uint64_t C) override {
+        int tw = ic_ovl_tw(w), th = ic_ovl_th(h);
+        // merges in one pass, then the three pairs' near-overlay maps / tile flags / block maps: clear, one scatter pass, one block pass
+        { void* a[] = {&fabPrev2, &fabPrev, &fab, &bw, &bh, &w, &h}; if (!launch(fOvlLink, w, h, a)) return false; }
+        uint64_t fs[3] = {fabPrev2, fabPrev, fab};
+        for (int k = 0; k < 3; k++) {
+            uint64_t f = fs[k]; if (!f) continue;
+            uint64_t M = (uint64_t)(uintptr_t)ic_ovl_mask((const short*)(uintptr_t)f, bw, bh);
+            uint64_t F = (uint64_t)(uintptr_t)ic_ovl_flags((const short*)(uintptr_t)f, bw, bh, w, h), BA = (uint64_t)(uintptr_t)ic_ovl_blkA((const short*)(uintptr_t)f, bw, bh, w, h);
+            if (cu->cuMemsetD8Async((CUdeviceptr)(M + (uint64_t)w * h * 5), 0, (size_t)w * h, 0) != CUDA_SUCCESS || cu->cuMemsetD8Async((CUdeviceptr)F, 0, (size_t)tw * th, 0) != CUDA_SUCCESS ||
+                cu->cuMemsetD8Async((CUdeviceptr)BA, 0, (size_t)ic_ovl_b4w(w) * ic_ovl_b4h(h), 0) != CUDA_SUCCESS) return false;
+        }
+        if (cu->cuMemsetD8Async((CUdeviceptr)(uint64_t)(uintptr_t)ic_ovl_pflags((ic_u8*)(uintptr_t)C, w, h), 0, (size_t)tw * th, 0) != CUDA_SUCCESS) return false;
+        void* a[] = {&C, &fabPrev2, &fabPrev, &fab, &bw, &bh, &w, &h}; void* b[] = {&fabPrev2, &fabPrev, &fab, &bw, &bh, &w, &h};
+        return launch(fOvlScat3, w, h, a) && launch(fOvlBlk3, ic_ovl_b4w(w), ic_ovl_b4h(h), b);
+    }
+    bool dragSad(uint64_t A, uint64_t B, int p, int w, int h, const int* c, int n, uint64_t out, int bw, int bh) override {
+        int cc[6] = {0, 0, 0, 0, 0, 0}; for (int i = 0; i < 2 * n && i < 6; i++) cc[i] = c[i];
+        void* a[] = {&A, &B, &p, &w, &h, &bw, &bh, &cc[0], &cc[1], &cc[2], &cc[3], &cc[4], &cc[5], &n, &out}; return launch(fDragSad, bw, bh, a);
+    }
+    bool dragMask(uint64_t A, uint64_t B, int p, int w, int h, uint64_t R, int bw, int dx, int dy, uint64_t M, int bx0, int by0, int bx1, int by1, uint64_t ext) override {
+        if (!A || !B) return false;
+        void* e[] = {&A, &B, &p, &w, &h, &dx, &dy, &bx0, &by0, &bx1, &by1, &ext};
+        void* a[] = {&A, &B, &p, &w, &h, &R, &bw, &dx, &dy, &M, &bx0, &by0, &bx1, &by1, &ext};
+        return launch(fDragExt, w > h ? w : h, 2, e) && launch(fDragMask, w, h, a);
+    }
+    bool wideClean(uint64_t in, uint64_t out, int bw, int bh, uint64_t tf, int tbw, int tbh, int ls, float ts, int R, uint64_t A, uint64_t B, int p, int w, int h) override {
+        void* a[] = {&in, &out, &bw, &bh, &tf, &tbw, &tbh, &ls, &ts, &R, &A, &B, &p, &w, &h}; return launch(fWideClean, bw, bh, a);
+    }
+    bool smooth(uint64_t F, uint64_t C, int bw, int bh, uint64_t out) override {
+        void* a[] = {&F, &C, &bw, &bh, &out}; return launch(fSmooth, bw, bh, a);
+    }
+    bool conf(uint64_t A, uint64_t B, int p, int w, int h, uint64_t F, int bw, int bh, uint64_t out) override {
+        void* a[] = {&A, &B, &p, &w, &h, &F, &bw, &bh, &out}; return launch(fConf, bw, bh, a);
+    }
+    bool blkTex(uint64_t A, int p, int w, int h, int bw, int bh, uint64_t out) override {
+        void* a[] = {&A, &p, &w, &h, &bw, &bh, &out}; return launch(fBlkTex, bw, bh, a);
+    }
+    bool camFix(uint64_t F, uint64_t A, uint64_t B, int p, int w, int h, int bw, int bh, const float* Hm, uint64_t OM, int strict) override {
+        float hm[9]; memcpy(hm, Hm, sizeof hm);
+        void* a[] = {&F, &A, &B, &p, &w, &h, &bw, &bh, &hm[0], &hm[1], &hm[2], &hm[3], &hm[4], &hm[5], &hm[6], &hm[7], &hm[8], &OM, &strict};
+        return launch(fCamFix, bw, bh, a);
+    }
+    bool upload(uint64_t dst, const void* src, size_t bytes) override { return cu->cuMemcpyHtoDAsync((CUdeviceptr)dst, src, bytes, 0) == CUDA_SUCCESS; }
+    bool occFill(uint64_t F, uint64_t G, uint64_t T, uint64_t TG, int bw, int bh, float sc) override {
+        void* a[] = {&F, &G, &T, &TG, &bw, &bh, &sc}; return launch(fOccFill, bw, bh, a);
+    }
+    bool tiles(uint64_t fab, uint64_t fba, int bw, int bh) override {
+        void* a[] = {&fab, &fba, &bw, &bh}; return launch(fTiles, ic_tiles_w(bw), (bh + IC_TILE - 1) / IC_TILE, a);
+    }
+    bool synth(uint64_t A, uint64_t B, int p, int w, int h, uint64_t fab, uint64_t fba, int bw, int bh, int cut, const ic_sublist& sl, uint64_t accY, uint64_t accUV,
+               int hasCur, const ic_curpair& cp, uint64_t spA, uint64_t spB, uint64_t bg) override {
+        if (sl.sharp != sharpSet && sharpPtr) { int v = sl.sharp; if (cu->cuMemcpyHtoDAsync(sharpPtr, &v, sizeof v, 0) != CUDA_SUCCESS) return false; sharpSet = sl.sharp; }   // ic_g_sharp, stream-ordered
+        if (!slRing && cu->cuMemAlloc(&slRing, sizeof(ic_sublist) * kSlRing) != CUDA_SUCCESS) { slRing = 0; return false; }
+        uint64_t slp = (uint64_t)slRing + sizeof(ic_sublist) * (size_t)slNext; slNext = (slNext + 1) % kSlRing;
+        if (cu->cuMemcpyHtoDAsync((CUdeviceptr)slp, &sl, sizeof(ic_sublist), 0) != CUDA_SUCCESS) return false;   // stream-ordered
+        ic_curpair cp2 = cp;
+        if (!doneBuf && cu->cuMemAlloc(&doneBuf, (size_t)(w / 2) * (h / 2) + 16) != CUDA_SUCCESS) { doneBuf = 0; return false; }
+        uint64_t dn = (uint64_t)doneBuf;
+        void* af[] = {&A, &B, &p, &w, &h, &fab, &fba, &bw, &bh, &cut, &slp, &accY, &accUV, &hasCur, &cp2, &dn};
+        void* a[] = {&A, &B, &p, &w, &h, &fab, &fba, &bw, &bh, &cut, &slp, &accY, &accUV, &hasCur, &cp2, &spA, &spB, &bg, &dn};
+        bool ok = launch(fSynthF, w / 2, h / 2, af) && launch(fSynth, w / 2, h / 2, a);   // lean kernel first, the full one for the rest
+        if (ok && (++synthN % 64) == 1 && allocHost) {       // which path quads take (a sample of launches), copied without waiting: shown after the blend
+            size_t nq = (size_t)(w / 2) * (h / 2);
+            if (statPending && cu->cuEventQuery(statEv) == CUDA_SUCCESS) {   // the previous sample's copy has landed
+                for (size_t i = 0; i < nq; i += 7) { int r = statHost[i]; leanStat[r < 5 ? r : 0]++; } statPending = false; }
+            if (!statHost && allocHost((void**)&statHost, nq) != CUDA_SUCCESS) statHost = nullptr;
+            if (!statEv && cu->cuEventCreate(&statEv, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS) statEv = nullptr;
+            if (statHost && statEv && !statPending && cu->cuMemcpyDtoHAsync(statHost, doneBuf, nq, 0) == CUDA_SUCCESS && cu->cuEventRecord(statEv, 0) == CUDA_SUCCESS) statPending = true;
+        }
+        return ok;
+    }
+    bool bgUpdate(uint64_t F, uint64_t bg, int p, int w, int h, const ic_rect2& ex) override {
+        ic_rect2 ex2 = ex; void* a[] = {&F, &bg, &p, &w, &h, &ex2}; return launch(fBg, w / 2, h / 2, a);
+    }
+    bool finalq(uint64_t accY, uint64_t accUV, uint64_t out, int p, int w, int h, int filt, float b, float c, float s) override {
+        void* a[] = {&accY, &accUV, &out, &p, &w, &h, &filt, &b, &c, &s}; return launch(fFinal, w / 2, h / 2, a);
+    }
+    uint64_t fence() override {
+        CUevent e = nullptr;
+        if (cu->cuEventCreate(&e, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS) return 0;
+        if (cu->cuEventRecord(e, 0) != CUDA_SUCCESS) { cu->cuEventDestroy(e); return 0; }
+        return (uint64_t)(uintptr_t)e;
+    }
+    void waitFence(uint64_t f) override { CUevent e = (CUevent)(uintptr_t)f; { ScopedTime t{waitGpu}; cu->cuEventSynchronize(e); } cu->cuEventDestroy(e); }
+    bool meanDiff(uint64_t A, uint64_t B, int p, int w, int h, const ic_rect2& ex, double& mean, bool useSide) override {
+        CUstream st = useSide && side ? side : nullptr;
+        int rows = (h + 3) / 4;
+        if (diffCap < (size_t)rows) { if (diffBuf) cu->cuMemFree(diffBuf); diffBuf = 0; if (cu->cuMemAlloc(&diffBuf, (size_t)rows * 4) != CUDA_SUCCESS) return false; diffCap = rows; }
+        uint64_t out = diffBuf;
+        ic_rect2 ex2 = ex;
+        void* a[] = {&A, &B, &p, &w, &h, &ex2, &out};
+        if (cu->cuLaunchKernel(fDiff, (unsigned)((rows + 127) / 128), 1, 1, 128, 1, 1, 0, st, a, nullptr) != CUDA_SUCCESS) return false;
+        diffHost.resize(rows);
+        { ScopedTime t{waitGpu};
+          if (cu->cuMemcpyDtoHAsync(diffHost.data(), diffBuf, (size_t)rows * 4, st) != CUDA_SUCCESS || cu->cuStreamSynchronize(st) != CUDA_SUCCESS) return false; }   // waits for this queue only
+        uint64_t sum = 0; for (unsigned v : diffHost) sum += v;
+        mean = (double)sum / ((double)rows * ((w + 1) / 2)); return true;
+    }
+};
+
+static double parseInterpFps(const std::string& v, double srcFps) {     // "1920" or "8x"
+    std::string t = bl_trim(v);
+    if (!t.empty() && (t.back() == 'x' || t.back() == 'X')) return srcFps * bl_num(t.substr(0, t.size() - 1), 1);
+    return bl_num(t, srcFps);
+}
+
+// ------------------------------------------------------------------ Auto config: blur amount, interpolated fps (and the settings
+// that follow from them) worked out from the clip itself, before blending.
+//
+// Sampling: windows of 4 consecutive frames (3 frame steps), spread evenly over the clip (3 per second, 24..72), plus up to 12
+// at the fastest raw-mouse moments when the clip has mouse data (the fast turns are what the settings must cope with, and an
+// even spread can miss a 0.2 s flick). For each step: the mean frame difference (exactly as deduplication measures it), and a
+// motion estimate at quarter size (block search over a 3-level pyramid, +-256 px of reach, sub-pixel by parabola fit).
+//
+// What is decided, and why:
+//  * Blur amount (the exposure as a share of the output frame time). An output frame's streak covers amount * V / out px of a
+//    motion of V px/s, the step to the next frame's streak is V / out, so (1 - amount) * V / out px are left uncovered between
+//    them: that gap is what reads as stutter/strobing. It's invisible below about 1 px per 1000 px of picture width. So the
+//    smallest amount that closes the gap for the clip's fast motion (the 97th percentile of the steps, the middle of the fastest
+//    mouse turns, the pointer's fast moves: a gap in a fast moment costs far more than a slightly longer streak in a slow one) -
+//    more blur than that only costs sharpness: amount = 1 - g * out / Vfast, kept within 0.5 (half the frame time, the
+//    film look; below it even moderate pans strobe) .. 1 (the full frame time: streaks touch).
+//  * Interpolation. Without it the output averages real frames, which are V / src px apart: already gap-free if that's under g
+//    (very high frame-rate recordings of slow content), and then real frames are exact - no interpolation, no artifacts.
+//    Otherwise on, at the lowest rate that gives the blur window >= 32 steps per output frame (the exposure lands within 3% of
+//    the chosen amount; the weighting curve is resolved finely), is a multiple of the output fps (whole steps per output frame,
+//    as Blur needs) and of the source fps (real frames sit exactly on steps), and keeps <= 64 steps per frame pair (one blending
+//    pass per pair; Clipper's sampler is continuous between steps, so finer steps add cost, not smoothness).
+//  * Deduplication. A recording faster than the game repeats frames; a repeat is a step whose difference is tiny while the
+//    steps around it move. If >= 3% of moving steps are repeats it's turned on, its range covers the longest run seen (and
+//    the run the repeat share implies), its threshold sits between the repeats' and the real steps' differences.
+//  * Pre-interpolation off: Clipper's single motion-compensated stage is continuous already; a second one only stacks errors.
+// The output fps, weighting, HUD, encoder and the rest stay as the Blur config says.
+struct AutoAnalysis {
+    static const int WIN = 4;
+    int W = 0, H = 0; double src = 60; int64_t nFrames = 0;
+    std::vector<int> want; std::vector<char> winMouse; int64_t lastWanted = -1;
+    struct Pyr { int w[3] = {0, 0, 0}, h[3] = {0, 0, 0}; std::vector<uint8_t> l[3]; };
+    struct PairStat { int win; bool mouse; double md, v, mov, stat; int tex; };
+    std::vector<PairStat> pairs;
+    std::vector<double> cursorSteps;                                // the recorded pointer's movement per frame (px), when it's in the clip
+    int curWin = -1; int64_t lastIdx = -1; std::vector<uint8_t> prevFull; Pyr prevP, curP; int64_t seen = 0;
+
+    void plan(int64_t n, double srcFps, int w, int h, const std::vector<double>* mouseSpeed) {
+        nFrames = n; src = srcFps; W = w; H = h; want.assign((size_t)std::max<int64_t>(n, 0), -1); winMouse.clear();
+        if (n < WIN) return;
+        double dur = n / srcFps; int nEven = (int)std::lround(dur * 3); nEven = std::max(24, std::min(72, nEven)); nEven = (int)std::min<int64_t>(nEven, n / WIN);
+        auto add = [&](int64_t s, bool m) {
+            s = std::max<int64_t>(0, std::min<int64_t>(s, n - WIN));
+            for (int k = 0; k < WIN; k++) if (want[(size_t)(s + k)] >= 0) return false;
+            int id = (int)winMouse.size(); winMouse.push_back(m ? 1 : 0);
+            for (int k = 0; k < WIN; k++) want[(size_t)(s + k)] = id;
+            lastWanted = std::max(lastWanted, s + WIN - 1); return true;
+        };
+        for (int i = 0; i < nEven; i++) add(nEven > 1 ? (int64_t)std::llround((double)i * (n - WIN) / (nEven - 1)) : 0, false);
+        if (mouseSpeed && !mouseSpeed->empty()) {                      // the fastest turns: top 12, at least 2 windows apart
+            std::vector<int64_t> idx; for (int64_t f = 1; f < (int64_t)mouseSpeed->size() && f < n; f++) if ((*mouseSpeed)[(size_t)f] > 0) idx.push_back(f);
+            std::sort(idx.begin(), idx.end(), [&](int64_t a, int64_t b) { return (*mouseSpeed)[(size_t)a] > (*mouseSpeed)[(size_t)b]; });
+            std::vector<int64_t> got;
+            for (int64_t f : idx) { if ((int)got.size() >= 12) break;
+                bool apart = true; for (int64_t g : got) if (std::llabs(g - f) < 2 * WIN) apart = false;
+                if (apart && add(f - 1, true)) got.push_back(f); }
+        }
+    }
+    bool wants(int64_t idx) const { return idx >= 0 && idx < (int64_t)want.size() && want[(size_t)idx] >= 0; }
+    bool done() const { return lastIdx >= lastWanted; }
+
+    // quarter size (4x4 box), then two 2x2 halvings
+    void pyramid(const uint8_t* Y, int pitch, Pyr& p) const {
+        p.w[0] = W / 4; p.h[0] = H / 4; p.l[0].resize((size_t)p.w[0] * p.h[0]);
+        for (int y = 0; y < p.h[0]; y++) for (int x = 0; x < p.w[0]; x++) {
+            unsigned s = 0; for (int yy = 0; yy < 4; yy++) { const uint8_t* r = Y + (size_t)(4 * y + yy) * pitch + 4 * x; s += r[0] + r[1] + r[2] + r[3]; }
+            p.l[0][(size_t)y * p.w[0] + x] = (uint8_t)((s + 8) >> 4);
+        }
+        for (int l = 1; l < 3; l++) {
+            p.w[l] = p.w[l - 1] / 2; p.h[l] = p.h[l - 1] / 2; p.l[l].resize((size_t)p.w[l] * p.h[l]); const uint8_t* s = p.l[l - 1].data(); int sw = p.w[l - 1];
+            for (int y = 0; y < p.h[l]; y++) for (int x = 0; x < p.w[l]; x++)
+                p.l[l][(size_t)y * p.w[l] + x] = (uint8_t)((s[(size_t)(2 * y) * sw + 2 * x] + s[(size_t)(2 * y) * sw + 2 * x + 1] + s[(size_t)(2 * y + 1) * sw + 2 * x] + s[(size_t)(2 * y + 1) * sw + 2 * x + 1] + 2) >> 2);
+        }
+    }
+    static int sad(const std::vector<uint8_t>& A, const std::vector<uint8_t>& B, int w, int h, int x0, int y0, int n, int dx, int dy) {
+        int s = 0;
+        for (int y = 0; y < n; y++) { int ya = std::min(h - 1, y0 + y), yb = std::max(0, std::min(h - 1, y0 + y + dy));
+            for (int x = 0; x < n; x++) { int xa = std::min(w - 1, x0 + x), xb = std::max(0, std::min(w - 1, x0 + x + dx)); s += std::abs((int)A[(size_t)ya * w + xa] - (int)B[(size_t)yb * w + xb]); } }
+        return s;
+    }
+    // motion A -> B per 8x8 block of the quarter-size level (32x32 px of the picture), in picture pixels
+    void motion(const Pyr& A, const Pyr& B, std::vector<float>& vx, std::vector<float>& vy, std::vector<int>& tex, std::vector<float>& err, int& gw, int& gh) const {
+        const int cw = A.w[2] / 4, ch = A.h[2] / 4;                    // coarse grid: 4x4 at 1/16 = 16x16 at quarter size
+        std::vector<int> cx((size_t)std::max(1, cw * ch)), cy((size_t)std::max(1, cw * ch));
+        for (int by = 0; by < ch; by++) for (int bx = 0; bx < cw; bx++) {
+            int best = INT32_MAX, bdx = 0, bdy = 0;
+            for (int dy = -16; dy <= 16; dy++) for (int dx = -16; dx <= 16; dx++) {
+                int s = sad(A.l[2], B.l[2], A.w[2], A.h[2], 4 * bx, 4 * by, 4, dx, dy) + 2 * (std::abs(dx) + std::abs(dy));
+                if (s < best) { best = s; bdx = dx; bdy = dy; }
+            }
+            int bdx1 = 2 * bdx, bdy1 = 2 * bdy; best = INT32_MAX; int rx = bdx1, ry = bdy1;   // 1/8: refine +-2
+            for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++) {
+                int s = sad(A.l[1], B.l[1], A.w[1], A.h[1], 8 * bx, 8 * by, 8, bdx1 + dx, bdy1 + dy); if (s < best) { best = s; rx = bdx1 + dx; ry = bdy1 + dy; } }
+            cx[(size_t)by * cw + bx] = 2 * rx; cy[(size_t)by * cw + bx] = 2 * ry;   // in quarter-size pixels
+        }
+        gw = A.w[0] / 8; gh = A.h[0] / 8; size_t nb = (size_t)std::max(0, gw * gh);
+        vx.assign(nb, 0); vy.assign(nb, 0); tex.assign(nb, 0); err.assign(nb, 0);
+        const std::vector<uint8_t>& a = A.l[0]; const std::vector<uint8_t>& b = B.l[0]; const int w = A.w[0], h = A.h[0];
+        for (int by = 0; by < gh; by++) for (int bx = 0; bx < gw; bx++) {
+            int lo = 255, hi = 0; for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) { int v = a[(size_t)(8 * by + y) * w + 8 * bx + x]; lo = std::min(lo, v); hi = std::max(hi, v); }
+            tex[(size_t)by * gw + bx] = hi - lo;
+            // candidates: the coarse motions of the 3x3 coarse blocks around (motion edges), then +-2 around the best
+            int best = INT32_MAX, bdx = 0, bdy = 0, pcx = std::min(cw - 1, bx / 2), pcy = std::min(ch - 1, by / 2);
+            for (int oy = -1; oy <= 1; oy++) for (int ox = -1; ox <= 1; ox++) {
+                int qx = pcx + ox, qy = pcy + oy; if (qx < 0 || qy < 0 || qx >= cw || qy >= ch) continue;
+                int dx = cx[(size_t)qy * cw + qx], dy = cy[(size_t)qy * cw + qx], s = sad(a, b, w, h, 8 * bx, 8 * by, 8, dx, dy);
+                if (s < best) { best = s; bdx = dx; bdy = dy; }
+            }
+            int cdx = bdx, cdy = bdy;
+            for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++) { if (!dx && !dy) continue;
+                int s = sad(a, b, w, h, 8 * bx, 8 * by, 8, cdx + dx, cdy + dy); if (s < best) { best = s; bdx = cdx + dx; bdy = cdy + dy; } }
+            // sub-pixel: parabola through the neighbours
+            auto para = [](double m, double c, double p) { double d = m - 2 * c + p; return d > 1e-9 ? std::max(-0.5, std::min(0.5, (m - p) / (2 * d))) : 0.0; };
+            double sx = para(sad(a, b, w, h, 8 * bx, 8 * by, 8, bdx - 1, bdy), best, sad(a, b, w, h, 8 * bx, 8 * by, 8, bdx + 1, bdy));
+            double sy = para(sad(a, b, w, h, 8 * bx, 8 * by, 8, bdx, bdy - 1), best, sad(a, b, w, h, 8 * bx, 8 * by, 8, bdx, bdy + 1));
+            vx[(size_t)by * gw + bx] = (float)(4.0 * (bdx + sx)); vy[(size_t)by * gw + bx] = (float)(4.0 * (bdy + sy));
+            err[(size_t)by * gw + bx] = best / 64.f;
+        }
+    }
+    void frame(int64_t idx, const uint8_t* Y, int pitch) {
+        if (!wants(idx)) return;
+        int w = want[(size_t)idx]; bool cont = w == curWin && idx == lastIdx + 1;
+        pyramid(Y, pitch, curP);
+        if (cont) {
+            PairStat ps{w, winMouse[(size_t)w] != 0, 0, 0, 0, 0, 0};
+            uint64_t s = 0; int rows = 0;                              // the mean difference, exactly as deduplication measures it
+            for (int y = 0; y < H; y += 4, rows++) { const uint8_t* a = prevFull.data() + (size_t)y * W; const uint8_t* b = Y + (size_t)y * pitch; for (int x = 0; x < W; x += 2) s += (unsigned)std::abs((int)a[x] - (int)b[x]); }
+            ps.md = rows ? (double)s / (rows * ((W + 1) / 2)) : 0;
+            std::vector<float> vx, vy, er; std::vector<int> tx; int gw = 0, gh = 0;
+            motion(prevP, curP, vx, vy, tx, er, gw, gh);
+            std::vector<double> sp; int moving = 0, still = 0;
+            for (int by = 1; by + 1 < gh; by++) for (int bx = 1; bx + 1 < gw; bx++) {   // inner blocks (the border ring has things entering)
+                size_t i = (size_t)by * gw + bx; if (tx[i] < 10 || er[i] > 20.f) continue;   // flat (any motion fits) or no real match
+                ps.tex++; double m = std::sqrt((double)vx[i] * vx[i] + (double)vy[i] * vy[i]);
+                if (m >= 1.5) { moving++; sp.push_back(m); } else if (m < 0.75 && er[i] < 4.f) still++;
+            }
+            if (ps.tex > 0) { ps.mov = (double)moving / ps.tex; ps.stat = (double)still / ps.tex; }
+            if (moving >= std::max(3, ps.tex / 33)) { std::sort(sp.begin(), sp.end()); ps.v = sp[(size_t)std::min(sp.size() - 1, (size_t)(0.75 * sp.size()))]; }
+            pairs.push_back(ps);
+        }
+        curWin = w; lastIdx = idx; prevFull.resize((size_t)W * H);
+        for (int y = 0; y < H; y++) memcpy(prevFull.data() + (size_t)y * W, Y + (size_t)y * pitch, (size_t)W);
+        std::swap(prevP, curP);
+    }
+
+    static double pct(std::vector<double> v, double q) { if (v.empty()) return 0; std::sort(v.begin(), v.end()); return v[(size_t)std::min(v.size() - 1, (size_t)std::floor(q * (v.size() - 1) + 0.5))]; }
+    static long long gcdll(long long a, long long b) { while (b) { long long t = a % b; a = b; b = t; } return a; }
+    // the settings; false: nothing usable was measured (the config stays as it is)
+    bool decide(double out, BlurSettings& b, std::string& rep) const {
+        // repeats: tiny difference while the window moves
+        std::vector<char> dup(pairs.size(), 0), cut(pairs.size(), 0);
+        int ctx = 0, ndup = 0, maxRun = 0; double dupMax = 0, realMin = 1e9;
+        for (size_t i = 0; i < pairs.size(); i++) cut[i] = pairs[i].md > 48.0;   // a scene cut: no motion to measure
+        for (size_t i = 0; i < pairs.size();) {
+            size_t j = i; while (j < pairs.size() && pairs[j].win == pairs[i].win) j++;
+            double mdMax = 0; bool moving = false;
+            for (size_t k = i; k < j; k++) if (!cut[k]) { mdMax = std::max(mdMax, pairs[k].md); moving |= pairs[k].v >= 2.0; }
+            int run = 0;
+            for (size_t k = i; k < j; k++) {
+                if (cut[k] || !moving) { run = 0; continue; }
+                bool d = pairs[k].md < 0.35 * mdMax && pairs[k].md < 2.5;
+                if (!pairs[k].mouse) { ctx++; if (d) ndup++; }
+                if (d) { dup[k] = 1; dupMax = std::max(dupMax, pairs[k].md); run++; maxRun = std::max(maxRun, run); }
+                else { realMin = std::min(realMin, pairs[k].md); run = 0; }
+            }
+            i = j;
+        }
+        double dupFrac = ctx ? (double)ndup / ctx : 0;
+        bool dedup = ndup >= 2 && dupFrac >= 0.03;
+        // speeds (px per source frame step): evenly spread windows for the percentile, all for the peak
+        std::vector<double> even, fastTurn, hud; double peak = 0; int nv = 0;
+        for (size_t i = 0; i < pairs.size(); i++) {
+            if (cut[i] || dup[i]) continue; nv++;
+            if (!pairs[i].mouse) even.push_back(pairs[i].v); else fastTurn.push_back(pairs[i].v);
+            peak = std::max(peak, pairs[i].v);
+            if (pairs[i].mov >= 0.5 && pairs[i].tex >= 20) hud.push_back(pairs[i].stat);   // camera moving: what stays put is UI
+        }
+        if (nv < 6 || even.empty()) { rep = "auto config: too little of the clip could be measured - Blur config used as it is"; return false; }
+        // the fast motion the settings must handle: a gap shows in exactly the fast moments, and costs far more than a little extra
+        // blur in the slow ones (a slow streak is short anyway) - so the 97th percentile of the steps, at least the middle of the
+        // fastest mouse turns, at least the recorded pointer's fast moves (it gets the same exposure on its own path)
+        // the pointer: only the frames where it moves count - it sits still most of a clip, and the percentiles over every frame
+        // came out ~0, so a clip whose only fast motion was the pointer (a plain or dark desktop) got no interpolation and the
+        // pointer showed as 6 separate copies per output frame instead of one streak
+        std::vector<double> curMov; for (double c : cursorSteps) if (c > 0.5) curMov.push_back(c);
+        if (curMov.size() < 3) curMov.clear();
+        const double v50 = pct(even, 0.5), curFast = pct(curMov, 0.97), hudShare = pct(hud, 0.5);
+        const double vPic = std::max(pct(even, 0.97), pct(fastTurn, 0.5)), vFast = std::max(vPic, curFast);   // px per (real) frame step
+        const double g = std::max(1.0, W / 1000.0);                    // largest invisible gap between streaks (px)
+        const double live = dedup ? 1.0 - dupFrac : 1.0;               // share of steps that carry the game's motion (the rest repeat)
+        const double Vs = std::max(vPic * live, curFast) * src, Mout = Vs / out;   // px/s, px per output frame
+        // blur amount: the smallest exposure that closes the gap, 0.5 .. 1, in steps of 0.05 (rounded up)
+        // Always the full frame time (360 deg shutter): each output frame's streak ends exactly where the next one's starts, so
+        // there is never a gap between them, whatever the speed - a shorter exposure only closed the gap up to the clip's 97th
+        // percentile, and the fastest flicks (the ones you notice) strobed. Slow motion only gets a short streak anyway.
+        double amt = 1.0; (void)Mout;
+        // interpolation: needed unless real frames are already closer than the gap (and there are enough of them)
+        const double stepReal = vFast, stepPeak = std::max(peak, pct(curMov, 0.995));   // px between consecutive real frames
+        bool interp = stepReal > g || stepPeak > 2 * g || (src < 1.5 * out && vFast > 0.5);
+        double ifps = src;
+        if (interp) {
+            long long o = std::max(1LL, std::llround(out)), s = std::llround(src), L = o;
+            if (std::fabs(src - (double)s) < 0.01 && s > 0) { long long gc = gcdll(s, o); if (s / gc <= 1000000 / o) L = s / gc * o; }
+            const double kmax = 64.0 * src; ifps = 0;
+            for (long long m = 1; (double)(m * L) <= kmax + 1e-6; m++) { double c = (double)(m * L); if (c <= src + 0.5) continue; ifps = c; if (c / out >= 32.0 - 1e-9) break; }
+            if (ifps <= 0) {                                           // the source and output rates share no small multiple: output multiples
+                long long m = (long long)std::ceil(std::max(32.0, 2.0 * src / out)); ifps = (double)(m * o);
+            }
+        }
+        // apply
+        char buf[96];
+        b.blur = true; b.amount = amt; b.interpolate = interp; b.preInterpolate = false;
+        snprintf(buf, sizeof buf, "%.0f", interp ? ifps : src); b.interpolatedFps = buf;
+        if (dedup) {
+            double L2 = dupFrac / std::max(0.05, 1.0 - dupFrac);
+            b.deduplicate = true; b.dedupRange = std::max(1, std::min(8, std::max(maxRun, (int)std::ceil(L2 - 1e-9)) + 1));
+            double t = realMin < 1e8 ? 0.5 * (dupMax + realMin) : 2 * dupMax; t = std::min(t, 0.6 * (realMin < 1e8 ? realMin : 4.0));
+            b.dedupThreshold = std::max(0.15, std::min(2.0, t)) / 255.0;
+        } else b.deduplicate = false;
+        // report
+        char r[600];
+        snprintf(r, sizeof r, "auto config: motion %.0f px/frame typical, %.0f fast, %.0f peak (%.0f px/s fast)%s%s -> blur amount %.2f (%.0f deg shutter), %s%s",
+                 v50, vFast, stepPeak, Vs, hudShare >= 0.05 ? (", UI ~" + std::to_string((int)std::lround(hudShare * 100)) + "% of the picture").c_str() : "",
+                 dedup ? (", " + std::to_string((int)std::lround(dupFrac * 100)) + "% repeated frames").c_str() : "",
+                 amt, amt * 360, interp ? ("interpolated " + std::string(buf) + " fps").c_str() : "no interpolation (real frames already gap-free)",
+                 dedup ? (", dedup range " + std::to_string(b.dedupRange)).c_str() : "");
+        rep = r; return true;
+    }
+};
+
+// parameter sets from hvcC / avcC (Annex B: prepended to the first packet fed to NVDEC) and the NAL length size
+static inline void blendParamSets(const MkvTrackInfo& t, bool isAvc, std::vector<uint8_t>& ps, int& lenSize) {
+    const std::vector<uint8_t>& hc = t.priv; ps.clear();
+    lenSize = isAvc ? (hc[4] & 3) + 1 : (hc[21] & 3) + 1; size_t p = 23;
+    if (isAvc) {                                                       // avcC: SPS list (count & 31), then PPS list
+        size_t q = 5;
+        for (int pass = 0; pass < 2 && q < hc.size(); pass++) {
+            int cnt = pass == 0 ? (hc[q] & 31) : hc[q]; q++;
+            for (int i = 0; i < cnt && q + 2 <= hc.size(); i++) {
+                size_t l = (hc[q] << 8) | hc[q + 1]; q += 2; if (q + l > hc.size()) break;
+                ps.insert(ps.end(), {0, 0, 0, 1}); ps.insert(ps.end(), hc.begin() + q, hc.begin() + q + l); q += l;
+            }
+        }
+    }
+    for (int a = 0; !isAvc && a < hc[22] && p + 3 <= hc.size(); a++) {
+        int cnt = (hc[p + 1] << 8) | hc[p + 2]; p += 3;
+        for (int i = 0; i < cnt && p + 2 <= hc.size(); i++) {
+            size_t l = (hc[p] << 8) | hc[p + 1]; p += 2; if (p + l > hc.size()) break;
+            ps.insert(ps.end(), {0, 0, 0, 1}); ps.insert(ps.end(), hc.begin() + p, hc.begin() + p + l); p += l;
+        }
+    }
+}
+
+// one stored frame (length-prefixed NALs) as Annex B, with the parameter sets in front when ps is given
+static inline void lenToAnnexB(const std::vector<uint8_t>& pk, int lenSize, const std::vector<uint8_t>* ps, std::vector<uint8_t>& ab) {
+    ab.clear(); if (ps) ab = *ps;
+    for (size_t q = 0; q + lenSize <= pk.size();) { size_t l = 0; for (int bb = 0; bb < lenSize; bb++) l = (l << 8) | pk[q + bb]; q += lenSize; if (q + l > pk.size()) break;
+        ab.insert(ab.end(), {0, 0, 0, 1}); ab.insert(ab.end(), pk.begin() + q, pk.begin() + q + l); q += l; }
+}
+// Windows' decoder (no NVIDIA GPU) over packets [a, b) of a clip - a run starts at a keyframe; the parameter sets go before
+// every keyframe. onFrame(Y, UV, pitch, time ms) for each picture, in display order; returning false from it ends the run.
+static inline bool mfDecodeRun(MkvReader& rd, gmf::MfVideoDecoder& d, const std::vector<const MkvBlockRef*>& vids, size_t a, size_t b, const std::vector<uint8_t>& ps, int lenSize,
+                               const gmf::MfVideoDecoder::FrameFn& onFrame, std::atomic<bool>* cancel, std::wstring& err, const std::function<void(size_t)>& perPacket = nullptr) {
+    std::vector<uint8_t> pk, ab;
+    for (size_t i = a; i < b && !d.stopped; i++) {
+        if (cancel && *cancel) { err = L"cancelled"; return false; }
+        if (!rd.read(*vids[i], pk)) { err = L"Read error."; return false; }
+        lenToAnnexB(pk, lenSize, (i == a || vids[i]->key) ? &ps : nullptr, ab);
+        if (!d.push(ab.data(), ab.size(), vids[i]->t, vids[i]->key, onFrame)) { err = d.err; return false; }
+        if (perPacket) perPacket(i);
+    }
+    if (!d.stopped && !d.drain(onFrame)) { err = d.err; return false; }
+    return true;
+}
+
+struct BlendRun {
+    // inputs
+    MkvReader rd; const MkvTrackInfo* vt = nullptr; double srcFps = 0; int W = 0, H = 0, P = 0; int64_t firstT = INT64_MIN;
+    std::atomic<bool>* cancel = nullptr; std::wstring err;
+    // cuda / nvdec
+    CudaFunctions* cu = nullptr; CuvidFunctions* cv = nullptr; CUcontext ctx = nullptr;
+    CUvideoparser parser = nullptr; CUvideodecoder dec = nullptr; int surfH = 0;
+    // no NVIDIA GPU (AMD / Intel): the same engine on the CPU (every thread), Windows' decoder, the GPU's encoder through Windows
+    bool host = false; gmf::MfVideoDecoder mdec; std::unique_ptr<CpuBackend> hb; std::unique_ptr<gmf::MemFrameEncoder> me; std::vector<gmf::EncPkt> hpk;
+    std::function<bool()> beginOut; bool begun = false;                // host: the file header waits for the encoder's first keyframe (hvcc)
+    // AMD Radeon: the GPU kernels through HIP (cb on hipRt's table); frames go up after decoding and down before encoding
+    bool gpuHip = false; std::vector<uint8_t> hipUp, hipDn; std::string hipNote;
+    ICBackend* be() { return host ? (gpuHip ? (ICBackend*)cb.get() : (ICBackend*)hb.get()) : (ICBackend*)cb.get(); }
+    // GPU interpolation + Blur blending
+    std::unique_ptr<CudaBackend> cb; std::unique_ptr<InterpPipeline> eng; InterpSettings is; double preFps = 0;
+    CursorData curd; bool hasCur = false; std::vector<uint64_t> spriteBufs; std::vector<int> spriteW, spriteH;   // per shape index
+    std::vector<int> sampleAt;                                         // relative frame -> sample index
+    // nvenc (input straight from CUDA memory)
+    HMODULE nvdll = nullptr; NV_ENCODE_API_FUNCTION_LIST nv{}; void* enc = nullptr;
+    static const int NP = 6; int npool = 1, bframes = 0;
+    uint64_t outBufs[NP] = {}; NV_ENC_REGISTERED_PTR reg[NP] = {}; NV_ENC_INPUT_PTR mapped[NP] = {}; NV_ENC_OUTPUT_PTR bs[NP] = {};
+    int64_t nSent = 0, nGot = 0, nOut = 0, lastIdx = -1; bool isAvc = false; std::vector<uint8_t> hvcc, tmp;
+    // output
+    FILE* of = nullptr; MkvStreamWriter mw; std::vector<const MkvBlockRef*> audio; size_t audioPos = 0; std::vector<uint32_t> trackMap;
+    std::vector<uint8_t> abuf; bool failed = false;
+    int outFps = 60; std::string info;
+    // trim / preview range, on the clip's own clock (ms). Frames in [accA, accB] are fed to the blending (the range plus room for
+    // the blur window and the motion pairs); output frames whose moment lies in [rA, rB) are kept, renumbered from 0 (k0).
+    bool rTrim = false; int64_t rA = INT64_MIN, rB = INT64_MAX, accA = INT64_MIN, accB = INT64_MAX, tClip0 = 0, F0 = 0;
+    int64_t k0 = 0, kEnd = INT64_MAX, aShift = 0, aEnd = INT64_MAX; bool rangeDone = false;
+    std::map<uint64_t, std::unique_ptr<MonoBlock>> monos;             // audio tracks made mono, by track number
+    MonoBlock* monoFor(uint64_t tn) { auto it = monos.find(tn); return it == monos.end() ? nullptr : it->second.get(); }
+    PreviewSink* prev = nullptr; int prevS = 1; std::vector<uint8_t> prevHost; std::map<int64_t, SmallFrame> prevOrig;
+    bool av1 = false;                                                  // the encoder makes AV1 (else HEVC)
+    void rangeStart(int64_t firstAcc) {                                // the first fed frame is known: which outputs are kept
+        if (!rTrim) { k0 = 0; kEnd = INT64_MAX; aShift = 0; aEnd = INT64_MAX; return; }
+        k0 = std::max<int64_t>(0, (int64_t)std::ceil((double)(rA - firstAcc) * outFps / 1000.0 - 1e-9));
+        kEnd = rB == INT64_MAX ? INT64_MAX : std::max<int64_t>(k0 + 1, (int64_t)std::ceil((double)(rB - firstAcc) * outFps / 1000.0 - 1e-9));
+        aShift = firstAcc + std::llround((double)k0 * 1000.0 / outFps);   // audio moves with the first kept frame
+        aEnd = kEnd == INT64_MAX ? INT64_MAX : aShift + std::llround((double)(kEnd - k0) * 1000.0 / outFps);
+    }
+    void smallOf(uint64_t dev, int pitch, SmallFrame& o) {               // GPU NV12 -> host -> small (preview)
+        prevHost.resize((size_t)pitch * H * 3 / 2);
+        CUDA_MEMCPY2D m{}; m.srcMemoryType = CU_MEMORYTYPE_DEVICE; m.srcDevice = (CUdeviceptr)dev; m.srcPitch = pitch;
+        m.dstMemoryType = CU_MEMORYTYPE_HOST; m.dstHost = prevHost.data(); m.dstPitch = pitch; m.WidthInBytes = W; m.Height = H + H / 2;
+        if (cu->cuMemcpy2D(&m) != CUDA_SUCCESS) { o.w = o.h = 0; return; }
+        nv12Small(prevHost.data(), prevHost.data() + (size_t)pitch * H, pitch, W, H, prevS, o);
+    }
+
+    ~BlendRun() {
+        if (parser && cv) cv->cuvidDestroyVideoParser(parser);
+        if (dec && cv) cv->cuvidDestroyDecoder(dec);
+        eng.reset();                                                       // frees GPU buffers while the context is alive
+        if (cu) for (auto b : spriteBufs) if (b) cu->cuMemFree((CUdeviceptr)b);
+        if (host) if (ICBackend* b2 = be()) { for (auto b : spriteBufs) if (b) b2->release(b); for (int i = 0; i < NP; i++) if (outBufs[i]) { b2->release(outBufs[i]); outBufs[i] = 0; } }
+        me.reset();
+        if (enc) {
+            for (int i = 0; i < NP; i++) {
+                if (mapped[i]) nv.nvEncUnmapInputResource(enc, mapped[i]);
+                if (reg[i]) nv.nvEncUnregisterResource(enc, reg[i]);
+                if (bs[i]) nv.nvEncDestroyBitstreamBuffer(enc, bs[i]);
+            }
+            nv.nvEncDestroyEncoder(enc);
+        }
+        if (cu) for (int i = 0; i < NP; i++) { if (slotEv[i]) cu->cuEventDestroy(slotEv[i]); if (outBufs[i]) cu->cuMemFree((CUdeviceptr)outBufs[i]); }
+        cb.reset();
+        if (ctx && cu) cu->cuCtxDestroy(ctx);
+        if (cv) cuvid_free_functions(&cv);
+        if (cu) cuda_free_functions(&cu);
+        if (of) fclose(of);
+    }
+
+    bool writeAudioUpTo(int64_t t) {
+        while (audioPos < audio.size() && audio[audioPos]->t - aShift < t) {
+            const MkvBlockRef* b = audio[audioPos++];
+            if (b->t < aShift || b->t >= aEnd) continue;                 // outside the trimmed range
+            if (!rd.read(*b, abuf)) return false;
+            if (auto mb = monoFor(b->track)) mb->apply(abuf);                  // a track made mono in the editor
+            if (!mw.block(trackMap[b->track], b->t - aShift, b->key, false, abuf.data(), abuf.size())) return false;
+        }
+        return true;
+    }
+    // Output pipeline: frame k is handed to NVENC when frame k+1 has been queued (so the GPU never sits idle waiting for the
+    // CPU), and its bitstream is collected only when its buffer slot comes round again (NVENC runs alongside the blending).
+    int64_t nAssigned = 0, nReady = 0; int pendSlot = -1; int64_t pendK = 0; CUevent slotEv[NP] = {};
+    BlendTimes times;
+    bool drainTo(int64_t upTo) {                                           // collect finished bitstreams in order
+        for (; nGot < upTo && nGot < nReady; nGot++) {
+            int k = (int)(nGot % npool);
+            NV_ENC_LOCK_BITSTREAM lb{}; lb.version = NV_ENC_LOCK_BITSTREAM_VER; lb.outputBitstream = bs[k];
+            { ScopedTime tw{times.enc}; if (nv.nvEncLockBitstream(enc, &lb) != NV_ENC_SUCCESS) { err = L"NVENC output failed."; return false; } }
+            if (av1) av1_strip_td((const uint8_t*)lb.bitstreamBufferPtr, lb.bitstreamSizeInBytes, tmp);
+            else mkv_annexb_to_len((const uint8_t*)lb.bitstreamBufferPtr, lb.bitstreamSizeInBytes, tmp);
+            bool key = lb.pictureType == NV_ENC_PIC_TYPE_IDR || nGot == 0; int64_t t = (int64_t)lb.outputTimeStamp * 1000 / outFps;
+            nv.nvEncUnlockBitstream(enc, bs[k]);
+            if (mapped[k]) { nv.nvEncUnmapInputResource(enc, mapped[k]); mapped[k] = nullptr; }
+            if (!writeAudioUpTo(t) || !mw.block(1, t, key, key, tmp.data(), tmp.size())) { err = L"Couldn't write the output file (disk full?)."; return false; }
+        }
+        return true;
+    }
+    bool drainEnc() { return drainTo(nSent); }
+    bool submitPending() {
+        if (pendSlot < 0) return true;
+        int sl = pendSlot; pendSlot = -1;
+        { ScopedTime tw{times.gpu}; if (cu->cuEventSynchronize(slotEv[sl]) != CUDA_SUCCESS) { err = L"GPU error while blending (driver reset?)."; return false; } }   // this frame's blending only
+        NV_ENC_MAP_INPUT_RESOURCE mp{}; mp.version = NV_ENC_MAP_INPUT_RESOURCE_VER; mp.registeredResource = reg[sl];
+        if (nv.nvEncMapInputResource(enc, &mp) != NV_ENC_SUCCESS) { err = L"NVENC map failed."; return false; }
+        mapped[sl] = mp.mappedResource;
+        NV_ENC_PIC_PARAMS pp{}; pp.version = NV_ENC_PIC_PARAMS_VER;
+        pp.inputWidth = W; pp.inputHeight = H; pp.inputPitch = P; pp.inputBuffer = mp.mappedResource; pp.bufferFmt = mp.mappedBufferFmt;
+        pp.pictureStruct = NV_ENC_PIC_STRUCT_FRAME; pp.outputBitstream = bs[sl]; pp.inputTimeStamp = (uint64_t)pendK;
+        NVENCSTATUS es = nv.nvEncEncodePicture(enc, &pp);
+        if (es != NV_ENC_SUCCESS && es != NV_ENC_ERR_NEED_MORE_INPUT) { nv.nvEncUnmapInputResource(enc, mapped[sl]); mapped[sl] = nullptr; err = fmt_err(L"NVENC encode failed (%d).", (int)es); return false; }
+        nSent++; if (es == NV_ENC_SUCCESS) nReady = nSent;
+        return true;
+    }
+    uint64_t outFor(int64_t) {
+        if (prev || host) return outBufs[(int)(nAssigned % npool)];      // preview / CPU: frames are copied out right away
+        while (nAssigned - nGot >= npool) {                                // slot still owned by an older frame
+            if (nGot >= nReady) { if (!submitPending() || nGot >= nReady) return 0; }
+            if (!drainTo(nGot + 1)) return 0;
+        }
+        return outBufs[(int)(nAssigned % npool)];
+    }
+    bool encode(uint64_t buf, int64_t k) {
+        if (cancel && *cancel) { err = L"cancelled"; return false; }
+        if (k < k0) return true;                                         // before the trimmed range (the buffer is reused)
+        if (k >= kEnd) { rangeDone = true; return true; }                // after it
+        k -= k0;
+        if (host) {                                                      // CPU engine: the frame is in memory, done
+            const uint8_t* y = (const uint8_t*)(uintptr_t)buf;
+            if (gpuHip) {                                                // AMD GPU: this frame's blending, then down to memory
+                HipRt& R = hipRt(); if (hipDn.size() < (size_t)P * H * 3 / 2) hipDn.resize((size_t)P * H * 3 / 2);
+                ScopedTime tw{times.gpu};
+                if (R.fn.cuMemcpyDtoHAsync(hipDn.data(), (CUdeviceptr)buf, (size_t)P * H * 3 / 2, nullptr) != CUDA_SUCCESS || R.fn.cuStreamSynchronize(nullptr) != CUDA_SUCCESS) { err = L"GPU error while blending (AMD driver reset?)."; return false; }
+                y = hipDn.data();
+            }
+            if (prev) {
+                if ((int64_t)prev->blurred.size() <= k) prev->blurred.resize((size_t)k + 1);
+                nv12Small(y, y + (size_t)P * H, P, W, H, prevS, prev->blurred[(size_t)k]); nAssigned++; nOut = std::max(nOut, k + 1);
+                return true;
+            }
+            { ScopedTime tw{times.enc}; if (!me->encode(y, y + (size_t)P * H, P, k, hpk)) { err = me->err; return false; } }
+            nAssigned++; nOut = std::max(nOut, k + 1);
+            return writeHostPkts();
+        }
+        if (prev) {                                                      // preview: to memory
+            if (cu->cuStreamSynchronize(0) != CUDA_SUCCESS) { err = L"GPU error while blending."; return false; }
+            if ((int64_t)prev->blurred.size() <= k) prev->blurred.resize((size_t)k + 1);
+            smallOf(buf, P, prev->blurred[(size_t)k]); nAssigned++; nOut = std::max(nOut, k + 1);
+            return true;
+        }
+        int sl = (int)(nAssigned % npool);
+        if (outBufs[sl] != buf) { err = L"internal: output slot mismatch"; return false; }
+        if (!slotEv[sl] && cu->cuEventCreate(&slotEv[sl], CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS) { err = L"GPU error."; return false; }
+        if (cu->cuEventRecord(slotEv[sl], 0) != CUDA_SUCCESS) { err = L"GPU error."; return false; }
+        if (!submitPending()) return false;                                // previous frame: its blending has had a whole frame to finish
+        pendSlot = sl; pendK = k; nAssigned++; nOut = std::max(nOut, k + 1);
+        return true;
+    }
+    static std::wstring fmt_err(const wchar_t* f, int v) { wchar_t b[128]; swprintf(b, 128, f, v); return b; }
+    // CPU path: encoded frames -> the output (the header goes first, once the encoder's first keyframe gives the hvcc)
+    bool writeHostPkts() {
+        for (auto& p : hpk) {
+            if (!begun) {
+                if (hvcc.empty() && p.key) { std::vector<uint8_t> src = me->enc.seqHeader; src.insert(src.end(), p.data.begin(), p.data.end()); hvcc = mkv_build_hvcc(src.data(), src.size()); }
+                if (hvcc.empty()) { err = L"The GPU's encoder gave no VPS/SPS/PPS."; return false; }
+                if (!beginOut || !beginOut()) { if (err.empty()) err = L"Couldn't write the output file."; return false; }
+                begun = true;
+            }
+            mkv_annexb_to_len(p.data.data(), p.data.size(), tmp);
+            const int64_t t = p.idx * 1000 / outFps; const bool key = p.key || nGot == 0;
+            if (!writeAudioUpTo(t) || !mw.block(1, t, key, key, tmp.data(), tmp.size())) { err = L"Couldn't write the output file (disk full?)."; return false; }
+            nGot++;
+        }
+        hpk.clear(); return true;
+    }
+    bool initEncoderMf(const BlendCfg& c) {                              // CPU path: HEVC on the GPU through Windows
+        const BlurSettings& b = c.blur;
+        const int q = std::min(51, std::max(1, b.cq >= 0 ? b.cq : b.quality));
+        const double br = std::min(2000, std::max(0, b.bitrateMbps)), mx = std::min(2000, std::max(0, b.maxrateMbps));
+        const bool cbr = b.cbr && br > 0;
+        me.reset(new gmf::MemFrameEncoder());
+        if (!me->init(true, W, H, outFps, cbr ? 1 : 0, cbr ? br : (mx > 0 ? mx : br > 0 ? br : 800), 0, q, b.preset, 2 * outFps)) { err = me->err; return false; }
+        npool = 3;
+        for (int i = 0; i < npool; i++) if (!be()->alloc(outBufs[i], (size_t)P * H * 3 / 2)) { err = gpuHip ? L"Out of GPU memory." : L"Out of memory."; return false; }
+        char rb[96]; if (cbr) snprintf(rb, sizeof rb, "CBR %.0f Mbps", br); else snprintf(rb, sizeof rb, "quality %d", q);
+        std::string en; for (wchar_t ch : me->enc.name) en += ch < 128 ? (char)ch : '?';
+        info = std::string(rb) + ", HEVC on " + (en.empty() ? std::string("the GPU's hardware encoder") : en);
+        if (c.av1) av1NoteMissing = true;
+        return true;
+    }
+
+    // ---- NVDEC parser callbacks
+    static int CUDAAPI onSeq(void* u, CUVIDEOFORMAT* f) {
+        BlendRun* s = (BlendRun*)u;
+        int nSurf = std::max<int>(f->min_num_decode_surfaces, 1) + 6;     // room to decode ahead
+        if (s->dec) return nSurf;
+        if ((f->codec != cudaVideoCodec_HEVC && f->codec != cudaVideoCodec_H264) || f->chroma_format != cudaVideoChromaFormat_420) { s->err = L"Unsupported video format (only 4:2:0 H.264 / HEVC)."; return 0; }
+        if (f->bit_depth_luma_minus8) { s->err = L"10-bit / HDR video isn't supported yet (8-bit only)."; return 0; }
+        int dw = f->display_area.right - f->display_area.left, dh = f->display_area.bottom - f->display_area.top;
+        if (dw != s->W || dh != s->H) { s->err = L"Clip size mismatch."; return 0; }
+        CUVIDDECODECREATEINFO ci{};
+        ci.CodecType = f->codec; ci.ChromaFormat = f->chroma_format; ci.OutputFormat = cudaVideoSurfaceFormat_NV12; ci.bitDepthMinus8 = 0;
+        ci.DeinterlaceMode = cudaVideoDeinterlaceMode_Weave; ci.ulNumOutputSurfaces = 2; ci.ulCreationFlags = cudaVideoCreate_PreferCUVID;
+        ci.ulNumDecodeSurfaces = nSurf; ci.ulWidth = f->coded_width; ci.ulHeight = f->coded_height;
+        ci.ulMaxWidth = f->coded_width; ci.ulMaxHeight = f->coded_height;
+        ci.display_area.left = (short)f->display_area.left; ci.display_area.top = (short)f->display_area.top;
+        ci.display_area.right = (short)f->display_area.right; ci.display_area.bottom = (short)f->display_area.bottom;
+        ci.ulTargetWidth = dw; ci.ulTargetHeight = dh;
+        if (s->cv->cuvidCreateDecoder(&s->dec, &ci) != CUDA_SUCCESS) { s->err = L"NVDEC couldn't create an HEVC decoder."; return 0; }
+        s->surfH = dh;
+        return nSurf;
+    }
+    static int CUDAAPI onDecode(void* u, CUVIDPICPARAMS* p) {
+        BlendRun* s = (BlendRun*)u;
+        return s->dec && s->cv->cuvidDecodePicture(s->dec, p) == CUDA_SUCCESS ? 1 : 0;
+    }
+    static int CUDAAPI onDisplay(void* u, CUVIDPARSERDISPINFO* di) {
+        BlendRun* s = (BlendRun*)u;
+        if (!di || !s->dec || s->failed) return 1;
+        if (s->ana) return s->anaFrame(di);
+        { int64_t t0 = (int64_t)(di->timestamp / 10000); if (t0 < s->accA || t0 > s->accB || s->rangeDone) return 1; }   // outside the (trimmed) range
+        CUVIDPROCPARAMS vp{}; vp.progressive_frame = di->progressive_frame; vp.top_field_first = di->top_field_first;
+        CUstream st = s->cb->side; vp.output_stream = st;                  // copy-in on the side queue: blending keeps running
+        unsigned long long dptr = 0; unsigned int pitch = 0;
+        if (s->cv->cuvidMapVideoFrame(s->dec, di->picture_index, &dptr, &pitch, &vp) != CUDA_SUCCESS) { s->err = L"NVDEC map failed."; s->failed = true; return 0; }
+        uint64_t fb = s->eng->acquireFrame();                              // GPU frame buffer (pitch P), stays on the GPU
+        bool ok = fb != 0;
+        CUDA_MEMCPY2D m{};
+        m.srcMemoryType = CU_MEMORYTYPE_DEVICE; m.srcDevice = (CUdeviceptr)dptr; m.srcPitch = pitch;
+        m.dstMemoryType = CU_MEMORYTYPE_DEVICE; m.dstDevice = (CUdeviceptr)fb; m.dstPitch = s->P; m.WidthInBytes = s->W; m.Height = s->H;
+        ok = ok && s->cu->cuMemcpy2DAsync(&m, st) == CUDA_SUCCESS;
+        m.srcDevice = (CUdeviceptr)(dptr + (unsigned long long)pitch * ((s->surfH + 1) & ~1)); m.dstDevice = (CUdeviceptr)(fb + (uint64_t)s->P * s->H); m.Height = s->H / 2;
+        ok = ok && s->cu->cuMemcpy2DAsync(&m, st) == CUDA_SUCCESS;
+        ok = ok && s->cu->cuStreamSynchronize(st) == CUDA_SUCCESS;         // the copy only (frame is complete before anyone uses it)
+        s->cv->cuvidUnmapVideoFrame(s->dec, dptr);
+        if (!ok) { s->err = L"Out of GPU memory."; s->failed = true; return 0; }
+        int64_t tms = (int64_t)(di->timestamp / 10000);
+        if (s->firstT == INT64_MIN) { s->firstT = tms; s->rangeStart(tms); }
+        int64_t idx = std::llround((double)(tms - s->firstT) * s->srcFps / 1000.0);
+        if (idx <= s->lastIdx) idx = s->lastIdx + 1;                    // variable frame rate: two frames can round to one slot
+        s->lastIdx = idx;
+        if (s->prev) {                                                   // preview: this frame is the original at output moments k with round(k * src / out) == idx
+            int64_t ka = (int64_t)std::ceil((idx - 0.5) * s->outFps / s->srcFps - 1e-9), kb = (int64_t)std::ceil((idx + 0.5) * s->outFps / s->srcFps - 1e-9);
+            ka = std::max(ka, s->k0); kb = std::min(kb, s->kEnd);
+            if (ka < kb) { SmallFrame sf; s->smallOf(fb, s->P, sf); for (int64_t k = ka; k < kb; k++) s->prevOrig[k - s->k0] = sf; }
+        }
+        if (!s->eng->pushFrame(fb, idx)) { if (s->err.empty()) s->err = std::wstring(s->eng->err.begin(), s->eng->err.end()); s->failed = true; return 0; }
+        return 1;
+    }
+
+    // ---- auto config: a decode-only pass over the clip; the sampled frames' luma goes to the CPU (AutoAnalysis)
+    AutoAnalysis* ana = nullptr; int64_t anaFirstT = INT64_MIN, anaLastIdx = -1; std::vector<uint8_t> anaY;
+    int anaFrame(CUVIDPARSERDISPINFO* di) {
+        int64_t tms = (int64_t)(di->timestamp / 10000);
+        if (tms < accA || tms > accB) return 1;                          // outside the trimmed range
+        if (anaFirstT == INT64_MIN) anaFirstT = tms;
+        int64_t idx = std::llround((double)(tms - anaFirstT) * srcFps / 1000.0);   // the same frame numbering as blending
+        if (idx <= anaLastIdx) idx = anaLastIdx + 1;
+        anaLastIdx = idx;
+        if (!ana->wants(idx)) return 1;
+        CUVIDPROCPARAMS vp{}; vp.progressive_frame = di->progressive_frame; vp.top_field_first = di->top_field_first;
+        unsigned long long dptr = 0; unsigned int pitch = 0;
+        if (cv->cuvidMapVideoFrame(dec, di->picture_index, &dptr, &pitch, &vp) != CUDA_SUCCESS) { err = L"NVDEC map failed."; failed = true; return 0; }
+        anaY.resize((size_t)W * H);
+        CUDA_MEMCPY2D m{}; m.srcMemoryType = CU_MEMORYTYPE_DEVICE; m.srcDevice = (CUdeviceptr)dptr; m.srcPitch = pitch;
+        m.dstMemoryType = CU_MEMORYTYPE_HOST; m.dstHost = anaY.data(); m.dstPitch = W; m.WidthInBytes = W; m.Height = H;
+        bool ok = cu->cuMemcpy2D(&m) == CUDA_SUCCESS;
+        cv->cuvidUnmapVideoFrame(dec, dptr);
+        if (!ok) { err = L"GPU copy failed (clip analysis)."; failed = true; return 0; }
+        ana->frame(idx, anaY.data(), W);
+        return 1;
+    }
+    // runs the analysis pass and sets b (blur amount, interpolation, dedup) from it; false only on a decode error
+    bool analyze(const std::vector<const MkvBlockRef*>& vids, size_t feedFrom, size_t feedTo, const std::vector<uint8_t>& ps, int lenSize, BlurSettings& b, std::string& rep,
+                 std::function<void(double, double)>& progress) {
+        AutoAnalysis A;
+        int64_t nIn = 0; for (auto* v : vids) if (v->t >= accA && v->t <= accB) nIn++;   // frames in the (trimmed) range
+        std::vector<double> ms, *msp = nullptr;                        // raw mouse speed per frame (counts), if recorded
+        { std::vector<uint8_t> blob; CursorData cd;
+          bool haveCd = rd.readAtt("clipper-cursor.bin", blob) && cd.parse(blob) && !cd.samples.empty() && cd.srcW > 0 && cd.srcH > 0;
+          if (haveCd) {                                                // the pointer's own steps per frame, in encoded pixels (visible on both sides)
+              double sx = (double)cd.dstW / cd.srcW, sy = (double)cd.dstH / cd.srcH; int64_t mx = 0;
+              for (auto& sm : cd.samples) mx = std::max(mx, sm.frame);
+              if (mx > 0 && mx < 50000000) {
+                  std::vector<int> px((size_t)mx + 1, 0), py((size_t)mx + 1, 0); std::vector<signed char> vis((size_t)mx + 1, -1);   // -1: no sample (unchanged)
+                  for (auto& sm : cd.samples) if (sm.frame >= 0) { px[(size_t)sm.frame] = sm.x; py[(size_t)sm.frame] = sm.y; vis[(size_t)sm.frame] = sm.vis ? 1 : 0; }
+                  for (size_t f = 1; f < px.size(); f++) {
+                      if (vis[f] < 0) { px[f] = px[f - 1]; py[f] = py[f - 1]; vis[f] = vis[f - 1]; }
+                      if (vis[f] == 1 && vis[f - 1] == 1 && (int64_t)f > F0 && (int64_t)f < F0 + nIn) A.cursorSteps.push_back(std::hypot((px[f] - px[f - 1]) * sx, (py[f] - py[f - 1]) * sy));
+                  }
+              }
+          }
+          if (haveCd && cd.hasRaw) {
+              int64_t mx = 0; for (auto& sm : cd.samples) mx = std::max(mx, sm.frame);
+              if (mx < 50000000) { std::vector<int64_t> rx((size_t)mx + 1, INT64_MIN), ry((size_t)mx + 1, 0);
+                  for (auto& sm : cd.samples) if (sm.frame >= 0) { rx[(size_t)sm.frame] = sm.rx; ry[(size_t)sm.frame] = sm.ry; }
+                  ms.assign(rx.size(), 0.0);
+                  for (size_t f = 1; f < rx.size(); f++) { if (rx[f] == INT64_MIN) { rx[f] = rx[f - 1]; ry[f] = ry[f - 1]; } if (rx[f - 1] != INT64_MIN) ms[f] = std::hypot((double)(rx[f] - rx[f - 1]), (double)(ry[f] - ry[f - 1])); }
+                  msp = &ms; } } }
+        if (F0 > 0) {                                                  // trimmed: frame numbers from the first fed frame
+            size_t k = (size_t)std::min<int64_t>(F0, (int64_t)ms.size()); ms.erase(ms.begin(), ms.begin() + k);
+        }
+        A.plan(nIn, srcFps, W, H, msp);
+        ana = &A; anaFirstT = INT64_MIN; anaLastIdx = -1;
+        if (host) {                                                    // Windows' decoder, the sampled frames' luma straight from memory
+            gmf::MfVideoDecoder ad; if (!ad.init(!isAvc, W, H, srcFps)) { ana = nullptr; err = ad.err; return false; }
+            double lastP = -1;
+            auto onFrame = [&](const uint8_t* y, const uint8_t*, int pitch, int64_t tms) {
+                if (tms < accA || tms > accB) return true;
+                if (anaFirstT == INT64_MIN) anaFirstT = tms;
+                int64_t idx = std::llround((double)(tms - anaFirstT) * srcFps / 1000.0);
+                if (idx <= anaLastIdx) idx = anaLastIdx + 1;
+                anaLastIdx = idx;
+                if (A.wants(idx)) A.frame(idx, y, pitch);
+                return !A.done();                                      // every sampled frame seen: the rest isn't needed
+            };
+            bool ok2 = mfDecodeRun(rd, ad, vids, feedFrom, feedTo, ps, lenSize, onFrame, cancel, err, [&](size_t) {
+                double pr = A.lastWanted > 0 ? std::min(1.0, (double)anaLastIdx / (double)A.lastWanted) : 1.0;
+                if (progress && pr - lastP >= 0.02) { progress(pr, -1.0); lastP = pr; } });
+            ana = nullptr; firstT = INT64_MIN; lastIdx = -1;
+            if (!ok2) return false;
+            failed = false; err.clear();
+            A.decide(outFps, b, rep);
+            return true;
+        }
+        CUVIDPARSERPARAMS pp{}; pp.CodecType = isAvc ? cudaVideoCodec_H264 : cudaVideoCodec_HEVC; pp.ulMaxNumDecodeSurfaces = 1; pp.ulMaxDisplayDelay = 4;
+        pp.pUserData = this; pp.pfnSequenceCallback = onSeq; pp.pfnDecodePicture = onDecode; pp.pfnDisplayPicture = onDisplay;
+        CUvideoparser ap = nullptr;
+        if (cv->cuvidCreateVideoParser(&ap, &pp) != CUDA_SUCCESS) { ana = nullptr; err = L"NVDEC parser failed."; return false; }
+        std::vector<uint8_t> pk, ab; double lastProg = -1; bool ok = true;
+        for (size_t i = feedFrom; i < feedTo && ok; i++) {
+            if (cancel && *cancel) { err = L"cancelled"; ok = false; break; }
+            if (!rd.read(*vids[i], pk)) { err = L"Read error."; ok = false; break; }
+            ab.clear(); if (i == feedFrom) ab = ps;
+            for (size_t q = 0; q + lenSize <= pk.size();) {
+                size_t l = 0; for (int bb = 0; bb < lenSize; bb++) l = (l << 8) | pk[q + bb];
+                q += lenSize; if (q + l > pk.size()) break;
+                ab.insert(ab.end(), {0, 0, 0, 1}); ab.insert(ab.end(), pk.begin() + q, pk.begin() + q + l); q += l;
+            }
+            CUVIDSOURCEDATAPACKET sp{}; sp.flags = CUVID_PKT_TIMESTAMP; sp.payload = ab.data(); sp.payload_size = (unsigned long)ab.size();
+            sp.timestamp = (CUvideotimestamp)vids[i]->t * 10000;
+            if (cv->cuvidParseVideoData(ap, &sp) != CUDA_SUCCESS || failed || !err.empty()) { if (err.empty()) err = L"Decode error."; ok = false; break; }
+            if (A.done()) break;                                       // every sampled frame seen: the rest isn't needed
+            double pr = A.lastWanted > 0 ? std::min(1.0, (double)anaLastIdx / (double)A.lastWanted) : 1.0;
+            if (progress && pr - lastProg >= 0.02) { progress(pr, -1.0); lastProg = pr; }
+        }
+        CUVIDSOURCEDATAPACKET eos{}; eos.flags = CUVID_PKT_ENDOFSTREAM;
+        cv->cuvidParseVideoData(ap, &eos);
+        cv->cuvidDestroyVideoParser(ap);
+        if (dec) { cv->cuvidDestroyDecoder(dec); dec = nullptr; }      // the blending pass starts a fresh decoder
+        ana = nullptr; firstT = INT64_MIN; lastIdx = -1;
+        if (!ok) return false;
+        failed = false; err.clear();
+        A.decide(outFps, b, rep);
+        return true;
+    }
+
+    bool initEncoder(const BlendCfg& c) {
+        if (c.av1) {                                                     // AV1 when the GPU encodes it (RTX 40 and newer), else HEVC
+            if (initEncoderAs(c, true)) return true;
+            if (enc) { for (int i = 0; i < NP; i++) { if (reg[i]) nv.nvEncUnregisterResource(enc, reg[i]); reg[i] = nullptr; if (bs[i]) nv.nvEncDestroyBitstreamBuffer(enc, bs[i]); bs[i] = nullptr; }
+                       nv.nvEncDestroyEncoder(enc); enc = nullptr; }
+            for (int i = 0; i < NP; i++) if (outBufs[i]) { cu->cuMemFree((CUdeviceptr)outBufs[i]); outBufs[i] = 0; }
+            av1NoteMissing = true; err.clear();
+        }
+        return initEncoderAs(c, false);
+    }
+    bool av1NoteMissing = false;
+    bool initEncoderAs(const BlendCfg& c, bool wantAv1) {
+        if (!nvdll) nvdll = LoadLibraryW(L"nvEncodeAPI64.dll");
+        if (!nvdll) { err = L"NVENC not found."; return false; }
+        typedef NVENCSTATUS(NVENCAPI * PCreate)(NV_ENCODE_API_FUNCTION_LIST*);
+        auto create = (PCreate)(void*)GetProcAddress(nvdll, "NvEncodeAPICreateInstance");
+        nv = {}; nv.version = NV_ENCODE_API_FUNCTION_LIST_VER;
+        if (!create || create(&nv) != NV_ENC_SUCCESS) { err = L"NVENC load failed."; return false; }
+        NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS op{}; op.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+        op.deviceType = NV_ENC_DEVICE_TYPE_CUDA; op.device = ctx; op.apiVersion = NVENCAPI_VERSION;
+        if (nv.nvEncOpenEncodeSessionEx(&op, &enc) != NV_ENC_SUCCESS) { enc = nullptr; err = L"NVENC session failed (too many encoders open?)."; return false; }
+        av1 = false;
+        if (wantAv1) {
+            uint32_t n = 0, got = 0; std::vector<GUID> gs;
+            if (nv.nvEncGetEncodeGUIDCount(enc, &n) == NV_ENC_SUCCESS && n) { gs.resize(n); if (nv.nvEncGetEncodeGUIDs(enc, gs.data(), n, &got) != NV_ENC_SUCCESS) got = 0; }
+            for (uint32_t i = 0; i < got; i++) if (!memcmp(&gs[i], &NV_ENC_CODEC_AV1_GUID, sizeof(GUID))) av1 = true;
+            if (!av1) { err = L"no AV1 encoder"; return false; }
+        }
+        const GUID codec = av1 ? NV_ENC_CODEC_AV1_GUID : NV_ENC_CODEC_HEVC_GUID;
+        const BlurSettings& bs_ = c.blur;
+        const GUID presets[7] = {NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P2_GUID, NV_ENC_PRESET_P3_GUID, NV_ENC_PRESET_P4_GUID, NV_ENC_PRESET_P5_GUID, NV_ENC_PRESET_P6_GUID, NV_ENC_PRESET_P7_GUID};
+        GUID pg = presets[bs_.preset - 1];
+        NV_ENC_PRESET_CONFIG pc{}; pc.version = NV_ENC_PRESET_CONFIG_VER; pc.presetCfg.version = NV_ENC_CONFIG_VER;
+        if (nv.nvEncGetEncodePresetConfigEx(enc, codec, pg, NV_ENC_TUNING_INFO_HIGH_QUALITY, &pc) != NV_ENC_SUCCESS) { err = av1 ? L"AV1 encode unsupported." : L"HEVC encode unsupported."; return false; }
+        NV_ENC_CONFIG cfg = pc.presetCfg; cfg.version = NV_ENC_CONFIG_VER; cfg.profileGUID = av1 ? NV_ENC_AV1_PROFILE_MAIN_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
+        auto caps = [&](NV_ENC_CAPS q) { NV_ENC_CAPS_PARAM cp{}; cp.version = NV_ENC_CAPS_PARAM_VER; cp.capsToQuery = q; int v = 0;
+                                         if (nv.nvEncGetEncodeCaps(enc, codec, &cp, &v) != NV_ENC_SUCCESS) v = 0; return v; };
+        // AV1: no B-frames (NVENC's AV1 reordering hides frames inside temporal units; one shown frame per block keeps the file simple)
+        bframes = av1 ? 0 : std::min(2, std::max(0, caps(NV_ENC_CAPS_NUM_MAX_BFRAMES))); npool = bframes + 3;
+        cfg.gopLength = 2 * outFps; cfg.frameIntervalP = bframes + 1;
+        uint32_t br = (uint32_t)std::min(2000, std::max(0, bs_.bitrateMbps)) * 1000000u, mx = (uint32_t)std::min(2000, std::max(0, bs_.maxrateMbps)) * 1000000u;
+        wchar_t rcInfo[96];
+        if (bs_.cbr && br) {
+            cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR; cfg.rcParams.averageBitRate = br; cfg.rcParams.maxBitRate = br;
+            cfg.rcParams.vbvBufferSize = br; cfg.rcParams.vbvInitialDelay = br;
+            swprintf(rcInfo, 96, L"CBR %u Mbps, P%d", br / 1000000u, bs_.preset);
+        } else {
+            // Blur's NVENC preset: "-preset p5 -rc vbr -cq {quality}" (1 = best). Uncapped unless -maxrate / -b:v say otherwise.
+            int q = std::min(51, std::max(1, bs_.cq >= 0 ? bs_.cq : bs_.quality));
+            cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR; cfg.rcParams.averageBitRate = 0;
+            cfg.rcParams.maxBitRate = mx ? mx : br ? br : 800000000u;           // 800 Mbps = HEVC level 6.2 high tier ceiling
+            if (av1) cfg.rcParams.maxBitRate = std::min<uint32_t>(cfg.rcParams.maxBitRate, 240000000u);   // AV1 level 6.3 high tier
+            cfg.rcParams.targetQuality = (uint8_t)q;
+            cfg.rcParams.vbvBufferSize = cfg.rcParams.maxBitRate; cfg.rcParams.vbvInitialDelay = cfg.rcParams.maxBitRate;
+            swprintf(rcInfo, 96, L"CQ %d, P%d", q, bs_.preset);
+        }
+        info = std::string(rcInfo, rcInfo + wcslen(rcInfo));
+        cfg.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED; cfg.rcParams.enableLookahead = 0;
+        if (av1) {
+            auto& a = cfg.encodeCodecConfig.av1Config;
+            a.level = NV_ENC_LEVEL_AV1_63; a.tier = NV_ENC_TIER_AV1_1; a.idrPeriod = cfg.gopLength; a.repeatSeqHdr = 1; a.outputAnnexBFormat = 0;
+            a.chromaFormatIDC = 1; a.inputPixelBitDepthMinus8 = 0; a.pixelBitDepthMinus8 = 0; a.colorRange = 0; a.chromaSamplePosition = 0;
+            a.colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709; a.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709; a.matrixCoefficients = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+            a.useBFramesAsRef = NV_ENC_BFRAME_REF_MODE_DISABLED;
+            info += ", AV1";
+        } else {
+        auto& h = cfg.encodeCodecConfig.hevcConfig;
+        h.useBFramesAsRef = (bframes && (caps(NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE) & 2)) ? NV_ENC_BFRAME_REF_MODE_MIDDLE : NV_ENC_BFRAME_REF_MODE_DISABLED;
+        h.level = NV_ENC_LEVEL_HEVC_62; h.tier = NV_ENC_TIER_HEVC_HIGH;   // never let an auto-picked level cap the bitrate
+        h.idrPeriod = cfg.gopLength; h.repeatSPSPPS = 1; h.chromaFormatIDC = 1; h.pixelBitDepthMinus8 = 0;
+        auto& vui = h.hevcVUIParameters;
+        vui.videoSignalTypePresentFlag = 1; vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED; vui.videoFullRangeFlag = 0;
+        vui.colourDescriptionPresentFlag = 1; vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+        vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709; vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+        }
+        NV_ENC_INITIALIZE_PARAMS ip{}; ip.version = NV_ENC_INITIALIZE_PARAMS_VER;
+        ip.encodeGUID = codec; ip.presetGUID = pg; ip.tuningInfo = NV_ENC_TUNING_INFO_HIGH_QUALITY;
+        ip.encodeWidth = W; ip.encodeHeight = H; ip.darWidth = W; ip.darHeight = H; ip.maxEncodeWidth = W; ip.maxEncodeHeight = H;
+        ip.frameRateNum = outFps; ip.frameRateDen = 1; ip.enablePTD = 1; ip.encodeConfig = &cfg;
+        if (nv.nvEncInitializeEncoder(enc, &ip) != NV_ENC_SUCCESS) { err = L"NVENC init failed."; return false; }
+        for (int i = 0; i < npool; i++) {
+            CUdeviceptr d = 0;
+            if (cu->cuMemAlloc(&d, (size_t)P * H * 3 / 2) != CUDA_SUCCESS) { err = L"Out of GPU memory."; return false; }
+            outBufs[i] = d;
+            NV_ENC_REGISTER_RESOURCE rr{}; rr.version = NV_ENC_REGISTER_RESOURCE_VER;
+            rr.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR; rr.width = W; rr.height = H; rr.pitch = P;
+            rr.resourceToRegister = (void*)(uintptr_t)d; rr.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12; rr.bufferUsage = NV_ENC_INPUT_IMAGE;
+            if (nv.nvEncRegisterResource(enc, &rr) != NV_ENC_SUCCESS) { err = L"NVENC couldn't use GPU frames."; return false; }
+            reg[i] = rr.registeredResource;
+            NV_ENC_CREATE_BITSTREAM_BUFFER cbb{}; cbb.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
+            if (nv.nvEncCreateBitstreamBuffer(enc, &cbb) != NV_ENC_SUCCESS) { err = L"NVENC bitstream buffer failed."; return false; }
+            bs[i] = cbb.bitstreamBuffer;
+        }
+        uint8_t buf[2048]; uint32_t sz = 0;
+        NV_ENC_SEQUENCE_PARAM_PAYLOAD sp{}; sp.version = NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER; sp.inBufferSize = sizeof buf; sp.spsppsBuffer = buf; sp.outSPSPPSPayloadSize = &sz;
+        if (nv.nvEncGetSequenceParams(enc, &sp) != NV_ENC_SUCCESS) { err = L"NVENC sequence params failed."; return false; }
+        hvcc = av1 ? av1_build_av1c(buf, sz) : mkv_build_hvcc(buf, sz);     // the track's CodecPrivate
+        return true;
+    }
+
+    // progress(fraction done, speed): speed = seconds of output video made per second of work (live "0.6x real time")
+    bool run(const std::wstring& inPath, const std::wstring& outPath, const BlendCfg& c, std::function<void(double, double)> progress) {
+        ScopedTime total{times.total};
+        outFps = c.blur.outFps;
+        if (!rd.open(inPath.c_str())) { err = L"Couldn't read the clip."; return false; }
+        for (auto& t : rd.tracks) if (t.type == 1 && (t.codec == "V_MPEGH/ISO/HEVC" || t.codec == "V_MPEG4/ISO/AVC")) { vt = &t; break; }
+        if (!vt) {
+            for (auto& t : rd.tracks) if (t.type == 1) { err = L"Video codec not supported (" + std::wstring(t.codec.begin(), t.codec.end()) + L"): H.264 and HEVC can be blended."; return false; }
+            for (auto& t : rd.skippedTracks) if (t.type == 1) { err = L"Video codec not supported (" + std::wstring(t.codec.begin(), t.codec.end()) + L"): H.264 and HEVC can be blended."; return false; }
+            err = L"No video in this file."; return false;
+        }
+        isAvc = vt->codec == "V_MPEG4/ISO/AVC";
+        if ((!isAvc && vt->priv.size() < 23) || (isAvc && vt->priv.size() < 7)) { err = L"Missing video codec setup in this file."; return false; }
+        W = (int)vt->w; H = (int)vt->h; P = (W + 255) & ~255;
+        if (W < 16 || H < 16 || (W & 1) || (H & 1)) { err = L"Bad video size."; return false; }
+        std::vector<const MkvBlockRef*> vids;
+        for (auto& b : rd.blocks) { if (b.track == vt->num) vids.push_back(&b); else audio.push_back(&b); }
+        if (vids.size() < 2) { err = L"Clip has no frames."; return false; }
+        srcFps = vt->defDur ? 1e9 / (double)vt->defDur : 0;
+        if (srcFps <= 0) { int64_t a = INT64_MAX, z = INT64_MIN; for (auto* b : vids) { a = std::min(a, b->t); z = std::max(z, b->t); }
+                           srcFps = z > a ? (vids.size() - 1) * 1000.0 / (z - a) : 0; }
+        if (srcFps < 1) { err = L"Couldn't tell the clip's frame rate."; return false; }
+        std::stable_sort(audio.begin(), audio.end(), [](const MkvBlockRef* a, const MkvBlockRef* b) { return a->t < b->t; });
+        // trim / preview range: which frames to decode and feed, which outputs to keep
+        prev = c.preview; tClip0 = INT64_MAX; for (auto* v : vids) tClip0 = std::min(tClip0, v->t);
+        size_t feedFrom = 0, feedTo = vids.size();                     // packets fed: [feedFrom, feedTo)
+        if (c.tIn > 0 || c.tOut > 0 || prev) {
+            rTrim = true;
+            rA = tClip0 + std::llround(std::max(0.0, c.tIn) * 1000.0); rB = c.tOut > 0 ? tClip0 + std::llround(c.tOut * 1000.0) : INT64_MAX;
+            if (rB != INT64_MAX && rB - rA < std::llround(1000.0 / outFps)) { err = L"The trimmed part is shorter than one output frame."; return false; }
+            const int64_t pad = std::max<int64_t>(200, std::llround(4000.0 / srcFps)) + std::llround(1000.0 / outFps);   // blur window + motion pairs
+            accA = rA - pad; accB = rB == INT64_MAX ? INT64_MAX : rB + pad;
+            int64_t firstAcc = INT64_MAX; for (auto* v : vids) if (v->t >= accA) firstAcc = std::min(firstAcc, v->t);
+            if (firstAcc == INT64_MAX) { err = L"The trim start is past the end of the clip."; return false; }
+            F0 = std::llround((double)(firstAcc - tClip0) * srcFps / 1000.0);   // its frame number in the whole clip (cursor / mouse data)
+            for (size_t i = 0; i < vids.size(); i++) { if (vids[i]->t > firstAcc) break; if (vids[i]->key && vids[i]->t <= firstAcc) feedFrom = i; }   // decoding starts at a keyframe
+            if (accB != INT64_MAX) { feedTo = feedFrom; while (feedTo < vids.size() && !(vids[feedTo]->t > accB + 1000)) feedTo++; }   // +1 s: reordered frames
+        }
+        if (prev) { prev->blurred.clear(); prev->orig.clear(); prev->outFps = outFps; prevS = std::max(1, (W + prev->maxW - 1) / prev->maxW); }
+
+        // parameter sets from hvcC / avcC (Annex B), prepended to the first packet
+        std::vector<uint8_t> ps; int lenSize = 4; blendParamSets(*vt, isAvc, ps, lenSize);
+        // CUDA + NVDEC + kernels
+        host = !cudaUsable();
+        if (host) {
+            HipRt& R = hipRt();                                        // AMD Radeon: the GPU kernels through the driver's HIP runtime
+            if (!c.blur.gpu) hipNote = "gpu: false in the Blur config";
+            else if (R.ok && R.use()) { cb.reset(new CudaBackend()); if (cb->load(&R.fn, true)) gpuHip = true; else { hipNote = cb->err; cb.reset(); } }
+            else hipNote = R.why;
+            if (!gpuHip) { hb.reset(new CpuBackend()); hb->threads = (int)std::max(1u, std::thread::hardware_concurrency()); }   // else: every CPU thread
+        }
+        else {
+        if (cuda_load_functions(&cu, nullptr) < 0 || cuvid_load_functions(&cv, nullptr) < 0) { err = L"NVIDIA CUDA/NVDEC driver components not found."; return false; }
+        CUdevice dev = 0;
+        if (cu->cuInit(0) != CUDA_SUCCESS || cu->cuDeviceGet(&dev, 0) != CUDA_SUCCESS) { err = L"No CUDA device."; return false; }
+        if (cu->cuCtxCreate(&ctx, 0x04 /*CU_CTX_SCHED_BLOCKING_SYNC: no busy-waiting*/, dev) != CUDA_SUCCESS) { err = L"CUDA context failed."; return false; }
+        cb.reset(new CudaBackend());
+        if (!cb->load(cu)) { err = std::wstring(cb->err.begin(), cb->err.end()); return false; }
+        }
+        // auto config: blur amount, interpolation, dedup from the clip (AutoAnalysis); the rest of the config as it is
+        BlurSettings b = c.blur; std::string autoRep;
+        if (c.autoConfig && !analyze(vids, feedFrom, feedTo, ps, lenSize, b, autoRep, progress)) return false;
+
+        // Blur pipeline settings: interpolated fps, window = int(int(interp/out) * amount) (made odd), weights
+        is.srcFps = srcFps; is.outFps = outFps;
+        is.interpFps = b.interpolate ? std::max(srcFps, parseInterpFps(b.interpolatedFps.empty() ? "1200" : b.interpolatedFps, srcFps)) : srcFps;
+        // Blur: pre-interpolation only with interpolation on and a main method other than RIFE; the main stage then starts
+        // from the pre-interpolated fps (and is skipped if that's already at or above the target)
+        preFps = 0;
+        if (b.interpolate && b.preInterpolate && b.interpMethod.find("rife") == std::string::npos) {
+            double pf = parseInterpFps(b.preInterpolatedFps.empty() ? "360" : b.preInterpolatedFps, srcFps);
+            if (pf > srcFps + 0.5) { preFps = pf; is.interpFps = std::max(is.interpFps, pf); }
+        }
+        int bf = 1;
+        if (b.blur && b.amount > 0) { int gap = (int)(is.interpFps / outFps); bf = (int)(gap * b.amount); if (bf < 1) bf = 1; if (bf % 2 == 0) bf++; }
+        { std::string e8; if (!blurWeights(b, bf, is.weights, e8)) { err = std::wstring(e8.begin(), e8.end()); return false; } }
+        is.hq = c.autoBlur; is.overlayDebug = b.overlayDebug; is.hudSharp = b.hudSharp; is.retime = b.retime; is.dragLock = b.dragLock; is.camModel = b.camModel; is.linear = b.linearLight > 0; is.linearMode = b.linearLight;
+        is.continuous = b.blur && b.amount > 0 && bf > 1;   // gap-free blur only when blurring; otherwise frames stay sharp
+        is.dedup = b.deduplicate; is.dedupRange = b.dedupRange; is.dedupThreshold = b.dedupThreshold;
+        is.filt = b.filters && (b.brightness != 1 || b.contrast != 1 || b.saturation != 1);
+        is.bright = (float)(b.brightness - 1); is.cont = (float)b.contrast; is.sat = (float)b.saturation;
+        is.sharp = c.autoBlur;                                         // Auto blur: sharp detail (bicubic luma)
+        is.pathDebug = c.pathDebug;
+
+        if (prev) {                                                    // preview: two GPU frames to render into, copied out right away
+            npool = 2;
+            for (int i = 0; i < npool; i++) {
+                if (host) { if (!be()->alloc(outBufs[i], (size_t)P * H * 3 / 2)) { err = L"Out of memory."; return false; } continue; }
+                CUdeviceptr d = 0; if (cu->cuMemAlloc(&d, (size_t)P * H * 3 / 2) != CUDA_SUCCESS) { err = L"Out of GPU memory."; return false; } outBufs[i] = d; }
+        } else if (!(host ? initEncoderMf(c) : initEncoder(c))) return false;
+        std::vector<ic_cursor> drawn; std::vector<uint64_t> spr;
+        // exact cursor data recorded with the clip: keep the cursor out of the interpolation and redraw it on its real path
+        { std::vector<uint8_t> blob;
+          if (rd.readAtt("clipper-cursor.bin", blob) && curd.parse(blob) && curd.encW == W && curd.encH == H) {
+              hasCur = true;
+              int64_t maxF = 0; for (auto& sm : curd.samples) maxF = std::max(maxF, sm.frame);
+              sampleAt.assign((size_t)std::min<int64_t>(maxF + 1, 10000000), -1);
+              for (size_t q = 0; q < curd.samples.size(); q++) if (curd.samples[q].frame >= 0 && curd.samples[q].frame < (int64_t)sampleAt.size()) sampleAt[(size_t)curd.samples[q].frame] = (int)q;
+              for (auto& sh : curd.shapes) {
+                  int sw = 0, shh = 0; std::vector<uint8_t> spx = curd.sprite(sh, sw, shh);
+                  CUdeviceptr d = 0;
+                  if (host && gpuHip) { uint64_t hd = 0; HipRt& R = hipRt();
+                      tcuMemcpyHtoDAsync_v2* up = hipH2DRaw();
+                      if (be()->alloc(hd, spx.size()) && (!up || up((CUdeviceptr)hd, spx.data(), spx.size(), nullptr) != CUDA_SUCCESS || R.fn.cuStreamSynchronize(nullptr) != CUDA_SUCCESS)) { be()->release(hd); hd = 0; }
+                      d = (CUdeviceptr)hd; }
+                  else if (host) { uint64_t hd = 0; if (hb->alloc(hd, spx.size())) memcpy((void*)(uintptr_t)hd, spx.data(), spx.size()); d = (CUdeviceptr)hd; }
+                  else if (cu->cuMemAlloc(&d, spx.size()) != CUDA_SUCCESS || cu->cuMemcpyHtoD(d, spx.data(), spx.size()) != CUDA_SUCCESS) { if (d) cu->cuMemFree(d); d = 0; }
+                  spriteBufs.push_back(d); spriteW.push_back(sw); spriteH.push_back(shh);
+              }
+              // per source frame: exactly where the recorder painted the cursor (same rounding as the recorder)
+              drawn.assign(sampleAt.size(), ic_cursor{0, 0, 0, 0, 0}); spr.assign(sampleAt.size(), 0);
+              for (size_t f = 0; f < sampleAt.size(); f++) {
+                  if (sampleAt[f] < 0) { if (f) { drawn[f] = drawn[f - 1]; spr[f] = spr[f - 1]; } continue; }   // gap: cursor didn't change
+                  const auto& sm = curd.samples[(size_t)sampleAt[f]];
+                  int si = -1; for (size_t q = 0; q < curd.shapes.size(); q++) if (curd.shapes[q].id == sm.shape) { si = (int)q; break; }
+                  if (!sm.vis || si < 0 || !spriteBufs[(size_t)si]) continue;
+                  ic_cursor& c = drawn[f]; c.vis = 1;
+                  c.x = (float)std::floor(curd.dstX + sm.x * (double)curd.dstW / curd.srcW + 0.5);
+                  c.y = (float)std::floor(curd.dstY + sm.y * (double)curd.dstH / curd.srcH + 0.5);
+                  c.sw = spriteW[(size_t)si]; c.sh = spriteH[(size_t)si]; spr[f] = spriteBufs[(size_t)si];
+              }
+          } }
+        // FPS game: the camera model on at every frame rate (first-person turns: the edges move faster than the middle)
+        if (c.fps) is.camModel = 2;
+        // Auto blur: everything for the best result, speed second - candidate motions at every motion edge, a wider final motion
+        // search, half-pixel sample spacing, camera model wherever the picture shows one turn (FPS game: always), mouse data if
+        // the clip has it. The rest is decided from the clip as it goes (timing, drags, HUD, duplicates) and reported below.
+        if (c.autoBlur) { is.accurate = true; is.sampleStep = 0.5f; if (is.camModel == 1) is.camModel = 2; }
+        eng.reset(new InterpPipeline());
+        if (F0 > 0 && hasCur) {                                        // trimmed: frame numbers start at the first fed frame
+            size_t k = (size_t)std::min<int64_t>(F0, (int64_t)drawn.size());
+            drawn.erase(drawn.begin(), drawn.begin() + k); spr.erase(spr.begin(), spr.begin() + k);
+        }
+        if (!eng->init(be(), W, H, P, is, preFps, hasCur ? &drawn : nullptr, hasCur ? &spr : nullptr)) { err = host ? L"Out of memory." : L"Out of GPU memory."; return false; }
+        if (hasCur && curd.hasRaw) {                                       // raw mouse counts per source frame (gaps: unchanged)
+            std::vector<int64_t> mx(sampleAt.size(), 0), my(sampleAt.size(), 0);
+            for (size_t f = 0; f < sampleAt.size(); f++) {
+                if (sampleAt[f] < 0) { if (f) { mx[f] = mx[f - 1]; my[f] = my[f - 1]; } continue; }
+                mx[f] = curd.samples[(size_t)sampleAt[f]].rx; my[f] = curd.samples[(size_t)sampleAt[f]].ry;
+            }
+            if (F0 > 0) { size_t k = (size_t)std::min<int64_t>(F0, (int64_t)mx.size()); mx.erase(mx.begin(), mx.begin() + k); my.erase(my.begin(), my.begin() + k); }
+            eng->setMouse(mx, my);
+        }
+        if (hasCur && curd.hasLive) {                                      // the live pointer per source frame (drag candidates)
+            std::vector<ic_cursor> lv(sampleAt.size(), ic_cursor{0, 0, 0, 0, 0});
+            for (size_t f = 0; f < sampleAt.size(); f++) {
+                if (sampleAt[f] < 0) { if (f) lv[f] = lv[f - 1]; continue; }
+                const auto& sm = curd.samples[(size_t)sampleAt[f]]; if (sm.lx == INT32_MIN) continue;
+                lv[f].vis = 1; lv[f].x = (float)std::floor(curd.dstX + sm.lx * (double)curd.dstW / curd.srcW + 0.5); lv[f].y = (float)std::floor(curd.dstY + sm.ly * (double)curd.dstH / curd.srcH + 0.5);
+            }
+            if (F0 > 0) lv.erase(lv.begin(), lv.begin() + (size_t)std::min<int64_t>(F0, (int64_t)lv.size()));
+            eng->setLive(lv);
+        }
+        eng->in()->sideDiff = cb && (!host || gpuHip) && cb->side != nullptr;
+        eng->post->outBuf = [this](int64_t k) { return outFor(k); };
+        eng->post->emit = [this](uint64_t buf, int64_t k) { return encode(buf, k); };
+
+        // output tracks: new HEVC / AV1 + the original audio tracks, untouched (a preview writes nothing). The CPU path writes this
+        // when the encoder's first keyframe is out (the HEVC setup comes from it); NVENC gives it up front.
+        beginOut = [this, &c, outPath]() -> bool {
+        EB tracks;
+        { EB te, vi, co; te.u(0xD7, 1); te.u(0x73C5, 0x51A5E1ull); te.u(0x83, 1); te.s(0x86, av1 ? "V_AV1" : "V_MPEGH/ISO/HEVC"); te.bin(0x63A2, hvcc);
+          te.u(0x9C, 0); te.u(0x88, 1); te.s(0x22B59C, "und"); te.u(0x23E383, 1000000000ull / outFps);
+          vi.u(0xB0, W); vi.u(0xBA, H); co.u(0x55B1, 1); co.u(0x55B9, 1); co.u(0x55BA, 1); co.u(0x55BB, 1); vi.el(0x55B0, co); te.el(0xE0, vi); tracks.el(0xAE, te); }
+        uint32_t nextTn = 2; uint64_t maxTn = 0; for (auto& t : rd.tracks) maxTn = std::max(maxTn, t.num);
+        trackMap.assign((size_t)maxTn + 1, 0);
+        bool firstAudio = true;
+        for (auto& t : rd.tracks) {
+            if (t.type != 2) continue;
+            if (std::find(c.mute.begin(), c.mute.end(), t.num) != c.mute.end()) continue;   // muted: not in the output
+            trackMap[t.num] = nextTn;
+            if (std::find(c.mono.begin(), c.mono.end(), t.num) != c.mono.end()) { auto mb = std::make_unique<MonoBlock>(); if (mb->init(t)) monos[t.num] = std::move(mb); }
+            EB te, au; te.u(0xD7, nextTn); te.u(0x73C5, 0xA0D10ull + nextTn); te.u(0x83, 2); te.s(0x86, t.codec);
+            if (!t.priv.empty()) te.bin(0x63A2, t.priv);
+            te.u(0x9C, 0); te.u(0x88, firstAudio ? 1 : 0); te.s(0x22B59C, "und"); if (!t.name.empty()) te.s(0x536E, t.name);
+            au.f(0xB5, t.rate); au.u(0x9F, t.ch ? t.ch : 2); if (t.bits) au.u(0x6264, t.bits); te.el(0xE1, au); tracks.el(0xAE, te);
+            firstAudio = false; nextTn++;
+        }
+        { std::vector<const MkvBlockRef*> keep; for (auto* a : audio) if (a->track < trackMap.size() && trackMap[a->track]) keep.push_back(a); audio.swap(keep); }
+        of = _wfopen(outPath.c_str(), L"wb");
+        if (!of) { err = L"Couldn't create the output file."; return false; }
+        setvbuf(of, nullptr, _IOFBF, 1 << 20);
+        if (!mw.begin(of, tracks)) { err = L"Couldn't write the output file."; return false; }
+        return true;
+        };
+        if (!prev && !host) { if (!beginOut()) return false; begun = true; }
+
+        if (host) {                                                    // Windows' decoder -> memory frames -> the CPU engine
+            if (!mdec.init(!isAvc, W, H, srcFps)) { err = mdec.err; return false; }
+            double lastProg = -1; std::deque<std::pair<double, int64_t>> spdHist;
+            auto onFrame = [&](const uint8_t* y, const uint8_t* uv, int pitch, int64_t tms) -> bool {
+                if (failed || rangeDone) return false;
+                if (tms < accA || tms > accB) return true;                // outside the (trimmed) range
+                uint64_t fb = eng->acquireFrame();
+                if (!fb) { if (err.empty()) err = std::wstring(eng->err.begin(), eng->err.end()); if (err.empty()) err = L"Out of memory."; failed = true; return false; }
+                if (gpuHip && hipUp.size() < (size_t)P * H * 3 / 2) hipUp.assign((size_t)P * H * 3 / 2, 0);
+                uint8_t* d = gpuHip ? hipUp.data() : (uint8_t*)(uintptr_t)fb;   // AMD GPU: laid out in memory, then one upload
+                for (int r = 0; r < H; r++) memcpy(d + (size_t)r * P, y + (size_t)r * pitch, (size_t)W);
+                for (int r = 0; r < H / 2; r++) memcpy(d + (size_t)P * H + (size_t)r * P, uv + (size_t)r * pitch, (size_t)W);
+                if (gpuHip) {                                            // on the side queue (blending keeps running), complete before use
+                    HipRt& R = hipRt(); CUstream st = cb->side;
+                    tcuMemcpyHtoDAsync_v2* up = hipH2DRaw();                 // (waited for right here: no staging copy needed)
+                    if (!up || up((CUdeviceptr)fb, d, (size_t)P * H * 3 / 2, st) != CUDA_SUCCESS || R.fn.cuStreamSynchronize(st) != CUDA_SUCCESS) { err = L"GPU upload failed (AMD)."; failed = true; return false; }
+                }
+                if (firstT == INT64_MIN) { firstT = tms; rangeStart(tms); }
+                int64_t idx = std::llround((double)(tms - firstT) * srcFps / 1000.0);
+                if (idx <= lastIdx) idx = lastIdx + 1;                    // variable frame rate: two frames can round to one slot
+                lastIdx = idx;
+                if (prev) {
+                    int64_t ka = (int64_t)std::ceil((idx - 0.5) * outFps / srcFps - 1e-9), kb = (int64_t)std::ceil((idx + 0.5) * outFps / srcFps - 1e-9);
+                    ka = std::max(ka, k0); kb = std::min(kb, kEnd);
+                    if (ka < kb) { SmallFrame sf; nv12Small(d, d + (size_t)P * H, P, W, H, prevS, sf); for (int64_t k = ka; k < kb; k++) prevOrig[k - k0] = sf; }
+                }
+                if (!eng->pushFrame(fb, idx)) { if (err.empty()) err = std::wstring(eng->err.begin(), eng->err.end()); failed = true; return false; }
+                return true;
+            };
+            const bool ok = mfDecodeRun(rd, mdec, vids, feedFrom, feedTo, ps, lenSize, onFrame, cancel, err, [&](size_t i) {
+                double pr = (double)(i + 1 - feedFrom) / (double)(feedTo - feedFrom);
+                if (progress && pr - lastProg >= 0.01) {
+                    double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - total.s).count();
+                    spdHist.emplace_back(el, nAssigned);
+                    while (spdHist.size() > 2 && el - spdHist[1].first >= 3.0) spdHist.pop_front();
+                    double dt = el - spdHist.front().first, sp = dt > 0.5 ? ((double)(nAssigned - spdHist.front().second) / outFps) / dt
+                                                                   : (el > 0.2 ? ((double)nAssigned / outFps) / el : 0.0);
+                    progress(pr, sp); lastProg = pr;
+                } });
+            if (!ok || failed || !err.empty()) { if (err.empty()) err = L"Decode error."; return false; }
+        } else {
+        CUVIDPARSERPARAMS pp{}; pp.CodecType = isAvc ? cudaVideoCodec_H264 : cudaVideoCodec_HEVC; pp.ulMaxNumDecodeSurfaces = 1; pp.ulMaxDisplayDelay = 4;   // NVDEC works up to 4 frames ahead
+        pp.pUserData = this; pp.pfnSequenceCallback = onSeq; pp.pfnDecodePicture = onDecode; pp.pfnDisplayPicture = onDisplay;
+        if (cv->cuvidCreateVideoParser(&parser, &pp) != CUDA_SUCCESS) { err = L"NVDEC parser failed."; return false; }
+
+        std::vector<uint8_t> pk, ab;
+        double lastProg = -1; std::deque<std::pair<double, int64_t>> spdHist;   // live speed: the last ~3 s, not the average since the start
+        for (size_t i = feedFrom; i < feedTo && !rangeDone; i++) {
+            if (cancel && *cancel) { err = L"cancelled"; return false; }
+            if (!rd.read(*vids[i], pk)) { err = L"Read error."; return false; }
+            ab.clear(); if (i == feedFrom) ab = ps;
+            for (size_t q = 0; q + lenSize <= pk.size();) {
+                size_t l = 0; for (int bb = 0; bb < lenSize; bb++) l = (l << 8) | pk[q + bb];
+                q += lenSize; if (q + l > pk.size()) break;
+                ab.insert(ab.end(), {0, 0, 0, 1}); ab.insert(ab.end(), pk.begin() + q, pk.begin() + q + l); q += l;
+            }
+            CUVIDSOURCEDATAPACKET sp{}; sp.flags = CUVID_PKT_TIMESTAMP; sp.payload = ab.data(); sp.payload_size = (unsigned long)ab.size();
+            sp.timestamp = (CUvideotimestamp)vids[i]->t * 10000;
+            if (cv->cuvidParseVideoData(parser, &sp) != CUDA_SUCCESS || failed || !err.empty()) { if (err.empty()) err = L"Decode error."; return false; }
+            double pr = (double)(i + 1 - feedFrom) / (double)(feedTo - feedFrom);
+            if (progress && pr - lastProg >= 0.01) {
+                double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - total.s).count();
+                spdHist.emplace_back(el, nAssigned);
+                while (spdHist.size() > 2 && el - spdHist[1].first >= 3.0) spdHist.pop_front();
+                double dt = el - spdHist.front().first, sp = dt > 0.5 ? ((double)(nAssigned - spdHist.front().second) / outFps) / dt
+                                                               : (el > 0.2 ? ((double)nAssigned / outFps) / el : 0.0);
+                progress(pr, sp); lastProg = pr;
+            }
+        }
+        CUVIDSOURCEDATAPACKET eos{}; eos.flags = CUVID_PKT_ENDOFSTREAM;
+        cv->cuvidParseVideoData(parser, &eos);
+        if (failed || !err.empty()) { if (err.empty()) err = L"Decode error."; return false; }
+        }
+        if (!eng->finish()) { if (err.empty()) err = std::wstring(eng->err.begin(), eng->err.end()); return false; }
+        if (prev) {                                                    // preview: pair each blurred frame with the original at its moment
+            size_t n = prev->blurred.size(); prev->orig.assign(n, SmallFrame());
+            for (size_t k = 0; k < n; k++) { auto it = prevOrig.find((int64_t)k); if (it != prevOrig.end()) prev->orig[k] = it->second; else if (k) prev->orig[k] = prev->orig[k - 1]; }
+            for (size_t k = n; k-- > 1;) if (prev->orig[k - 1].w == 0) prev->orig[k - 1] = prev->orig[k];   // a gap at the start: the first one there is
+            for (size_t k = 0; k < n; k++) if (prev->blurred[k].w == 0 && k) prev->blurred[k] = prev->blurred[k - 1];
+            prev->t0 = (double)(aShift - tClip0) / 1000.0;
+            char ib[160]; snprintf(ib, sizeof ib, "%.0f fps -> %s%.0f -> %d fps, %d-frame window", srcFps, is.interpFps > srcFps + 0.5 ? "interpolated " : "", is.interpFps, outFps, (int)is.weights.size());
+            prev->info = ib; if (!autoRep.empty()) prev->info += ", " + autoRep;
+            if (eng->camDrawn() > 0) prev->info += ", " + std::to_string((long long)eng->camDrawn()) + " turns drawn exactly";
+            return n > 0 || (err = L"Nothing to preview in that range.", false);
+        }
+        if (host) {                                                    // the frames still in Windows' encoder
+            if (!me->finish(hpk) || !writeHostPkts()) { if (err.empty()) err = me->err; return false; }
+            if (!begun) { err = L"Nothing was encoded."; return false; }
+        }
+        if (!submitPending()) return false;
+        if (!drainTo(nReady)) return false;
+        if (nSent > nReady) {                                                  // flush B-frame reordering
+            NV_ENC_PIC_PARAMS ep{}; ep.version = NV_ENC_PIC_PARAMS_VER; ep.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
+            if (nv.nvEncEncodePicture(enc, &ep) != NV_ENC_SUCCESS) { err = L"NVENC flush failed."; return false; }
+            nReady = nSent;
+        }
+        if (!drainEnc()) return false;
+        if (!writeAudioUpTo(INT64_MAX) || !mw.finish((double)nOut * 1000.0 / outFps)) { err = L"Couldn't finish the output file."; return false; }
+        bool ok = fclose(of) == 0; of = nullptr;
+        if (!ok) err = L"Couldn't finish the output file.";
+        char pb[48] = ""; if (preFps > 0) snprintf(pb, sizeof pb, "pre-interpolated %.0f -> ", preFps);
+        char ib[200]; snprintf(ib, sizeof ib, "%.0f fps -> %s%s%.0f -> %d fps, %d-frame window, %s", srcFps, pb,
+                               is.interpFps > srcFps + 0.5 ? "interpolated " : "", is.interpFps, outFps, bf, info.c_str());
+        info = ib; if (eng->dupDropped()) info += ", " + std::to_string(eng->dupDropped()) + " duplicates removed";
+        if (hasCur) info += ", exact cursor";
+        if (hasCur) {                                                  // recorded with cursor data, but Windows never showed Clipper a pointer
+            bool anyVis = false, moved = false;
+            for (size_t q = 0; q < curd.samples.size(); q++) { anyVis |= curd.samples[q].vis != 0; if (q && (curd.samples[q].rx != curd.samples[q - 1].rx || curd.samples[q].ry != curd.samples[q - 1].ry)) moved = true; }
+            if (!anyVis && moved && curd.hasRaw)
+                info += " [no pointer data: Windows drew the pointer into the picture itself (a software pointer, e.g. WacOS's Mac cursor) and this clip was recorded by an older Clipper, so it blurs as separate copies. Clips recorded now get the pointer data]";
+        }
+        info += is.overlay ? (is.overlayDebug ? ", HUD debug view" : (is.hudSharp ? ", sharp HUD" : ", blended HUD")) : ", HUD protection off";
+        if (is.continuous && is.interpFps > srcFps + 0.5) info += ", gap-free";
+        if (eng->camPairs() > 0 || eng->camDrawn() > 0) { char cb[128]; snprintf(cb, sizeof cb, ", camera model on %lld frame pairs, %lld turns drawn exactly", (long long)eng->camPairs(), (long long)eng->camDrawn()); info += cb; }
+        if (eng->dragPairs() > 0) { char db[96]; snprintf(db, sizeof db, ", %lld frame pairs with a dragged object locked to the mouse", (long long)eng->dragPairs()); info += db; }
+        if (is.retime && is.interpFps > srcFps + 0.5) {
+            char rb[96]; double av = eng->avgRetime();
+            if (eng->retimed() > 0 && av >= 0.03) snprintf(rb, sizeof rb, ", frame timing evened from the motion (steps were off by %.0f%% on average)", av * 100);
+            else snprintf(rb, sizeof rb, ", frame timing checked (already even)");
+            info += rb;
+        }
+        if (c.autoBlur) info += ", auto blur (best quality)"; else if (c.fps) info += ", FPS game";
+        if (!autoRep.empty()) info += ", " + autoRep;
+        if (rTrim) { char tb[96]; snprintf(tb, sizeof tb, ", trimmed to %.2f-%.2f s", (double)(aShift - tClip0) / 1000.0, (double)(aShift - tClip0) / 1000.0 + nOut / (double)outFps); info += tb; }
+        if (host && !gpuHip && (hipRt().dll || !c.blur.gpu) && !hipNote.empty()) info += ", blended on the CPU (" + hipNote + ")";
+        if (av1NoteMissing) info += host ? ", AV1 output needs an NVIDIA GPU here - HEVC used" : ", AV1 not available on this GPU (RTX 40 or newer needed) - HEVC used";
+        if (eng->mouseUsed()) { char mb[96]; snprintf(mb, sizeof mb, ", mouse data recorded%s", eng->mousePairs() > 0 ? "" : " (the picture alone was enough)"); info += mb;
+            if (eng->mousePairs() > 0) { snprintf(mb, sizeof mb, " (camera turn from the mouse on %lld frame pairs)", (long long)eng->mousePairs()); info += mb; } }
+        if (is.linear) info += is.linearMode == 2 ? ", full linear light" : ", balanced light";
+        {   // timing: clip length vs time taken, and where the CPU waited (so the slowest engine is visible)
+            double clipS = (double)nOut / outFps, took = std::chrono::duration<double>(std::chrono::steady_clock::now() - total.s).count();
+            double gpu = times.gpu + (cb ? cb->waitGpu : 0), rest = std::max(0.0, took - gpu - times.enc);
+            char tb[200];
+            if (host && gpuHip) snprintf(tb, sizeof tb, ". Took %.1f s for %.1f s of video (%.1fx real time): AMD GPU blending (HIP) %.1f s, encoder %.1f s, decoder+CPU %.1f s",
+                               took, clipS, took > 0 ? clipS / took : 0.0, gpu, times.enc, rest);
+            else if (host) snprintf(tb, sizeof tb, ". Took %.1f s for %.1f s of video (%.1fx real time): CPU engine on %d threads + decoder %.1f s, encoder %.1f s",
+                               took, clipS, took > 0 ? clipS / took : 0.0, hb ? hb->threads : 1, rest, times.enc);
+            else snprintf(tb, sizeof tb, ". Took %.1f s for %.1f s of video (%.1fx real time): GPU blending %.1f s, encoder %.1f s, decoder+CPU %.1f s",
+                                   took, clipS, took > 0 ? clipS / took : 0.0, gpu, times.enc, rest);
+            info += tb;
+            if (cb && cb->evEl) { cb->harvest(true); char sb[400];
+                snprintf(sb, sizeof sb, " (GPU stages: motion search %.1f s, motion cleanup %.1f s, overlay detection %.1f s [main pass %.1f s], blending %.1f s [lean %.1f s, full %.1f s], streak copies %.1f s, other %.1f s)",
+                         cb->stage[0], cb->stage[1], cb->stage[2] + cb->stage[5], cb->stage[5], cb->stage[3] + cb->stage[6], cb->stage[6], cb->stage[3], cb->stage[7], cb->stage[4]); info += sb;
+                long long tot = 0; for (int q = 0; q < 5; q++) tot += cb->leanStat[q];
+                if (tot) { snprintf(sb, sizeof sb, " (pixels: lean %.0f%%, full because of: dragged object %.0f%%, cursor %.0f%%, settings %.0f%%, moving edges %.0f%%)",
+                                    100.0 * cb->leanStat[1] / tot, 100.0 * cb->leanStat[4] / tot, 100.0 * cb->leanStat[3] / tot, 100.0 * cb->leanStat[2] / tot, 100.0 * cb->leanStat[0] / tot); info += sb; } }
+        }
+        return ok && nOut > 0;
+    }
+};
+
+// Check a finished output before an original is ever deleted: readable, has video, every audio track present, full length.
+static bool verifyBlendOutput(const std::wstring& out, const std::wstring& orig) {
+    MkvReader o, i;
+    if (!o.open(out.c_str()) || !i.open(orig.c_str())) return false;
+    if (!i.skippedTracks.empty()) return false;                        // the original has a track the blend couldn't copy: keep it
+    auto stats = [](MkvReader& r, int& audioTracks, int64_t& vEnd, size_t& vCount) {
+        audioTracks = 0; vEnd = 0; vCount = 0; uint64_t vnum = 0;
+        for (auto& t : r.tracks) { if (t.type == 2) audioTracks++; else if (t.type == 1 && !vnum) vnum = t.num; }
+        for (auto& b : r.blocks) if (b.track == vnum) { vCount++; vEnd = std::max(vEnd, b.t); }
+    };
+    int oa, ia; int64_t oe, ie; size_t oc, ic;
+    stats(o, oa, oe, oc); stats(i, ia, ie, ic);
+    return oc > 0 && oa == ia && oe >= ie * 0.9 - 100;
+}
+
+// ------------------------------------------------------------------ clip scanner (Trim & preview window): one decode pass over a
+// clip, keeping a small picture every 1/rate s (for scrubbing) - NVDEC on its own CUDA context, nothing else
+struct ClipScanner {
+    std::wstring err; std::atomic<bool>* cancel = nullptr;
+    double fps = 0, dur = 0;                                         // after open
+    MkvReader rd; const MkvTrackInfo* vt = nullptr; bool isAvc = false; int W = 0, H = 0;
+    std::vector<const MkvBlockRef*> vids; int64_t t0 = 0, t1 = 0;
+    CudaFunctions* cu = nullptr; CuvidFunctions* cv = nullptr; CUcontext ctx = nullptr; CUvideoparser parser = nullptr; CUvideodecoder dec = nullptr; int surfH = 0;
+    double rate = 10; int s = 1; double nextT = 0; bool failed = false; std::vector<uint8_t> host;
+    std::function<void(double, SmallFrame&&)> got;
+    int tw = 0, th = 0;                                              // > 0: the decoder scales its output to this (hardware, nearly free)
+    // focused scan (scanFocused): picture slots at rate R, filled once each
+    bool focused = false; double R = 30; std::vector<char> filled; std::vector<std::pair<int, SmallFrame>> pend;
+    ~ClipScanner() {
+        if (parser && cv) cv->cuvidDestroyVideoParser(parser);
+        if (dec && cv) cv->cuvidDestroyDecoder(dec);
+        if (ctx && cu) cu->cuCtxDestroy(ctx);
+        if (cv) cuvid_free_functions(&cv);
+        if (cu) cuda_free_functions(&cu);
+    }
+    bool open(const std::wstring& path) {
+        if (!rd.open(path.c_str())) { err = L"Couldn't read the clip."; return false; }
+        for (auto& t : rd.tracks) if (t.type == 1 && (t.codec == "V_MPEGH/ISO/HEVC" || t.codec == "V_MPEG4/ISO/AVC")) { vt = &t; break; }
+        if (!vt) { err = L"No H.264 / HEVC video in this file."; return false; }
+        isAvc = vt->codec == "V_MPEG4/ISO/AVC"; W = (int)vt->w; H = (int)vt->h;
+        if ((!isAvc && vt->priv.size() < 23) || (isAvc && vt->priv.size() < 7) || W < 16 || H < 16) { err = L"Missing video setup in this file."; return false; }
+        for (auto& b : rd.blocks) if (b.track == vt->num) vids.push_back(&b);
+        if (vids.size() < 2) { err = L"Clip has no frames."; return false; }
+        t0 = INT64_MAX; t1 = INT64_MIN; for (auto* v : vids) { t0 = std::min(t0, v->t); t1 = std::max(t1, v->t); }
+        fps = vt->defDur ? 1e9 / (double)vt->defDur : (t1 > t0 ? (vids.size() - 1) * 1000.0 / (t1 - t0) : 0);
+        if (fps < 1) { err = L"Couldn't tell the clip's frame rate."; return false; }
+        dur = (t1 - t0) / 1000.0 + 1.0 / fps;
+        return true;
+    }
+    static int CUDAAPI onSeq(void* u, CUVIDEOFORMAT* f) {
+        ClipScanner* s = (ClipScanner*)u; int nSurf = std::max<int>(f->min_num_decode_surfaces, 1) + 4;
+        if (s->dec) return nSurf;
+        if (f->bit_depth_luma_minus8 || f->chroma_format != cudaVideoChromaFormat_420) { s->err = L"Only 8-bit 4:2:0 video can be previewed."; return 0; }
+        CUVIDDECODECREATEINFO ci{}; int dw = f->display_area.right - f->display_area.left, dh = f->display_area.bottom - f->display_area.top;
+        ci.CodecType = f->codec; ci.ChromaFormat = f->chroma_format; ci.OutputFormat = cudaVideoSurfaceFormat_NV12; ci.DeinterlaceMode = cudaVideoDeinterlaceMode_Weave;
+        ci.ulNumOutputSurfaces = 2; ci.ulCreationFlags = cudaVideoCreate_PreferCUVID; ci.ulNumDecodeSurfaces = nSurf;
+        ci.ulWidth = f->coded_width; ci.ulHeight = f->coded_height; ci.ulMaxWidth = f->coded_width; ci.ulMaxHeight = f->coded_height;
+        ci.display_area.left = (short)f->display_area.left; ci.display_area.top = (short)f->display_area.top; ci.display_area.right = (short)f->display_area.right; ci.display_area.bottom = (short)f->display_area.bottom;
+        ci.ulTargetWidth = s->tw > 0 ? s->tw : dw; ci.ulTargetHeight = s->th > 0 ? s->th : dh;
+        if (s->cv->cuvidCreateDecoder(&s->dec, &ci) != CUDA_SUCCESS) { s->err = L"NVDEC couldn't decode this clip."; return 0; }
+        s->surfH = (int)ci.ulTargetHeight; return nSurf;
+    }
+    static int CUDAAPI onDecode(void* u, CUVIDPICPARAMS* p) { ClipScanner* s = (ClipScanner*)u; return s->dec && s->cv->cuvidDecodePicture(s->dec, p) == CUDA_SUCCESS ? 1 : 0; }
+    static int CUDAAPI onDisplay(void* u, CUVIDPARSERDISPINFO* di) {
+        ClipScanner* s = (ClipScanner*)u; if (!di || !s->dec || s->failed) return 1;
+        double t = ((int64_t)(di->timestamp / 10000) - s->t0) / 1000.0;
+        if (s->focused) return s->focusedFrame(di, t);
+        if (t + 0.5 / s->fps < s->nextT) return 1;                      // not the next picture to keep
+        CUVIDPROCPARAMS vp{}; vp.progressive_frame = di->progressive_frame; vp.top_field_first = di->top_field_first;
+        unsigned long long dptr = 0; unsigned int pitch = 0;
+        if (s->cv->cuvidMapVideoFrame(s->dec, di->picture_index, &dptr, &pitch, &vp) != CUDA_SUCCESS) { s->failed = true; s->err = L"NVDEC map failed."; return 0; }
+        s->host.resize((size_t)pitch * s->H * 3 / 2);
+        CUDA_MEMCPY2D m{}; m.srcMemoryType = CU_MEMORYTYPE_DEVICE; m.srcDevice = (CUdeviceptr)dptr; m.srcPitch = pitch;
+        m.dstMemoryType = CU_MEMORYTYPE_HOST; m.dstHost = s->host.data(); m.dstPitch = pitch; m.WidthInBytes = s->W; m.Height = s->H;
+        bool ok = s->cu->cuMemcpy2D(&m) == CUDA_SUCCESS;
+        m.srcDevice = (CUdeviceptr)(dptr + (unsigned long long)pitch * ((s->surfH + 1) & ~1)); m.dstHost = s->host.data() + (size_t)pitch * s->H; m.Height = s->H / 2;
+        ok = ok && s->cu->cuMemcpy2D(&m) == CUDA_SUCCESS;
+        s->cv->cuvidUnmapVideoFrame(s->dec, dptr);
+        if (!ok) { s->failed = true; s->err = L"GPU copy failed."; return 0; }
+        SmallFrame sf; nv12Small(s->host.data(), s->host.data() + (size_t)pitch * s->H, (int)pitch, s->W, s->H, s->s, sf);
+        if (s->got) s->got(t, std::move(sf));
+        while (s->nextT <= t + 0.5 / s->fps) s->nextT += 1.0 / s->rate;
+        return 1;
+    }
+    // focused scan: the decoder's output is already small (tw x th), copied straight into the slot round(t * R) if still empty
+    int focusedFrame(CUVIDPARSERDISPINFO* di, double t) {
+        long long idx = std::llround(t * R); if (idx < 0 || idx >= (long long)filled.size() || filled[(size_t)idx]) return 1;
+        CUVIDPROCPARAMS vp{}; vp.progressive_frame = di->progressive_frame; vp.top_field_first = di->top_field_first;
+        unsigned long long dptr = 0; unsigned int pitch = 0;
+        if (cv->cuvidMapVideoFrame(dec, di->picture_index, &dptr, &pitch, &vp) != CUDA_SUCCESS) { failed = true; err = L"NVDEC map failed."; return 0; }
+        SmallFrame f; f.w = tw; f.h = th; f.y.resize((size_t)tw * th); f.uv.resize((size_t)tw * th / 2);
+        CUDA_MEMCPY2D m{}; m.srcMemoryType = CU_MEMORYTYPE_DEVICE; m.srcDevice = (CUdeviceptr)dptr; m.srcPitch = pitch;
+        m.dstMemoryType = CU_MEMORYTYPE_HOST; m.dstHost = f.y.data(); m.dstPitch = tw; m.WidthInBytes = tw; m.Height = th;
+        bool ok = cu->cuMemcpy2D(&m) == CUDA_SUCCESS;
+        m.srcDevice = (CUdeviceptr)(dptr + (unsigned long long)pitch * ((surfH + 1) & ~1)); m.dstHost = f.uv.data(); m.Height = th / 2;
+        ok = ok && cu->cuMemcpy2D(&m) == CUDA_SUCCESS;
+        cv->cuvidUnmapVideoFrame(dec, dptr);
+        if (!ok) { failed = true; err = L"GPU copy failed."; return 0; }
+        filled[(size_t)idx] = 1; pend.push_back({(int)idx, std::move(f)});
+        return 1;
+    }
+    bool feed(CUvideoparser ps_, size_t i, bool first, const std::vector<uint8_t>& ps, int lenSize, std::vector<uint8_t>& pk, std::vector<uint8_t>& ab) {
+        if (!rd.read(*vids[i], pk)) { err = L"Read error."; return false; }
+        ab.clear(); if (first) ab = ps;
+        for (size_t q = 0; q + lenSize <= pk.size();) { size_t l = 0; for (int bb = 0; bb < lenSize; bb++) l = (l << 8) | pk[q + bb]; q += lenSize; if (q + l > pk.size()) break;
+            ab.insert(ab.end(), {0, 0, 0, 1}); ab.insert(ab.end(), pk.begin() + q, pk.begin() + q + l); q += l; }
+        CUVIDSOURCEDATAPACKET sp{}; sp.flags = CUVID_PKT_TIMESTAMP | (first ? CUVID_PKT_DISCONTINUITY : 0); sp.payload = ab.data(); sp.payload_size = (unsigned long)ab.size(); sp.timestamp = (CUvideotimestamp)vids[i]->t * 10000;
+        if (cv->cuvidParseVideoData(ps_, &sp) != CUDA_SUCCESS || failed) { if (err.empty()) err = L"Decode error."; return false; }
+        return true;
+    }
+    // Avidemux-style fast loading: every keyframe first (one decode each: the whole clip is scrubbable in a moment), then whole
+    // keyframe intervals (GOPs, each decodable on its own), always the one nearest to where the user is looking (focus()) next -
+    // so wherever the slider goes, that part fills in first. R: picture slots per second; maxW: their width. batch(new pictures,
+    // intervals done, intervals total) is called after each step.
+    bool scanFocused(double R_, int maxW, std::function<double()> focus, std::function<void(std::vector<std::pair<int, SmallFrame>>&&, int, int)> batch) {
+        focused = true; R = std::max(0.5, R_);
+        tw = std::min(W, maxW) & ~1; th = (int)std::llround((double)H * tw / W) & ~1; if (tw < 16 || th < 16) { tw = W & ~1; th = H & ~1; }
+        filled.assign((size_t)std::ceil(dur * R) + 2, 0);
+        if (!cudaUsable()) return scanFocusedMf(focus, batch);
+        if (cuda_load_functions(&cu, nullptr) < 0 || cuvid_load_functions(&cv, nullptr) < 0) { err = L"NVIDIA driver components not found."; return false; }
+        CUdevice dev = 0;
+        if (cu->cuInit(0) != CUDA_SUCCESS || cu->cuDeviceGet(&dev, 0) != CUDA_SUCCESS || cu->cuCtxCreate(&ctx, 0x04, dev) != CUDA_SUCCESS) { err = L"No CUDA device."; return false; }
+        std::vector<uint8_t> ps, pk, ab; int lenSize = 4; blendParamSets(*vt, isAvc, ps, lenSize);
+        std::vector<size_t> g; for (size_t i = 0; i < vids.size(); i++) if (vids[i]->key) g.push_back(i);
+        if (g.empty() || g[0] != 0) g.insert(g.begin(), 0);
+        const int n = (int)g.size();
+        auto mkParser = [&](CUvideoparser& pr) {
+            CUVIDPARSERPARAMS pp{}; pp.CodecType = isAvc ? cudaVideoCodec_H264 : cudaVideoCodec_HEVC; pp.ulMaxNumDecodeSurfaces = 1; pp.ulMaxDisplayDelay = 2;
+            pp.pUserData = this; pp.pfnSequenceCallback = onSeq; pp.pfnDecodePicture = onDecode; pp.pfnDisplayPicture = onDisplay;
+            return cv->cuvidCreateVideoParser(&pr, &pp) == CUDA_SUCCESS;
+        };
+        auto flush = [&](CUvideoparser pr) { CUVIDSOURCEDATAPACKET eos{}; eos.flags = CUVID_PKT_ENDOFSTREAM; cv->cuvidParseVideoData(pr, &eos); };
+        {   // 1. the keyframes
+            CUvideoparser pr = nullptr; if (!mkParser(pr)) { err = L"NVDEC parser failed."; return false; }
+            bool ok = true;
+            for (int k = 0; k < n && ok; k++) { if (cancel && *cancel) { ok = false; err = L"cancelled"; break; } ok = feed(pr, g[(size_t)k], k == 0, ps, lenSize, pk, ab); }
+            flush(pr); cv->cuvidDestroyVideoParser(pr);
+            if (!ok) return false;
+            batch(std::move(pend), 0, n); pend.clear();
+        }
+        // 2. whole intervals, nearest to the focus first
+        std::vector<double> gt((size_t)n); for (int k = 0; k < n; k++) gt[(size_t)k] = (vids[g[(size_t)k]]->t - t0) / 1000.0;
+        std::vector<char> done((size_t)n, 0);
+        for (int left = n; left > 0;) {
+            if (cancel && *cancel) { err = L"cancelled"; return false; }
+            double f = focus(); int best = -1; double bd = 1e18;
+            for (int k = 0; k < n; k++) { if (done[(size_t)k]) continue; double a = gt[(size_t)k], b = k + 1 < n ? gt[(size_t)k + 1] : dur;
+                double d = f < a ? a - f : (f >= b ? f - b + 1e-3 : 0.0); if (d < bd) { bd = d; best = k; } }
+            done[(size_t)best] = 1; left--;
+            CUvideoparser pr = nullptr; if (!mkParser(pr)) { err = L"NVDEC parser failed."; return false; }
+            size_t e = best + 1 < n ? g[(size_t)best + 1] : vids.size(); bool ok = true;
+            for (size_t i = g[(size_t)best]; i < e && ok; i++) { if (cancel && *cancel) { ok = false; err = L"cancelled"; break; } ok = feed(pr, i, i == g[(size_t)best], ps, lenSize, pk, ab); }
+            flush(pr); cv->cuvidDestroyVideoParser(pr);
+            if (!ok) return false;
+            batch(std::move(pend), n - left, n); pend.clear();
+        }
+        return true;
+    }
+    // rate: pictures per second of clip; maxW: their width at most
+    bool scan(double rate_, int maxW, std::function<void(double)> progress) {
+        rate = std::max(0.1, rate_); s = std::max(1, (W + maxW - 1) / maxW); nextT = 0;
+        if (!cudaUsable()) return scanMf(progress);
+        if (cuda_load_functions(&cu, nullptr) < 0 || cuvid_load_functions(&cv, nullptr) < 0) { err = L"NVIDIA driver components not found."; return false; }
+        CUdevice dev = 0;
+        if (cu->cuInit(0) != CUDA_SUCCESS || cu->cuDeviceGet(&dev, 0) != CUDA_SUCCESS || cu->cuCtxCreate(&ctx, 0x04, dev) != CUDA_SUCCESS) { err = L"No CUDA device."; return false; }
+        std::vector<uint8_t> ps; int lenSize = 4; blendParamSets(*vt, isAvc, ps, lenSize);
+        CUVIDPARSERPARAMS pp{}; pp.CodecType = isAvc ? cudaVideoCodec_H264 : cudaVideoCodec_HEVC; pp.ulMaxNumDecodeSurfaces = 1; pp.ulMaxDisplayDelay = 4;
+        pp.pUserData = this; pp.pfnSequenceCallback = onSeq; pp.pfnDecodePicture = onDecode; pp.pfnDisplayPicture = onDisplay;
+        if (cv->cuvidCreateVideoParser(&parser, &pp) != CUDA_SUCCESS) { err = L"NVDEC parser failed."; return false; }
+        std::vector<uint8_t> pk, ab; double lastP = -1;
+        for (size_t i = 0; i < vids.size(); i++) {
+            if (cancel && *cancel) { err = L"cancelled"; return false; }
+            if (!rd.read(*vids[i], pk)) { err = L"Read error."; return false; }
+            ab.clear(); if (i == 0) ab = ps;
+            for (size_t q = 0; q + lenSize <= pk.size();) { size_t l = 0; for (int bb = 0; bb < lenSize; bb++) l = (l << 8) | pk[q + bb]; q += lenSize; if (q + l > pk.size()) break;
+                ab.insert(ab.end(), {0, 0, 0, 1}); ab.insert(ab.end(), pk.begin() + q, pk.begin() + q + l); q += l; }
+            CUVIDSOURCEDATAPACKET sp{}; sp.flags = CUVID_PKT_TIMESTAMP; sp.payload = ab.data(); sp.payload_size = (unsigned long)ab.size(); sp.timestamp = (CUvideotimestamp)vids[i]->t * 10000;
+            if (cv->cuvidParseVideoData(parser, &sp) != CUDA_SUCCESS || failed) { if (err.empty()) err = L"Decode error."; return false; }
+            double p = (double)(i + 1) / vids.size(); if (progress && p - lastP >= 0.02) { progress(p); lastP = p; }
+        }
+        CUVIDSOURCEDATAPACKET eos{}; eos.flags = CUVID_PKT_ENDOFSTREAM; cv->cuvidParseVideoData(parser, &eos);
+        return !failed;
+    }
+    // ---- no NVIDIA GPU: Windows' decoder, frames scaled on the CPU (same pictures, same timing as above)
+    gmf::MfVideoDecoder mdec;
+    bool scanMf(std::function<void(double)> progress) {
+        if (!mdec.init(!isAvc, W, H, fps)) { err = mdec.err; return false; }
+        std::vector<uint8_t> ps; int lenSize = 4; blendParamSets(*vt, isAvc, ps, lenSize);
+        double lastP = -1;
+        auto onFrame = [&](const uint8_t* y, const uint8_t* uv, int pitch, int64_t tms) {
+            double t = (tms - t0) / 1000.0;
+            if (t + 0.5 / fps < nextT) return true;                      // not the next picture to keep
+            SmallFrame sf; nv12Small(y, uv, pitch, W, H, s, sf);
+            if (got) got(t, std::move(sf));
+            while (nextT <= t + 0.5 / fps) nextT += 1.0 / rate;
+            return true;
+        };
+        return mfDecodeRun(rd, mdec, vids, 0, vids.size(), ps, lenSize, onFrame, cancel, err, [&](size_t i) {
+            double p = (double)(i + 1) / vids.size(); if (progress && p - lastP >= 0.02) { progress(p); lastP = p; } });
+    }
+    bool scanFocusedMf(std::function<double()> focus, std::function<void(std::vector<std::pair<int, SmallFrame>>&&, int, int)> batch) {
+        if (!mdec.init(!isAvc, W, H, fps)) { err = mdec.err; return false; }
+        std::vector<uint8_t> ps; int lenSize = 4; blendParamSets(*vt, isAvc, ps, lenSize);
+        std::vector<size_t> g; for (size_t i = 0; i < vids.size(); i++) if (vids[i]->key) g.push_back(i);
+        if (g.empty() || g[0] != 0) g.insert(g.begin(), 0);
+        const int n = (int)g.size();
+        auto onFrame = [&](const uint8_t* y, const uint8_t* uv, int pitch, int64_t tms) {
+            double t = (tms - t0) / 1000.0; long long idx = std::llround(t * R);
+            if (idx < 0 || idx >= (long long)filled.size() || filled[(size_t)idx]) return true;
+            SmallFrame f; f.w = tw; f.h = th; f.y.resize((size_t)tw * th); f.uv.resize((size_t)tw * th / 2);
+            gmf::nv12Scale(y, uv, pitch, W, H, f.y.data(), f.uv.data(), tw, tw, th);
+            filled[(size_t)idx] = 1; pend.push_back({(int)idx, std::move(f)});
+            return true;
+        };
+        // 1. the keyframes: one decode each
+        for (int k = 0; k < n; k++) {
+            mdec.discard(); mdec.stopped = false;
+            if (!mfDecodeRun(rd, mdec, vids, g[(size_t)k], g[(size_t)k] + 1, ps, lenSize, onFrame, cancel, err)) return false;
+        }
+        batch(std::move(pend), 0, n); pend.clear();
+        // 2. whole intervals, nearest to the focus first
+        std::vector<double> gt((size_t)n); for (int k = 0; k < n; k++) gt[(size_t)k] = (vids[g[(size_t)k]]->t - t0) / 1000.0;
+        std::vector<char> done((size_t)n, 0);
+        for (int left = n; left > 0;) {
+            if (cancel && *cancel) { err = L"cancelled"; return false; }
+            double f = focus(); int best = -1; double bd = 1e18;
+            for (int k = 0; k < n; k++) { if (done[(size_t)k]) continue; double a = gt[(size_t)k], b = k + 1 < n ? gt[(size_t)k + 1] : dur;
+                double d = f < a ? a - f : (f >= b ? f - b + 1e-3 : 0.0); if (d < bd) { bd = d; best = k; } }
+            done[(size_t)best] = 1; left--;
+            size_t e = best + 1 < n ? g[(size_t)best + 1] : vids.size();
+            mdec.discard(); mdec.stopped = false;
+            if (!mfDecodeRun(rd, mdec, vids, g[(size_t)best], e, ps, lenSize, onFrame, cancel, err)) return false;
+            batch(std::move(pend), n - left, n); pend.clear();
+        }
+        return true;
+    }
+};
+
+// Blur one clip with Blur-compatible settings. Writes "<name> (blur).mkv" next to it via a .part file. Returns output path or empty + err.
+static std::wstring blendClip(const std::wstring& in, const BlendCfg& c, std::atomic<bool>& cancel, std::function<void(double, double)> progress, std::wstring& err, std::string* info = nullptr) {
+    std::wstring base = in; { size_t sl = base.find_last_of(L"\\/"), dot = base.find_last_of(L'.'); if (dot != std::wstring::npos && (sl == std::wstring::npos || dot > sl)) base = base.substr(0, dot); }
+    std::wstring out = base + c.suffix + L".mkv", part = out + L".part";
+    bool ok;
+    { BlendRun r; r.cancel = &cancel; ok = r.run(in, part, c, progress); err = r.err; if (info) *info = r.info; }   // destructor closes everything first
+    if (!ok) { DeleteFileW(part.c_str()); return {}; }
+    if (!MoveFileExW(part.c_str(), out.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { DeleteFileW(part.c_str()); err = L"Couldn't rename the output file."; return {}; }
+    return out;
+}
+// Render c.tIn .. c.tOut of a clip into c.preview (small frames in memory), with the same settings a blend would use.
+static bool previewClip(const std::wstring& in, const BlendCfg& c, std::atomic<bool>& cancel, std::function<void(double, double)> progress, std::wstring& err) {
+    if (!c.preview) { err = L"internal: no preview target"; return false; }
+    BlendRun r; r.cancel = &cancel; bool ok = r.run(in, L"", c, progress); err = r.err; return ok;
+}
+#endif

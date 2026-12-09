@@ -1,0 +1,1 @@
+drag  src 120 interp 2160 dwm 120: around cursor 34.76 dB (colour 51.97 dB), whole 39.53 dB

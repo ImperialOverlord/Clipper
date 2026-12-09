@@ -1,0 +1,4220 @@
+// Clipper - minimal replay-buffer clipper for Windows.
+// DXGI Desktop Duplication -> D3D11 VideoProcessor (GPU scale + RGB->NV12) -> NVENC HEVC (zero-copy)
+// WASAPI shared-mode capture/loopback -> raw PCM. Clips muxed to .mkv by a built-in muxer.
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#define WIN32_LEAN_AND_MEAN
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#define NOMINMAX
+#include <windows.h>
+#include <commctrl.h>
+#include <shlobj.h>
+#include <shellapi.h>
+#include <commdlg.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <functiondiscoverykeys_devpkey.h>
+#include <avrt.h>
+#include <mmsystem.h>
+#include <d3dcompiler.h>
+#include <atomic>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <map>
+#include <set>
+#include "nvEncodeAPI.h"
+#include "mkv.h"
+#include "audioconv.h"
+#include "blend.h"
+#include "export.h"
+#include "resolve_lua.h"
+#include "resolve_fix_lua.h"
+
+// ---------------------------------------------------------------- utils
+template <class T> struct CP {
+    T* p = nullptr;
+    CP() {}
+    ~CP() { reset(); }
+    CP(const CP&) = delete;
+    CP& operator=(const CP&) = delete;
+    void reset() { if (p) { p->Release(); p = nullptr; } }
+    T** operator&() { reset(); return &p; }
+    T* operator->() const { return p; }
+    operator T*() const { return p; }
+};
+static int64_t g_freq;
+#include "wgc.h"
+// The GPU scheduling priority of the whole Clipper process: realtime / high while it only records (a copy and the encoder - tiny),
+// back to normal while it blends (blending is heavy GPU work: at realtime it starved the desktop and the mouse froze).
+static std::atomic<bool> g_blendRunning{false};
+static void setGpuPriority(bool high) {
+    static int cur = -1; const int want = high ? 1 : 0;
+    if (cur == want) return;
+    cur = want;
+    if (HMODULE g32 = GetModuleHandleW(L"gdi32.dll")) {
+        typedef LONG(APIENTRY * SPC)(HANDLE, int);                       // D3DKMTSetProcessSchedulingPriorityClass: 5 realtime (administrator), 4 high, 2 normal
+        if (auto spc = (SPC)(void*)GetProcAddress(g32, "D3DKMTSetProcessSchedulingPriorityClass")) {
+            if (high) { if (spc(GetCurrentProcess(), 5) != 0) spc(GetCurrentProcess(), 4); }
+            else spc(GetCurrentProcess(), 2);
+        }
+    }
+}
+static int g_restarts = 0; static std::wstring g_lastRestart; static ULONGLONG g_lastRestartT = 0;   // capture restarts (WM_RESTART), for diag()
+static std::atomic<int64_t> g_rawX{0}, g_rawY{0}; static std::atomic<bool> g_rawSeen{false};   // raw mouse counts (startRawMouse)
+static HWND g_wnd;
+#define WM_STATUS (WM_APP + 2)
+#define WM_RESTART (WM_APP + 3)
+#define WM_BLENDDONE (WM_APP + 4)
+#define WM_PROBEDONE (WM_APP + 5)   // dropped files checked (background thread)
+static void postStatus(const std::wstring& m) { if (g_wnd) PostMessageW(g_wnd, WM_STATUS, 0, (LPARAM) new std::wstring(m)); }
+static inline int64_t qpc() { LARGE_INTEGER l; QueryPerformanceCounter(&l); return l.QuadPart; }
+static std::string utf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s(n, 0);
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
+}
+static std::wstring fmt(const wchar_t* f, ...) {
+    wchar_t b[1024]; va_list a; va_start(a, f); _vsnwprintf(b, 1023, f, a); va_end(a); b[1023] = 0; return b;
+}
+
+// ---------------------------------------------------------------- settings
+struct Settings {
+    int monitor = 0, outW = 0, outH = 0, fps = 60, mbps = 50, preset = 1, clipSec = 30;
+    WORD hotkey = MAKEWORD(VK_F10, HOTKEYF_ALT);
+    WORD resolveKey = 0;
+    WORD recordKey = 0;    // start / stop a recording (a global hotkey, like the clip hotkey)   // "To DaVinci" shortcut: only while Clipper is the active window (never a global hotkey)
+    bool cursor = true;
+    bool diskBuf = false;  // true: replay buffer in a temp file (Windows cache, can reach the drive); false: locked RAM
+    bool deleteOriginals = false;  // after a verified frame-blended copy exists, move the original to the Recycle Bin
+    bool audioPcm = false; // false = FLAC (lossless, small), true = PCM (lossless, plays everywhere)   // keep the video buffer in a temp file instead of process RAM
+    int blurCfg = 1;       // which of the 3 Blur configs frame blending uses
+    bool fpsMode = false;  // FPS game: camera model always on (first-person turns)
+    bool autoBlur = false; // auto blur: best quality settings, slow
+    bool autoConfig = false; // auto config: blur amount, interpolated fps, dedup worked out from each clip
+    bool pathDebug = false;  // debug view: tint every pixel by how it was drawn
+    bool av1 = false;        // blended clips as AV1 (RTX 40+), else HEVC
+    bool h264 = false;       // record H.264 instead of HEVC (older AMD / Intel encoders keep up better at high fps)
+    int capMethod = 0;       // 0 Desktop Duplication, 1 Windows Graphics Capture (wgc.h: queues every update, none lost)
+    bool watchOn = false; std::wstring watchDir;   // auto-blend new video files that appear in this folder
+    int outPreset = 0;       // output size for list blends (kSizePresets: original quality / Discord limits)
+    bool copyDone = false;   // editor exports: copy the result to the clipboard when done
+    bool trackWavs = false;  // save each audio track as a device-named WAV next to new clips and exports (for Resolve)
+    int rc = 0, cq = 24;   // rc: 0 = constant quality (VBR, bitrate is the cap), 1 = CBR
+    bool clipping = true;  // off: no capture at all (nothing recorded, no GPU encoder / RAM buffer) - only frame blending
+    std::wstring dir;
+    std::vector<std::wstring> tracks{L"out:default"};
+    std::vector<int> trackMono;   // per track: 1 = recorded as mono (the same sound in both ears)
+};
+static std::wstring g_ini, g_defaultDir;
+static std::wstring normDir(std::wstring d);
+static void loadSettings(Settings& s) {
+    auto I = [&](const wchar_t* k, int d) { return (int)GetPrivateProfileIntW(L"clipper", k, d, g_ini.c_str()); };
+    auto S = [&](const wchar_t* k, const wchar_t* d) { static wchar_t b[4096]; GetPrivateProfileStringW(L"clipper", k, d, b, 4096, g_ini.c_str()); return std::wstring(b); };
+    s.monitor = I(L"monitor", 0); s.outW = I(L"width", 0); s.outH = I(L"height", 0);
+    s.fps = I(L"fps", 60); s.mbps = I(L"bitrate_mbps", 50); s.preset = I(L"preset", 1);
+    s.clipSec = I(L"clip_seconds", 30); s.hotkey = (WORD)I(L"hotkey", s.hotkey); s.cursor = I(L"show_cursor", 1) != 0;
+    s.rc = I(L"rate_control", 0) ? 1 : 0; s.cq = std::min(51, std::max(1, I(L"cq", 24)));
+    s.diskBuf = I(L"buffer_temp_file", 0) != 0;          // default: locked RAM buffer (never touches the drive)
+    s.audioPcm = I(L"audio_pcm", 0) != 0;
+    s.deleteOriginals = I(L"delete_originals", 0) != 0;
+    s.blurCfg = std::min(3, std::max(1, I(L"blur_config", 1)));
+    s.fpsMode = I(L"fps_mode", 0) != 0; s.autoBlur = I(L"auto_blur", 0) != 0; s.autoConfig = I(L"auto_config", 0) != 0; s.pathDebug = I(L"path_debug", 0) != 0; s.av1 = I(L"av1_output", 0) != 0; s.h264 = I(L"rec_h264", 0) != 0; s.watchOn = I(L"watch_on", 0) != 0; s.outPreset = I(L"out_preset", 0); s.copyDone = I(L"copy_when_done", 0) != 0; s.trackWavs = I(L"track_wavs", 0) != 0; s.resolveKey = (WORD)I(L"resolve_key", 0); s.recordKey = (WORD)I(L"record_key", 0);
+    s.clipping = I(L"clipping", 1) != 0;
+    s.capMethod = I(L"capture_method", 0) == 1 ? 1 : 0;
+    PWSTR vid = nullptr; std::wstring def;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Videos, 0, nullptr, &vid))) { def = std::wstring(vid) + L"\\Clips"; CoTaskMemFree(vid); }
+    g_defaultDir = def;
+    s.dir = S(L"save_dir", def.c_str());
+    s.watchDir = S(L"watch_dir", s.dir.c_str());
+    int n = I(L"track_count", -1);
+    if (n >= 0) { s.tracks.clear(); s.trackMono.clear(); for (int i = 0; i < n; i++) { auto t = S(fmt(L"track%d", i).c_str(), L""); if (!t.empty()) { s.tracks.push_back(t); s.trackMono.push_back(I(fmt(L"track%d_mono", i).c_str(), 0) != 0); } } }
+    s.trackMono.resize(s.tracks.size(), 0);
+}
+static void saveSettings(const Settings& s) {
+    WritePrivateProfileStringW(L"clipper", nullptr, nullptr, g_ini.c_str()); // clear section
+    auto W = [&](const wchar_t* k, const std::wstring& v) { WritePrivateProfileStringW(L"clipper", k, v.c_str(), g_ini.c_str()); };
+    W(L"monitor", fmt(L"%d", s.monitor)); W(L"width", fmt(L"%d", s.outW)); W(L"height", fmt(L"%d", s.outH));
+    W(L"fps", fmt(L"%d", s.fps)); W(L"bitrate_mbps", fmt(L"%d", s.mbps)); W(L"preset", fmt(L"%d", s.preset));
+    W(L"clip_seconds", fmt(L"%d", s.clipSec)); W(L"hotkey", fmt(L"%d", s.hotkey)); W(L"save_dir", s.dir);
+    W(L"show_cursor", s.cursor ? L"1" : L"0"); W(L"rate_control", fmt(L"%d", s.rc)); W(L"cq", fmt(L"%d", s.cq)); W(L"buffer_temp_file", s.diskBuf ? L"1" : L"0"); W(L"audio_pcm", s.audioPcm ? L"1" : L"0"); W(L"delete_originals", s.deleteOriginals ? L"1" : L"0");
+    W(L"blur_config", fmt(L"%d", s.blurCfg));
+    W(L"fps_mode", s.fpsMode ? L"1" : L"0"); W(L"auto_blur", s.autoBlur ? L"1" : L"0"); W(L"auto_config", s.autoConfig ? L"1" : L"0"); W(L"path_debug", s.pathDebug ? L"1" : L"0"); W(L"av1_output", s.av1 ? L"1" : L"0"); W(L"rec_h264", s.h264 ? L"1" : L"0"); W(L"watch_on", s.watchOn ? L"1" : L"0"); W(L"out_preset", fmt(L"%d", s.outPreset)); W(L"copy_when_done", s.copyDone ? L"1" : L"0"); W(L"track_wavs", s.trackWavs ? L"1" : L"0"); W(L"resolve_key", fmt(L"%d", s.resolveKey)); W(L"record_key", fmt(L"%d", s.recordKey)); W(L"watch_dir", s.watchDir); W(L"capture_method", s.capMethod ? L"1" : L"0");
+    W(L"clipping", s.clipping ? L"1" : L"0");
+    W(L"track_count", fmt(L"%d", (int)s.tracks.size()));
+    for (size_t i = 0; i < s.tracks.size(); i++) { W(fmt(L"track%d", (int)i).c_str(), s.tracks[i]); if (i < s.trackMono.size() && s.trackMono[i]) W(fmt(L"track%d_mono", (int)i).c_str(), L"1"); }
+}
+
+// ---------------------------------------------------------------- device enumeration
+struct DevItem { std::wstring spec, label; };
+static std::vector<DevItem> listAudioDevices() {
+    std::vector<DevItem> v{{L"out:default", L"Default output (desktop audio)"}, {L"in:default", L"Default microphone"}};
+    CP<IMMDeviceEnumerator> en;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&en))) return v;
+    for (int flow = 0; flow < 2; flow++) {
+        CP<IMMDeviceCollection> col;
+        if (FAILED(en->EnumAudioEndpoints(flow == 0 ? eRender : eCapture, DEVICE_STATE_ACTIVE, &col))) continue;
+        UINT n = 0; col->GetCount(&n);
+        for (UINT i = 0; i < n; i++) {
+            CP<IMMDevice> d; if (FAILED(col->Item(i, &d))) continue;
+            LPWSTR id = nullptr; d->GetId(&id);
+            std::wstring name = L"?";
+            CP<IPropertyStore> ps;
+            if (SUCCEEDED(d->OpenPropertyStore(STGM_READ, &ps))) {
+                PROPVARIANT pv; PropVariantInit(&pv);
+                if (SUCCEEDED(ps->GetValue(PKEY_Device_FriendlyName, &pv)) && pv.vt == VT_LPWSTR) name = pv.pwszVal;
+                PropVariantClear(&pv);
+            }
+            if (id) { v.push_back({std::wstring(L"id:") + id, (flow == 0 ? L"[Output] " : L"[Input] ") + name}); CoTaskMemFree(id); }
+        }
+    }
+    return v;
+}
+struct MonItem { int adapter, output; std::wstring label; };
+static std::vector<MonItem> listMonitors() {
+    std::vector<MonItem> v;
+    CP<IDXGIFactory1> f;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&f))) return v;
+    for (UINT a = 0;; a++) {
+        CP<IDXGIAdapter1> ad; if (f->EnumAdapters1(a, &ad) != S_OK) break;
+        DXGI_ADAPTER_DESC1 ademo{}; ad->GetDesc1(&ademo);
+        for (UINT o = 0;; o++) {
+            CP<IDXGIOutput> out; if (ad->EnumOutputs(o, &out) != S_OK) break;
+            DXGI_OUTPUT_DESC d{}; out->GetDesc(&d);
+            RECT r = d.DesktopCoordinates;
+            v.push_back({(int)a, (int)o, fmt(L"%d: %s  %dx%d  (%s)", (int)v.size() + 1, d.DeviceName, r.right - r.left, r.bottom - r.top, ademo.Description)});
+        }
+    }
+    return v;
+}
+
+// ---------------------------------------------------------------- recorder
+// Replay buffer. Packets are appended at ever-increasing logical offsets; consumers (video queue, each audio track) report
+// the oldest offset they still need, and saves pin what they're reading.
+//  RAM mode (default): 2 MB chunks of locked memory, taken as data arrives and given back as soon as nothing needs them, so
+//    RAM = what's actually buffered (real bitrate x clip length), never the worst case. Locked chunks are never paged to disk.
+//  Temp-file mode: a fixed-size ring in a delete-on-close temp file (Windows' cache; reaches the drive when Windows decides).
+struct DiskRing {
+    std::atomic<uint64_t> wpos{0};                       // total bytes ever appended (also used by the disk check)
+    uint64_t cap = 0;                                    // file mode: ring size. RAM mode: hard ceiling on buffered bytes
+    std::wstring path; bool locked = true;               // locked: every RAM chunk is pinned (false if Windows refused)
+    // --- RAM mode
+    static const uint64_t B = 2ull << 20;
+    bool ram = false; std::mutex m;
+    std::deque<uint8_t*> blocks; uint64_t base = 0;      // blocks[0] holds logical bytes [base*B, (base+1)*B)
+    std::vector<uint8_t*> pool;                          // spare locked chunks (avoids alloc churn)
+    std::map<int, uint64_t> floors; std::map<int, uint64_t> pins; int pinSeq = 0;
+    SIZE_T wsMin0 = 0, wsMax0 = 0; uint64_t lockedBytes = 0;
+    // --- file mode
+    HANDLE h = INVALID_HANDLE_VALUE, rh = INVALID_HANDLE_VALUE; std::mutex wm;
+
+    ~DiskRing() {
+        if (rh != INVALID_HANDLE_VALUE && rh != h) CloseHandle(rh); if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        for (auto b : blocks) freeChunk(b);
+        for (auto b : pool) freeChunk(b);
+        if (ram && wsMin0) SetProcessWorkingSetSizeEx(GetCurrentProcess(), wsMin0, wsMax0, QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+    }
+    bool inRam() const { return ram; }
+    uint64_t ramBytes() { std::lock_guard<std::mutex> l(m); return (blocks.size() + pool.size()) * B; }
+    bool openMem(uint64_t ceiling) {
+        DWORD fl = 0; ram = true; cap = std::max<uint64_t>(ceiling, 8 * B);
+        if (!GetProcessWorkingSetSizeEx(GetCurrentProcess(), &wsMin0, &wsMax0, &fl)) wsMin0 = wsMax0 = 0;
+        uint8_t* t = newChunk(); if (!t) return false;
+        pool.push_back(t); return true;
+    }
+    void setWs() {
+        if (wsMin0) SetProcessWorkingSetSizeEx(GetCurrentProcess(), wsMin0 + (SIZE_T)lockedBytes + (8u << 20), wsMax0 + (SIZE_T)lockedBytes + (32u << 20),
+                                               QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+    }
+    uint8_t* newChunk() {
+        uint8_t* p = (uint8_t*)VirtualAlloc(nullptr, (SIZE_T)B, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!p) return nullptr;
+        lockedBytes += B; setWs();                        // locked pages need a working-set minimum that covers them
+        if (!VirtualLock(p, (SIZE_T)B)) { locked = false; lockedBytes -= B; setWs(); }
+        return p;
+    }
+    void freeChunk(uint8_t* p) {
+        if (VirtualUnlock(p, (SIZE_T)B)) { lockedBytes -= B; }
+        VirtualFree(p, 0, MEM_RELEASE);
+    }
+    // give back chunks nobody needs (caller holds m)
+    void trimLocked() {
+        uint64_t fl = wpos;
+        for (auto& f : floors) fl = std::min(fl, f.second);
+        for (auto& p : pins) fl = std::min(fl, p.second);
+        // runaway guard: hard ceiling. A clip being saved (pinned) keeps its data up to twice that - saving 60 s can take a while
+        // with a game loading the disk, and freeing the start of a clip while it's written cut clips short
+        const uint64_t ceil = pins.empty() ? cap : cap * 2;
+        if (wpos - std::min<uint64_t>(wpos, fl) > ceil) fl = wpos > ceil ? wpos - ceil : 0;
+        bool changed = false;
+        while (!blocks.empty() && (base + 1) * B <= fl) {
+            if (pool.size() < 1) pool.push_back(blocks.front()); else { freeChunk(blocks.front()); changed = true; }
+            blocks.pop_front(); base++;
+        }
+        if (blocks.empty()) base = wpos / B;
+        if (changed) setWs();
+    }
+    void setFloor(int id, uint64_t off) { if (!ram) return; std::lock_guard<std::mutex> l(m); floors[id] = off; trimLocked(); }
+    void dropFloor(int id) { if (!ram) return; std::lock_guard<std::mutex> l(m); floors.erase(id); trimLocked(); }
+    int pin() {                                          // protect everything currently buffered until unpin()
+        if (!ram) return 0; std::lock_guard<std::mutex> l(m);
+        int id = ++pinSeq; pins[id] = base * B; return id;
+    }
+    void unpin(int id) { if (!ram || !id) return; std::lock_guard<std::mutex> l(m); pins.erase(id); trimLocked(); }
+
+    bool open(uint64_t c) {
+        static std::atomic<unsigned> seq{0};
+        wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
+        ULARGE_INTEGER freeB{}; if (GetDiskFreeSpaceExW(tmp, &freeB, nullptr, nullptr)) c = std::min<uint64_t>(c, std::max<uint64_t>(64ull << 20, freeB.QuadPart / 2));
+        std::wstring p = fmt(L"%sClipper_%u_%u.buf", tmp, (unsigned)GetCurrentProcessId(), ++seq);
+        h = CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                        CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        path = p;
+        rh = ReOpenFile(h, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+        if (rh == INVALID_HANDLE_VALUE) rh = h;
+        cap = c; return true;
+    }
+    bool fileIo(HANDLE fh, bool write, uint64_t pos, uint8_t* b, uint32_t n) {
+        while (n) {
+            uint64_t ph = pos % cap; uint32_t chunk = (uint32_t)std::min<uint64_t>(n, cap - ph);
+            OVERLAPPED o{}; o.Offset = (DWORD)ph; o.OffsetHigh = (DWORD)(ph >> 32);
+            DWORD done = 0;
+            BOOL ok = write ? WriteFile(fh, b, chunk, &done, &o) : ReadFile(fh, b, chunk, &done, &o);
+            if (!ok || done != chunk) return false;
+            b += chunk; n -= chunk; pos += chunk;
+        }
+        return true;
+    }
+    bool append(const void* d, uint32_t n, uint64_t& at) {
+        if (!ram) { std::lock_guard<std::mutex> l(wm); at = wpos; bool ok = n < cap && fileIo(h, true, at, (uint8_t*)d, n); wpos = at + n; return ok; }
+        std::lock_guard<std::mutex> l(m);
+        at = wpos; uint64_t end = at + n;
+        if (blocks.empty()) base = at / B;
+        while ((base + blocks.size()) * B < end) {        // more chunks
+            uint8_t* c = nullptr;
+            if (!pool.empty()) { c = pool.back(); pool.pop_back(); } else c = newChunk();
+            if (!c) { wpos = end; trimLocked(); return false; }
+            blocks.push_back(c);
+        }
+        const uint8_t* src = (const uint8_t*)d;
+        for (uint64_t p = at; p < end;) {
+            uint64_t bi = p / B - base, o = p % B, k = std::min<uint64_t>(end - p, B - o);
+            memcpy(blocks[(size_t)bi] + o, src, (size_t)k); src += k; p += k;
+        }
+        wpos = end; trimLocked(); return true;
+    }
+    bool read(uint64_t off, uint32_t n, void* dst) {
+        if (!ram) return fileIo(rh, false, off, (uint8_t*)dst, n) && valid(off);
+        std::lock_guard<std::mutex> l(m);
+        if (off < base * B || off + n > wpos) return false;
+        uint8_t* out = (uint8_t*)dst;
+        for (uint64_t p = off, end = off + n; p < end;) {
+            uint64_t bi = p / B - base, o = p % B, k = std::min<uint64_t>(end - p, B - o);
+            memcpy(out, blocks[(size_t)bi] + o, (size_t)k); out += k; p += k;
+        }
+        return true;
+    }
+    bool valid(uint64_t off) { if (ram) { std::lock_guard<std::mutex> l(m); return off >= base * B; } return wpos <= off + cap; }
+};
+// keeps buffered data alive while a save reads it
+struct RingPin { std::shared_ptr<DiskRing> r; int id = 0; RingPin(std::shared_ptr<DiskRing> rr) : r(std::move(rr)) { if (r) id = r->pin(); } ~RingPin() { if (r) r->unpin(id); } };
+
+// Default-device change notifications, so "Default output / microphone" tracks follow whatever Windows switches to.
+static std::atomic<unsigned> g_defGen[2];   // [eRender, eCapture]
+struct DevNotify final : IMMNotificationClient {
+    LONG rc = 1;
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&rc); }
+    ULONG STDMETHODCALLTYPE Release() override { LONG r = InterlockedDecrement(&rc); if (!r) delete this; return (ULONG)r; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** pp) override {
+        if (iid == __uuidof(IUnknown) || iid == __uuidof(IMMNotificationClient)) { *pp = this; AddRef(); return S_OK; }
+        *pp = nullptr; return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow f, ERole r, LPCWSTR) override { if (r == eConsole && (f == eRender || f == eCapture)) g_defGen[f]++; return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+};
+
+
+struct AudioTrack {
+    std::wstring spec, name;
+    std::mutex m;
+    std::deque<std::shared_ptr<APkt>> q;
+    int rate = 48000, ch = 2;   // locked once the device first opens (or default 48k stereo silence)
+    std::atomic<int> liveRate{0}, liveCh{0};   // current device format (0 = not connected)
+    std::atomic<int> realRate{0};              // measured delivery rate when it differs from what the device reports
+    bool loopback = false;
+    bool mono = false;                         // recorded as mono: both channels get the same mix
+    int ringId = 0;                            // this track's floor in the replay buffer
+    std::thread th;
+};
+
+struct Recorder {
+    Settings s;
+    std::atomic<bool> run{false};
+    std::wstring err;
+    // d3d
+    CP<IDXGIAdapter1> adapter; CP<IDXGIOutput1> output;
+    CP<ID3D11Device> dev; CP<ID3D11DeviceContext> ctx;
+    CP<IDXGIOutputDuplication> dup;
+    CP<ID3D11VideoDevice> vdev; CP<ID3D11VideoContext> vctx;
+    CP<ID3D11VideoProcessorEnumerator> vpe; CP<ID3D11VideoProcessor> vp;
+    static const int NP = 24;                      // encoder input pool (room for the deepest: NVENC uses B-frames + 5, Windows' encoders up to 20)
+    CP<ID3D11Texture2D> bgra, nv12[NP];
+    CP<ID3D11VideoProcessorInputView> inV; CP<ID3D11VideoProcessorOutputView> outV[NP];
+    int npool = 1, bframes = 0; int64_t nSent = 0, nGot = 0, nReady = 0, ver = 0, slotVer[NP] = {};
+    std::shared_ptr<DiskRing> ring;
+    int srcW = 0, srcH = 0, encW = 0, encH = 0; DXGI_FORMAT srcFmt = DXGI_FORMAT_UNKNOWN;
+    double refreshHz = 0; std::atomic<int> liveFps{-1};       // monitor refresh, measured new desktop frames per second
+    // nvenc
+    HMODULE nvdll = nullptr; NV_ENCODE_API_FUNCTION_LIST nv{}; void* enc = nullptr;
+    NV_ENC_REGISTERED_PTR reg[NP] = {}; NV_ENC_OUTPUT_PTR bs[NP] = {}; NV_ENC_INPUT_PTR mapped[NP] = {};
+    std::vector<uint8_t> hvcc;                     // the video track's CodecPrivate: hvcC (HEVC) or avcC (H.264)
+    bool avc = false;                              // recording H.264
+    // buffers
+    std::mutex vm; std::deque<std::shared_ptr<VPkt>> vq;
+    std::vector<std::unique_ptr<AudioTrack>> tracks;
+    int64_t t0 = 0, t0hns = 0;
+    std::thread vth;
+
+    // cursor overlay (pointer data comes free with each Desktop Duplication frame)
+    bool curOn = false;
+    CP<ID3D11VertexShader> cvs; CP<ID3D11PixelShader> cps; CP<ID3D11SamplerState> csm;
+    CP<ID3D11BlendState> cbAlpha, cbInvert; CP<ID3D11RasterizerState> crs;
+    CP<ID3D11RenderTargetView> bgraRTV;
+    CP<ID3D11ShaderResourceView> curSRV, invSRV; int curW = 0, curH = 0;
+    CP<ID3D11Texture2D> patch; int patchW = 0, patchH = 0; bool patchValid = false; D3D11_BOX patchBox{};
+    bool ptrVisible = false; POINT ptrPos{}; std::vector<uint8_t> shapeBuf;
+    // Desktop Duplication only reports the pointer when Windows composes a frame (can be ~60/s while e.g. Discord is
+    // sharing), so on its own the cursor moves in steps. We read the live position every captured frame instead and
+    // use DXGI's report only to confirm the mapping (output origin + hot spot) while the mouse is at rest.
+    POINT outOrg{}, curHot{}, dxPos{}, lastLive{}; bool liveOk = false, liveCal = false, dxSeen = false; int64_t lastMoveT = 0;
+    // software pointer: Windows paints the pointer into the desktop image itself and Desktop Duplication reports none (seen with
+    // custom cursor themes such as WacOS's Mac cursor, pointer trails, Magnifier...). Clipper then takes the pointer's image from
+    // GetCursorInfo and finds where Windows painted it in each new desktop image (a small readback around the live position,
+    // matched against that image), so the clip gets the same exact cursor data as with a normal pointer.
+    int64_t softSince = 0, softCheckT = 0; bool swMode = false; HCURSOR swCur = nullptr; int swId = 0;
+    struct SwTpl { int id = 0, w = 0, h = 0; POINT hot{}; std::vector<uint32_t> col; std::vector<int> pts; };   // colour, sampled solid points
+    std::shared_ptr<SwTpl> swT, swLast;                                 // the pointer as it is now (a readback keeps the one it was taken with); the last one found
+    struct SwRd { CP<ID3D11Texture2D> st; int64_t n = -1; int ox = 0, oy = 0, w = 0, h = 0; bool busy = false, l = false, t = false, rr = false, b = false; std::shared_ptr<SwTpl> tp; };
+    static const int SWN = 16, SWR = 160, SWMAX = 256;                    // readbacks in flight, search reach (px), largest pointer (WacOS's shake-to-find grows it 6x)
+    SwRd swr[SWN]; int swHead = 0; POINT swPainted{}, swPrev{}; bool swVis = false, swHad = false; int64_t swMiss = 0, swTick = 0; uint64_t swHash = 0;
+    void swShape(HCURSOR hc);
+    void swRequest(int64_t frame);
+    void swCollect(bool wait);
+    // exact cursor positions/images per encoded frame, saved into clips for frame blending
+    struct CurSample { int64_t n; int x, y, shape; bool vis; int64_t rx, ry; int lx, ly; };   // lx ly: live pointer (shape top-left)
+    std::mutex cm; std::map<int, CursorData::Shape> curShapes; int curShapeId = 0, shapeSeq = 0; std::deque<CurSample> curQ;
+    int dstX = 0, dstY = 0, dstW = 0, dstH = 0;
+    // Windows Graphics Capture (s.capMethod 1): the capture, an update already taken that belongs to a later frame
+    wgc::MonitorCapture wg; bool useWgc = false; CP<wgc::Frame> wPend; int64_t wPendK = -1;
+    bool initCursor();
+    void buildCursor(const DXGI_OUTDUPL_POINTER_SHAPE_INFO& si, const uint8_t* b);
+    void drawCursor();
+
+    // AMD / Intel (or NVENC unavailable): the GPU maker's hardware encoder through Windows (gpu_mf.h); hvcc then comes from its
+    // first keyframe (guarded by vm). encName: what encodes, for the status line
+    std::unique_ptr<gmf::MfVideoEncoder> mfe; UINT gpuVendor = 0; std::wstring gpuName, encName;
+    // why a buffer can be empty: counted in the capture loop, shown when a save finds nothing (see diag())
+    std::atomic<int64_t> dgFrames{0}, dgSent{0}, dgMerged{0}; std::atomic<int> dgLoop{0}, mergedPerS{0}; std::mutex dgM; std::wstring dgErr;
+    std::wstring diag();
+    bool initMf();
+    void releaseNvenc();
+    void storePkt(const uint8_t* d, size_t n, int64_t idx, bool key, int64_t keep);
+    void mfDrain(std::vector<uint8_t>& tmp, int64_t keep, bool flushAll);
+    bool start(const Settings& st);
+    void stop();
+    bool initNvenc();
+    bool ensureSrc(const D3D11_TEXTURE2D_DESC& d);
+    HRESULT openDup();
+    void videoLoop();
+    void drain(std::vector<uint8_t>& tmp, int64_t keep, int64_t upTo);
+    void audioLoop(AudioTrack* t);
+    bool snapshot(MkvJob& j, std::shared_ptr<DiskRing>& rg);
+};
+static Recorder g_rec;
+
+HRESULT Recorder::openDup() {
+    dup.reset();
+    return output->DuplicateOutput(dev, &dup);
+}
+
+bool Recorder::start(const Settings& st) {
+    s = st; err.clear();
+    auto mons = listMonitors();
+    if (mons.empty()) { err = L"No monitors found."; return false; }
+    const MonItem& m = mons[std::min<size_t>(std::max(0, s.monitor), mons.size() - 1)];
+    CP<IDXGIFactory1> f; CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&f);
+    if (!f || f->EnumAdapters1(m.adapter, &adapter) != S_OK) { err = L"Adapter not found."; return false; }
+    { DXGI_ADAPTER_DESC1 ad{}; adapter->GetDesc1(&ad); gpuVendor = ad.VendorId; gpuName = ad.Description; }
+    { CP<IDXGIOutput> o; adapter->EnumOutputs(m.output, &o); if (!o || FAILED(o->QueryInterface(__uuidof(IDXGIOutput1), (void**)&output))) { err = L"Output not found."; return false; } }
+    D3D_FEATURE_LEVEL fl[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    const UINT dflags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
+    HRESULT hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, dflags, fl, 2, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+    if (hr == E_INVALIDARG) hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, dflags, fl + 1, 1, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+    if (FAILED(hr)) { err = fmt(L"D3D11 device failed (0x%08X).", (unsigned)hr); return false; }
+    if (FAILED(dev->QueryInterface(__uuidof(ID3D11VideoDevice), (void**)&vdev)) || FAILED(ctx->QueryInterface(__uuidof(ID3D11VideoContext), (void**)&vctx))) { err = L"D3D11 video processor unavailable."; return false; }
+    // Ask for the GPU first: a game using the whole GPU delays DWM's desktop updates and our copies of them (fewer new desktop
+    // images reach the recording). Clipper's own GPU work is a copy and the encoder, tiny next to a game.
+    { CP<IDXGIDevice> xd; if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&xd))) xd->SetGPUThreadPriority(7); }
+    setGpuPriority(!g_blendRunning);
+    if (HMODULE dwm = LoadLibraryW(L"dwmapi.dll")) {                   // DWM's composition thread scheduled by MMCSS while Clipper runs
+        typedef HRESULT(WINAPI * EM)(BOOL);
+        if (auto em = (EM)(void*)GetProcAddress(dwm, "DwmEnableMMCSS")) em(TRUE);
+    }
+    if (FAILED(openDup())) { err = L"Desktop Duplication failed (is another app using it, or is this a hybrid-GPU laptop?)."; return false; }
+    DXGI_OUTDUPL_DESC dd; dup->GetDesc(&dd);
+    srcW = dd.ModeDesc.Width; srcH = dd.ModeDesc.Height;
+    { DXGI_OUTPUT_DESC od{}; output->GetDesc(&od); outOrg = {od.DesktopCoordinates.left, od.DesktopCoordinates.top};
+      liveOk = (od.Rotation == DXGI_MODE_ROTATION_IDENTITY || od.Rotation == DXGI_MODE_ROTATION_UNSPECIFIED) && dd.Rotation != DXGI_MODE_ROTATION_ROTATE90 && dd.Rotation != DXGI_MODE_ROTATION_ROTATE270;
+      liveCal = false; dxSeen = false; lastMoveT = 0; }
+    refreshHz = dd.ModeDesc.RefreshRate.Denominator ? (double)dd.ModeDesc.RefreshRate.Numerator / dd.ModeDesc.RefreshRate.Denominator : 0;
+    useWgc = s.capMethod == 1 && liveOk;                               // (started on the capture thread; Desktop Duplication was only for the screen's mode)
+    if (useWgc) dup.reset();
+    liveFps = -1;
+    encW = s.outW > 0 ? s.outW : srcW; encH = s.outH > 0 ? s.outH : srcH;
+    encW &= ~1; encH &= ~1;
+    mfe.reset(); encName.clear(); avc = s.h264;
+    if (gmf::vendorOf(gpuVendor) == gmf::V_NVIDIA) {                 // NVIDIA: NVENC as always
+        if (initNvenc()) encName = L"NVENC";
+        else { std::wstring nvErr = err; releaseNvenc();              // e.g. a driver too old for NVENC 12: Windows' encoder for this GPU instead
+               if (!initMf()) { err = nvErr; return false; } }
+    } else if (!initMf()) return false;                               // AMD / Intel
+    {
+        ring = std::make_shared<DiskRing>();
+        uint64_t bps = (uint64_t)s.mbps * 125000ull + (uint64_t)s.tracks.size() * 800000ull; // video max + audio (up to 7.1)
+        uint64_t cap = std::max<uint64_t>(32ull << 20, bps * (uint64_t)(s.clipSec + 6));   // RAM mode: only a ceiling, actual use follows the real bitrate
+        bool ok = s.diskBuf ? ring->open(cap) : ring->openMem(cap);
+        if (!ok && !s.diskBuf) ok = ring->open(cap);   // not enough RAM for one block: temp file instead
+        if (!ok) ring.reset();                          // last resort: per-packet heap memory
+        if (ring) ring->setFloor(0, 0);                 // video queue
+    }
+    nSent = nGot = nReady = ver = 0; for (auto& v : slotVer) v = -1;
+    dgFrames = 0; dgSent = 0; { std::lock_guard<std::mutex> l(dgM); dgErr.clear(); }
+    curOn = s.cursor && initCursor();
+
+    t0 = qpc(); t0hns = (int64_t)((double)t0 * 1e7 / (double)g_freq);
+    run = true;
+    for (auto& sp : s.tracks) {
+        auto t = std::make_unique<AudioTrack>(); t->spec = sp; t->ringId = 1 + (int)tracks.size();
+        t->mono = tracks.size() < s.trackMono.size() && s.trackMono[tracks.size()];
+        if (ring) ring->setFloor(t->ringId, 0);            // registered before it writes anything
+        AudioTrack* raw = t.get();
+        tracks.push_back(std::move(t));
+        raw->th = std::thread([this, raw] { audioLoop(raw); });
+    }
+    vth = std::thread([this] { videoLoop(); });
+    return true;
+}
+
+void Recorder::stop() {
+    run = false;
+    if (vth.joinable()) vth.join();
+    wPend.reset(); wg.stop(); useWgc = false;
+    for (auto& t : tracks) if (t->th.joinable()) t->th.join();
+    tracks.clear();
+    mfe.reset();                                                       // Windows' encoder (before the device goes)
+    if (enc) {
+        for (int i = 0; i < NP; i++) {
+            if (mapped[i]) nv.nvEncUnmapInputResource(enc, mapped[i]);
+            if (reg[i]) nv.nvEncUnregisterResource(enc, reg[i]);
+            if (bs[i]) nv.nvEncDestroyBitstreamBuffer(enc, bs[i]);
+            mapped[i] = nullptr; reg[i] = nullptr; bs[i] = nullptr;
+        }
+        nv.nvEncDestroyEncoder(enc);
+    }
+    enc = nullptr; ring.reset();
+    { std::lock_guard<std::mutex> l(vm); vq.clear(); }
+    inV.reset(); vp.reset(); vpe.reset(); bgra.reset();
+    for (int i = 0; i < NP; i++) { outV[i].reset(); nv12[i].reset(); }
+    bgraRTV.reset(); patch.reset(); curSRV.reset(); invSRV.reset(); cvs.reset(); cps.reset(); csm.reset(); cbAlpha.reset(); cbInvert.reset(); crs.reset();
+    curOn = false; ptrVisible = false; patchValid = false; patchW = patchH = curW = curH = 0;
+    { std::lock_guard<std::mutex> l(cm); curQ.clear(); curShapes.clear(); curShapeId = 0; }
+    dup.reset(); vctx.reset(); vdev.reset(); ctx.reset(); dev.reset(); output.reset(); adapter.reset();
+    srcFmt = DXGI_FORMAT_UNKNOWN;
+}
+
+void Recorder::releaseNvenc() {
+    if (enc) {
+        for (int i = 0; i < NP; i++) {
+            if (mapped[i]) nv.nvEncUnmapInputResource(enc, mapped[i]);
+            if (reg[i]) nv.nvEncUnregisterResource(enc, reg[i]);
+            if (bs[i]) nv.nvEncDestroyBitstreamBuffer(enc, bs[i]);
+            mapped[i] = nullptr; reg[i] = nullptr; bs[i] = nullptr;
+        }
+        nv.nvEncDestroyEncoder(enc);
+    }
+    enc = nullptr;
+    for (int i = 0; i < NP; i++) nv12[i].reset();
+    hvcc.clear(); bframes = 0; npool = 1;
+}
+bool Recorder::initMf() {
+    { CP<ID3D10Multithread> mt; if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D10Multithread), (void**)&mt))) mt->SetMultithreadProtected(TRUE); }   // the encoder works from its own threads
+    // AMD's encoder keeps ~8 frames in flight: with a pool of 8 every 8th frame found its texture still in use and was dropped
+    // (a clip from an RX 5600M at 3440x1440 / 144 fps lost exactly 1 frame in 8). 20 leaves room for any encoder's pipeline.
+    bframes = 0; npool = 20;
+    for (int i = 0; i < npool; i++) {
+        D3D11_TEXTURE2D_DESC td{}; td.Width = encW; td.Height = encH; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_NV12;
+        td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        nv12[i].reset();
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, &nv12[i]))) { err = L"NV12 texture creation failed."; return false; }
+    }
+    mfe.reset(new gmf::MfVideoEncoder());
+    // CBR as set; "constant quality" as a capped VBR (70% of the cap on average): a pure quality mode can ignore the cap, and the
+    // replay buffer is sized from it
+    if (!mfe->init(dev, gpuVendor, !avc, encW, encH, s.fps, s.rc == 1 ? 1 : 2, s.mbps, s.mbps * 0.7, s.cq, s.preset, 2 * s.fps)) {
+        err = mfe->err + L" (" + gpuName + L")"; mfe.reset(); return false;
+    }
+    { std::lock_guard<std::mutex> l(vm); hvcc.clear(); }              // from the first keyframe
+    encName = mfe->name.empty() ? std::wstring(gmf::vendorName(gmf::vendorOf(gpuVendor))) + L" hardware encoder" : mfe->name;
+    return true;
+}
+// one encoded frame (length-prefixed NALs) into the replay buffer
+void Recorder::storePkt(const uint8_t* d, size_t n, int64_t idx, bool key, int64_t keep) {
+    auto p = std::make_shared<VPkt>(); p->idx = idx; p->key = key;
+    uint64_t off = 0;
+    if (ring && ring->append(d, (uint32_t)n, off)) { p->size = (uint32_t)n; p->off = off; }
+    else p->d.assign(d, d + n);
+    std::lock_guard<std::mutex> l(vm);
+    vq.push_back(std::move(p));
+    int64_t newest = vq.back()->idx;
+    while (!vq.empty() && (vq.front()->idx < newest - keep || (vq.front()->d.empty() && ring && !ring->valid(vq.front()->off)))) vq.pop_front();
+    if (ring) for (auto& v : vq) if (v->d.empty()) { ring->setFloor(0, v->off); break; }
+}
+void Recorder::mfDrain(std::vector<uint8_t>& tmp, int64_t keep, bool flushAll) {
+    std::vector<gmf::EncPkt> got;
+    if (flushAll) mfe->flush(got); else mfe->poll(got);
+    for (auto& p : got) {
+        if (p.key) { std::lock_guard<std::mutex> l(vm);               // CodecPrivate: from the stream header + this keyframe (until one has an SPS)
+            if (hvcc.empty()) { std::vector<uint8_t> src = mfe->seqHeader; src.insert(src.end(), p.data.begin(), p.data.end()); hvcc = avc ? mp4_avcc(src.data(), src.size()) : mkv_build_hvcc(src.data(), src.size()); } }
+        mkv_annexb_to_len(p.data.data(), p.data.size(), tmp);
+        if (!tmp.empty()) storePkt(tmp.data(), tmp.size(), p.idx, p.key, keep);
+        nGot++;
+    }
+}
+bool Recorder::initNvenc() {
+    if (!nvdll) nvdll = LoadLibraryW(L"nvEncodeAPI64.dll");
+    if (!nvdll) { err = L"NVENC not found (nvEncodeAPI64.dll). NVIDIA driver required."; return false; }
+    typedef NVENCSTATUS(NVENCAPI * PMax)(uint32_t*);
+    typedef NVENCSTATUS(NVENCAPI * PCreate)(NV_ENCODE_API_FUNCTION_LIST*);
+    auto getMax = (PMax)(void*)GetProcAddress(nvdll, "NvEncodeAPIGetMaxSupportedVersion");
+    auto create = (PCreate)(void*)GetProcAddress(nvdll, "NvEncodeAPICreateInstance");
+    uint32_t mv = 0;
+    if (!getMax || !create || getMax(&mv) != NV_ENC_SUCCESS) { err = L"NVENC load failed."; return false; }
+    if (((NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION) > mv) { err = L"NVIDIA driver too old for NVENC 12.0 (need 522+)."; return false; }
+    nv = {}; nv.version = NV_ENCODE_API_FUNCTION_LIST_VER;
+    if (create(&nv) != NV_ENC_SUCCESS) { err = L"NvEncodeAPICreateInstance failed."; return false; }
+    NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS op{}; op.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+    op.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX; op.device = dev; op.apiVersion = NVENCAPI_VERSION;
+    NVENCSTATUS r = nv.nvEncOpenEncodeSessionEx(&op, &enc);
+    if (r != NV_ENC_SUCCESS) { enc = nullptr; err = fmt(L"NVENC session failed (%d). Monitor must be driven by the NVIDIA GPU.", (int)r); return false; }
+    const GUID presets[7] = {NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P2_GUID, NV_ENC_PRESET_P3_GUID, NV_ENC_PRESET_P4_GUID, NV_ENC_PRESET_P5_GUID, NV_ENC_PRESET_P6_GUID, NV_ENC_PRESET_P7_GUID};
+    GUID pg = presets[std::min(6, std::max(0, s.preset - 1))];
+    NV_ENC_PRESET_CONFIG pc{}; pc.version = NV_ENC_PRESET_CONFIG_VER; pc.presetCfg.version = NV_ENC_CONFIG_VER;
+    const GUID codec = avc ? NV_ENC_CODEC_H264_GUID : NV_ENC_CODEC_HEVC_GUID;
+    if (nv.nvEncGetEncodePresetConfigEx(enc, codec, pg, NV_ENC_TUNING_INFO_HIGH_QUALITY, &pc) != NV_ENC_SUCCESS) { err = avc ? L"H.264 not supported by this GPU's NVENC." : L"HEVC not supported by this GPU's NVENC."; return false; }
+    NV_ENC_CONFIG cfg = pc.presetCfg;
+    cfg.version = NV_ENC_CONFIG_VER;
+    cfg.profileGUID = avc ? NV_ENC_H264_PROFILE_HIGH_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
+    auto caps = [&](NV_ENC_CAPS c) { NV_ENC_CAPS_PARAM cp{}; cp.version = NV_ENC_CAPS_PARAM_VER; cp.capsToQuery = c; int v = 0;
+                                     if (nv.nvEncGetEncodeCaps(enc, codec, &cp, &v) != NV_ENC_SUCCESS) v = 0; return v; };
+    bframes = std::min(2, std::max(0, caps(NV_ENC_CAPS_NUM_MAX_BFRAMES)));   // HEVC B-frames: RTX 20 series and newer
+    // + the frames whose output we collect later: ~40 ms of them (at least 4), so the capture thread never waits on the encoder.
+    // At 360 fps with a game loading the GPU an encode can take >8 ms: collecting it 3 frames late (as before) blocked capture and
+    // the desktop updates in that time were lost.
+    npool = std::min(NP, bframes + 1 + std::max(4, s.fps / 25));
+    cfg.gopLength = 2 * s.fps; cfg.frameIntervalP = bframes + 1;           // 2 s closed GOP
+    uint32_t br = (uint32_t)s.mbps * 1000000u;
+    if (s.rc == 1) {                                  // CBR: always spends the full bitrate
+        cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
+        cfg.rcParams.averageBitRate = br; cfg.rcParams.maxBitRate = br;
+    } else {                                          // constant quality, capped at the bitrate: bits only where needed
+        cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
+        cfg.rcParams.averageBitRate = 0; cfg.rcParams.maxBitRate = br;
+        cfg.rcParams.targetQuality = (uint8_t)s.cq; cfg.rcParams.targetQualityLSB = 0;
+    }
+    cfg.rcParams.vbvBufferSize = br; cfg.rcParams.vbvInitialDelay = br;
+    cfg.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
+    cfg.rcParams.enableLookahead = 0; cfg.rcParams.enableAQ = 0; cfg.rcParams.enableTemporalAQ = 0;
+    if (avc) {
+        auto& a = cfg.encodeCodecConfig.h264Config;
+        a.useBFramesAsRef = (bframes && (caps(NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE) & 2)) ? NV_ENC_BFRAME_REF_MODE_MIDDLE : NV_ENC_BFRAME_REF_MODE_DISABLED;
+        a.level = NV_ENC_LEVEL_H264_62;                // never let an auto-picked level cap the bitrate / frame rate
+        a.idrPeriod = cfg.gopLength; a.repeatSPSPPS = 1; a.chromaFormatIDC = 1; a.outputAUD = 0;
+        auto& vu = a.h264VUIParameters;
+        vu.videoSignalTypePresentFlag = 1; vu.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED; vu.videoFullRangeFlag = 0;
+        vu.colourDescriptionPresentFlag = 1; vu.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+        vu.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709; vu.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+    }
+    auto& h = cfg.encodeCodecConfig.hevcConfig;
+    if (!avc) {
+    h.useBFramesAsRef = (bframes && (caps(NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE) & 2)) ? NV_ENC_BFRAME_REF_MODE_MIDDLE : NV_ENC_BFRAME_REF_MODE_DISABLED;
+    h.level = NV_ENC_LEVEL_HEVC_62; h.tier = NV_ENC_TIER_HEVC_HIGH;   // never let an auto-picked level cap the bitrate
+    h.idrPeriod = cfg.gopLength; h.repeatSPSPPS = 1; h.chromaFormatIDC = 1; h.pixelBitDepthMinus8 = 0; h.outputAUD = 0;
+    auto& vui = h.hevcVUIParameters;
+    vui.videoSignalTypePresentFlag = 1; vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED; vui.videoFullRangeFlag = 0;
+    vui.colourDescriptionPresentFlag = 1; vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+    vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709; vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+    }
+    NV_ENC_INITIALIZE_PARAMS ip{}; ip.version = NV_ENC_INITIALIZE_PARAMS_VER;
+    ip.encodeGUID = codec; ip.presetGUID = pg; ip.tuningInfo = NV_ENC_TUNING_INFO_HIGH_QUALITY;
+    ip.encodeWidth = encW; ip.encodeHeight = encH; ip.darWidth = encW; ip.darHeight = encH;
+    ip.maxEncodeWidth = encW; ip.maxEncodeHeight = encH;
+    ip.frameRateNum = s.fps; ip.frameRateDen = 1; ip.enablePTD = 1; ip.enableEncodeAsync = 0; ip.encodeConfig = &cfg;
+    r = nv.nvEncInitializeEncoder(enc, &ip);
+    if (r != NV_ENC_SUCCESS) { err = fmt(L"NVENC init failed (%d). Try a lower resolution/fps/bitrate.", (int)r); return false; }
+    for (int i = 0; i < npool; i++) {
+        D3D11_TEXTURE2D_DESC td{}; td.Width = encW; td.Height = encH; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_NV12;
+        td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, &nv12[i]))) { err = L"NV12 texture creation failed."; return false; }
+        NV_ENC_REGISTER_RESOURCE rr{}; rr.version = NV_ENC_REGISTER_RESOURCE_VER;
+        rr.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX; rr.width = encW; rr.height = encH;
+        rr.resourceToRegister = nv12[i]; rr.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12; rr.bufferUsage = NV_ENC_INPUT_IMAGE;
+        if (nv.nvEncRegisterResource(enc, &rr) != NV_ENC_SUCCESS) { err = L"NVENC register texture failed."; return false; }
+        reg[i] = rr.registeredResource;
+        NV_ENC_CREATE_BITSTREAM_BUFFER cb{}; cb.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
+        if (nv.nvEncCreateBitstreamBuffer(enc, &cb) != NV_ENC_SUCCESS) { err = L"NVENC bitstream buffer failed."; return false; }
+        bs[i] = cb.bitstreamBuffer;
+    }
+    uint8_t buf[2048]; uint32_t sz = 0;
+    NV_ENC_SEQUENCE_PARAM_PAYLOAD sp{}; sp.version = NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER;
+    sp.inBufferSize = sizeof buf; sp.spsppsBuffer = buf; sp.outSPSPPSPayloadSize = &sz;
+    if (nv.nvEncGetSequenceParams(enc, &sp) != NV_ENC_SUCCESS) { err = L"NVENC sequence params failed."; return false; }
+    hvcc = avc ? mp4_avcc(buf, sz) : mkv_build_hvcc(buf, sz);
+    return true;
+}
+
+// (Re)build the source copy texture + video processor when the desktop format/size changes.
+bool Recorder::ensureSrc(const D3D11_TEXTURE2D_DESC& d) {
+    if (bgra && (int)d.Width == srcW && (int)d.Height == srcH && d.Format == srcFmt) return true;
+    inV.reset(); for (auto& o : outV) o.reset(); vp.reset(); vpe.reset(); bgra.reset(); bgraRTV.reset(); patch.reset(); patchW = patchH = 0; patchValid = false;
+    srcW = d.Width; srcH = d.Height; srcFmt = d.Format;
+    D3D11_TEXTURE2D_DESC td{}; td.Width = srcW; td.Height = srcH; td.MipLevels = 1; td.ArraySize = 1; td.Format = srcFmt;
+    td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, &bgra))) return false;
+    if (curOn && FAILED(dev->CreateRenderTargetView(bgra, nullptr, &bgraRTV))) curOn = false;
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd{};
+    cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+    cd.InputFrameRate = {(UINT)s.fps, 1}; cd.InputWidth = srcW; cd.InputHeight = srcH;
+    cd.OutputFrameRate = {(UINT)s.fps, 1}; cd.OutputWidth = encW; cd.OutputHeight = encH;
+    cd.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
+    if (FAILED(vdev->CreateVideoProcessorEnumerator(&cd, &vpe)) || FAILED(vdev->CreateVideoProcessor(vpe, 0, &vp))) return false;
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv{}; iv.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ov{}; ov.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    if (FAILED(vdev->CreateVideoProcessorInputView(bgra, vpe, &iv, &inV))) return false;
+    for (int i = 0; i < npool; i++) if (FAILED(vdev->CreateVideoProcessorOutputView(nv12[i], vpe, &ov, &outV[i]))) return false;
+    ver++;
+    // keep aspect ratio, letterbox if needed
+    double sc = std::min((double)encW / srcW, (double)encH / srcH);
+    int dw = std::min(encW, ((int)(srcW * sc + 0.5)) & ~1), dh = std::min(encH, ((int)(srcH * sc + 0.5)) & ~1);
+    RECT src{0, 0, srcW, srcH}, dst{(encW - dw) / 2, (encH - dh) / 2, (encW - dw) / 2 + dw, (encH - dh) / 2 + dh}, full{0, 0, encW, encH};
+    { std::lock_guard<std::mutex> l(cm); dstX = dst.left; dstY = dst.top; dstW = dw; dstH = dh; }
+    vctx->VideoProcessorSetStreamFrameFormat(vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+    vctx->VideoProcessorSetStreamAutoProcessingMode(vp, 0, FALSE);
+    vctx->VideoProcessorSetStreamSourceRect(vp, 0, TRUE, &src);
+    vctx->VideoProcessorSetStreamDestRect(vp, 0, TRUE, &dst);
+    vctx->VideoProcessorSetOutputTargetRect(vp, TRUE, &full);
+    D3D11_VIDEO_COLOR bg{}; bg.YCbCr.Y = 16.f / 255.f; bg.YCbCr.Cb = 0.5f; bg.YCbCr.Cr = 0.5f; bg.YCbCr.A = 1.f;
+    vctx->VideoProcessorSetOutputBackgroundColor(vp, TRUE, &bg);
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE ics{}, ocs{};
+    ics.RGB_Range = 0;                                   // full-range RGB in
+    ocs.YCbCr_Matrix = 1; ocs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235; // BT.709 limited out
+    vctx->VideoProcessorSetStreamColorSpace(vp, 0, &ics);
+    vctx->VideoProcessorSetOutputColorSpace(vp, &ocs);
+    return true;
+}
+
+// One-time setup: two tiny shaders (compiled once at start by the d3dcompiler that ships with Windows).
+bool Recorder::initCursor() {
+    static const char hlsl[] =
+        "struct O{float4 p:SV_Position;float2 t:TEXCOORD;};"
+        "O vs(uint i:SV_VertexID){O o;float2 t=float2(i&1,i>>1);o.t=t;o.p=float4(t.x*2-1,1-t.y*2,0,1);return o;}"
+        "Texture2D tx;SamplerState sm;"
+        "float4 ps(O i):SV_Target{return tx.Sample(sm,i.t);}";
+    HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
+    if (!dc) return false;
+    bool ok = false;
+    if (auto compile = (pD3DCompile)(void*)GetProcAddress(dc, "D3DCompile")) {
+        CP<ID3DBlob> vb, pb;
+        ok = SUCCEEDED(compile(hlsl, sizeof hlsl - 1, nullptr, nullptr, nullptr, "vs", "vs_4_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vb, nullptr)) &&
+             SUCCEEDED(compile(hlsl, sizeof hlsl - 1, nullptr, nullptr, nullptr, "ps", "ps_4_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &pb, nullptr)) &&
+             SUCCEEDED(dev->CreateVertexShader(vb->GetBufferPointer(), vb->GetBufferSize(), nullptr, &cvs)) &&
+             SUCCEEDED(dev->CreatePixelShader(pb->GetBufferPointer(), pb->GetBufferSize(), nullptr, &cps));
+    }
+    FreeLibrary(dc);                                  // compiler no longer needed: unload it
+    if (!ok) return false;
+    D3D11_SAMPLER_DESC sd{}; sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP; sd.MaxLOD = D3D11_FLOAT32_MAX;
+    if (FAILED(dev->CreateSamplerState(&sd, &csm))) return false;
+    D3D11_BLEND_DESC bd{}; auto& rt = bd.RenderTarget[0];
+    rt.BlendEnable = TRUE; rt.BlendOp = rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    rt.SrcBlendAlpha = D3D11_BLEND_ZERO; rt.DestBlendAlpha = D3D11_BLEND_ONE; rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    rt.SrcBlend = D3D11_BLEND_SRC_ALPHA; rt.DestBlend = D3D11_BLEND_INV_SRC_ALPHA;          // normal alpha
+    if (FAILED(dev->CreateBlendState(&bd, &cbAlpha))) return false;
+    rt.SrcBlend = D3D11_BLEND_INV_DEST_COLOR; rt.DestBlend = D3D11_BLEND_INV_SRC_COLOR;     // XOR/invert (I-beam etc.)
+    if (FAILED(dev->CreateBlendState(&bd, &cbInvert))) return false;
+    D3D11_RASTERIZER_DESC rd{}; rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE; rd.DepthClipEnable = TRUE;
+    return SUCCEEDED(dev->CreateRasterizerState(&rd, &crs));
+}
+
+// Runs only when the cursor *shape* changes. Converts any DD shape type into an alpha image + optional invert mask.
+void Recorder::buildCursor(const DXGI_OUTDUPL_POINTER_SHAPE_INFO& si, const uint8_t* b) {
+    curSRV.reset(); invSRV.reset(); curW = curH = 0;
+    curHot = {(LONG)si.HotSpot.x, (LONG)si.HotSpot.y};
+    int w = (int)si.Width, h = (int)(si.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME ? si.Height / 2 : si.Height);
+    if (w <= 0 || h <= 0 || w > 1024 || h > 1024) return;
+    std::vector<uint32_t> col((size_t)w * h, 0), inv((size_t)w * h, 0);
+    bool hasInv = false;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            uint32_t& c = col[(size_t)y * w + x]; uint32_t& v = inv[(size_t)y * w + x];
+            if (si.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR) {
+                c = *(const uint32_t*)(b + (size_t)y * si.Pitch + x * 4);
+            } else if (si.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) {
+                int bit = 7 - (x & 7);
+                int a = (b[(size_t)y * si.Pitch + x / 8] >> bit) & 1, xr = (b[(size_t)(y + h) * si.Pitch + x / 8] >> bit) & 1;
+                if (!a) c = xr ? 0xFFFFFFFFu : 0xFF000000u;
+                else if (xr) { v = 0xFFFFFFFFu; hasInv = true; }
+            } else { // masked color
+                uint32_t px = *(const uint32_t*)(b + (size_t)y * si.Pitch + x * 4), rgb = px & 0xFFFFFFu;
+                if (!(px >> 24)) c = 0xFF000000u | rgb;
+                else if (rgb) { v = 0xFF000000u | rgb; hasInv = true; }
+            }
+        }
+    auto make = [&](const std::vector<uint32_t>& px, CP<ID3D11ShaderResourceView>& srv) {
+        D3D11_TEXTURE2D_DESC td{}; td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA sd{px.data(), (UINT)w * 4, 0};
+        CP<ID3D11Texture2D> t;
+        if (SUCCEEDED(dev->CreateTexture2D(&td, &sd, &t))) dev->CreateShaderResourceView(t, nullptr, &srv);
+    };
+    make(col, curSRV);
+    if (hasInv) make(inv, invSRV);
+    if (curSRV) {
+        curW = w; curH = h;
+        CursorData::Shape sh; sh.id = ++shapeSeq; sh.w = w; sh.h = h;
+        sh.bgra.resize((size_t)w * h * 4); memcpy(sh.bgra.data(), col.data(), sh.bgra.size());
+        sh.inv.resize((size_t)w * h); for (size_t q = 0; q < sh.inv.size(); q++) sh.inv[q] = inv[q] ? 255 : 0;
+        std::lock_guard<std::mutex> l(cm);
+        curShapes[sh.id] = std::move(sh); curShapeId = shapeSeq;
+        std::map<int, bool> used; used[curShapeId] = true;      // drop images no buffered frame uses any more
+        for (auto& c : curQ) used[c.shape] = true;
+        for (auto it = curShapes.begin(); it != curShapes.end();) it = used.count(it->first) ? std::next(it) : curShapes.erase(it);
+    }
+}
+
+// ---- software pointer
+// The pointer's image, as Windows has it: colour + alpha (or the AND/XOR masks), the same conversion Desktop Duplication's
+// shapes get, registered as a cursor shape for the clip. Matching uses up to 256 of its solid pixels.
+// Called with the same handle again too: SetSystemCursor (WacOS's shake-to-find) swaps the image behind the system arrow's handle,
+// so the handle alone doesn't say the image changed. Unchanged image (hash): nothing to do.
+void Recorder::swShape(HCURSOR hc) {
+    swCur = hc;
+    ICONINFO ii{}; if (!GetIconInfo(hc, &ii)) return;
+    HDC dc = GetDC(nullptr);
+    auto bits = [&](HBITMAP hb, int& w, int& h, std::vector<uint32_t>& px) {
+        BITMAP bm{}; if (!hb || !GetObjectW(hb, sizeof bm, &bm)) return false;
+        w = bm.bmWidth; h = bm.bmHeight; if (w <= 0 || h <= 0 || w > 1024 || h > 2048) return false;
+        BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        px.assign((size_t)w * h, 0); return GetDIBits(dc, hb, 0, (UINT)h, px.data(), &bi, DIB_RGB_COLORS) == h; };
+    int cw = 0, ch = 0, mw = 0, mh = 0; std::vector<uint32_t> cpx, mpx;
+    const bool hasCol = bits(ii.hbmColor, cw, ch, cpx), hasMask = bits(ii.hbmMask, mw, mh, mpx);
+    ReleaseDC(nullptr, dc);
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    int w = 0, h = 0; std::vector<uint32_t> col; std::vector<uint8_t> inv;
+    if (hasCol) {
+        w = cw; h = ch; col = cpx; inv.assign((size_t)w * h, 0);
+        bool anyA = false; for (uint32_t v : col) if (v >> 24) { anyA = true; break; }
+        if (!anyA) for (size_t q = 0; q < col.size(); q++) {             // no alpha: the AND mask says what's see-through
+            const bool see = hasMask && mw == w && mh >= h && (mpx[q] & 0xFFFFFF);
+            col[q] = see ? 0 : (0xFF000000u | (col[q] & 0xFFFFFF));
+        }
+    } else if (hasMask && mh >= 2) {                                    // monochrome: AND over XOR, both in the mask
+        w = mw; h = mh / 2; col.assign((size_t)w * h, 0); inv.assign((size_t)w * h, 0);
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+            const bool a = (mpx[(size_t)y * w + x] & 0xFFFFFF) != 0, xr = (mpx[(size_t)(y + h) * w + x] & 0xFFFFFF) != 0;
+            if (!a) col[(size_t)y * w + x] = xr ? 0xFFFFFFFFu : 0xFF000000u; else if (xr) inv[(size_t)y * w + x] = 255;
+        }
+    } else return;
+    if (w > SWMAX || h > SWMAX) { swId = 0; swT.reset(); swHash = 0; return; }
+    uint64_t hv = 1469598103934665603ull; auto mix = [&](uint64_t v) { hv = (hv ^ v) * 1099511628211ull; };
+    mix((uint64_t)w); mix((uint64_t)h); mix((uint64_t)ii.xHotspot); mix((uint64_t)ii.yHotspot);
+    for (uint32_t v : col) mix(v); for (uint8_t v : inv) mix(v);
+    if (swT && hv == swHash) return;                                    // same image
+    swId = 0; swT.reset(); swHash = hv;
+    std::vector<int> solid; for (int q = 0; q < w * h; q++) if ((col[q] >> 24) >= 240 && !inv[q]) solid.push_back(q);
+    if (solid.size() < 12) return;                                       // nothing to recognise it by
+    auto t = std::make_shared<SwTpl>();
+    const size_t step = std::max<size_t>(1, solid.size() / 256); for (size_t q = 0; q < solid.size(); q += step) t->pts.push_back(solid[q]);
+    for (size_t i = 0; i < t->pts.size(); i++) std::swap(t->pts[i], t->pts[(i * 7919 + 13) % t->pts.size()]);   // spread out: a wrong offset fails sooner
+    t->w = w; t->h = h; t->hot = {(LONG)ii.xHotspot, (LONG)ii.yHotspot}; t->col = col;
+    CursorData::Shape sh; sh.id = ++shapeSeq; sh.w = w; sh.h = h; sh.bgra.resize((size_t)w * h * 4); memcpy(sh.bgra.data(), col.data(), sh.bgra.size()); sh.inv = inv;
+    std::lock_guard<std::mutex> l(cm);
+    curShapes[sh.id] = std::move(sh); swId = shapeSeq; t->id = swId; swT = t;
+    std::map<int, bool> used; used[swId] = true; used[curShapeId] = true; for (auto& c : curQ) used[c.shape] = true;
+    for (auto it = curShapes.begin(); it != curShapes.end();) it = used.count(it->first) ? std::next(it) : curShapes.erase(it);
+}
+// a new desktop image is in bgra (before Clipper draws anything): copy the area the pointer can be in to a staging texture
+void Recorder::swRequest(int64_t frame) {
+    if (!swT) return;
+    SwRd& r = swr[swHead];
+    if (r.busy) swCollect(true);                                        // the oldest must be read before its texture is reused
+    if (r.busy) return;
+    POINT cp; if (!GetCursorPos(&cp)) return;
+    const SwTpl& t = *swT;
+    const int cx = cp.x - outOrg.x - t.hot.x, cy = cp.y - outOrg.y - t.hot.y;   // the shape's top-left, live
+    const int x0 = std::max(0, cx - SWR), y0 = std::max(0, cy - SWR), x1 = std::min(srcW, cx + t.w + SWR), y1 = std::min(srcH, cy + t.h + SWR);
+    if (x1 - x0 < t.w / 2 || y1 - y0 < t.h / 2) return;               // (mostly) off this screen
+    if (!r.st) {
+        D3D11_TEXTURE2D_DESC td{}; td.Width = SWMAX + 2 * SWR; td.Height = SWMAX + 2 * SWR; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_STAGING; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, &r.st))) return;
+    }
+    D3D11_BOX b{(UINT)x0, (UINT)y0, 0, (UINT)x1, (UINT)y1, 1};
+    ctx->CopySubresourceRegion(r.st, 0, 0, 0, 0, bgra, 0, &b);
+    r.n = frame; r.ox = x0; r.oy = y0; r.w = x1 - x0; r.h = y1 - y0; r.busy = true; r.tp = swT;
+    r.l = x0 == 0; r.t = y0 == 0; r.rr = x1 == srcW; r.b = y1 == srcH;  // touches a screen edge: the pointer may stick out past it
+    swHead = (swHead + 1) % SWN;
+}
+// read finished copies, oldest first: find the pointer (smallest colour difference over its solid pixels, every offset in the
+// area, with the shape the copy was taken with) and patch the samples from that frame on. At a screen edge the pointer may be
+// partly off screen: up to half of its points may fall outside (each counts as a middling difference).
+void Recorder::swCollect(bool wait) {
+    for (int k = 0; k < SWN; k++) {
+        SwRd& r = swr[(swHead + k) % SWN];
+        if (!r.busy) continue;
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (FAILED(ctx->Map(r.st, 0, D3D11_MAP_READ, wait ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) { if (wait) { r.busy = false; r.tp.reset(); continue; } return; }
+        const uint8_t* base = (const uint8_t*)m.pData;
+        auto search = [&](const SwTpl& t, int& bx, int& by) -> bool {
+        const int N = (int)t.pts.size(), thr = N * 3 * 24;              // within ~24 levels per channel on average
+        auto cost = [&](int ox, int oy, int lim) {
+            int c = 0, out = 0, i = 0;
+            for (int q : t.pts) {
+                const int x = ox + q % t.w, y = oy + q / t.w; i++;
+                if (x < 0 || y < 0 || x >= r.w || y >= r.h) { if (++out * 2 > N) return lim; c += 3 * 20; }
+                else { const uint8_t* px = base + (size_t)y * m.RowPitch + (size_t)x * 4; const uint32_t v = t.col[q];
+                       c += std::abs(px[0] - (int)(v & 255)) + std::abs(px[1] - (int)((v >> 8) & 255)) + std::abs(px[2] - (int)((v >> 16) & 255)); }
+                if (c >= lim || c > i * 3 * 24 + 3 * 48) return lim;     // already worse than a match can be: next offset
+            }
+            return c; };
+        const int oxA = r.l ? -t.w / 2 : 0, oxB = r.rr ? r.w - t.w / 2 : r.w - t.w, oyA = r.t ? -t.h / 2 : 0, oyB = r.b ? r.h - t.h / 2 : r.h - t.h;
+        // start at the live position (the middle): with a good first guess most candidates stop after a few pixels; only matches
+        // under the threshold matter. Then every 1 px offset (a thin arrow 1 px off already scores badly, so a coarser grid can
+        // miss it)
+        bx = std::min(std::max(oxA, (r.w - t.w) / 2), oxB); by = std::min(std::max(oyA, (r.h - t.h) / 2), oyB); int best = std::min(cost(bx, by, INT32_MAX), thr);
+        if (swHad) {                                                    // and where it was going (the painted pointer lags the live one)
+            const int px = std::min(std::max(oxA, (int)(2 * swPainted.x - swPrev.x) - r.ox), oxB), py = std::min(std::max(oyA, (int)(2 * swPainted.y - swPrev.y) - r.oy), oyB);
+            const int c = cost(px, py, best); if (c < best) { best = c; bx = px; by = py; }
+        }
+        for (int oy = oyA; oy <= oyB; oy++) for (int ox = oxA; ox <= oxB; ox++) { int c = cost(ox, oy, best); if (c < best) { best = c; bx = ox; by = oy; } }
+            return N > 0 && best < thr; };
+        // the image the copy was taken with; if that misses, the pointer's image may have changed right then (a shake, arrow ->
+        // hand): the current one, then the last one that matched
+        int bx = 0, by = 0; std::shared_ptr<SwTpl> used = r.tp; bool found = search(*r.tp, bx, by);
+        if (!found && swT && swT != r.tp && swT->w <= r.w && swT->h <= r.h) { found = search(*swT, bx, by); if (found) used = swT; }
+        if (!found && swLast && swLast != r.tp && swLast != swT && swLast->w <= r.w && swLast->h <= r.h) { found = search(*swLast, bx, by); if (found) used = swLast; }
+        if (found) swLast = used;
+        ctx->Unmap(r.st, 0); r.busy = false;
+        const int id = used->id; r.tp.reset();
+        // not found: no position at all for that frame (a stale one would lift the wrong spot and leave the real pointer in)
+        if (found) { swPrev = swHad ? swPainted : POINT{r.ox + bx, r.oy + by}; swPainted = {r.ox + bx, r.oy + by}; swVis = swHad = true; swMiss = 0; }
+        else { swMiss++; swVis = swHad = false; }
+        std::lock_guard<std::mutex> l(cm);
+        for (auto it = curQ.rbegin(); it != curQ.rend() && it->n >= r.n; ++it) { it->x = swPainted.x; it->y = swPainted.y; it->vis = swVis; it->shape = id; }
+    }
+}
+
+// Per encoded frame (only when the desktop or cursor changed): restore the old patch, save the new one, draw 1-2 tiny quads.
+void Recorder::drawCursor() {
+    if (patchValid) {
+        D3D11_BOX src{0, 0, 0, patchBox.right - patchBox.left, patchBox.bottom - patchBox.top, 1};
+        ctx->CopySubresourceRegion(bgra, 0, patchBox.left, patchBox.top, 0, patch, 0, &src);
+        patchValid = false;
+    }
+    if (!ptrVisible || !curSRV || !bgraRTV) return;
+    int x0 = std::max(0L, ptrPos.x), y0 = std::max(0L, ptrPos.y);
+    int x1 = std::min(srcW, (int)ptrPos.x + curW), y1 = std::min(srcH, (int)ptrPos.y + curH);
+    if (x1 <= x0 || y1 <= y0) return;
+    if (!patch || patchW < curW || patchH < curH) {
+        patch.reset(); patchW = std::max(curW, 64); patchH = std::max(curH, 64);
+        D3D11_TEXTURE2D_DESC td{}; td.Width = patchW; td.Height = patchH; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = srcFmt; td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT;
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, &patch))) { patchW = patchH = 0; return; }
+    }
+    patchBox = {(UINT)x0, (UINT)y0, 0, (UINT)x1, (UINT)y1, 1};
+    ctx->CopySubresourceRegion(patch, 0, 0, 0, 0, bgra, 0, &patchBox);
+    patchValid = true;
+    D3D11_VIEWPORT vpt{(float)ptrPos.x, (float)ptrPos.y, (float)curW, (float)curH, 0.f, 1.f};
+    ID3D11RenderTargetView* rtv = bgraRTV;
+    ID3D11SamplerState* smp = csm;
+    ctx->IASetInputLayout(nullptr);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    ctx->VSSetShader(cvs, nullptr, 0);
+    ctx->PSSetShader(cps, nullptr, 0);
+    ctx->PSSetSamplers(0, 1, &smp);
+    ctx->RSSetState(crs);
+    ctx->RSSetViewports(1, &vpt);
+    ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    ID3D11ShaderResourceView* srv = curSRV;
+    ctx->PSSetShaderResources(0, 1, &srv);
+    ctx->OMSetBlendState(cbAlpha, nullptr, 0xFFFFFFFF);
+    ctx->Draw(4, 0);
+    if (invSRV) {
+        srv = invSRV;
+        ctx->PSSetShaderResources(0, 1, &srv);
+        ctx->OMSetBlendState(cbInvert, nullptr, 0xFFFFFFFF);
+        ctx->Draw(4, 0);
+    }
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    ctx->PSSetShaderResources(0, 1, &nullSrv);
+    ctx->OMSetRenderTargets(0, nullptr, nullptr);   // free bgra for the video processor
+}
+
+void Recorder::videoLoop() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    const int fps = s.fps;
+    const int64_t keep = (int64_t)(s.clipSec + 1) * fps + 16;  // clip + half a keyframe interval (the save starts at the nearest keyframe) + B-frame slack
+    int64_t n = 0, lastRetry = 0, dupFailSince = 0, fpsWin = qpc(), fpsCount = 0, loopCount = 0;
+    bool have = false, dirty = false, curDirty = false, srcErr = false, encErr = false, restartAsked = false; int encStall = 0;
+    std::vector<uint8_t> tmp;
+    // One precise wake-up per output frame (no global timer-resolution change needed on Windows 10 1803+).
+    HANDLE tmr = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    const bool coarse = !tmr;
+    if (coarse) { tmr = CreateWaitableTimerW(nullptr, FALSE, nullptr); timeBeginPeriod(1); }
+    auto askRestart = [&](const wchar_t* why) {
+        if (!restartAsked) { restartAsked = true; PostMessageW(g_wnd, WM_RESTART, 0, (LPARAM) new std::wstring(why)); }
+    };
+    // Desktop images are taken the moment DWM makes them (AcquireNextFrame waits on Windows' own event), each filed under the slot of
+    // its own timestamp. Polling once per slot (as before) lost an update whenever two arrived between two polls - at 360 Hz the
+    // slots are 2.8 ms apart, so a little timer jitter or encoder work in between cost 10-40% of the updates.
+    CP<ID3D11Texture2D> nextTex; int64_t nextK = -1;             // an image that already belongs to a later slot
+    int64_t lastPT = 0, lastK = -1;                              // the previous image's timestamp and slot
+    if (useWgc) {
+        RoInitialize(RO_INIT_MULTITHREADED);
+        DXGI_OUTPUT_DESC od{}; output->GetDesc(&od);
+        if (!wg.start(dev, od.Monitor, 8)) {
+            postStatus(L"Windows Graphics Capture: " + wg.err + L" - using Desktop Duplication instead.");
+            useWgc = false;
+        } else if (!wg.rateLifted) postStatus(L"Windows Graphics Capture: this Windows version gives it at most 60 updates a second (lifting that needs Windows 11 24H2 or newer) - use Desktop Duplication for high fps.");
+    }
+    // the slot (frame index) of an update made at QPC time pt
+    auto slotOf = [&](int64_t pt) {
+        int64_t k = ((pt - t0) * fps + g_freq / 2) / g_freq;                 // the slot nearest its own time
+        // updates at least 3/4 of a slot apart always get their own slots (with the recording at the refresh rate, the update
+        // times can sit right on a slot boundary, and rounding would put two in one slot and lose one)
+        if (lastK >= 0 && k <= lastK && (pt - lastPT) * fps * 4 >= g_freq * 3) k = lastK + 1;
+        k = std::min(k, (qpc() - t0) * fps / g_freq + 1);
+        lastPT = pt; lastK = std::max(k, n);
+        return k;
+    };
+    // a Windows Graphics Capture update into bgra (as the image of slot n)
+    auto takeWgc = [&](wgc::Frame* f, bool& gpuWork) {
+        CP<ID3D11Texture2D> t;
+        if (wgc::MonitorCapture::texture(f, t)) {
+            D3D11_TEXTURE2D_DESC d; t->GetDesc(&d);
+            if (ensureSrc(d)) { ctx->CopyResource(bgra, t); have = dirty = gpuWork = true; patchValid = false; fpsCount++; if (swMode) swRequest(n); }
+            else if (!srcErr) { srcErr = true; std::wstring e = fmt(L"GPU video processor can't scale %dx%d -> %dx%d.", (int)d.Width, (int)d.Height, encW, encH); { std::lock_guard<std::mutex> l(dgM); dgErr = e; } postStatus(L"ERROR: " + e); }
+        }
+        wgc::closeObj(f);
+    };
+    auto sleepUntil = [&](int64_t t) {
+        const int64_t now2 = qpc(); if (t <= now2) return;
+        LARGE_INTEGER li; li.QuadPart = -(LONGLONG)((t - now2) * 10000000 / g_freq);
+        if (li.QuadPart < 0 && tmr && SetWaitableTimer(tmr, &li, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(tmr, 1000);
+    };
+    // one Desktop Duplication frame, waiting up to ms: 0 nothing new, 1 a new image for slot n (now in bgra), 2 a new image for a
+    // later slot (in nextTex: slot n can't get a newer one), -1 duplication lost
+    auto acquire = [&](UINT ms, bool& gpuWork) -> int {
+        DXGI_OUTDUPL_FRAME_INFO fi; CP<IDXGIResource> res;
+        HRESULT hr = dup->AcquireNextFrame(ms, &fi, &res);
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) return 0;
+        if (hr != S_OK) {
+            dup.reset(); lastRetry = 0;                        // access lost (mode change, UAC, fullscreen switch): reopen
+            if (dev->GetDeviceRemovedReason() != S_OK) askRestart(L"GPU driver was reset - restarting capture.");
+            return -1;
+        }
+        int r = 0;
+        if (curOn) {
+            if (fi.LastMouseUpdateTime.QuadPart != 0) {
+                ptrVisible = fi.PointerPosition.Visible != FALSE; dxPos = fi.PointerPosition.Position; dxSeen = true;
+                if (!liveCal) { ptrPos = dxPos; curDirty = true; }
+            }
+            if (fi.PointerShapeBufferSize) {
+                shapeBuf.resize(fi.PointerShapeBufferSize);
+                UINT req = 0; DXGI_OUTDUPL_POINTER_SHAPE_INFO si{};
+                if (SUCCEEDED(dup->GetFramePointerShape((UINT)shapeBuf.size(), shapeBuf.data(), &req, &si))) { buildCursor(si, shapeBuf.data()); curDirty = true; }
+            }
+        }
+        if (fi.LastPresentTime.QuadPart != 0) {                // image changed (not just the cursor)
+            if (fi.AccumulatedFrames > 1) dgMerged += fi.AccumulatedFrames - 1;
+            CP<ID3D11Texture2D> tex;
+            if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&tex))) {
+                D3D11_TEXTURE2D_DESC d; tex->GetDesc(&d);
+                ID3D11Texture2D* was = bgra.p;
+                if (ensureSrc(d)) {
+                    if (bgra.p != was) { nextTex.reset(); nextK = -1; }
+                    const int64_t k = slotOf(fi.LastPresentTime.QuadPart);
+                    if (k > n && !nextTex) {
+                        D3D11_TEXTURE2D_DESC nd; bgra->GetDesc(&nd); nd.BindFlags = 0; nd.MiscFlags = 0;
+                        if (FAILED(dev->CreateTexture2D(&nd, nullptr, &nextTex))) nextTex.reset();
+                    }
+                    if (k > n && nextTex) { ctx->CopyResource(nextTex, tex); nextK = k; gpuWork = true; r = 2; }
+                    else { ctx->CopyResource(bgra, tex); have = dirty = gpuWork = true; patchValid = false; if (swMode) swRequest(n); r = 1; }
+                    fpsCount++;
+                }
+                else if (!srcErr) { srcErr = true; std::wstring e = fmt(L"GPU video processor can't scale %dx%d -> %dx%d.", (int)d.Width, (int)d.Height, encW, encH); { std::lock_guard<std::mutex> l(dgM); dgErr = e; } postStatus(L"ERROR: " + e); }
+            }
+        }
+        dup->ReleaseFrame();
+        return r;
+    };
+    while (run) {
+        int64_t now = qpc();
+        { int64_t slot = (now - t0) * fps / g_freq; if (slot > n) n = slot; }   // running late: skip missed slots so every frame keeps its true time
+        bool gpuWork = false;
+        if (nextK >= 0 && nextK <= n) {                         // the image that came in early for this slot
+            ctx->CopyResource(bgra, nextTex); nextK = -1; have = dirty = gpuWork = true; patchValid = false; if (swMode) swRequest(n);
+        }
+        // (re)open duplication if needed
+        if (!useWgc && !dup && now - lastRetry > g_freq / 4) {
+            lastRetry = now;
+            HRESULT hr = openDup();
+            if (SUCCEEDED(hr)) dupFailSince = 0;
+            else if (dev->GetDeviceRemovedReason() != S_OK) askRestart(L"GPU driver was reset - restarting capture.");
+            else if (hr != E_ACCESSDENIED && hr != DXGI_ERROR_SESSION_DISCONNECTED) {   // not just UAC / lock screen
+                if (!dupFailSince) dupFailSince = now;
+                else if (now - dupFailSince > 5 * g_freq) askRestart(L"Display changed - restarting capture.");
+            }
+        }
+        // Windows Graphics Capture that never delivered a first image (2 s): Desktop Duplication instead, or the buffer stays empty
+        if (useWgc && !have && now - t0 > 2 * g_freq) {
+            wPend.reset(); wg.stop(); useWgc = false; lastRetry = 0;
+            postStatus(L"Windows Graphics Capture delivered no image - using Desktop Duplication for this session.");
+        }
+        // this slot is final half a slot after its time, or as soon as an image for a later slot arrives
+        const int64_t dl = t0 + n * g_freq / fps + g_freq / (2 * fps);
+        if (useWgc) {                                           // queued updates: sleep to the slot's end, then take every one made by then
+            if (wPend && wPendK <= n) { takeWgc(wPend, gpuWork); wPend.reset(); wPendK = -1; }
+            if (!wPend) {
+                sleepUntil(dl);
+                CP<wgc::Frame> f;
+                while (wg.next(f)) {
+                    const int64_t k = slotOf(wgc::MonitorCapture::qpcOf(f, g_freq));
+                    if (k > n) { wPend.p = f.p; f.p = nullptr; wPendK = k; break; }   // the next slot's: kept for it
+                    takeWgc(f, gpuWork);
+                }
+            }
+        } else if (nextK < 0) for (;;) {
+            now = qpc(); if (!dup || now >= dl) break;
+            const UINT ms = (UINT)((dl - now) * 1000 / g_freq);
+            const int r = acquire(ms, gpuWork);
+            if (r == 2 || r < 0) break;
+            if (ms == 0 && r == 0) { sleepUntil(dl); if (dup && acquire(0, gpuWork) < 0) {} break; }
+        }
+        if (!useWgc && !dup) sleepUntil(dl);
+        now = qpc();
+        loopCount++;
+        if (now - fpsWin >= g_freq) { liveFps = (int)(fpsCount * g_freq / (now - fpsWin)); dgLoop = (int)(loopCount * g_freq / (now - fpsWin)); mergedPerS = (int)(dgMerged.exchange(0) * g_freq / (now - fpsWin)); fpsCount = 0; loopCount = 0; fpsWin = now; } // new frames Windows gave us
+        // software pointer (see swMode): Windows says the pointer is showing on this screen, Desktop Duplication never shows one
+        if (curOn && swMode) {                                  // the pointer's image can change every frame (WacOS grows it when shaken)
+            CURSORINFO ci{}; ci.cbSize = sizeof ci;
+            if (GetCursorInfo(&ci) && ci.hCursor && (ci.hCursor != swCur || swMiss > 0 || ++swTick % 3 == 0)) swShape(ci.hCursor);
+        }
+        if (curOn && now - softCheckT > g_freq / 30) {
+            softCheckT = now;
+            CURSORINFO ci{}; ci.cbSize = sizeof ci;
+            const bool shown = GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && !(ci.flags & 2 /*CURSOR_SUPPRESSED*/) && ci.hCursor;
+            bool onThis = false;
+            if (shown) { DXGI_OUTPUT_DESC od{}; if (output && SUCCEEDED(output->GetDesc(&od))) { const RECT& r = od.DesktopCoordinates; onThis = ci.ptScreenPos.x >= r.left && ci.ptScreenPos.x < r.right && ci.ptScreenPos.y >= r.top && ci.ptScreenPos.y < r.bottom; } }
+            if (ptrVisible) { softSince = 0; if (swMode) { swMode = false; swVis = false; } }      // a real hardware pointer again
+            else if (shown && onThis) { if (!softSince) softSince = now; if (!swMode && now - softSince > g_freq / 20 && srcFmt == DXGI_FORMAT_B8G8R8A8_UNORM) swMode = true; }
+            if (swMode) {
+                if (!shown || !onThis) swVis = false;
+                else if (ci.hCursor != swCur) swShape(ci.hCursor);
+            }
+        }
+        if (curOn && liveOk && ptrVisible) {                   // live pointer position for this frame
+            POINT cp;
+            if (GetCursorPos(&cp)) {
+                POINT np{cp.x - outOrg.x - curHot.x, cp.y - outOrg.y - curHot.y};
+                if (np.x != lastLive.x || np.y != lastLive.y) { lastLive = np; lastMoveT = now; }
+                else if (dxSeen && now - lastMoveT > g_freq / 20) {     // at rest 50 ms: DXGI has caught up, check the mapping
+                    bool agree = std::abs(dxPos.x - np.x) <= 1 && std::abs(dxPos.y - np.y) <= 1;
+                    if (agree != liveCal) { liveCal = agree; if (!agree) { ptrPos = dxPos; curDirty = true; } }
+                }
+                if (liveCal && (np.x != ptrPos.x || np.y != ptrPos.y)) { ptrPos = np; curDirty = true; }
+            }
+        }
+        if (have) {
+            dgFrames++;
+            if (dirty || curDirty) { if (curOn) drawCursor(); dirty = curDirty = false; ver++; gpuWork = true; }
+            if (curOn) {                                        // where the cursor is in this frame (exact), for frame blending later
+                if (swMode) swCollect(false);                   // where Windows painted it (found a frame or two later; patched in)
+                std::lock_guard<std::mutex> l(cm);
+                POINT lp{INT32_MIN, 0}; { POINT cp; if (GetCursorPos(&cp)) { const POINT hot = swMode && swT ? swT->hot : curHot; lp = {cp.x - outOrg.x - hot.x, cp.y - outOrg.y - hot.y}; } }
+                if (swMode) curQ.push_back({n, (int)swPainted.x, (int)swPainted.y, swId, swVis && swId != 0, g_rawX.load(), g_rawY.load(), (int)lp.x, (int)lp.y});   // patched when the readback is in
+                else curQ.push_back({n, (int)ptrPos.x, (int)ptrPos.y, curShapeId, ptrVisible && curSRV, g_rawX.load(), g_rawY.load(), (int)lp.x, (int)lp.y});
+                while (!curQ.empty() && curQ.front().n < n - keep) curQ.pop_front();
+            }
+            if (mfe) {                                          // Windows' hardware encoder (AMD / Intel)
+                int sl = (int)(nSent % npool);
+                // this slot's texture is free once the frame it held last has come out of the encoder, and the encoder takes a frame
+                // when it has asked for one. Both can take a moment (its signals come through callbacks): wait for them, but only as
+                // long as there's time before the next frame is due - that time is slept through anyway, so the game never waits
+                const int64_t nextDue = t0 + (n + 1) * g_freq / fps, left = nextDue - qpc();
+                const int budget = left > 0 ? (int)std::max<int64_t>(0, left * 1000 / g_freq - 1) : 0;
+                const ULONGLONG until = GetTickCount64() + (ULONGLONG)budget;
+                auto msLeft = [&] { ULONGLONG t = GetTickCount64(); return t >= until ? 0 : (int)(until - t); };
+                const bool slotFree = (nSent < npool || mfe->nOut >= nSent - npool + 1 || mfe->waitOut(nSent - npool + 1, msLeft()))
+                                      && (mfe->wantsInput() || mfe->waitInput(msLeft()));
+                if (slotFree) {
+                    if (slotVer[sl] != ver) {
+                        D3D11_VIDEO_PROCESSOR_STREAM st{}; st.Enable = TRUE; st.pInputSurface = inV;
+                        vctx->VideoProcessorBlt(vp, outV[sl], 0, 1, &st);
+                        slotVer[sl] = ver; gpuWork = true;
+                    }
+                    if (gpuWork) ctx->Flush();
+                    if (mfe->encode(nv12[sl], n)) { nSent++; dgSent++; }
+                    else if (dev->GetDeviceRemovedReason() != S_OK) askRestart(L"GPU driver was reset - restarting capture.");
+                    else if (!encErr) { encErr = true; std::wstring e = mfe->err.empty() ? std::wstring(L"the hardware encoder failed.") : mfe->err; { std::lock_guard<std::mutex> l(dgM); dgErr = e; } postStatus(L"ERROR: " + e); }
+                } else if (gpuWork) ctx->Flush();
+                mfDrain(tmp, keep, false);
+            } else {
+            int sl = (int)(nSent % npool);
+            if (mapped[sl]) drain(tmp, keep, nSent - npool + 1);    // collect the oldest output to free this slot
+            bool took = false; NVENCSTATUS mapErr = NV_ENC_SUCCESS;
+            if (!mapped[sl]) {
+                if (slotVer[sl] != ver) {                       // only convert if this slot holds an older image
+                    D3D11_VIDEO_PROCESSOR_STREAM st{}; st.Enable = TRUE; st.pInputSurface = inV;
+                    vctx->VideoProcessorBlt(vp, outV[sl], 0, 1, &st);
+                    slotVer[sl] = ver; gpuWork = true;
+                }
+                if (gpuWork) ctx->Flush();                      // submit now; also lets D3D free released objects
+                NV_ENC_MAP_INPUT_RESOURCE mp{}; mp.version = NV_ENC_MAP_INPUT_RESOURCE_VER; mp.registeredResource = reg[sl];
+                if ((mapErr = nv.nvEncMapInputResource(enc, &mp)) == NV_ENC_SUCCESS) {
+                    mapped[sl] = mp.mappedResource;
+                    NV_ENC_PIC_PARAMS pp{}; pp.version = NV_ENC_PIC_PARAMS_VER;
+                    pp.inputWidth = encW; pp.inputHeight = encH; pp.inputPitch = encW;
+                    pp.inputBuffer = mp.mappedResource; pp.bufferFmt = mp.mappedBufferFmt;
+                    pp.pictureStruct = NV_ENC_PIC_STRUCT_FRAME; pp.outputBitstream = bs[sl]; pp.inputTimeStamp = (uint64_t)n;
+                    NVENCSTATUS es = nv.nvEncEncodePicture(enc, &pp);
+                    if (es == NV_ENC_SUCCESS || es == NV_ENC_ERR_NEED_MORE_INPUT) {
+                        nSent++; dgSent++; took = true;
+                        if (es == NV_ENC_SUCCESS) { nReady = nSent; drain(tmp, keep, nSent - (npool - bframes - 1)); }  // fetch outputs ~40 ms late: by then they're done
+                    } else {
+                        nv.nvEncUnmapInputResource(enc, mapped[sl]); mapped[sl] = nullptr;
+                        if (dev->GetDeviceRemovedReason() != S_OK) askRestart(L"GPU driver was reset - restarting capture.");
+                        else if (!encErr) { encErr = true; std::wstring e = fmt(L"NVENC encode failed (%d).", (int)es); { std::lock_guard<std::mutex> l(dgM); dgErr = e; } postStatus(L"ERROR: " + e); }
+                    }
+                }
+            }
+            // NVENC refusing every frame (a slot it never gives back, or mapping failing) used to go unnoticed: the buffer stayed
+            // empty while capture looked fine. Half a second of that: say why and start the encoder over.
+            if (took) encStall = 0;
+            else if (++encStall == std::max(30, fps / 2)) {
+                std::wstring e = mapped[sl] ? fmt(L"NVENC stopped returning frames (slot %d of %d held, %lld sent, %lld out)", sl, npool, (long long)nSent, (long long)nGot)
+                                            : fmt(L"NVENC refused the frames (map error %d)", (int)mapErr);
+                { std::lock_guard<std::mutex> l(dgM); dgErr = e; }
+                if (dev->GetDeviceRemovedReason() != S_OK) askRestart(L"GPU driver was reset - restarting capture.");
+                else if (g_restarts < 3 || GetTickCount64() - g_lastRestartT > 30000) askRestart((e + L" - restarting capture.").c_str());   // not in a loop
+            }
+            }
+        } else if (gpuWork) ctx->Flush();
+        n++;
+    }
+    if (useWgc) { wPend.reset(); wg.stop(); }                  // ends on the thread it ran on
+    if (enc && nSent > nGot) {                                 // flush frames still held for B-frame reordering
+        NV_ENC_PIC_PARAMS pp{}; pp.version = NV_ENC_PIC_PARAMS_VER; pp.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
+        if (nv.nvEncEncodePicture(enc, &pp) == NV_ENC_SUCCESS) nReady = nSent;
+    }
+    if (enc) drain(tmp, keep, nSent);
+    if (mfe) mfDrain(tmp, keep, true);                                // the frames still in Windows' encoder
+    if (tmr) CloseHandle(tmr);
+    if (coarse) timeEndPeriod(1);
+}
+
+// All frames sent so far are encoded: collect them in order (decode order; PTS comes back in outputTimeStamp).
+void Recorder::drain(std::vector<uint8_t>& tmp, int64_t keep, int64_t upTo) {
+    for (; nGot < upTo && nGot < nReady; nGot++) {
+        int k = (int)(nGot % npool);
+        NV_ENC_LOCK_BITSTREAM lb{}; lb.version = NV_ENC_LOCK_BITSTREAM_VER; lb.outputBitstream = bs[k];
+        if (nv.nvEncLockBitstream(enc, &lb) == NV_ENC_SUCCESS) {
+            auto p = std::make_shared<VPkt>();
+            p->idx = (int64_t)lb.outputTimeStamp; p->key = lb.pictureType == NV_ENC_PIC_TYPE_IDR;
+            mkv_annexb_to_len((const uint8_t*)lb.bitstreamBufferPtr, lb.bitstreamSizeInBytes, tmp);
+            nv.nvEncUnlockBitstream(enc, bs[k]);
+            uint64_t off = 0;
+            if (ring && ring->append(tmp.data(), (uint32_t)tmp.size(), off)) { p->size = (uint32_t)tmp.size(); p->off = off; }
+            else p->d = tmp;                                  // RAM buffer (or disk write failed)
+            std::lock_guard<std::mutex> l(vm);
+            vq.push_back(std::move(p));
+            int64_t newest = vq.back()->idx;
+            while (!vq.empty() && (vq.front()->idx < newest - keep || (vq.front()->d.empty() && ring && !ring->valid(vq.front()->off)))) vq.pop_front();
+            if (ring) for (auto& v : vq) if (v->d.empty()) { ring->setFloor(0, v->off); break; }
+        }
+        if (mapped[k]) { nv.nvEncUnmapInputResource(enc, mapped[k]); mapped[k] = nullptr; }
+    }
+}
+
+static IMMDevice* openAudioDevice(IMMDeviceEnumerator* en, const std::wstring& spec, bool& loopback, std::wstring& name) {
+    IMMDevice* d = nullptr;
+    if (spec == L"out:default") { en->GetDefaultAudioEndpoint(eRender, eConsole, &d); loopback = true; }
+    else if (spec == L"in:default") { en->GetDefaultAudioEndpoint(eCapture, eConsole, &d); loopback = false; }
+    else if (spec.rfind(L"id:", 0) == 0 && SUCCEEDED(en->GetDevice(spec.c_str() + 3, &d))) {
+        CP<IMMEndpoint> ep; EDataFlow fl = eCapture;
+        if (SUCCEEDED(d->QueryInterface(__uuidof(IMMEndpoint), (void**)&ep))) ep->GetDataFlow(&fl);
+        loopback = fl == eRender;
+    }
+    if (d) {
+        CP<IPropertyStore> ps;
+        if (SUCCEEDED(d->OpenPropertyStore(STGM_READ, &ps))) {
+            PROPVARIANT pv; PropVariantInit(&pv);
+            if (SUCCEEDED(ps->GetValue(PKEY_Device_FriendlyName, &pv)) && pv.vt == VT_LPWSTR) name = pv.pwszVal;
+            PropVariantClear(&pv);
+        }
+    }
+    return d;
+}
+
+void Recorder::audioLoop(AudioTrack* t) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    DWORD task = 0; HANDLE mm = AvSetMmThreadCharacteristicsW(L"Audio", &task);
+    CP<IMMDeviceEnumerator> en;
+    CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&en);
+    CP<IAudioClient> ac; CP<IAudioCaptureClient> cc;
+    bool locked = false;                 // track format is fixed for the session
+    int rate = 48000, ch = 2;            // always stereo 48 kHz (every track the same: see open())
+    bool devOK = false; int devFmt = AC_F32, devCh = 2, devRate = 48000, srcRate = 48000;
+    int64_t written = 0, nextTry = 0, pendStart = 0;
+    const int flow = t->spec == L"out:default" ? 0 : t->spec == L"in:default" ? 1 : -1;
+    unsigned gen = flow >= 0 ? g_defGen[flow].load() : 0;
+    std::vector<int16_t> pend;
+    AudioConverter cv;
+    // real-rate check: some Bluetooth/USB drivers deliver audio at a different rate than they report
+    int64_t measStart = 0, measFrames = 0; int pendingRate = 0, pendingHits = 0;
+    std::shared_ptr<DiskRing> rg = ring;                       // audio goes to the disk buffer too (when enabled)
+    MonoMixer mono;                                            // mono tracks (see audiodec.h)
+    auto flushPend = [&]() {
+        auto p = std::make_shared<APkt>(); p->start = pendStart;
+        uint64_t off = 0; uint32_t bytes = (uint32_t)(pend.size() * 2);
+        if (rg && rg->append(pend.data(), bytes, off)) { p->off = off; p->bytes = bytes; pend.clear(); }
+        else { p->d.swap(pend); pend.clear(); }                // RAM (or disk write failed)
+        std::lock_guard<std::mutex> l(t->m);
+        t->q.push_back(std::move(p));
+        int64_t lim = written - ((int64_t)(s.clipSec + 1) * rate + rate / 2);   // same window as video + encoder latency
+        while (!t->q.empty()) {
+            auto& f = t->q.front();
+            if (f->start + f->frames(ch) < lim || (f->d.empty() && rg && !rg->valid(f->off))) t->q.pop_front(); else break;
+        }
+        if (rg) { uint64_t fl = UINT64_MAX; for (auto& f : t->q) if (f->d.empty()) { fl = f->off; break; } if (fl != UINT64_MAX) rg->setFloor(t->ringId, fl); }
+    };
+    auto push = [&](const int16_t* d, int64_t fr) {           // d == nullptr -> silence; stored in ~50 ms blocks
+        const int64_t blockF = std::max(1, rate / 20);
+        while (fr > 0) {
+            if (pend.empty()) pendStart = written;
+            int64_t k = std::min(fr, std::max<int64_t>(1, blockF - (int64_t)pend.size() / ch));
+            size_t o = pend.size(); pend.resize(o + (size_t)k * ch);
+            if (d) { memcpy(&pend[o], d, (size_t)k * ch * 2); d += k * ch; } else memset(&pend[o], 0, (size_t)k * ch * 2);
+            written += k; fr -= k;
+            if ((int64_t)pend.size() / ch >= blockF) flushPend();
+        }
+    };
+    auto open = [&]() -> bool {
+        cc.reset(); ac.reset();
+        bool loop = false; std::wstring name;
+        CP<IMMDevice> d; d.p = en ? openAudioDevice(en, t->spec, loop, name) : nullptr;
+        if (!d) return false;
+        { std::lock_guard<std::mutex> l(t->m); if (t->name.empty()) t->name = name; }
+        WAVEFORMATEX* wf = nullptr;
+        if (FAILED(d->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&ac)) || FAILED(ac->GetMixFormat(&wf)) ||
+            FAILED(ac->Initialize(AUDCLNT_SHAREMODE_SHARED, loop ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0, 5000000 /*500 ms*/, 0, wf, nullptr))) {
+            if (wf) CoTaskMemFree(wf);
+            ac.reset(); return false;
+        }
+        bool devFloat = wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT;
+        if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE) devFloat = ((WAVEFORMATEXTENSIBLE*)wf)->SubFormat.Data1 == 3;
+        int devBits = wf->wBitsPerSample, align = wf->nBlockAlign;
+        devCh = std::max<int>(1, wf->nChannels); devRate = std::max<int>(1, (int)wf->nSamplesPerSec);
+        CoTaskMemFree(wf);
+        devFmt = devFloat ? AC_F32 : devBits == 16 ? AC_S16 : devBits == 24 ? AC_S24 : AC_S32;
+        devOK = (devFloat ? devBits == 32 : (devBits == 16 || devBits == 24 || devBits == 32)) && align == devCh * devBits / 8;
+        // Every track is standard stereo at 48 kHz, fixed for the session - also for devices running at 44.1 kHz: editors like
+        // DaVinci Resolve play all tracks of a file at the first track's rate, so a 44.1 kHz track 1 made every 48 kHz track
+        // ~8% slow and low. Anything else (44.1/96 kHz, mono mics, 5.1/7.1, Bluetooth 16 kHz) goes through the resampler.
+        if (!locked) {
+            rate = 48000; ch = 2;
+            locked = true; std::lock_guard<std::mutex> l(t->m); t->rate = rate; t->ch = ch;
+        }
+        t->loopback = loop; t->liveRate = devRate; t->liveCh = devCh; t->realRate = 0;
+        srcRate = devRate; cv.setup(srcRate, devCh, devFmt, rate, ch);
+        measStart = 0; measFrames = 0; pendingRate = 0;
+        if (FAILED(ac->GetService(__uuidof(IAudioCaptureClient), (void**)&cc)) || FAILED(ac->Start())) { cc.reset(); ac.reset(); return false; }
+        return true;
+    };
+    if (!open()) { locked = true; nextTry = qpc() + g_freq; }  // keep 48k stereo silence, retry each second
+
+    while (run) {
+        if (flow >= 0 && g_defGen[flow].load() != gen) {      // Windows switched the default device: follow it
+            gen = g_defGen[flow].load();
+            if (ac) ac->Stop();
+            cc.reset(); ac.reset(); nextTry = 0; t->liveRate = 0; t->liveCh = 0;
+        }
+        if (!ac && qpc() >= nextTry) { if (!open()) nextTry = qpc() + g_freq; }
+        Sleep(40);                                             // 500 ms device buffer, so ~25 wakeups/s is plenty
+        if (ac) {
+            UINT32 pk = 0; HRESULT hr; int64_t got = 0; bool brk = false;
+            while (SUCCEEDED(hr = cc->GetNextPacketSize(&pk)) && pk) {
+                BYTE* data; UINT32 fr; DWORD fl; UINT64 dpos, qpos;
+                hr = cc->GetBuffer(&data, &fr, &fl, &dpos, &qpos);
+                if (FAILED(hr)) break;
+                got += fr; if (fl & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY | AUDCLNT_BUFFERFLAGS_SILENT)) brk = true;
+                int64_t m = 0;
+                if (fr && devOK) m = cv.process(data, fr, (fl & AUDCLNT_BUFFERFLAGS_SILENT) != 0);
+                else if (fr) { m = (int64_t)fr * rate / srcRate; cv.out.assign((size_t)m * ch, 0); }  // unsupported sample type: silence
+                cc->ReleaseBuffer(fr);
+                if (m <= 0) continue;
+                int64_t diff = 0;
+                if (!(fl & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) && qpos) diff = ((int64_t)qpos - t0hns) * rate / 10000000 - written;
+                if (diff > 2 * rate || diff < -rate * 3 / 10) diff = 0;      // implausible timestamp: don't trust it
+                int64_t tol = rate / 50, skip = 0;
+                if (diff > tol) push(nullptr, diff);                          // gap -> silence
+                else if (diff < -tol) skip = std::min<int64_t>(-diff, m);     // small overlap with our silence fill -> trim
+                if (m > skip) { if (t->mono && ch == 2) mono.run16(cv.out.data() + skip * ch, m - skip, rate); push(cv.out.data() + skip * ch, m - skip); }
+            }
+            // Measure the real delivery rate over ~4 s of continuous audio; if it's >5% off what the device claims
+            // (seen with some Bluetooth / USB drivers), convert from the measured rate instead (twice in a row to be sure).
+            // Only for inputs: a loopback capture (what plays through an output, incl. virtual devices like Sonar) comes from the
+            // Windows mixer at exactly its stated rate, but delivers in bursts (nothing while quiet) - measuring it read too few
+            // samples per second, "corrected" a 48 kHz device to 44.1 kHz and made that track ~9% slower and lower pitched.
+            // Inputs: only uninterrupted stretches count (no gap, no silent / discontinuity flag), and it must hold 3 times in a row.
+            if (SUCCEEDED(hr) && !t->loopback) {
+                int64_t nowq = qpc();
+                if (!got || brk) { measStart = 0; measFrames = 0; }
+                else if (!measStart) { measStart = nowq; measFrames = 0; }
+                else {
+                    measFrames += got;
+                    double secs = (double)(nowq - measStart) / g_freq;
+                    if (secs >= 4.0) {
+                        int real = ac_standard_rate(measFrames / secs);
+                        double ratio = (measFrames / secs) / srcRate;
+                        if ((ratio > 1.05 || ratio < 0.95) && real != srcRate) {
+                            if (pendingRate == real && ++pendingHits >= 3) { srcRate = real; cv.setup(srcRate, devCh, devFmt, rate, ch); t->realRate = real; pendingRate = 0; pendingHits = 0; }
+                            else if (pendingRate != real) { pendingRate = real; pendingHits = 1; }
+                        } else { pendingRate = 0; pendingHits = 0; }
+                        measStart = nowq; measFrames = 0;
+                    }
+                }
+            }
+            if (FAILED(hr)) { cc.reset(); ac.reset(); nextTry = qpc() + g_freq; t->liveRate = 0; t->liveCh = 0; } // device unplugged etc.
+        }
+        // keep the timeline continuous when the device delivers nothing (loopback goes quiet when nothing plays)
+        int64_t target = (qpc() - t0) * rate / g_freq - rate / 5;
+        if (target > written) push(nullptr, target - written);
+    }
+    if (ac) ac->Stop();
+    cc.reset(); ac.reset(); en.reset();
+    if (mm) AvRevertMmThreadCharacteristics(mm);
+    CoUninitialize();
+}
+
+std::wstring Recorder::diag() {
+    size_t pk = 0, keys = 0; bool hdr = false;
+    { std::lock_guard<std::mutex> l(vm); pk = vq.size(); for (auto& v : vq) keys += v->key; hdr = !hvcc.empty(); }
+    std::wstring e; { std::lock_guard<std::mutex> l(dgM); e = dgErr; }
+    std::wstring r = fmt(L"[capture %s, %lld frames captured, %lld sent to %s, %zu encoded in the buffer, %zu keyframes, stream header %s, screen %d new fps (%d/s merged by Windows), capture loop %d/s of %d%s%s%s]",
+        run ? (useWgc ? L"running (Windows Graphics Capture)" : L"running (Desktop Duplication)") : L"stopped", (long long)dgFrames.load(), (long long)dgSent.load(), encName.empty() ? L"the encoder" : encName.c_str(), pk, keys, hdr ? L"ok" : L"missing", liveFps.load(), mergedPerS.load(), dgLoop.load(), s.fps, swMode ? L", Mac-style pointer mode" : L"",
+        e.empty() ? L"" : L", error: ", e.c_str());
+    if (run && dgFrames == 0) r += L" - no desktop image has come in: Windows isn't giving Clipper this screen (wrong monitor picked, or another app is capturing it exclusively)";
+    else if (run && dgSent == 0) r += L" - frames come in but the encoder takes none";
+    else if (run && pk == 0) r += L" - the encoder takes frames but returns nothing";
+    else if (run && keys == 0) r += L" - no keyframe yet";
+    if (run && dgLoop > 0 && dgLoop < s.fps * 3 / 4) r += L" - the capture loop can't keep up";
+    if (g_restarts) r += fmt(L" [capture restarted %d times since Clipper opened, last %.0f s ago: %s]", g_restarts, (GetTickCount64() - g_lastRestartT) / 1000.0, g_lastRestart.c_str());
+    return r;
+}
+bool Recorder::snapshot(MkvJob& j, std::shared_ptr<DiskRing>& rg) {
+    if (!run) return false;
+    rg = ring;
+    j.w = encW; j.h = encH; j.fps = s.fps;
+    {
+        std::lock_guard<std::mutex> l(vm);
+        j.hvcc = hvcc; j.avc = avc;
+        if (vq.empty() || j.hvcc.empty()) return false;               // (Windows' encoder: not until its first keyframe)
+        int64_t newest = 0;
+        for (size_t i = vq.size() > 8 ? vq.size() - 8 : 0; i < vq.size(); i++) newest = std::max(newest, vq[i]->idx);
+        int64_t target = newest - (int64_t)s.clipSec * s.fps;
+        int best = -1;                                           // keyframe nearest to the requested start
+        for (size_t i = 0; i < vq.size(); i++)
+            if (vq[i]->key && (best < 0 || std::llabs(vq[i]->idx - target) < std::llabs(vq[best]->idx - target))) best = (int)i;
+        if (best < 0) return false;
+        j.video.assign(vq.begin() + best, vq.end());
+    }
+    int64_t v0 = j.video.front()->idx, v1 = v0 + 1;
+    for (auto& v : j.video) v1 = std::max(v1, v->idx + 1);
+    if (curOn) {
+        CursorData cd; std::lock_guard<std::mutex> l(cm);
+        cd.srcW = srcW; cd.srcH = srcH; cd.encW = encW; cd.encH = encH; cd.dstX = dstX; cd.dstY = dstY; cd.dstW = dstW; cd.dstH = dstH;
+        std::map<int, bool> used;
+        for (auto& c : curQ) if (c.n >= v0 && c.n < v1) { cd.samples.push_back({c.n - v0, c.x, c.y, c.shape, c.vis ? 1 : 0, c.rx, c.ry, c.lx, c.ly}); if (c.vis) used[c.shape] = true; }
+        cd.hasRaw = g_rawSeen.load(); cd.hasLive = true;
+        for (auto& u : used) { auto it = curShapes.find(u.first); if (it != curShapes.end()) cd.shapes.push_back(it->second); }
+        if (!cd.samples.empty() && cd.dstW > 0) j.cursorBlob = cd.serialize();
+    }
+    for (auto& t : tracks) {
+        MkvAudioTrack a;
+        std::lock_guard<std::mutex> l(t->m);
+        a.rate = t->rate; a.ch = t->ch; a.name = utf8(t->name);
+        a.flac = !s.audioPcm && a.ch <= 8;                      // both choices are lossless
+        int64_t s0 = v0 * a.rate / s.fps, s1 = v1 * a.rate / s.fps;
+        for (auto& c : t->q) if (c->start + c->frames(a.ch) > s0 && c->start < s1) a.pk.push_back(c);
+        j.audio.push_back(std::move(a));
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------- GUI
+enum { IDC_MON = 100, IDC_RES, IDC_FPS, IDC_BR, IDC_PRESET, IDC_LEN, IDC_HK, IDC_DIR, IDC_BROWSE,
+       IDC_TRACKS, IDC_DEVS, IDC_ADD, IDC_REM, IDC_APPLY, IDC_CLIP, IDC_OPEN, IDC_STATUS, IDC_CURSOR, IDC_RC, IDC_CQ, IDC_DISK, IDC_AFMT, IDC_BLEND, IDC_BLURCFG, IDC_DELORIG, IDC_CFGSEL, IDC_HQ, IDC_CLIPONOFF, IDC_AUTO, IDC_AUTOCFG,
+       IDC_QUEUE, IDC_ADDFILES, IDC_TAB_CLIPS, IDC_QREMOVE, IDC_QCLEAR, IDC_EXPLORER, IDC_AV1, IDC_PATHDBG, IDC_WATCH, IDC_WATCHDIR, IDC_WATCHBR,
+       IDC_TAB_LIB, IDC_COPYRES, IDC_OUTPRESET, IDC_TAB_REC, IDC_RECSTATE, IDC_CLIPSLBL, IDC_TRKMONO, IDC_TRKWAV, IDC_RESOLVE, IDC_RESKEY, IDC_RECKEY, IDC_RECORD, IDC_HWINFO, IDC_CODEC, IDC_CAPMETHOD };
+enum { IDL_TITLE = 700, IDL_SEARCH, IDL_REFRESH, IDL_LIST, IDL_OPEN, IDL_ADD, IDL_COPY, IDL_SHOW, IDL_DELETE, IDL_WAVS, IDL_RESOLVE, IDL_CLEARWAVS, IDL_INFO };
+enum { IDE_PANE0 = 500, IDE_PANE1, IDE_SLIDER, IDE_TIME, IDE_PREV, IDE_NEXT, IDE_PLAY, IDE_IN, IDE_OUT, IDE_CLEAR, IDE_PREVIEW, IDE_QUARTER,
+       IDE_BLUR, IDE_TRIMONLY, IDE_WAVE, IDE_TRKLBL, IDE_TRKLIST, IDE_TRKMONO, IDE_COPY, IDE_QUEUE, IDE_LAST };
+#define WM_CLIPDONE (WM_APP + 1)
+static HFONT g_font;
+static double g_dpi = 1.0;
+static Settings g_set;
+static std::vector<DevItem> g_devs;
+static std::vector<std::wstring> g_trackSpecs;
+static std::vector<int> g_trackMono;          // parallel to g_trackSpecs
+static std::atomic<int> g_saving{0};
+struct ClipDone { std::wstring msg, path; int fps = 0; };
+static std::atomic<bool> g_blendCancel{false};
+static std::thread g_blendThread;
+
+static HWND H(int id) { return GetDlgItem(g_wnd, id); }
+static int S(int v) { return (int)(v * g_dpi + 0.5); }
+// Every control remembers its layout in 96-DPI units, so the whole window can be re-laid out when it moves to a monitor
+// with different scaling (Windows only resizes the frame; the controls and font are ours to redo).
+struct CtlPos { HWND h; int x, y, w, hgt; };
+static std::vector<CtlPos> g_layout;
+static std::vector<HWND> g_clipCtls, g_libCtls, g_recCtls, g_boldCtls, *g_ctlGroup = nullptr;   // the three pages (the header and status line: all)
+static HFONT g_fontBold;
+static int g_trkY = 0;                                      // top of the Audio group's track boxes (logical px)
+static int g_parkItem = 0; static bool g_parkLib = false;   // unloaded while in a game (see park)
+static int g_page = 0;                                      // 0 clips (list, editor, blur, export), 1 library, 2 recording
+static HWND g_tip;                                          // hover tips for every control of the main window
+static const int kClientW = 1040, kClientH = 640;  // header with the pages, the page, the status line
+static HWND ctl(const wchar_t* cls, const wchar_t* txt, DWORD st, int x, int y, int w, int h, int id, DWORD ex = 0) {
+    HWND c = CreateWindowExW(ex, cls, txt, WS_CHILD | WS_VISIBLE | st, S(x), S(y), S(w), S(h), g_wnd, (HMENU)(INT_PTR)id, GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE);
+    g_layout.push_back({c, x, y, w, h});
+    if (g_ctlGroup) g_ctlGroup->push_back(c);
+    return c;
+}
+static HFONT makeBold(HFONT f) { LOGFONTW lf{}; GetObjectW(f, sizeof lf, &lf); lf.lfWeight = FW_SEMIBOLD; return CreateFontIndirectW(&lf); }
+// UI font for a given DPI (Windows 10 1607+: exact per-monitor metrics; older: scale the system font)
+static HFONT makeFont(UINT dpi) {
+    typedef BOOL(WINAPI * PSPIDpi)(UINT, UINT, PVOID, UINT, UINT);
+    static PSPIDpi spiDpi = (PSPIDpi)(void*)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SystemParametersInfoForDpi");
+    NONCLIENTMETRICSW ncm{sizeof ncm};
+    if (spiDpi && spiDpi(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0, dpi)) return CreateFontIndirectW(&ncm.lfMessageFont);
+    SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0);
+    HDC dc = GetDC(nullptr); int sys = GetDeviceCaps(dc, LOGPIXELSY); ReleaseDC(nullptr, dc);
+    ncm.lfMessageFont.lfHeight = MulDiv(ncm.lfMessageFont.lfHeight, (int)dpi, sys);
+    return CreateFontIndirectW(&ncm.lfMessageFont);
+}
+static UINT windowDpi(HWND w) {
+    typedef UINT(WINAPI * PGetDpi)(HWND);
+    static PGetDpi getDpi = (PGetDpi)(void*)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+    if (getDpi && w) { UINT d = getDpi(w); if (d) return d; }
+    HDC dc = GetDC(nullptr); UINT d = (UINT)GetDeviceCaps(dc, LOGPIXELSY); ReleaseDC(nullptr, dc); return d;
+}
+static void windowSizeFor(UINT dpi, int& w, int& h) {
+    typedef BOOL(WINAPI * PAdj)(LPRECT, DWORD, BOOL, DWORD, UINT);
+    static PAdj adj = (PAdj)(void*)GetProcAddress(GetModuleHandleW(L"user32.dll"), "AdjustWindowRectExForDpi");
+    DWORD ws = (DWORD)GetWindowLongPtrW(g_wnd, GWL_STYLE), ex = (DWORD)GetWindowLongPtrW(g_wnd, GWL_EXSTYLE);
+    RECT rc{0, 0, MulDiv(kClientW, (int)dpi, 96), MulDiv(kClientH, (int)dpi, 96)};
+    if (adj) adj(&rc, ws, FALSE, ex, dpi); else AdjustWindowRectEx(&rc, ws, FALSE, ex);
+    w = rc.right - rc.left; h = rc.bottom - rc.top;
+}
+// re-lay out every control for a new DPI (prefer: suggested window rect from WM_DPICHANGED)
+static void edTrackBoxes();
+static void applyDpi(UINT dpi, const RECT* suggested) {
+    g_dpi = dpi / 96.0;
+    HFONT old = g_font, oldB = g_fontBold; g_font = makeFont(dpi); g_fontBold = makeBold(g_font);
+    HDWP dw = BeginDeferWindowPos((int)g_layout.size());
+    for (auto& c : g_layout) {
+        SendMessageW(c.h, WM_SETFONT, (WPARAM)g_font, FALSE);
+        if (dw) dw = DeferWindowPos(dw, c.h, nullptr, S(c.x), S(c.y), S(c.w), S(c.hgt), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (dw) EndDeferWindowPos(dw);
+    SendMessageW(GetDlgItem(g_wnd, IDC_TRACKS), LB_SETHORIZONTALEXTENT, (WPARAM)S(2000), 0);
+    if (g_tip) { SendMessageW(g_tip, WM_SETFONT, (WPARAM)g_font, FALSE); SendMessageW(g_tip, TTM_SETMAXTIPWIDTH, 0, S(380)); }
+    int w, h; windowSizeFor(dpi, w, h);
+    if (suggested) SetWindowPos(g_wnd, nullptr, suggested->left, suggested->top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    else SetWindowPos(g_wnd, nullptr, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
+    for (HWND b : g_boldCtls) SendMessageW(b, WM_SETFONT, (WPARAM)g_fontBold, FALSE);
+    SendMessageW(GetDlgItem(g_wnd, IDC_QUEUE), LB_SETITEMHEIGHT, 0, S(40));
+    if (old) DeleteObject(old);
+    if (oldB) DeleteObject(oldB);
+    edTrackBoxes();
+    InvalidateRect(g_wnd, nullptr, TRUE);
+}
+static void status(const std::wstring& s) { SetWindowTextW(H(IDC_STATUS), s.c_str()); }
+static std::wstring devLabel(const std::wstring& spec) {
+    for (auto& d : g_devs) if (d.spec == spec) return d.label;
+    return L"(not connected) " + spec;
+}
+static std::wstring chName(int c) { return c == 1 ? L"MONO" : c == 2 ? L"stereo" : c == 6 ? L"5.1" : c == 8 ? L"7.1" : fmt(L"%d ch", c); }
+static void refreshTracks() {
+    HWND lb = H(IDC_TRACKS);
+    int sel = (int)SendMessageW(lb, LB_GETCURSEL, 0, 0);
+    bool running = g_rec.run && g_rec.tracks.size() == g_trackSpecs.size();
+    std::vector<std::wstring> lines;
+    for (size_t i = 0; i < g_trackSpecs.size(); i++) {
+        std::wstring dl = devLabel(g_trackSpecs[i]);
+        const bool mono = i < g_trackMono.size() && g_trackMono[i];
+        std::wstring l = fmt(L"Track %d: %s", (int)i + 1, dl.c_str()) + (mono ? L"  [mono]" : L"");
+        if (dl.rfind(L"[Input]", 0) == 0 && (dl.find(L"Hands-Free") != std::wstring::npos || dl.find(L"Hands Free") != std::wstring::npos))
+            l += L"  (Bluetooth hands-free mic: using it forces the headset's audio to mono)";
+        if (running) {
+            AudioTrack* t = g_rec.tracks[i].get();
+            int r = t->liveRate, c = t->liveCh;
+            if (!r) l += L"   -  not connected (recording silence)";
+            else {
+                l += fmt(L"   -  device %.1f kHz %s", r / 1000.0, chName(c).c_str());
+                if (int rr = t->realRate) l += fmt(L" (really delivers %.1f kHz - corrected)", rr / 1000.0);
+                l += fmt(L" -> saved %.1f kHz %s", t->rate / 1000.0, t->mono ? L"mono (same in both ears)" : L"stereo");
+                if (t->loopback && (c < 2 || r <= 16000)) l += L"  <-- Bluetooth hands-free mode (its mic is in use): mono/low quality until it switches back";
+            }
+        }
+        lines.push_back(l);
+    }
+    int n = (int)SendMessageW(lb, LB_GETCOUNT, 0, 0);
+    bool same = n == (int)lines.size();
+    for (int i = 0; same && i < n; i++) { wchar_t b[1024]; if ((int)SendMessageW(lb, LB_GETTEXTLEN, i, 0) >= 1023) { same = false; break; } SendMessageW(lb, LB_GETTEXT, i, (LPARAM)b); same = lines[i] == b; }
+    if (same) return;                                          // nothing changed: no repaint
+    SendMessageW(lb, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+    for (auto& l : lines) SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)l.c_str());
+    if (sel >= 0 && sel < (int)lines.size()) SendMessageW(lb, LB_SETCURSEL, sel, 0);
+    SendMessageW(lb, LB_SETHORIZONTALEXTENT, (WPARAM)S(2000), 0);
+    SendMessageW(lb, WM_SETREDRAW, TRUE, 0); InvalidateRect(lb, nullptr, TRUE);
+}
+static int getInt(int id) { wchar_t b[64]; GetWindowTextW(H(id), b, 64); return _wtoi(b); }
+
+static void fillControls() {
+    auto mons = listMonitors();
+    SendMessageW(H(IDC_MON), CB_RESETCONTENT, 0, 0);
+    for (auto& m : mons) SendMessageW(H(IDC_MON), CB_ADDSTRING, 0, (LPARAM)m.label.c_str());
+    SendMessageW(H(IDC_MON), CB_SETCURSEL, std::min<int>(g_set.monitor, (int)mons.size() - 1), 0);
+    SetWindowTextW(H(IDC_RES), g_set.outW > 0 ? fmt(L"%dx%d", g_set.outW, g_set.outH).c_str() : L"Native");
+    SetWindowTextW(H(IDC_FPS), fmt(L"%d", g_set.fps).c_str());
+    SetWindowTextW(H(IDC_BR), fmt(L"%d", g_set.mbps).c_str());
+    SendMessageW(H(IDC_PRESET), CB_SETCURSEL, g_set.preset - 1, 0);
+    SetWindowTextW(H(IDC_LEN), fmt(L"%d", g_set.clipSec).c_str());
+    SendMessageW(H(IDC_HK), HKM_SETHOTKEY, g_set.hotkey, 0);
+    SendMessageW(H(IDC_RESKEY), HKM_SETHOTKEY, g_set.resolveKey, 0);
+    SendMessageW(H(IDC_RECKEY), HKM_SETHOTKEY, g_set.recordKey, 0);
+    SendMessageW(H(IDC_RC), CB_SETCURSEL, g_set.rc, 0);
+    SendMessageW(H(IDC_CODEC), CB_SETCURSEL, g_set.h264 ? 1 : 0, 0);
+    SendMessageW(H(IDC_CAPMETHOD), CB_SETCURSEL, g_set.capMethod, 0);
+    SetWindowTextW(H(IDC_CQ), fmt(L"%d", g_set.cq).c_str());
+    SendMessageW(H(IDC_CFGSEL), CB_SETCURSEL, g_set.blurCfg - 1, 0);
+    SendMessageW(H(IDC_HQ), BM_SETCHECK, g_set.fpsMode ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(H(IDC_AUTO), BM_SETCHECK, g_set.autoBlur ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(H(IDC_AUTOCFG), BM_SETCHECK, g_set.autoConfig ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(H(IDC_AV1), BM_SETCHECK, g_set.av1 ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(H(IDC_OUTPRESET), CB_SETCURSEL, std::max(0, std::min(kNumSizePresets - 1, g_set.outPreset)), 0);
+    SendMessageW(H(IDC_PATHDBG), BM_SETCHECK, g_set.pathDebug ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(H(IDC_WATCH), BM_SETCHECK, g_set.watchOn ? BST_CHECKED : BST_UNCHECKED, 0);
+    SetWindowTextW(H(IDC_WATCHDIR), g_set.watchDir.c_str());
+    SendMessageW(H(IDC_DELORIG), BM_SETCHECK, g_set.deleteOriginals ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(H(IDE_COPY), BM_SETCHECK, g_set.copyDone ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(H(IDC_AFMT), CB_SETCURSEL, g_set.audioPcm ? 1 : 0, 0);
+    SendMessageW(H(IDC_DISK), BM_SETCHECK, g_set.diskBuf ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(H(IDC_CURSOR), BM_SETCHECK, g_set.cursor ? BST_CHECKED : BST_UNCHECKED, 0);
+    SetWindowTextW(H(IDC_DIR), g_set.dir.c_str());
+    g_devs = listAudioDevices();
+    SendMessageW(H(IDC_DEVS), CB_RESETCONTENT, 0, 0);
+    for (auto& d : g_devs) SendMessageW(H(IDC_DEVS), CB_ADDSTRING, 0, (LPARAM)d.label.c_str());
+    SendMessageW(H(IDC_DEVS), CB_SETCURSEL, 0, 0);
+    g_trackSpecs = g_set.tracks; g_trackMono = g_set.trackMono; g_trackMono.resize(g_trackSpecs.size(), 0);
+    refreshTracks();
+}
+
+static void startRecorder(bool autoRetry);
+static void recStop(const wchar_t* why = nullptr);
+static void updateBlendButton();
+static void updateClipButton();
+static void applyAndStart() {
+    Settings s = g_set;
+    s.monitor = std::max(0, (int)SendMessageW(H(IDC_MON), CB_GETCURSEL, 0, 0));
+    wchar_t rb[64]; GetWindowTextW(H(IDC_RES), rb, 64);
+    int w = 0, h = 0;
+    if (swscanf(rb, L"%dx%d", &w, &h) == 2 && w >= 128 && h >= 128 && w <= 8192 && h <= 8192) { s.outW = w & ~1; s.outH = h & ~1; }
+    else { s.outW = s.outH = 0; }
+    s.fps = std::min(360, std::max(1, getInt(IDC_FPS)));   // up to 360 (1080p360 is well inside HEVC level 6.2)
+    s.mbps = std::min(1000, std::max(1, getInt(IDC_BR)));
+    s.preset = (int)SendMessageW(H(IDC_PRESET), CB_GETCURSEL, 0, 0) + 1; if (s.preset < 1) s.preset = 1;
+    s.clipSec = std::min(1800, std::max(1, getInt(IDC_LEN)));
+    s.hotkey = (WORD)SendMessageW(H(IDC_HK), HKM_GETHOTKEY, 0, 0);
+    s.recordKey = (WORD)SendMessageW(H(IDC_RECKEY), HKM_GETHOTKEY, 0, 0);
+    s.cursor = SendMessageW(H(IDC_CURSOR), BM_GETCHECK, 0, 0) == BST_CHECKED;
+    s.diskBuf = SendMessageW(H(IDC_DISK), BM_GETCHECK, 0, 0) == BST_CHECKED;
+    s.audioPcm = SendMessageW(H(IDC_AFMT), CB_GETCURSEL, 0, 0) == 1;
+    s.rc = SendMessageW(H(IDC_RC), CB_GETCURSEL, 0, 0) == 1 ? 1 : 0;
+    s.h264 = SendMessageW(H(IDC_CODEC), CB_GETCURSEL, 0, 0) == 1;
+    s.capMethod = SendMessageW(H(IDC_CAPMETHOD), CB_GETCURSEL, 0, 0) == 1 ? 1 : 0;
+    s.cq = std::min(51, std::max(1, getInt(IDC_CQ)));
+    wchar_t db[MAX_PATH]; GetWindowTextW(H(IDC_DIR), db, MAX_PATH); s.dir = normDir(db);
+    if (s.dir.empty()) s.dir = g_defaultDir;
+    s.tracks = g_trackSpecs; g_trackMono.resize(g_trackSpecs.size(), 0); s.trackMono = g_trackMono; s.clipping = g_set.clipping;
+    g_set = s; saveSettings(s);
+    fillControls(); updateClipButton();
+
+    startRecorder(false);
+}
+
+static std::wstring hotkeyText(WORD hk) {
+    std::wstring t; BYTE mods = HIBYTE(hk), vk = LOBYTE(hk); if (!vk) return L"";
+    if (mods & HOTKEYF_CONTROL) t += L"Ctrl+"; if (mods & HOTKEYF_SHIFT) t += L"Shift+"; if (mods & HOTKEYF_ALT) t += L"Alt+";
+    wchar_t n[64] = {}; LONG sc = (LONG)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) << 16; if (mods & HOTKEYF_EXT) sc |= 1 << 24;
+    if (GetKeyNameTextW(sc, n, 64) > 0) t += n; else t += fmt(L"key %d", vk);
+    return t;
+}
+static std::wstring recHeader();                            // the recording's part of the header ("REC 0:12:34"), empty when not recording
+static bool recOn();
+static void updateClipButton() {
+    SetWindowTextW(H(IDC_CLIPONOFF), g_set.clipping ? L"Stop clipping" : L"Start clipping"); EnableWindow(H(IDC_CLIP), g_set.clipping);
+    SetWindowTextW(H(IDC_RECORD), recOn() ? L"\x25A0  Stop recording" : L"\x25CF  Record");
+    std::wstring hk = hotkeyText(g_set.hotkey), rh = recHeader();
+    SetWindowTextW(H(IDC_RECSTATE), !rh.empty() ? rh.c_str()
+                 : g_set.clipping ? (fmt(L"\x25CF  Clipping %d fps, last %d s", g_set.fps, g_set.clipSec) + (hk.empty() ? L"" : L"  \x00B7  " + hk + L" saves")).c_str()
+                                  : L"Clipping is off (only editing and blurring)");
+}
+static void stopRecorder() {
+    if (recOn()) recStop(L"clipping was turned off");
+    KillTimer(g_wnd, 3); g_rec.stop(); UnregisterHotKey(g_wnd, 1); UnregisterHotKey(g_wnd, 2);
+    SetWindowTextW(g_wnd, L"Clipper");
+    status(L"Clipping is off: nothing is being recorded (no capture, encoder or buffer running). Frame blending works as usual. Press \"Start clipping\" to record again.");
+}
+static void toggleClipping() {
+    g_set.clipping = !g_set.clipping; saveSettings(g_set); updateClipButton();
+    if (g_set.clipping) startRecorder(false); else stopRecorder();
+}
+// ---- this PC's parts, checked once when Clipper opens (in the background): which GPU / CPU does what
+#define WM_HWINFO (WM_APP + 41)
+static gmf::Hardware g_hw; static std::atomic<bool> g_hwReady{false};
+static void updateHwInfo() {
+    if (!g_hwReady || !g_wnd) return;
+    std::wstring gp; for (auto& g : g_hw.gpus) { if (!gp.empty()) gp += L" + "; gp += g.name; if (g.vram >= (512ull << 20)) gp += fmt(L" (%.0f GB)", g.vram / 1073741824.0); }
+    if (gp.empty()) gp = L"no GPU found";
+    // AMD with the driver's HIP runtime: blur on the GPU (only looked for here - it's loaded when a blur starts; a Radeon older
+    // than RDNA1 still blurs on the CPU, and the blur's summary says so)
+    bool amdHip = false;
+    for (auto& g : g_hw.gpus) if (g.vendor == gmf::V_AMD) { wchar_t pth[MAX_PATH];
+        for (const wchar_t* n : {L"amdhip64_7.dll", L"amdhip64_6.dll", L"amdhip64.dll"}) if (SearchPathW(nullptr, n, nullptr, MAX_PATH, pth, nullptr)) amdHip = true; }
+    std::wstring rec = !g_rec.encName.empty() ? g_rec.encName : g_set.clipping ? L"starting..." : L"off";
+    std::wstring t = L"This PC: " + gp + L"; " + (g_hw.cpu.empty() ? std::wstring(L"CPU") : g_hw.cpu) + fmt(L" (%d threads).\n", g_hw.threads)
+                   + L"Recording on: " + rec + L".  Blur: " + (g_hw.cudaUsable ? std::wstring(L"NVIDIA GPU (CUDA)") : amdHip ? std::wstring(L"AMD GPU (HIP)")
+                                                                     : fmt(L"CPU engine on %d threads, encoded on the GPU", g_hw.threads)) + L".";
+    SetWindowTextW(H(IDC_HWINFO), t.c_str());
+}
+static void hwCheckAsync() {
+    std::thread([] {
+        gmf::Hardware h = gmf::detectHardware();
+        // shown only: an NVIDIA GPU means the CUDA paths (CUDA itself is loaded when a blur / the editor first needs it, not here -
+        // nothing extra sits in memory while you play)
+        for (auto& g : h.gpus) if (g.vendor == gmf::V_NVIDIA) h.cudaUsable = true;
+        g_hw = h; g_hwReady = true;
+        if (g_wnd) PostMessageW(g_wnd, WM_HWINFO, 0, 0);
+    }).detach();
+}
+static void startRecorder(bool autoRetry) {
+    if (!g_set.clipping) { stopRecorder(); return; }      // clipping turned off: stay off (display changes, retries, Apply)
+    const Settings& s = g_set;
+    if (recOn()) recStop(L"the recording settings / display changed");   // finished and saved before capture restarts
+    g_rec.stop();
+    UnregisterHotKey(g_wnd, 1); UnregisterHotKey(g_wnd, 2);
+    if (LOBYTE(s.recordKey)) {
+        BYTE m2 = HIBYTE(s.recordKey); UINT mods2 = MOD_NOREPEAT;
+        if (m2 & HOTKEYF_ALT) mods2 |= MOD_ALT; if (m2 & HOTKEYF_CONTROL) mods2 |= MOD_CONTROL; if (m2 & HOTKEYF_SHIFT) mods2 |= MOD_SHIFT;
+        RegisterHotKey(g_wnd, 2, mods2, LOBYTE(s.recordKey));
+    }
+    std::wstring hkMsg;
+    if (LOBYTE(s.hotkey)) {
+        BYTE m = HIBYTE(s.hotkey); UINT mods = MOD_NOREPEAT;
+        if (m & HOTKEYF_ALT) mods |= MOD_ALT; if (m & HOTKEYF_CONTROL) mods |= MOD_CONTROL; if (m & HOTKEYF_SHIFT) mods |= MOD_SHIFT;
+        if (!RegisterHotKey(g_wnd, 1, mods, LOBYTE(s.hotkey))) hkMsg = L"  [hotkey is taken by another app]";
+    } else hkMsg = L"  [no hotkey set]";
+    if (!g_rec.start(s)) {
+        status(L"ERROR: " + g_rec.err + (autoRetry ? L" (retrying...)" : L""));
+        g_rec.stop();
+        if (autoRetry) SetTimer(g_wnd, 3, 5000, nullptr);
+        return;
+    }
+    KillTimer(g_wnd, 3);
+    SetTimer(g_wnd, 1, 4000, nullptr);   // trim once startup is done
+    updateHwInfo();
+    SetTimer(g_wnd, 2, 120000, nullptr);
+    SetTimer(g_wnd, 4, 2000, nullptr);
+    if (s.cursor && !g_rec.curOn) hkMsg += L"  [cursor overlay unavailable: d3dcompiler_47.dll]";
+    if (g_rec.refreshHz > 1 && s.fps > g_rec.refreshHz + 1)
+        hkMsg += fmt(L"  [FPS is above this monitor's %.0f Hz: the extra frames are duplicates]", g_rec.refreshHz);
+    std::wstring rcs = s.rc == 1 ? fmt(L"CBR %d Mbps", s.mbps) : fmt(L"CQ %d (max %d Mbps)", s.cq, s.mbps);
+    status(fmt(L"Buffering %dx%d @ %d fps (monitor %.0f Hz), %s %s on %s, last %d s, %d audio track(s)%s.%s",
+               g_rec.encW, g_rec.encH, s.fps, g_rec.refreshHz, g_rec.avc ? L"H.264" : L"HEVC", rcs.c_str(), g_rec.encName.c_str(), s.clipSec, (int)s.tracks.size(), (std::wstring(g_rec.curOn ? L", cursor" : L"") + (g_rec.bframes ? L", B-frames" : L"") + (g_rec.ring && !g_rec.ring->inRam() ? L", buffer in temp file" : L", buffer in locked RAM")).c_str(), hkMsg.c_str()));
+}
+
+// ---- saving: written to a local staging file first, then renamed (same drive) or copied (any other drive).
+// A slow USB stick, SD card or network share can never stall capture or let the buffer overwrite the clip,
+// a missing / full / read-only destination falls back to Videos\Clips, and "Saved" means it's flushed to the device.
+static std::wstring normDir(std::wstring d) {
+    while (!d.empty() && (d.back() == L' ' || d.back() == L'\t')) d.pop_back();
+    while (!d.empty() && (d.front() == L' ' || d.front() == L'\t' || d.front() == L'"')) d.erase(d.begin());
+    while (!d.empty() && d.back() == L'"') d.pop_back();
+    for (auto& c : d) if (c == L'/') c = L'\\';
+    while (d.size() > 3 && d.back() == L'\\') d.pop_back();
+    if (d.size() == 2 && d[1] == L':') d += L'\\';
+    return d;
+}
+static std::wstring joinPath(const std::wstring& dir, const std::wstring& name) { return (!dir.empty() && dir.back() == L'\\') ? dir + name : dir + L"\\" + name; }
+static bool ensureDir(const std::wstring& d) {
+    if (d.empty()) return false;
+    SHCreateDirectoryExW(nullptr, d.c_str(), nullptr);
+    DWORD a = GetFileAttributesW(d.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+static bool writeClip(const MkvJob& job, const std::wstring& path) {
+    FILE* f = _wfopen(path.c_str(), L"wb");
+    if (!f) return false;
+    setvbuf(f, nullptr, _IOFBF, 1 << 20);
+    bool ok = mkv_write(job, f);
+    ok = (fclose(f) == 0) && ok;
+    if (!ok) DeleteFileW(path.c_str());
+    return ok;
+}
+// Move the staged file into dir as base.mkv (or base_2.mkv, ...). Returns the final path, or empty on failure.
+static std::wstring placeFile(const std::wstring& stage, const std::wstring& dir, const std::wstring& base) {
+    if (!ensureDir(dir)) return {};
+    for (int i = 1; i < 1000; i++) {
+        std::wstring dst = joinPath(dir, i == 1 ? base + L".mkv" : base + fmt(L"_%d.mkv", i));
+        if (MoveFileExW(stage.c_str(), dst.c_str(), MOVEFILE_WRITE_THROUGH)) return dst;      // same drive: instant rename
+        DWORD e = GetLastError();
+        if (e == ERROR_ALREADY_EXISTS || e == ERROR_FILE_EXISTS) continue;
+        if (e != ERROR_NOT_SAME_DEVICE) return {};
+        COPYFILE2_EXTENDED_PARAMETERS cp{}; cp.dwSize = sizeof cp;
+        cp.dwCopyFlags = COPY_FILE_FAIL_IF_EXISTS | COPY_FILE_NO_BUFFERING;                     // other drive: copy without polluting the cache
+        HRESULT hr = CopyFile2(stage.c_str(), dst.c_str(), &cp);
+        if (hr == HRESULT_FROM_WIN32(ERROR_FILE_EXISTS) || hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) continue;
+        if (FAILED(hr)) { DeleteFileW(dst.c_str()); return {}; }
+        HANDLE h = CreateFileW(dst.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) { FlushFileBuffers(h); CloseHandle(h); }               // safe to unplug once we say "Saved"
+        DeleteFileW(stage.c_str());
+        return dst;
+    }
+    return {};
+}
+
+// frames a clip should have but doesn't (the encoder or the PC couldn't keep up): said when it's saved, so it never goes unnoticed
+static std::wstring missingFramesNote(const MkvJob& j) {
+    if (j.video.size() < 2) return {};
+    int64_t a = INT64_MAX, b = INT64_MIN; for (auto& v : j.video) { a = std::min(a, v->idx); b = std::max(b, v->idx); }
+    const int64_t span = b - a + 1, have = (int64_t)j.video.size(); if (span <= have) return {};
+    const double pct = 100.0 * (double)(span - have) / (double)span;
+    if (pct < 1.0) return {};
+    // what it did keep up with: the fps that fits, rounded down to a common rate, with 10% headroom
+    const double kept = j.fps * (double)have / (double)span * 0.9; int rec = 30;
+    for (int r : {360, 300, 240, 200, 180, 165, 144, 120, 100, 90, 75, 60, 50, 40, 30}) if (r <= kept) { rec = r; break; }
+    const double mpx = (double)j.w * j.h * rec / 1e6;
+    return fmt(L"  [%.0f%% of the frames are missing (%lld of %lld): the encoder kept up with about %.0f fps at %dx%d. Set FPS to %d (or a smaller resolution) for clips with every frame - that's what makes blur clean (%.0f Mpixels/s)]",
+               pct, (long long)(span - have), (long long)span, j.fps * (double)have / (double)span, j.w, j.h, rec, mpx);
+}
+// how this was captured, for the comment stored in each saved file (Explorer: Properties > Details > Comments)
+static std::wstring captureInfo() {
+    const Settings& s = g_set;
+    std::wstring rc = s.rc == 1 ? fmt(L"CBR %d Mbps", s.mbps) : fmt(L"CQ %d (max %d Mbps)", s.cq, s.mbps);
+    return fmt(L"Captured by Clipper: %dx%d @ %d fps (monitor %.0f Hz, screen delivering %d new fps), %s %s on %s, %s, clip length %d s.",
+               g_rec.encW, g_rec.encH, s.fps, g_rec.refreshHz, g_rec.liveFps.load(), g_rec.avc ? L"H.264" : L"HEVC", rc.c_str(), g_rec.encName.c_str(),
+               s.capMethod == 1 ? L"Windows Graphics Capture" : L"Desktop Duplication", s.clipSec);
+}
+static void saveClip() {
+    if (!g_set.clipping) { status(L"Clipping is off - press \"Start clipping\" first."); return; }
+    if (g_saving > 2) { status(L"Still saving the previous clips..."); return; }
+    auto job = std::make_shared<MkvJob>();
+    std::shared_ptr<DiskRing> rg;
+    auto pin = std::make_shared<RingPin>(g_rec.ring);    // nothing this save reads can be freed until it's done
+    if (!g_rec.snapshot(*job, rg)) { status(L"Nothing buffered yet. " + g_rec.diag() + L" - please send me this line."); return; }
+    std::wstring dir = g_set.dir;
+    SYSTEMTIME t; GetLocalTime(&t);
+    std::wstring base = fmt(L"Clip_%04d-%02d-%02d_%02d-%02d-%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    std::wstring dropNote = missingFramesNote(*job);
+    {   // much shorter than the clip length although capture has run longer: say why (restarts, encoder) in the save message
+        const double have = (double)job->video.size() / std::max(1, job->fps), ran = (double)g_rec.dgFrames.load() / std::max(1, g_set.fps);
+        const double want = std::min<double>(g_set.clipSec, ran);
+        if (want > 5 && have < want * 0.7) dropNote += fmt(L" - SHORT: %.0f s of %.0f s. ", have, want) + g_rec.diag() + L" - please send me this line.";
+    }
+    g_saving++;
+    const int clipFps = job->fps;
+    const std::wstring capInfo = captureInfo();
+    std::thread([job, rg, dir, base, clipFps, pin, dropNote, capInfo]() mutable {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        if (rg) job->load = [rg](uint64_t off, uint32_t n, void* dst) { return rg->read(off, n, dst); };
+        static std::atomic<unsigned> seq{0};
+        wchar_t tp[MAX_PATH]; GetTempPathW(MAX_PATH, tp);
+        std::wstring stage = fmt(L"%sClipper_%u_%u.mkv.part", tp, (unsigned)GetCurrentProcessId(), ++seq);
+        std::wstring msg, dst;
+        if (writeClip(*job, stage)) {
+            job.reset();
+            if (!(dst = placeFile(stage, dir, base)).empty()) msg = L"Saved: " + dst;
+            else if (_wcsicmp(dir.c_str(), g_defaultDir.c_str()) && !(dst = placeFile(stage, g_defaultDir, base)).empty())
+                msg = L"Save folder unavailable (drive missing, full or read-only). Saved to: " + dst;
+            else {
+                std::wstring keepPath = stage.substr(0, stage.size() - 5);  // drop ".part" so startup cleanup keeps it
+                MoveFileExW(stage.c_str(), keepPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+                msg = L"SAVE FAILED: can't write to the save folder. Clip kept at: " + keepPath;
+            }
+        } else {                                                  // staging failed (temp drive full?): write straight to the folder
+            DeleteFileW(stage.c_str());
+            bool ok = false;
+            if (ensureDir(dir)) {
+                for (int i = 1; i < 1000 && dst.empty(); i++) {
+                    std::wstring c = joinPath(dir, i == 1 ? base + L".mkv" : base + fmt(L"_%d.mkv", i));
+                    if (GetFileAttributesW(c.c_str()) == INVALID_FILE_ATTRIBUTES) dst = c;
+                }
+                ok = !dst.empty() && writeClip(*job, dst);
+            }
+            job.reset();
+            msg = ok ? L"Saved: " + dst : L"SAVE FAILED: couldn't write the clip (disk full?).";
+        }
+        g_saving--;
+        if (!dst.empty()) msg += dropNote;
+        if (!dst.empty()) mkv_add_comment(dst.c_str(), msg + L"\r\n" + capInfo);   // the message, kept in the file (Explorer: Comments)
+        ClipDone* cd = new ClipDone{msg, dst, clipFps};
+        if (!PostMessageW(g_wnd, WM_CLIPDONE, 0, (LPARAM)cd)) delete cd;
+    }).detach();
+}
+
+
+// ---- recording (start / stop, like OBS's Record), alongside the replay buffer. A poll thread copies every new packet out of
+// the replay buffer into a spill file next to the final file (so RAM never grows, however long it runs) and keeps only each
+// packet's position; Stop writes the same .mkv a clip is (same muxer: video, every audio track, cursor data) from that file.
+// So everything that works on a clip works on a recording. The buffer keeps running: clips can be saved while recording.
+struct RecSession {
+    std::atomic<bool> on{false}, stopReq{false}; std::thread th;
+    std::mutex m;                                            // guards the counters the header reads
+    std::wstring dir, base, spill; HANDLE wf = INVALID_HANDLE_VALUE; uint64_t fpos = 0;
+    std::vector<std::shared_ptr<VPkt>> video; std::vector<MkvAudioTrack> audio;
+    const VPkt* lastV = nullptr; std::vector<const APkt*> lastA;
+    int64_t v0 = -1, lastCurN = INT64_MIN; CursorData cd; std::map<int, bool> shapeSeen; bool curOn = false;
+    int w = 0, h = 0, fps = 60; std::vector<uint8_t> hvcc; bool avc = false; int64_t startTick = 0; bool gap = false, ioErr = false;
+};
+static RecSession g_rs;
+static bool recOn() { return g_rs.on.load(); }
+static std::wstring recHeader() {
+    if (!g_rs.on) return {};
+    const int64_t secs = (int64_t)((qpc() - g_rs.startTick) / g_freq);
+    uint64_t b; { std::lock_guard<std::mutex> l(g_rs.m); b = g_rs.fpos; }
+    return fmt(L"\x25CF  REC %d:%02d:%02d  (%.1f GB)", (int)(secs / 3600), (int)(secs / 60 % 60), (int)(secs % 60), b / 1073741824.0)
+           + (g_set.clipping ? L"  \x00B7  clips still save" : L"");
+}
+// copies what arrived since the last call (true: something is being recorded)
+static bool recPoll(RecSession& r) {
+    Recorder& g = g_rec; if (!g.run) return r.v0 >= 0;
+    RingPin pin(g.ring);                                     // nothing listed below can be freed while it's copied
+    std::shared_ptr<DiskRing> rg = g.ring;
+    std::vector<std::shared_ptr<VPkt>> nv;
+    std::vector<uint8_t> hv;
+    {   std::lock_guard<std::mutex> l(g.vm);
+        hv = g.hvcc;
+        size_t from = 0;
+        if (r.v0 < 0) {
+            if (hv.empty()) return false;                             // Windows' encoder: its first keyframe isn't out yet                                       // start: the newest keyframe (up to one GOP = 2 s before Record)
+            int k = -1; for (size_t i = 0; i < g.vq.size(); i++) if (g.vq[i]->key) k = (int)i;
+            if (k < 0) return false;
+            from = (size_t)k;
+        } else {
+            size_t i = g.vq.size(); while (i > 0 && g.vq[i - 1].get() != r.lastV) i--;
+            if (i == 0 && !g.vq.empty() && g.vq.front().get() != r.lastV) r.gap = true;   // fell behind the buffer (shouldn't): skip to a keyframe
+            from = i;
+        }
+        nv.assign(g.vq.begin() + (ptrdiff_t)from, g.vq.end());
+    }
+    if (r.gap) { size_t k = 0; while (k < nv.size() && !nv[k]->key) k++; nv.erase(nv.begin(), nv.begin() + (ptrdiff_t)k); }
+    if (r.v0 < 0) {
+        if (nv.empty()) return false;
+        r.v0 = nv.front()->idx; r.w = g.encW; r.h = g.encH; r.fps = g.s.fps; r.hvcc = hv; r.avc = g.avc; r.curOn = g.curOn;
+        r.cd = CursorData(); r.cd.srcW = g.srcW; r.cd.srcH = g.srcH; r.cd.encW = g.encW; r.cd.encH = g.encH; r.cd.dstX = g.dstX; r.cd.dstY = g.dstY; r.cd.dstW = g.dstW; r.cd.dstH = g.dstH;
+        r.audio.clear(); r.lastA.assign(g.tracks.size(), nullptr);
+        for (auto& t : g.tracks) { MkvAudioTrack a; std::lock_guard<std::mutex> l(t->m); a.rate = t->rate; a.ch = t->ch; a.name = utf8(t->name); a.flac = !g.s.audioPcm && a.ch <= 8; r.audio.push_back(std::move(a)); }
+    }
+    std::vector<uint8_t> tmp;
+    auto put = [&](const void* d, uint32_t n, uint64_t& at) -> bool {
+        at = r.fpos; DWORD done = 0;
+        if (!WriteFile(r.wf, d, n, &done, nullptr) || done != n) { r.ioErr = true; return false; }
+        std::lock_guard<std::mutex> l(r.m); r.fpos += n; return true;
+    };
+    for (auto& v : nv) {
+        if (r.ioErr) break;
+        const uint8_t* d = v->d.data(); uint32_t n = (uint32_t)v->d.size();
+        if (v->d.empty()) { tmp.resize(v->size); if (!rg || !rg->read(v->off, v->size, tmp.data())) { r.gap = true; continue; } d = tmp.data(); n = v->size; }
+        auto c = std::make_shared<VPkt>(); c->idx = v->idx; c->key = v->key; c->size = n;
+        if (put(d, n, c->off)) r.video.push_back(c);
+        r.lastV = v.get();
+    }
+    for (size_t k = 0; k < g.tracks.size() && k < r.audio.size(); k++) {
+        AudioTrack* t = g.tracks[k].get(); MkvAudioTrack& a = r.audio[k];
+        std::vector<std::shared_ptr<APkt>> na;
+        {   std::lock_guard<std::mutex> l(t->m);
+            size_t from = 0;
+            if (!r.lastA[k]) { const int64_t s0 = r.v0 * a.rate / r.fps; while (from < t->q.size() && t->q[from]->start + t->q[from]->frames(a.ch) <= s0) from++; }
+            else { size_t i = t->q.size(); while (i > 0 && t->q[i - 1].get() != r.lastA[k]) i--; from = i; }
+            na.assign(t->q.begin() + (ptrdiff_t)from, t->q.end());
+        }
+        for (auto& c0 : na) {
+            if (r.ioErr) break;
+            const void* d = c0->d.data(); uint32_t n = (uint32_t)(c0->d.size() * 2);
+            if (c0->d.empty()) { tmp.resize(c0->bytes); if (!rg || !rg->read(c0->off, c0->bytes, tmp.data())) { r.lastA[k] = c0.get(); continue; } d = tmp.data(); n = c0->bytes; }
+            auto c = std::make_shared<APkt>(); c->start = c0->start; c->bytes = n;
+            if (put(d, n, c->off)) a.pk.push_back(c);
+            r.lastA[k] = c0.get();
+        }
+    }
+    if (r.curOn) {
+        std::lock_guard<std::mutex> l(g.cm);
+        for (auto& c : g.curQ) if (c.n > r.lastCurN && c.n >= r.v0) {
+            r.cd.samples.push_back({c.n - r.v0, c.x, c.y, c.shape, c.vis ? 1 : 0, c.rx, c.ry, c.lx, c.ly}); r.lastCurN = c.n;
+            if (c.vis && !r.shapeSeen[c.shape]) { auto it = g.curShapes.find(c.shape); if (it != g.curShapes.end()) { r.cd.shapes.push_back(it->second); r.shapeSeen[c.shape] = true; } }
+        }
+        r.cd.hasRaw = g_rawSeen.load(); r.cd.hasLive = true;
+    }
+    return true;
+}
+static void recStart() {
+    if (g_rs.on) return;
+    if (!g_set.clipping) { g_set.clipping = true; saveSettings(g_set); startRecorder(false); }   // capture has to run to record
+    if (!g_rec.run) { status(L"Can't record: capture isn't running (see the message above)."); updateClipButton(); return; }
+    if (g_rs.th.joinable()) g_rs.th.join();
+    SYSTEMTIME t; GetLocalTime(&t);
+    g_rs.dir = ensureDir(g_set.dir) ? g_set.dir : g_defaultDir; ensureDir(g_rs.dir);
+    g_rs.base = fmt(L"Recording_%04d-%02d-%02d_%02d-%02d-%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    g_rs.spill = joinPath(g_rs.dir, g_rs.base + L".mkv.recording");
+    g_rs.wf = CreateFileW(g_rs.spill.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (g_rs.wf == INVALID_HANDLE_VALUE) { status(L"Can't record: can't write to " + g_rs.dir); return; }
+    g_rs.fpos = 0; g_rs.video.clear(); g_rs.audio.clear(); g_rs.lastV = nullptr; g_rs.lastA.clear(); g_rs.v0 = -1; g_rs.lastCurN = INT64_MIN;
+    g_rs.shapeSeen.clear(); g_rs.cd = CursorData(); g_rs.gap = g_rs.ioErr = false; g_rs.stopReq = false;
+    g_rs.startTick = qpc(); g_rs.on = true;
+    g_rs.th = std::thread([] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        while (!g_rs.stopReq) { recPoll(g_rs); for (int i = 0; i < 5 && !g_rs.stopReq; i++) Sleep(50); }
+        recPoll(g_rs);                                        // the last packets, up to the moment of Stop
+    });
+    SetTimer(g_wnd, 10, 1000, nullptr);
+    updateClipButton();
+    status(L"Recording to " + joinPath(g_rs.dir, g_rs.base + L".mkv") + L" - press Stop recording" + (LOBYTE(g_set.recordKey) ? L" or " + hotkeyText(g_set.recordKey) : std::wstring()) + L" to finish. Clips still save as usual.");
+}
+// stops and saves; the poll thread is joined right here (capture may be stopped right after), the .mkv is written in the background
+static void recStop(const wchar_t* why) {
+    if (!g_rs.on) return;
+    g_rs.stopReq = true; if (g_rs.th.joinable()) g_rs.th.join();
+    g_rs.on = false; KillTimer(g_wnd, 10);
+    CloseHandle(g_rs.wf); g_rs.wf = INVALID_HANDLE_VALUE;
+    auto job = std::make_shared<MkvJob>();
+    job->w = g_rs.w; job->h = g_rs.h; job->fps = g_rs.fps; job->hvcc = g_rs.hvcc; job->avc = g_rs.avc; job->video.swap(g_rs.video); job->audio.swap(g_rs.audio);
+    if (g_rs.curOn && !g_rs.cd.samples.empty() && g_rs.cd.dstW > 0) job->cursorBlob = g_rs.cd.serialize();
+    g_rs.cd = CursorData();
+    const std::wstring dir = g_rs.dir, base = g_rs.base, spill = g_rs.spill; const bool gap = g_rs.gap, ioErr = g_rs.ioErr;
+    updateClipButton();
+    if (job->video.empty()) { DeleteFileW(spill.c_str()); status(L"Recording stopped - nothing was recorded. " + g_rec.diag() + L" - please send me this line."); return; }
+    const double secs = (double)(job->video.size()) / std::max(1, job->fps);
+    status(fmt(L"Finishing the recording (%d:%02d)%s... clips and everything else keep working.", (int)(secs / 60), (int)secs % 60, why ? (std::wstring(L" - ") + why).c_str() : L""));
+    g_saving++;
+    const std::wstring capInfo = captureInfo();
+    std::thread([job, dir, base, spill, gap, ioErr, capInfo]() mutable {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        const std::wstring dropNote = missingFramesNote(*job);
+        HANDLE rf = CreateFileW(spill.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        std::wstring msg, dst;
+        if (rf == INVALID_HANDLE_VALUE) msg = L"RECORDING FAILED: its data file is gone (" + spill + L").";
+        else {
+            job->load = [rf](uint64_t off, uint32_t n, void* d) { OVERLAPPED o{}; o.Offset = (DWORD)off; o.OffsetHigh = (DWORD)(off >> 32); DWORD got = 0; return ReadFile(rf, d, n, &got, &o) && got == n; };
+            const std::wstring part = joinPath(dir, base + L".mkv.part");
+            const bool ok = writeClip(*job, part);
+            job.reset(); CloseHandle(rf);
+            if (ok && !(dst = placeFile(part, dir, base)).empty()) { DeleteFileW(spill.c_str()); msg = L"Recording saved: " + dst; }
+            else { DeleteFileW(part.c_str()); msg = L"RECORDING SAVE FAILED (disk full?). Its data is kept in " + spill + L" - free some space and tell me; nothing was deleted."; }
+            if (!dst.empty()) msg += dropNote;
+            if (!dst.empty() && gap) msg += L" (it fell behind once, so a moment is missing)";
+            if (!dst.empty() && ioErr) msg += L" (the drive stopped taking data partway - it ends early: disk full?)";
+            if (!dst.empty()) mkv_add_comment(dst.c_str(), msg + L"\r\n" + capInfo);
+        }
+        g_saving--;
+        ClipDone* cd = new ClipDone{msg, dst, 0};
+        if (!dst.empty()) { double f = 0, sc = 0; clipFpsLen(dst, f, sc); cd->fps = (int)std::lround(f); }
+        if (!PostMessageW(g_wnd, WM_CLIPDONE, 0, (LPARAM)cd)) delete cd;
+    }).detach();
+}
+static void recToggle() { if (g_rs.on) recStop(); else recStart(); }
+
+// ---- frame blending of this session's high-fps clips (Blur app if installed, built-in blender otherwise)
+static std::wstring blurConfigPath(int i) {               // 1: blur-config.cfg, 2/3: blur-config-2.cfg / -3.cfg
+    return g_ini.substr(0, g_ini.find_last_of(L'\\')) + (i <= 1 ? std::wstring(L"\\blur-config.cfg") : fmt(L"\\blur-config-%d.cfg", i));
+}
+static const char* kDefaultBlurCfg =
+    "- blur\nblur: true\nblur amount: 1\nblur output fps: 60\nblur weighting: gaussian_sym\n\n"
+    "- interpolation\ninterpolate: true\ninterpolated fps: 1920\n\n"
+    "- rendering\nquality: 0\npreview: false\ndetailed filenames: true\n\n"
+    "- timescale\ninput timescale: 1\noutput timescale: 1\nadjust timescaled audio pitch: false\n\n"
+    "- filters\nbrightness: 1\nsaturation: 1\ncontrast: 1\n\n"
+    "- advanced rendering\ngpu: true\ngpu type (nvidia/amd/intel): nvidia\ndeduplicate: false\n"
+    "custom ffmpeg filters: -c:v hevc_nvenc -preset slow -rc cbr -b:v 300M -maxrate 300M -bufsize 300M -c:a copy\n\n"
+    "- advanced blur\nblur weighting gaussian std dev: 2\nblur weighting triangle reverse: false\nblur weighting bound: [0,2]\n\n"
+    "- advanced interpolation\ninterpolation program (svp/rife/rife-ncnn): svp\ninterpolation speed: faster\ninterpolation tuning: weak\ninterpolation algorithm: 13\n";
+// Clipper's own Blur configs (3 slots). Config 1 starts as a copy of Blur's global config (%APPDATA%\blur\.blur-config.cfg) if
+// there is one, else a default; configs 2 and 3 start as copies of config 1.
+// the default config, for this PC's GPU (Blur itself reads "gpu type" and the ffmpeg encoder; Clipper's blender reads the bitrate)
+static std::string defaultBlurCfg() {
+    std::string c = kDefaultBlurCfg;
+    gmf::Hardware h = gmf::detectHardware(); gmf::Vendor v = gmf::V_OTHER;
+    for (auto& g : h.gpus) if (g.hasOutput) { v = g.vendor; break; }
+    if (v == gmf::V_OTHER && !h.gpus.empty()) v = h.gpus[0].vendor;
+    auto sub = [&](const std::string& a, const std::string& b) { size_t k = c.find(a); if (k != std::string::npos) c.replace(k, a.size(), b); };
+    if (v == gmf::V_AMD) { sub("gpu type (nvidia/amd/intel): nvidia", "gpu type (nvidia/amd/intel): amd"); sub("-c:v hevc_nvenc -preset slow -rc cbr", "-c:v hevc_amf -quality quality -rc cbr"); }
+    else if (v == gmf::V_INTEL) { sub("gpu type (nvidia/amd/intel): nvidia", "gpu type (nvidia/amd/intel): intel"); sub("-c:v hevc_nvenc -preset slow -rc cbr", "-c:v hevc_qsv -preset slow"); }
+    return c;
+}
+static std::wstring ensureBlurConfig(int i) {
+    std::wstring p = blurConfigPath(i);
+    if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
+    SHCreateDirectoryExW(nullptr, p.substr(0, p.find_last_of(L'\\')).c_str(), nullptr);
+    if (i > 1 && CopyFileW(ensureBlurConfig(1).c_str(), p.c_str(), TRUE)) return p;
+    if (i > 1) { if (FILE* f = _wfopen(p.c_str(), L"wb")) { fputs(defaultBlurCfg().c_str(), f); fclose(f); } return p; }
+    wchar_t ad[MAX_PATH];
+    if (GetEnvironmentVariableW(L"APPDATA", ad, MAX_PATH)) {
+        std::wstring g = std::wstring(ad) + L"\\blur\\.blur-config.cfg";
+        if (CopyFileW(g.c_str(), p.c_str(), TRUE)) return p;
+    }
+    if (FILE* f = _wfopen(p.c_str(), L"wb")) { fputs(defaultBlurCfg().c_str(), f); fclose(f); }
+    return p;
+}
+static void openBlurConfig() {
+    std::wstring p = ensureBlurConfig(g_set.blurCfg);
+    ShellExecuteW(g_wnd, L"open", L"notepad.exe", (L"\"" + p + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+    status(fmt(L"Editing Blur config %d - same format as the Blur app, so you can paste any Blur config in. Save the file; the next frame blend uses it.", g_set.blurCfg));
+}
+static std::string readFileA(const std::wstring& p) {
+    std::string t; if (FILE* f = _wfopen(p.c_str(), L"rb")) { char b[4096]; size_t r; while ((r = fread(b, 1, sizeof b, f)) > 0) t.append(b, r); fclose(f); } return t;
+}
+static std::wstring describeBlurConfig(int i) {             // one-line summary shown when switching configs
+    BlurSettings b = parseBlurConfig(readFileA(ensureBlurConfig(i)));
+    std::wstring d = fmt(L"Config %d: %d fps out", i, b.outFps);
+    d += b.blur ? fmt(L", blur amount %g (%S)", b.amount, b.weighting.c_str()) : L", blur off";
+    d += b.interpolate ? fmt(L", interpolated %S", b.interpolatedFps.empty() ? "1200" : b.interpolatedFps.c_str()) : L", no interpolation";
+    if (b.interpolate && b.preInterpolate) d += fmt(L", pre-interpolated %S", b.preInterpolatedFps.c_str());
+    if (b.deduplicate) d += fmt(L", dedup (range %d)", b.dedupRange);
+    d += fmt(L", quality %d.", b.quality);
+    return d;
+}
+// puts a file on the clipboard the way Explorer's Copy does: paste it into Discord, a chat or a folder (UI thread)
+static bool copyFilesToClipboard(HWND w, const std::vector<std::wstring>& paths) {
+    std::wstring list; for (auto& p : paths) if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) { list += p; list.push_back(0); }
+    if (list.empty()) return false;
+    const std::wstring& path = list;
+    const size_t bytes = sizeof(DROPFILES) + (path.size() + 2) * sizeof(wchar_t);
+    HGLOBAL hd = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes); if (!hd) return false;
+    DROPFILES* df = (DROPFILES*)GlobalLock(hd); df->pFiles = sizeof(DROPFILES); df->fWide = TRUE;
+    memcpy((uint8_t*)df + sizeof(DROPFILES), path.c_str(), path.size() * sizeof(wchar_t)); GlobalUnlock(hd);
+    HGLOBAL he = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD)); if (he) { *(DWORD*)GlobalLock(he) = DROPEFFECT_COPY; GlobalUnlock(he); }
+    static UINT cfEffect = RegisterClipboardFormatW(L"Preferred DropEffect");
+    bool ok = false;
+    for (int i = 0; i < 10 && !ok; i++) { if (OpenClipboard(w)) ok = true; else Sleep(20); }   // another app may hold it for a moment
+    if (!ok) { GlobalFree(hd); if (he) GlobalFree(he); return false; }
+    EmptyClipboard();
+    ok = SetClipboardData(CF_HDROP, hd) != nullptr; if (!ok) GlobalFree(hd);
+    if (he && !SetClipboardData(cfEffect, he)) GlobalFree(he);
+    CloseClipboard();
+    return ok;
+}
+static bool copyFileToClipboard(HWND w, const std::wstring& path) { return copyFilesToClipboard(w, {path}); }
+// Deleting a file always means the Recycle Bin. FOF_ALLOWUNDO recycles; FOF_WANTNUKEWARNING makes Windows ask instead of
+// silently deleting for good when it can't recycle (file bigger than the Recycle Bin allows, network or removable drive without
+// one) - say No and the file stays. Runs on the window's thread (the question needs it); the blend worker hands it over.
+#define WM_RECYCLE (WM_APP + 14)   // lParam: const std::wstring*; returns 1 if recycled
+static bool recycleNow(const std::wstring& path) {
+    std::wstring from = path; from.push_back(0); from.push_back(0);   // double-null terminated
+    SHFILEOPSTRUCTW op{}; op.hwnd = g_wnd; op.wFunc = FO_DELETE; op.pFrom = from.c_str();
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_SILENT;
+    return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted && GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
+}
+static bool recycleFile(const std::wstring& path) {
+    if (!g_wnd || GetWindowThreadProcessId(g_wnd, nullptr) == GetCurrentThreadId()) return recycleNow(path);
+    DWORD_PTR r = 0;                                               // from the worker: on the window's thread (a closed window: kept)
+    return SendMessageTimeoutW(g_wnd, WM_RECYCLE, 0, (LPARAM)&path, SMTO_NORMAL, 600000, &r) && r == 1;
+}
+// ---------------------------------------------------------------- frame blend queue
+// Clips waiting / being blended / done, shown in the list. One worker takes the next waiting clip until none is left, so clips
+// added while it runs (dropped, added, saved, from the watch folder or the Explorer menu) are blended in the same run. Each clip
+// uses the settings as they are when its turn comes (Blur config file and checkboxes).
+enum { Q_WAIT = 0, Q_RUN, Q_DONE, Q_FAIL, Q_CANCEL, Q_IDLE };   // Q_WAIT: in the queue; Q_IDLE: in the list, not queued
+struct QItem {
+    int id = 0; std::wstring path; int fps = 0; double tIn = -1, tOut = -1; int state = Q_IDLE; double prog = 0; std::wstring note, out;
+    int64_t clipTime = 0;                                    // when it was clipped (UTC, 100 ns): the list stays in this order
+    bool now = false;                                        // "Blur now" / Explorer menu / watch folder: done right away, without the rest of the queue
+    bool delAfter = false;                                   // recycle the original once the result is checked
+    bool blur = true;                                        // false: trim / export without blurring
+    int preset = -1;                                         // size preset (kSizePresets), -1: the main window's "Output" choice
+    std::vector<uint64_t> mute;                              // audio track numbers left out
+    std::vector<uint64_t> mono;                              // audio track numbers made mono in the export
+    bool copyAfter = false;                                  // copy the result to the clipboard when done
+};
+static std::vector<int> g_lbIds;                            // the clip list's rows -> queue item ids (UI thread)
+static std::vector<int> queueSelIds() {                     // ids of every highlighted row, top to bottom
+    HWND lb = GetDlgItem(g_wnd, IDC_QUEUE); std::vector<int> v; if (!lb) return v;
+    int n = (int)SendMessageW(lb, LB_GETSELCOUNT, 0, 0); if (n <= 0) return v;
+    std::vector<int> ix((size_t)n); n = (int)SendMessageW(lb, LB_GETSELITEMS, (WPARAM)n, (LPARAM)ix.data());
+    for (int k = 0; k < n; k++) if (ix[(size_t)k] >= 0 && ix[(size_t)k] < (int)g_lbIds.size()) v.push_back(g_lbIds[(size_t)ix[(size_t)k]]);
+    return v;
+}
+struct BlendOpts { int cfgN = 1; bool fps = false, autoBlur = false, autoConfig = false, pathDebug = false, av1 = false, delOrig = false, copy = false; int preset = 0; };
+static std::mutex g_qMtx;                                   // guards g_queue and g_opts (UI thread + blend worker + preview)
+static std::vector<QItem> g_queue; static int g_qNextId = 1; static BlendOpts g_opts; static std::wstring g_lastResult;   // the newest finished output
+static std::atomic<bool> g_qAddedWhileRunning{false};
+static std::atomic<bool> g_runAll{false};
+static int g_openItemId = 0;                                // the clip open in the editor (kept selected in the list)                   // the worker does the whole queue ("Blend queue"), not only the "now" clips
+static std::atomic<int64_t> g_qLastPost{0};
+#define WM_QREFRESH (WM_APP + 6)   // the queue changed (worker): redraw the list
+#define WM_WATCHADD (WM_APP + 7)   // the watch folder has a new clip (lParam: new std::wstring)
+#define WM_COPYFILE (WM_APP + 11)  // put this file on the clipboard (lParam: new std::wstring)
+static void openEditor(int itemId);
+static void syncOpts() {
+    std::lock_guard<std::mutex> l(g_qMtx);
+    g_opts.cfgN = g_set.blurCfg; g_opts.fps = g_set.fpsMode; g_opts.autoBlur = g_set.autoBlur; g_opts.autoConfig = g_set.autoConfig;
+    g_opts.pathDebug = g_set.pathDebug; g_opts.av1 = g_set.av1; g_opts.delOrig = g_set.deleteOriginals; g_opts.preset = std::max(0, std::min(kNumSizePresets - 1, g_set.outPreset)); g_opts.copy = g_set.copyDone;
+}
+static std::wstring baseName(const std::wstring& p) { size_t i = p.find_last_of(L"\\/"); return i == std::wstring::npos ? p : p.substr(i + 1); }
+static int queueCount(int state) { std::lock_guard<std::mutex> l(g_qMtx); int n = 0; for (auto& q : g_queue) n += q.state == state; return n; }
+static void postQueueRefresh(bool force) {                  // from any thread, at most every 250 ms unless forced
+    int64_t now = (int64_t)GetTickCount64();
+    if (!force && now - g_qLastPost < 250) return;
+    g_qLastPost = now; PostMessageW(g_wnd, WM_QREFRESH, 0, 0);
+}
+static void updateBlendButton() {
+    HWND b = H(IDC_BLEND); if (!b) return;
+    int n = 0; { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) n += q.state == Q_WAIT && !q.now; }
+    if (g_blendRunning && (g_runAll || !n)) { SetWindowTextW(b, L"Cancel"); EnableWindow(b, TRUE); return; }
+    SetWindowTextW(b, n ? fmt(g_blendRunning ? L"Blend the queue too  (%d)" : L"Blend queue  (%d)", n).c_str() : L"Blend queue");
+    EnableWindow(b, n > 0);
+}
+static std::wstring trimText(double a, double b) {
+    if (a < 0 && b < 0) return L"";
+    return L"  [trim " + fmt(L"%.2f", a < 0 ? 0.0 : a) + L" - " + (b < 0 ? std::wstring(L"end") : fmt(L"%.2f", b)) + L" s]";
+}
+static void refreshQueue() {
+    HWND lb = H(IDC_QUEUE); if (!lb) return;
+    std::vector<std::wstring> lines;
+    {   std::lock_guard<std::mutex> l(g_qMtx);
+        for (auto& q : g_queue) {
+            const int pr = q.preset >= 0 ? q.preset : g_opts.preset;
+            std::wstring d = q.state == Q_IDLE ? L"Not queued" : q.state == Q_WAIT ? (q.now ? L"Starting" : L"Queued") : q.state == Q_RUN ? fmt(L"%s %d%%", q.blur ? L"Blurring" : (pr > 0 ? L"Exporting" : L"Trimming"), (int)(q.prog * 100))
+                           : q.state == Q_DONE ? L"Done" : q.state == Q_FAIL ? L"Failed" : L"Cancelled";
+            d += fmt(L"  \x00B7  %d fps", q.fps);
+            if (q.tIn > 0 || q.tOut > 0) d += L"  \x00B7  trim " + fmt(L"%.1f", q.tIn < 0 ? 0.0 : q.tIn) + L"-" + (q.tOut < 0 ? std::wstring(L"end") : fmt(L"%.1f", q.tOut));
+            if (!q.mute.empty()) d += fmt(L"  \x00B7  %d muted", (int)q.mute.size());
+            if (!q.blur) d += L"  \x00B7  no blur";
+            if (pr > 0 && pr < kNumSizePresets) d += L"  \x00B7  " + std::wstring(kSizePresets[pr].tag);
+            if (q.state == Q_DONE && !q.out.empty()) d += L"  \x2192  " + baseName(q.out);
+            if (q.state == Q_FAIL && !q.note.empty()) d += L":  " + q.note;
+            lines.push_back(fmt(L"%d|%d|", q.state, (int)(q.prog * 1000)) + baseName(q.path) + L"|" + d);
+        }
+    }
+    int n = (int)SendMessageW(lb, LB_GETCOUNT, 0, 0); bool same = n == (int)lines.size();
+    for (int i = 0; same && i < n; i++) { int len = (int)SendMessageW(lb, LB_GETTEXTLEN, i, 0); std::wstring b(len + 1, 0); SendMessageW(lb, LB_GETTEXT, i, (LPARAM)&b[0]); b.resize(len); same = b == lines[i]; }
+    if (!same) {
+        const std::vector<int> keep = queueSelIds(); int sel = -1; const int top = (int)SendMessageW(lb, LB_GETTOPINDEX, 0, 0);
+        SendMessageW(lb, WM_SETREDRAW, FALSE, 0); SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+        for (auto& l2 : lines) SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)l2.c_str());
+        { std::lock_guard<std::mutex> l(g_qMtx); g_lbIds.clear();                  // highlighted: the open clip, plus whatever else was picked
+          for (size_t i = 0; i < g_queue.size(); i++) { g_lbIds.push_back(g_queue[i].id); if (g_queue[i].id == g_openItemId) sel = (int)i; } }
+        for (int i = 0; i < (int)g_lbIds.size() && i < (int)lines.size(); i++)
+            if (i == sel || std::find(keep.begin(), keep.end(), g_lbIds[(size_t)i]) != keep.end()) SendMessageW(lb, LB_SETSEL, TRUE, i);
+        if (sel >= 0 && sel < (int)lines.size()) SendMessageW(lb, LB_SETCARETINDEX, sel, FALSE);
+        if (top >= 0 && top < (int)lines.size()) SendMessageW(lb, LB_SETTOPINDEX, top, 0);
+        SendMessageW(lb, WM_SETREDRAW, TRUE, 0); InvalidateRect(lb, nullptr, TRUE);
+    }
+    SetWindowTextW(H(IDC_CLIPSLBL), lines.empty() ? L"Clips" : fmt(L"Clips  (%d)", (int)lines.size()).c_str());
+    updateBlendButton();
+    EnableWindow(H(IDC_QCLEAR), queueCount(Q_DONE) + queueCount(Q_FAIL) + queueCount(Q_CANCEL) > 0);
+}
+// one entry of the clip list: a coloured state bar, the name, and a grey line with what's happening (and a progress bar)
+static void drawQueueItem(const DRAWITEMSTRUCT* di) {
+    if (di->itemID == (UINT)-1) return;
+    HDC dc = di->hDC; RECT r = di->rcItem;
+    int len = (int)SendMessageW(di->hwndItem, LB_GETTEXTLEN, di->itemID, 0); std::wstring t(len + 1, 0); SendMessageW(di->hwndItem, LB_GETTEXT, di->itemID, (LPARAM)&t[0]); t.resize(len);
+    int state = 0, prog = 0; size_t p1 = t.find(L'|'), p2 = t.find(L'|', p1 + 1), p3 = t.find(L'|', p2 + 1);
+    if (p1 == std::wstring::npos || p2 == std::wstring::npos || p3 == std::wstring::npos) return;
+    state = _wtoi(t.c_str()); prog = _wtoi(t.c_str() + p1 + 1);
+    std::wstring name = t.substr(p2 + 1, p3 - p2 - 1), det = t.substr(p3 + 1);
+    const bool sel = (di->itemState & ODS_SELECTED) != 0;
+    FillRect(dc, &r, GetSysColorBrush(sel ? COLOR_HIGHLIGHT : COLOR_WINDOW));
+    const COLORREF sc = state == Q_RUN ? RGB(40, 120, 230) : state == Q_DONE ? RGB(40, 170, 90) : state == Q_FAIL ? RGB(215, 60, 50) : state == Q_CANCEL ? RGB(200, 140, 40)
+                      : state == Q_WAIT ? RGB(130, 90, 220) : RGB(205, 208, 214);   // queued: purple, not queued: light grey
+    RECT bar{r.left + S(4), r.top + S(5), r.left + S(8), r.bottom - S(5)}; HBRUSH bb = CreateSolidBrush(sc); FillRect(dc, &bar, bb);
+    SetBkMode(dc, TRANSPARENT);
+    RECT tr{r.left + S(16), r.top + S(4), r.right - S(6), r.top + S(21)};
+    HGDIOBJ of = SelectObject(dc, g_fontBold); SetTextColor(dc, GetSysColor(sel ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT));
+    DrawTextW(dc, name.c_str(), -1, &tr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(dc, g_font); SetTextColor(dc, sel ? GetSysColor(COLOR_HIGHLIGHTTEXT) : RGB(110, 114, 122));
+    RECT dr{r.left + S(16), r.top + S(21), r.right - S(6), r.bottom - S(4)};
+    DrawTextW(dc, det.c_str(), -1, &dr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if (state == Q_RUN) { RECT pb{r.left + S(16), r.bottom - S(3), r.left + S(16) + (int)((r.right - r.left - S(22)) * std::min(1000, prog) / 1000), r.bottom - S(1)}; FillRect(dc, &pb, bb); }
+    DeleteObject(bb); SelectObject(dc, of);
+    if (!sel) { RECT ln{r.left + S(16), r.bottom - 1, r.right, r.bottom}; FillRect(dc, &ln, GetSysColorBrush(COLOR_3DLIGHT)); }
+    if (di->itemState & ODS_FOCUS) DrawFocusRect(dc, &r);
+}
+// When a clip was recorded: from Clipper's name ("Clip_2026-11-20_00-47-45...", local time) if it has one, else the file's
+// last-write time (kept when files are copied). UTC, 100 ns units.
+static int64_t clipTimeOf(const std::wstring& path) {
+    std::wstring n = baseName(path); int Y, Mo, D, h, mi, se; size_t q = std::wstring::npos;   // "Clip_<date>..." or "Recording_<date>..."
+    { size_t p = n.find(L"Clip_"); if (p != std::wstring::npos) q = p + 5; else if ((p = n.find(L"Recording_")) != std::wstring::npos) q = p + 10; }
+    if (q != std::wstring::npos && swscanf(n.c_str() + q, L"%d-%d-%d_%d-%d-%d", &Y, &Mo, &D, &h, &mi, &se) == 6) {
+        SYSTEMTIME lt{}, ut{}; lt.wYear = (WORD)Y; lt.wMonth = (WORD)Mo; lt.wDay = (WORD)D; lt.wHour = (WORD)h; lt.wMinute = (WORD)mi; lt.wSecond = (WORD)se;
+        FILETIME ft; if (TzSpecificLocalTimeToSystemTime(nullptr, &lt, &ut) && SystemTimeToFileTime(&ut, &ft)) return ((int64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) return ((int64_t)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
+    return 0;
+}
+// adds a clip to the list (queue: straight into the queue and done right away - Explorer menu, watch folder). 1: added,
+// 2: it was already in the list and is now queued, 0: already there (nothing changed)
+static int queueAdd(const std::wstring& path, int fps, bool fromWatch, bool queue = false) {
+    std::lock_guard<std::mutex> l(g_qMtx);
+    for (auto& q : g_queue) if (_wcsicmp(q.path.c_str(), path.c_str()) == 0) {
+        if (q.state == Q_RUN || (q.state == Q_WAIT && !queue)) return 0;
+        if (queue) { q.state = Q_WAIT; q.now = true; q.prog = 0; q.note.clear(); return 2; }
+        if (fromWatch || q.state == Q_IDLE) return 0;
+    }
+    QItem it; it.id = g_qNextId++; it.path = path; it.fps = fps; it.state = queue ? Q_WAIT : Q_IDLE; it.now = queue; it.clipTime = clipTimeOf(path);
+    size_t at = g_queue.size(); while (at > 0 && g_queue[at - 1].clipTime > it.clipTime) at--;   // oldest first: blended / exported in the order they were clipped
+    g_queue.insert(g_queue.begin() + at, it);
+    if (g_blendRunning) g_qAddedWhileRunning = true;
+    return 1;
+}
+static int selectedItem(QItem* out = nullptr) {             // the list's current clip (the one clicked last, if highlighted; id), 0: none
+    HWND lb = H(IDC_QUEUE);
+    int i = (int)SendMessageW(lb, LB_GETCARETINDEX, 0, 0);
+    if (i < 0 || SendMessageW(lb, LB_GETSEL, i, 0) <= 0) { int f = -1; i = SendMessageW(lb, LB_GETSELITEMS, 1, (LPARAM)&f) == 1 ? f : -1; }
+    if (i < 0 || i >= (int)g_lbIds.size()) return 0;
+    const int id = g_lbIds[(size_t)i];
+    std::lock_guard<std::mutex> l(g_qMtx);
+    for (auto& q : g_queue) if (q.id == id) { if (out) *out = q; return id; }
+    return 0;
+}
+// the file "To DaVinci" sends for a clip in the list: its finished export when it's done (green), else the clip itself.
+// If that file is gone (the original was recycled after blurring), a blurred / trimmed version next to it is used.
+static std::wstring resolveSource(const QItem& q) {
+    auto exists = [](const std::wstring& p) { return !p.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; };
+    if (q.state == Q_DONE && exists(q.out)) return q.out;
+    if (q.state != Q_DONE && exists(q.path)) return q.path;
+    std::wstring stem = q.path; const size_t sl = stem.find_last_of(L"\\/"), dot = stem.find_last_of(L'.');
+    if (dot != std::wstring::npos && (sl == std::wstring::npos || dot > sl)) stem = stem.substr(0, dot);
+    const std::wstring dir = sl == std::wstring::npos ? L"" : q.path.substr(0, sl + 1);
+    std::wstring best; int bestRank = -1; WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((stem + L" (*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            std::wstring n = fd.cFileName, l = n; for (auto& c : l) c = (wchar_t)towlower(c);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if (l.size() < 5 || (l.compare(l.size() - 4, 4, L".mkv") && l.compare(l.size() - 4, 4, L".mp4"))) continue;
+            const int rank = l.find(L"(blur") != std::wstring::npos || l.find(L"(auto") != std::wstring::npos ? 2 : 1;
+            if (rank > bestRank || (rank == bestRank && n > baseName(best))) { best = dir + n; bestRank = rank; }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    if (!best.empty()) return best;
+    return exists(q.out) ? q.out : q.path;
+}
+// the Blur config + checkboxes -> settings for one clip; suffix: "Clip (blur).mkv", "(auto blur, auto config 2)", "(blur, trimmed)"...
+static bool makeBlendCfg(const BlendOpts& o, bool trimmed, BlendCfg& c, std::wstring& err, const wchar_t* extraTag = nullptr) {
+    BlurSettings bset = parseBlurConfig(readFileA(ensureBlurConfig(o.cfgN)));
+    { std::vector<double> w; std::string e; if (!blurWeights(bset, 3, w, e)) { err = L"Blur settings error: " + std::wstring(e.begin(), e.end()); return false; } }
+    c.blur = bset; c.fps = o.fps; c.autoBlur = o.autoBlur; c.autoConfig = o.autoConfig; c.pathDebug = o.pathDebug; c.av1 = o.av1;
+    std::vector<std::wstring> parts;
+    if (o.autoBlur) parts.push_back(L"auto blur");
+    if (o.autoConfig) parts.push_back(L"auto config");
+    if (parts.empty()) parts.push_back(L"blur");
+    if (o.pathDebug) parts.push_back(L"pixel debug");
+    if (trimmed) parts.push_back(L"trimmed");
+    if (extraTag && *extraTag) parts.push_back(extraTag);
+    std::wstring tag; for (size_t i = 0; i < parts.size(); i++) tag += (i ? L", " : L"") + parts[i];
+    c.suffix = o.cfgN == 1 ? L" (" + tag + L")" : fmt(L" (%s %d)", tag.c_str(), o.cfgN);
+    return true;
+}
+static void setItem(int id, int state, const std::wstring& note, const std::wstring& out = L"") {
+    std::lock_guard<std::mutex> l(g_qMtx);
+    for (auto& q : g_queue) if (q.id == id) { q.state = state; q.note = note; if (!out.empty()) { q.out = out; if (state == Q_DONE) g_lastResult = out; } if (state != Q_RUN) q.prog = state == Q_DONE ? 1.0 : q.prog; }
+}
+// a trimmed blend is complete: it opens, has the original's audio tracks and the trimmed length (within a frame or two)
+static bool verifyTrimOutput(const std::wstring& out, const std::wstring& orig, double tIn, double tOut, int expectAudio = -1) {
+    MkvReader o, i;
+    if (!o.open(out.c_str()) || !i.open(orig.c_str())) return false;
+    if (!i.skippedTracks.empty()) return false;                        // the original has a track the blend couldn't copy: keep it
+    auto stats = [](MkvReader& r, int& audio, int64_t& v0, int64_t& v1, size_t& n) {
+        audio = 0; v0 = INT64_MAX; v1 = INT64_MIN; n = 0; uint64_t vnum = 0;
+        for (auto& t : r.tracks) { if (t.type == 2) audio++; else if (t.type == 1 && !vnum) vnum = t.num; }
+        for (auto& b : r.blocks) if (b.track == vnum) { n++; v0 = std::min(v0, b.t); v1 = std::max(v1, b.t); }
+    };
+    int oa, ia; int64_t o0, o1, i0, i1; size_t on, in_;
+    stats(o, oa, o0, o1, on); stats(i, ia, i0, i1, in_);
+    if (!on || !in_ || oa != (expectAudio >= 0 ? expectAudio : ia)) return false;
+    double dur = (i1 - i0) / 1000.0, a = tIn > 0 ? tIn : 0, b = tOut > 0 ? std::min(tOut, dur) : dur;
+    return (o1 - o0) / 1000.0 >= (b - a) - 0.1;
+}
+// an export is complete: it opens, has the length of the range, and its audio (an MP4 has one mixed track if any was kept)
+static bool verifyExport(const std::wstring& out, const std::wstring& orig, double tIn, double tOut, const std::vector<uint64_t>& mute, bool mp4) {
+    int kept = 0;
+    { MkvReader i; if (!i.open(orig.c_str())) return false; for (auto& t : i.tracks) if (t.type == 2 && std::find(mute.begin(), mute.end(), t.num) == mute.end()) kept++; }
+    return verifyTrimOutput(out, orig, tIn, tOut, mp4 ? (kept ? 1 : 0) : kept);
+}
+// the output gets the original's dates (plus the trim start), so sorted by date in Explorer, Discord or an editor the exports
+// are in the order they were clipped - however they were queued
+static void stampLikeOriginal(const std::wstring& out, const std::wstring& orig, double tIn) {
+    WIN32_FILE_ATTRIBUTE_DATA fa{}; if (!GetFileAttributesExW(orig.c_str(), GetFileExInfoStandard, &fa)) return;
+    auto add = [&](FILETIME f) { uint64_t v = ((uint64_t)f.dwHighDateTime << 32 | f.dwLowDateTime) + (uint64_t)(std::max(0.0, tIn) * 1e7); f.dwHighDateTime = (DWORD)(v >> 32); f.dwLowDateTime = (DWORD)v; return f; };
+    FILETIME c = add(fa.ftCreationTime), w = add(fa.ftLastWriteTime);
+    HANDLE h = CreateFileW(out.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) { SetFileTime(h, &c, nullptr, &w); CloseHandle(h); }
+}
+// what the status line calls the settings a clip is blurred with: "Auto config" when that's on (it decides the blur itself),
+// else the config number; plus the modes that change the work
+static std::wstring blendLabel(const BlendOpts& o) {
+    std::wstring l = o.autoConfig ? L"Auto config" : fmt(L"Config %d", o.cfgN);
+    if (o.autoBlur) l += L", auto blur";
+    if (o.fps) l += L", FPS game";
+    return l;
+}
+// device-named WAVs for one clip, on a low-priority thread (never while just recording unless switched on, and then once per save)
+static void trackWavsAsync(std::vector<std::wstring> clips, bool report, bool overwrite = false) {
+    std::thread([clips, report, overwrite] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        int files = 0, done = 0; std::wstring err;
+        for (auto& c : clips) { std::wstring e; int k = writeTrackWavs(c, e, overwrite); files += k; done++; if (!e.empty()) err = baseName(c) + L": " + e;
+            if (report && clips.size() > 1) postStatus(fmt(L"Track WAVs: %d of %d clips...", done, (int)clips.size())); }
+        if (report) postStatus(fmt(L"Track WAVs: %d file(s) for %d clip(s) are in the \"Audio tracks\" folder next to the clips - each named \"<clip> (N <device>).wav\", same start and length as the video, with the clip's dates.", files, (int)clips.size())
+                               + (err.empty() ? L"" : L" Problem: " + err) + std::wstring());
+    }).detach();
+}
+// "To DaVinci": device-named WAVs for each clip, a list of what to place (%APPDATA%\Clipper\resolve_import.txt), and the
+// "Clipper Import" script in Resolve's Workspace > Scripts > Utility menu (the free Resolve only runs scripts from inside it,
+// so the last click is there: the script puts the clip at the playhead with one named audio track per device, lined up)
+// Track WAVs live in %TEMP%\Clipper\Audio tracks\<clip name>\ - made only by To DaVinci (button / shortcut), never while clipping.
+static std::wstring wavTempRoot() { wchar_t t[MAX_PATH] = {}; GetTempPathW(MAX_PATH, t); return std::wstring(t) + L"Clipper\\Audio tracks"; }
+static void deleteTree(const std::wstring& d) {                // permanently (they're temp files): files, subfolders, then the folder
+    WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW((d + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do { const std::wstring n = fd.cFileName; if (n == L"." || n == L"..") continue;
+             const std::wstring p = d + L"\\" + n;
+             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) deleteTree(p); else { SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL); DeleteFileW(p.c_str()); } } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(d.c_str());
+}
+// WAVs of clips that aren't in the save folder (clips and recordings; also the watch folder and the fallback Videos\Clips)
+// any more are deleted - on startup, on To DaVinci / Fix Audio, and whenever an export or blur starts. Clips sent to Resolve
+// during this session are kept (a clip from another folder keeps its WAVs until Clipper is started again). If the save folder
+// can't be read (drive missing), nothing is touched. g_wavMtx: never while WAVs are being written.
+static std::mutex g_wavMtx;
+static std::set<std::wstring> g_wavKeep;                 // lowercase clip names sent to Resolve this session (guarded by g_wavMtx)
+static std::wstring lowerStem(const std::wstring& p) { std::wstring n = baseName(p); const size_t dot = n.find_last_of(L'.'); if (dot != std::wstring::npos) n = n.substr(0, dot); for (auto& c : n) c = (wchar_t)towlower(c); return n; }
+static void wavTempCleanupNow(const std::vector<std::wstring>& dirs, const std::wstring& root) {   // caller holds g_wavMtx
+    if (GetFileAttributesW(root.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    std::set<std::wstring> stems = g_wavKeep; bool saveOk = false;
+    for (size_t k2 = 0; k2 < dirs.size(); k2++) {
+        if (dirs[k2].empty()) continue;
+        WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW((dirs[k2] + L"\\*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        if (k2 == 0) saveOk = true;
+        do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) stems.insert(lowerStem(fd.cFileName)); } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    if (!saveOk) return;                                    // can't see the save folder: don't guess
+    WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW((root + L"\\*").c_str(), &fd); if (h == INVALID_HANDLE_VALUE) return;
+    std::vector<std::wstring> gone;
+    do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue; std::wstring n = fd.cFileName; if (n == L"." || n == L"..") continue;
+         std::wstring l = n; for (auto& c : l) c = (wchar_t)towlower(c);
+         if (!stems.count(l)) gone.push_back(root + L"\\" + n); } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    for (auto& g : gone) deleteTree(g);                    // a WAV Resolve still has open stays (it goes next time)
+}
+static std::vector<std::wstring> wavCleanupDirs() {
+    std::vector<std::wstring> d{normDir(g_set.dir), normDir(g_defaultDir)}; if (!g_set.watchDir.empty()) d.push_back(normDir(g_set.watchDir)); return d;
+}
+static void wavTempCleanup() {                           // in the background (UI thread caller)
+    auto dirs = wavCleanupDirs(); const std::wstring root = wavTempRoot();
+    std::thread([dirs, root] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST); std::lock_guard<std::mutex> l(g_wavMtx); wavTempCleanupNow(dirs, root); }).detach();
+}
+// ---- "Clipper Fix Audio" (a Resolve script, give it a shortcut there): it finds the clip under Resolve's playhead and asks for
+// that clip's WAVs - cut to the timeline clip's range, mics synced - by dropping %APPDATA%\Clipper\resolve_fix_request.txt.
+// Clipper answers in resolve_fix_<id>.txt. Noticed by a blocking folder watch (no polling, no CPU while nothing happens).
+#define WM_RESOLVEFIX (WM_APP + 40)                      // lParam: std::wstring* (the request's text)
+static void installFixScript() {
+    const wchar_t* ad = _wgetenv(L"APPDATA"); if (!ad) return;
+    const std::wstring sd = std::wstring(ad) + L"\\Blackmagic Design\\DaVinci Resolve\\Support\\Fusion\\Scripts\\Utility";
+    if (GetFileAttributesW((std::wstring(ad) + L"\\Blackmagic Design\\DaVinci Resolve").c_str()) == INVALID_FILE_ATTRIBUTES) return;   // no Resolve
+    SHCreateDirectoryExW(nullptr, sd.c_str(), nullptr);
+    if (FILE* g = _wfopen((sd + L"\\Clipper Fix Audio.lua").c_str(), L"wb")) { fwrite(kResolveFixLua, 1, sizeof kResolveFixLua - 1, g); fclose(g); }
+}
+static void resolveFixWatch() {
+    const wchar_t* ad = _wgetenv(L"APPDATA"); if (!ad) return;
+    const std::wstring dir = std::wstring(ad) + L"\\Clipper"; SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    std::thread([dir] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        installFixScript();
+        HANDLE h = CreateFileW(dir.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return;
+        const std::wstring req = dir + L"\\resolve_fix_request.txt";
+        alignas(8) BYTE buf[4096];
+        for (;;) {
+            for (int tries = 0; tries < 5 && GetFileAttributesW(req.c_str()) != INVALID_FILE_ATTRIBUTES; tries++) {
+                std::string txt; if (FILE* f = _wfopen(req.c_str(), L"rb")) { char b[4096]; size_t n; while ((n = fread(b, 1, sizeof b, f)) > 0) txt.append(b, n); fclose(f); }
+                if (txt.empty() || !DeleteFileW(req.c_str())) { Sleep(100); continue; }    // still being written
+                int k = MultiByteToWideChar(CP_UTF8, 0, txt.data(), (int)txt.size(), nullptr, 0);
+                auto* w = new std::wstring((size_t)k, L'\0'); if (k) MultiByteToWideChar(CP_UTF8, 0, txt.data(), (int)txt.size(), &(*w)[0], k);
+                if (!PostMessageW(g_wnd, WM_RESOLVEFIX, 0, (LPARAM)w)) delete w;
+                break;
+            }
+            DWORD got = 0;
+            if (!ReadDirectoryChangesW(h, buf, sizeof buf, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE, &got, nullptr, nullptr)) { Sleep(2000); }
+        }
+    }).detach();
+}
+// UI thread: FIX|<id>|<clip path>|<from s>|<length s>
+static void resolveFixRequest(const std::wstring& txt) {
+    std::wstring line = txt.substr(0, txt.find_first_of(L"\r\n"));
+    std::vector<std::wstring> f; for (size_t a = 0;;) { size_t b = line.find(L'|', a); f.push_back(line.substr(a, b == std::wstring::npos ? std::wstring::npos : b - a)); if (b == std::wstring::npos) break; a = b + 1; }
+    if (f.size() < 5 || f[0] != L"FIX") return;
+    const std::wstring id = f[1], clip = f[2]; const double from = _wtof(f[3].c_str()), len = _wtof(f[4].c_str());
+    std::vector<std::string> inputs;
+    if (g_devs.empty()) g_devs = listAudioDevices();
+    for (auto& d : g_devs) if (d.label.rfind(L"[Input] ", 0) == 0) inputs.push_back(utf8(d.label.substr(8)));
+    const std::wstring wroot = wavTempRoot();
+    const std::wstring dir = std::wstring(_wgetenv(L"APPDATA") ? _wgetenv(L"APPDATA") : L"") + L"\\Clipper";
+    status(L"DaVinci asked for the audio of " + baseName(clip) + L" - making its WAVs...");
+    const auto cdirs = wavCleanupDirs();
+    std::thread([id, clip, from, len, inputs, wroot, dir, cdirs] {
+        std::lock_guard<std::mutex> wl(g_wavMtx);
+        g_wavKeep.insert(lowerStem(clip));
+        wavTempCleanupNow(cdirs, wroot);
+        std::string out; std::wstring err, si; std::vector<std::pair<std::wstring, std::wstring>> list;
+        if (GetFileAttributesW(clip.c_str()) == INVALID_FILE_ATTRIBUTES) err = L"the clip isn't at " + clip + L" any more";
+        else writeTrackWavs(clip, err, true, &list, &inputs, &si, wroot, std::max(0.0, from), len);
+        for (auto& t : list) out += "TRACK|" + utf8(t.first) + "|" + utf8(t.second) + "\n";
+        if (list.empty()) out += "ERR|" + utf8(err.empty() ? std::wstring(L"no audio tracks Clipper can read (only Clipper's own .mkv clips and blurred outputs)") : err) + "\n";
+        if (!si.empty()) out += "SYNC|" + utf8(si) + "\n";
+        out += "END\n";
+        const std::wstring fin = dir + L"\\resolve_fix_" + id + L".txt", tmp = fin + L".tmp";
+        if (FILE* g = _wfopen(tmp.c_str(), L"wb")) { fwrite(out.data(), 1, out.size(), g); fclose(g); MoveFileExW(tmp.c_str(), fin.c_str(), MOVEFILE_REPLACE_EXISTING); }
+        postStatus(list.empty() ? L"Fix Audio for DaVinci failed: " + err : fmt(L"Fix Audio: %d WAV(s) for %s sent to DaVinci", (int)list.size(), baseName(clip).c_str()) + (si.empty() ? L"." : L" (mics lined up: " + si + L")."));
+    }).detach();
+}
+static void sendToResolve(std::vector<std::wstring> clips) {
+    std::vector<std::string> inputs;                        // mic inputs (by device name, as stored in the clips): lined up with each other
+    if (g_devs.empty()) g_devs = listAudioDevices();
+    for (auto& d : g_devs) if (d.label.rfind(L"[Input] ", 0) == 0) inputs.push_back(utf8(d.label.substr(8)));
+    const std::wstring wroot = wavTempRoot(); const auto cdirs = wavCleanupDirs();
+    std::thread([clips, inputs, wroot, cdirs] {
+        std::lock_guard<std::mutex> wl(g_wavMtx);
+        for (auto& c : clips) g_wavKeep.insert(lowerStem(c));
+        wavTempCleanupNow(cdirs, wroot);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        const wchar_t* ad = _wgetenv(L"APPDATA"); if (!ad) { postStatus(L"To DaVinci: no APPDATA folder."); return; }
+        std::string hand; int nt = 0; std::wstring err, synced;
+        for (size_t ci = 0; ci < clips.size(); ci++) {
+            const std::wstring& c = clips[ci];
+            if (clips.size() > 1) postStatus(fmt(L"To DaVinci: preparing clip %d of %d (%s)...", (int)ci + 1, (int)clips.size(), baseName(c).c_str()));
+            std::vector<std::pair<std::wstring, std::wstring>> list; std::wstring e, si; writeTrackWavs(c, e, true, &list, &inputs, &si, wroot); if (!e.empty()) err = baseName(c) + L": " + e;
+            if (!si.empty() && synced.empty()) synced = si;
+            double cf = 0, cs = 0; clipFpsLen(c, cf, cs);              // the real rate and length (Resolve misreads high-fps clips)
+            char nb[64]; snprintf(nb, sizeof nb, "|%.4f|%.4f", cf, cs);
+            hand += "CLIP|" + utf8(c) + nb + "\n";
+            for (auto& t : list) { std::wstring nm = t.second; for (auto& ch : nm) if (ch == L'|' || ch == L'\n' || ch == L'\r') ch = L' '; hand += "TRACK|" + utf8(t.first) + "|" + utf8(nm) + "\n"; nt++; }
+        }
+        std::wstring dir = std::wstring(ad) + L"\\Clipper"; SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+        FILE* f = _wfopen((dir + L"\\resolve_import.txt").c_str(), L"wb"); if (!f) { postStatus(L"To DaVinci: couldn't write the import list."); return; }
+        fwrite(hand.data(), 1, hand.size(), f); fclose(f);
+        std::wstring sd = std::wstring(ad) + L"\\Blackmagic Design\\DaVinci Resolve\\Support\\Fusion\\Scripts\\Utility"; SHCreateDirectoryExW(nullptr, sd.c_str(), nullptr);
+        std::wstring sp = sd + L"\\Clipper Import.lua"; bool fresh = GetFileAttributesW(sp.c_str()) == INVALID_FILE_ATTRIBUTES;
+        FILE* g = _wfopen(sp.c_str(), L"wb"); if (!g) { postStatus(L"To DaVinci: couldn't install the Resolve script (is DaVinci Resolve installed?)."); return; }
+        fwrite(kResolveLua, 1, sizeof kResolveLua - 1, g); fclose(g);
+        installFixScript();
+        postStatus(fmt(L"Ready for DaVinci Resolve: %d clip(s), %d named audio track(s) (WAVs made just now in %%TEMP%%\\Clipper). In Resolve: put the playhead where you want it, then Workspace > Scripts > Utility > Clipper Import.", (int)clips.size(), nt)
+                   + (fresh ? L" (First time: if \"Clipper Import\" isn't in that menu yet, restart Resolve once. You can give it a keyboard shortcut in Resolve's Keyboard Customization.)" : L"")
+                   + (synced.empty() ? L"" : L" Mics lined up: " + synced + L".")
+                   + (err.empty() ? L"" : L" Problem: " + err));
+    }).detach();
+}
+static void blendWorker() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    int ok = 0, failed = 0, deleted = 0; bool cancelled = false; std::wstring lastInfo, lastName, fails;
+    for (;;) {
+        if (g_blendCancel) { cancelled = true; break; }
+        QItem it; BlendOpts o;
+        {   std::lock_guard<std::mutex> l(g_qMtx);
+            QItem* nx = nullptr; for (auto& q : g_queue) if (q.state == Q_WAIT && q.now) { nx = &q; break; }
+            if (!nx && g_runAll) for (auto& q : g_queue) if (q.state == Q_WAIT) { nx = &q; break; }
+            if (!nx) break;
+            nx->now = false; nx->state = Q_RUN; nx->prog = 0; nx->note.clear(); it = *nx; o = g_opts;
+        }
+        postQueueRefresh(true);
+        const std::wstring name = baseName(it.path);
+        if (GetFileAttributesW(it.path.c_str()) == INVALID_FILE_ATTRIBUTES) { setItem(it.id, Q_FAIL, L"file not found"); failed++; fails += L"  [" + name + L": file not found]"; postQueueRefresh(true); continue; }
+        const bool trimmed = it.tIn > 0 || it.tOut > 0;
+        const int preset = std::max(0, std::min(kNumSizePresets - 1, it.preset >= 0 ? it.preset : o.preset));
+        const SizePreset& sp = kSizePresets[preset];
+        std::wstring err, out; std::string info; const int waitingAfter = queueCount(Q_WAIT);
+        auto setProg = [&](double p) { { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.id == it.id) q.prog = p; } postQueueRefresh(false); };
+        if (it.blur) {
+            BlendCfg c;
+            std::wstring extra = it.mute.empty() ? L"" : L"muted"; if (sp.mb > 0) extra += (extra.empty() ? L"" : L", ") + std::wstring(sp.tag);
+            if (!makeBlendCfg(o, trimmed, c, err, extra.c_str())) { setItem(it.id, Q_FAIL, err); failed++; fails += L"  [" + name + L": " + err + L"]"; postQueueRefresh(true); continue; }
+            c.tIn = it.tIn; c.tOut = it.tOut; c.mute = it.mute; c.mono = it.mono;
+            const std::wstring cl = blendLabel(o);
+            postStatus(fmt(L"%s: %s (%d fps)...", cl.c_str(), name.c_str(), it.fps));
+            const double share = sp.mb > 0 ? 0.8 : 1.0;                 // a size preset: blending is ~80% of the work, the H.264 export the rest
+            out = blendClip(it.path, c, g_blendCancel, [&](double p, double speed) {
+                setProg(speed < 0 ? 0 : p * share);
+                if (speed < 0) { postStatus(fmt(L"%s  -  analyzing the clip %d%%  -  %s (%d fps)  -  %d more waiting", cl.c_str(), (int)(p * 100), name.c_str(), it.fps, waitingAfter)); return; }
+                std::wstring spd = speed > 0 ? fmt(L"  -  %.2fx real time", speed) : L"";
+                postStatus(fmt(L"%s  -  %d%%%s  -  %s (%d fps -> %d)  -  %d more waiting", cl.c_str(), (int)(p * 100), spd.c_str(), name.c_str(), it.fps, c.blur.outFps, waitingAfter));
+            }, err, &info);
+            if (!out.empty() && sp.mb > 0) {                            // blurred "... discord).mkv" -> MP4 under the size limit, then the .mkv goes
+                std::wstring mp4 = out.substr(0, out.size() - 4) + L".mp4";
+                postStatus(fmt(L"Exporting %s for %s...", name.c_str(), sp.name));
+                std::wstring e2; std::string i2;
+                if (exportForSize(out, mp4, -1, -1, {}, {}, sp.mb, &g_blendCancel, [&](double p) { setProg(share + (1 - share) * p); }, e2, i2)) { DeleteFileW(out.c_str()); out = mp4; info += "; exported: " + i2; }
+                else { err = e2 == L"cancelled" ? e2 : L"blurred, but the " + std::wstring(sp.tag) + L" export failed: " + e2 + L" (the blurred .mkv is kept)"; if (e2 == L"cancelled") DeleteFileW(out.c_str()); out.clear(); }
+            }
+        } else {                                                        // no blur: a lossless trim, or an H.264 export to a size
+            std::vector<std::wstring> parts; if (trimmed) parts.push_back(L"trimmed"); if (!it.mute.empty()) parts.push_back(L"muted"); if (!it.mono.empty()) parts.push_back(L"mono"); if (sp.mb > 0) parts.push_back(sp.tag);
+            std::wstring tag; for (size_t i = 0; i < parts.size(); i++) tag += (i ? L", " : L"") + parts[i];
+            std::wstring base = it.path; { size_t sl = base.find_last_of(L"\\/"), dot = base.find_last_of(L'.'); if (dot != std::wstring::npos && (sl == std::wstring::npos || dot > sl)) base = base.substr(0, dot); }
+            if (parts.empty()) err = L"nothing to do (no trim, no muted or mono tracks, original quality)";
+            else if (sp.mb > 0) {
+                const std::wstring o2 = base + L" (" + tag + L").mp4", part = o2 + L".part";
+                postStatus(fmt(L"Exporting %s for %s...", name.c_str(), sp.name));
+                if (exportForSize(it.path, part, it.tIn, it.tOut, it.mute, it.mono, sp.mb, &g_blendCancel, setProg, err, info)) {
+                    if (MoveFileExW(part.c_str(), o2.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) out = o2; else { DeleteFileW(part.c_str()); err = L"Couldn't rename the output file."; }
+                }
+            } else {
+                const std::wstring o2 = base + L" (" + tag + L").mkv", part = o2 + L".part";
+                postStatus(fmt(L"Trimming %s (no re-encode)...", name.c_str()));
+                if (losslessTrim(it.path, part, it.tIn, it.tOut, it.mute, it.mono, err, info, &g_blendCancel, setProg)) {
+                    if (MoveFileExW(part.c_str(), o2.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) out = o2; else { DeleteFileW(part.c_str()); err = L"Couldn't rename the output file."; }
+                } else DeleteFileW(part.c_str());
+            }
+        }
+        std::wstring winfo(info.begin(), info.end());
+        if (!out.empty()) {
+            ok++; lastInfo = winfo; lastName = name;
+            if (out.size() > 4 && !_wcsicmp(out.c_str() + out.size() - 4, L".mkv"))   // the message, kept in the file (Explorer: Comments)
+                mkv_add_comment(out.c_str(), L"Frame blend done: " + name + L": " + winfo);
+            stampLikeOriginal(out, it.path, it.tIn);                   // before the original can go to the Recycle Bin
+            std::wstring note = winfo;
+            if (it.delAfter || o.delOrig) {
+                if ((!trimmed && it.blur && it.mute.empty() && sp.mb <= 0 ? verifyBlendOutput(out, it.path) : verifyExport(out, it.path, it.tIn, it.tOut, it.mute, sp.mb > 0)) && recycleFile(it.path)) { deleted++; note += L"; original moved to the Recycle Bin"; }
+                else note += L"; original kept (couldn't verify the new copy)";
+            }
+            setItem(it.id, Q_DONE, note, out);
+            if (it.copyAfter || o.copy) { std::wstring* p2 = new std::wstring(out); if (!PostMessageW(g_wnd, WM_COPYFILE, 0, (LPARAM)p2)) delete p2; }
+        } else if (err == L"cancelled") { setItem(it.id, Q_CANCEL, L"cancelled"); cancelled = true; postQueueRefresh(true); break; }
+        else { setItem(it.id, Q_FAIL, err); failed++; fails += L"  [" + name + L": " + err + L"]"; }
+        postQueueRefresh(true);
+    }
+    std::wstring msg = cancelled ? fmt(L"Frame blend cancelled (%d done).", ok)
+                                 : fmt(L"Frame blend done: %d clip%s blended%s%s.", ok, ok == 1 ? L"" : L"s", failed ? fmt(L", %d failed", failed).c_str() : L"",
+                                       deleted ? fmt(L", %d original%s moved to the Recycle Bin", deleted, deleted == 1 ? L"" : L"s").c_str() : L"");
+    if (!lastInfo.empty()) msg += L"  Last (" + lastName + L"): " + lastInfo;
+    msg += fails;
+    CoUninitialize();
+    std::wstring* m = new std::wstring(msg);
+    if (!PostMessageW(g_wnd, WM_BLENDDONE, cancelled ? 1 : 0, (LPARAM)m)) delete m;
+}
+static bool workToDo(bool all) { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.state == Q_WAIT && (all || q.now)) return true; return false; }
+static void startWorker(bool all = false) {                 // UI thread. all: the whole queue, else only the "now" clips
+    if (all) g_runAll = true;
+    if (g_blendRunning || !workToDo(g_runAll)) { updateBlendButton(); return; }
+    if (g_blendThread.joinable()) g_blendThread.join();
+    syncOpts();
+    g_blendRunning = true; g_blendCancel = false; g_qAddedWhileRunning = false; g_runAll = all;
+    setGpuPriority(false);                                       // blending must not starve the desktop (see setGpuPriority)
+    g_blendThread = std::thread(blendWorker);
+    wavTempCleanup();                                         // WAVs of clips no longer in the save folder: gone
+    refreshQueue();
+}
+static void startBlend() {                                  // the Frame blend / Cancel button
+    if (g_blendRunning && !g_runAll && workToDo(true)) { g_runAll = true; updateBlendButton(); status(L"The queue is blended after the clip in progress."); return; }
+    if (g_blendRunning) { g_blendCancel = true; status(L"Cancelling frame blend (the clip being blended stops within a frame; waiting clips stay in the list)..."); return; }
+    if (!workToDo(true)) { status(L"Nothing queued yet: open a clip, set its trim, and press \"Add to queue\" (or Q). Do that for each clip, then press Blend queue."); updateBlendButton(); return; }
+    startWorker(true);
+}
+
+// Video files (or folders of them) to add: checked on a background thread (a large or unusual file can't freeze the window),
+// results come back as WM_PROBEDONE. autoStart: blend right away (Explorer menu, watch folder).
+struct ProbeResult { std::vector<std::pair<std::wstring, int>> ok; std::wstring skipped; int checked = 0; bool autoStart = false, fromWatch = false, openEditor = false; };
+static std::atomic<int> g_probing{0};
+static bool isVideoExt(const std::wstring& path) {
+    size_t dot = path.find_last_of(L'.'); if (dot == std::wstring::npos) return false;
+    std::wstring ext = path.substr(dot); for (auto& c : ext) c = (wchar_t)towlower(c);
+    return ext == L".mkv" || ext == L".mp4" || ext == L".mov" || ext == L".m4v";
+}
+static void probeFile(const std::wstring& path, ProbeResult& r) {
+    auto name = baseName(path);
+    auto skip = [&](const std::wstring& why) { if (r.skipped.size() < 600) r.skipped += (r.skipped.empty() ? L"" : L"; ") + name + L" (" + why + L")"; };
+    r.checked++;
+    if (!isVideoExt(path)) { skip(L"not a video file - .mkv, .mp4, .mov and .m4v can be blended"); return; }
+    try {
+        MkvReader rd;
+        if (!rd.open(path.c_str())) {
+            for (auto& t : rd.skippedTracks) if (t.type == 1) { skip(L"video codec not supported: " + std::wstring(t.codec.begin(), t.codec.end()) + L" (H.264 and HEVC can be blended)"); return; }
+            skip(L"couldn't read it"); return;
+        }
+        const MkvTrackInfo* vt = nullptr;
+        for (auto& t : rd.tracks) if (t.type == 1) { vt = &t; break; }
+        if (!vt) {
+            for (auto& t : rd.skippedTracks) if (t.type == 1) { skip(L"video codec not supported: " + std::wstring(t.codec.begin(), t.codec.end()) + L" (H.264 and HEVC can be blended)"); return; }
+            skip(L"no video"); return;
+        }
+        if (vt->codec != "V_MPEGH/ISO/HEVC" && vt->codec != "V_MPEG4/ISO/AVC") { skip(L"video codec not supported: " + std::wstring(vt->codec.begin(), vt->codec.end()) + L" (H.264 and HEVC can be blended)"); return; }
+        double fpsD = vt->defDur ? 1e9 / (double)vt->defDur : 0;
+        if (fpsD <= 0) {                                                   // variable frame rate: from the timestamps
+            int64_t a = INT64_MAX, z = INT64_MIN; size_t n = 0;
+            for (auto& b : rd.blocks) if (b.track == vt->num) { a = std::min(a, b.t); z = std::max(z, b.t); n++; }
+            fpsD = z > a && n > 1 ? (n - 1) * 1000.0 / (z - a) : 0;
+        }
+        if (fpsD < 1) { skip(L"couldn't tell the frame rate"); return; }
+        r.ok.push_back({path, (int)(fpsD + 0.5)});
+    } catch (...) { skip(L"couldn't read it"); }
+}
+static void addPaths(const std::vector<std::wstring>& in, bool autoStart, bool fromWatch, bool openAfter = false) {
+    std::vector<std::wstring> paths;
+    for (auto& p : in) {
+        DWORD at = GetFileAttributesW(p.c_str());
+        if (at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_DIRECTORY)) {           // a folder: its video files
+            WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((p + L"\\*").c_str(), &fd);
+            if (fh != INVALID_HANDLE_VALUE) {
+                do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && isVideoExt(fd.cFileName)) paths.push_back(p + L"\\" + fd.cFileName); } while (FindNextFileW(fh, &fd));
+                FindClose(fh);
+            }
+        } else paths.push_back(p);
+    }
+    if (paths.empty()) { if (!fromWatch) status(L"Nothing to add: .mkv, .mp4, .mov or .m4v video files (or a folder of them) can be blended."); return; }
+    if (!fromWatch) status(fmt(L"Checking %d file(s)...", (int)paths.size()));
+    g_probing++;
+    std::thread([paths, autoStart, fromWatch, openAfter] {
+        ProbeResult* r = new ProbeResult(); r->autoStart = autoStart; r->fromWatch = fromWatch; r->openEditor = openAfter;
+        for (auto& p : paths) probeFile(p, *r);
+        if (!PostMessageW(g_wnd, WM_PROBEDONE, 0, (LPARAM)r)) delete r;
+    }).detach();
+}
+static void onDropFiles(HDROP hd) {
+    std::vector<std::wstring> paths;
+    UINT n = DragQueryFileW(hd, 0xFFFFFFFF, nullptr, 0);
+    for (UINT i = 0; i < n; i++) {
+        UINT len = DragQueryFileW(hd, i, nullptr, 0);
+        std::wstring p(len + 1, L'\0'); DragQueryFileW(hd, i, &p[0], len + 1); p.resize(len); paths.push_back(p);
+    }
+    DragFinish(hd);
+    addPaths(paths, false, false);
+}
+static bool edIsOpen();
+static void onProbeDone(ProbeResult* r) {
+    g_probing--;
+    int added = 0; std::wstring skipped = r->skipped;
+    std::stable_sort(r->ok.begin(), r->ok.end(), [](const std::pair<std::wstring, int>& a, const std::pair<std::wstring, int>& b) { return clipTimeOf(a.first) < clipTimeOf(b.first); });
+    for (auto& e : r->ok) {
+        int a2 = queueAdd(e.first, e.second, r->fromWatch, r->autoStart);
+        if (!a2) { if (!r->fromWatch && !r->openEditor) skipped += (skipped.empty() ? L"" : L"; ") + baseName(e.first) + L" (already in the list)"; continue; }
+        added++;
+    }
+    refreshQueue();
+    if (r->fromWatch) { if (added) status(fmt(L"Watch folder: new clip %s added%s.", baseName(r->ok[0].first).c_str(), g_blendRunning ? L" (blends after the current one)" : L", blending")); }
+    else {
+        std::wstring msg = r->autoStart ? fmt(L"Added %d clip(s), blurring now.", added) : fmt(L"Added %d clip(s). Click one to open it, set its trim and press Add to queue.", added);
+        if (!skipped.empty()) msg += L" Skipped: " + skipped + L".";
+        status(msg);
+    }
+    if (r->autoStart && added) startWorker();                         // Explorer menu / watch folder: right away
+    if (!r->ok.empty() && (r->openEditor || (!r->fromWatch && !r->autoStart && !edIsOpen()))) {   // into the editor (nothing open yet: the first one added)
+        int id = 0; { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (_wcsicmp(q.path.c_str(), r->ok[0].first.c_str()) == 0 && q.state != Q_RUN) id = q.id; }
+        if (id) openEditor(id);
+    }
+    delete r;
+}
+static void addFilesDialog(bool openAfter = false) {
+    std::vector<wchar_t> buf(65536, 0);
+    OPENFILENAMEW of{}; of.lStructSize = sizeof of; of.hwndOwner = g_wnd;
+    of.lpstrFilter = L"Video clips (*.mkv;*.mp4;*.mov;*.m4v)\0*.mkv;*.mp4;*.mov;*.m4v\0All files\0*.*\0";
+    of.lpstrFile = buf.data(); of.nMaxFile = (DWORD)buf.size(); of.lpstrTitle = L"Add clips to frame blend";
+    of.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    if (!GetOpenFileNameW(&of)) return;
+    std::vector<std::wstring> paths; std::wstring first = buf.data(); const wchar_t* p = buf.data() + first.size() + 1;
+    if (!*p) paths.push_back(first);                                  // one file: the full path
+    else for (; *p; p += wcslen(p) + 1) paths.push_back(joinPath(first, p));   // several: folder, then names
+    addPaths(paths, false, false, openAfter);
+}
+
+// ---- Explorer right-click menu: "Frame blend with Clipper" on video files (current user only, no admin). Runs
+// "Clipper.exe --blend <file>"; a running Clipper gets the file (WM_COPYDATA) and blends it right away.
+static const wchar_t* const kVidExts[] = {L".mkv", L".mp4", L".mov", L".m4v"};
+static std::wstring verbKey(const wchar_t* ext) { return std::wstring(L"Software\\Classes\\SystemFileAssociations\\") + ext + L"\\shell\\ClipperBlend"; }
+static bool explorerMenuOn() {
+    HKEY k; if (RegOpenKeyExW(HKEY_CURRENT_USER, (verbKey(L".mkv") + L"\\command").c_str(), 0, KEY_READ, &k) != ERROR_SUCCESS) return false;
+    RegCloseKey(k); return true;
+}
+static bool explorerMenuSet(bool on) {
+    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    bool ok = true;
+    for (auto ext : kVidExts) {
+        std::wstring base = verbKey(ext);
+        if (!on) { LSTATUS r = RegDeleteTreeW(HKEY_CURRENT_USER, base.c_str()); ok = ok && (r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND); continue; }
+        auto setStr = [&](const std::wstring& key, const wchar_t* name, const std::wstring& val) {
+            HKEY k; if (RegCreateKeyExW(HKEY_CURRENT_USER, key.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) != ERROR_SUCCESS) return false;
+            bool r = RegSetValueExW(k, name, 0, REG_SZ, (const BYTE*)val.c_str(), (DWORD)((val.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS; RegCloseKey(k); return r;
+        };
+        ok = setStr(base, nullptr, L"Frame blend with Clipper") && ok;
+        ok = setStr(base, L"Icon", L"\"" + std::wstring(exe) + L"\",0") && ok;
+        ok = setStr(base + L"\\command", nullptr, L"\"" + std::wstring(exe) + L"\" --blend \"%1\"") && ok;
+    }
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    return ok;
+}
+static void updateExplorerButton() { SetWindowTextW(H(IDC_EXPLORER), explorerMenuOn() ? L"Remove Explorer menu" : L"Add Explorer menu"); }
+static void sendPathsTo(HWND w, const std::vector<std::wstring>& paths) {   // a second Clipper hands its files to the running one
+    std::wstring all; for (auto& p : paths) { all += p; all += L'\n'; }
+    COPYDATASTRUCT cd{}; cd.dwData = 0xC11B; cd.cbData = (DWORD)((all.size() + 1) * sizeof(wchar_t)); cd.lpData = (void*)all.c_str();
+    SendMessageTimeoutW(w, WM_COPYDATA, 0, (LPARAM)&cd, SMTO_ABORTIFHUNG, 5000, nullptr);
+}
+
+// ---- watch folder: new video files that show up in it (finished: size unchanged for 2 s and no one writing) are added and
+// blended. Blended outputs (" (blur", " (auto" in the name) and files already there when watching starts are left alone.
+static std::atomic<bool> g_watchStop{true}; static std::thread g_watchTh;
+static bool isBlendOutput(const std::wstring& name) { std::wstring l = name; for (auto& c : l) c = (wchar_t)towlower(c); return l.find(L" (blur") != std::wstring::npos || l.find(L" (auto") != std::wstring::npos; }
+static void watchStop() { g_watchStop = true; if (g_watchTh.joinable()) g_watchTh.join(); }
+static void watchStart() {
+    watchStop();
+    if (!g_set.watchOn || g_set.watchDir.empty()) return;
+    std::wstring dir = g_set.watchDir; while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) dir.pop_back();
+    g_watchStop = false;
+    g_watchTh = std::thread([dir] {
+        struct Seen { uint64_t size = 0; int stable = 0; bool done = false; };
+        std::map<std::wstring, Seen> seen;
+        auto list = [&](std::vector<std::pair<std::wstring, uint64_t>>& out) {
+            out.clear(); WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+            if (fh == INVALID_HANDLE_VALUE) return;
+            do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && isVideoExt(fd.cFileName) && !isBlendOutput(fd.cFileName))
+                     out.push_back({dir + L"\\" + fd.cFileName, ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow}); } while (FindNextFileW(fh, &fd));
+            FindClose(fh);
+        };
+        std::vector<std::pair<std::wstring, uint64_t>> cur; list(cur);
+        for (auto& f : cur) seen[f.first].done = true;                   // already there: not new
+        while (!g_watchStop) {
+            for (int i = 0; i < 10 && !g_watchStop; i++) Sleep(100);
+            if (g_watchStop) break;
+            list(cur);
+            for (auto& f : cur) {
+                Seen& s = seen[f.first]; if (s.done) continue;
+                if (f.second > 0 && f.second == s.size) s.stable++; else { s.stable = 0; s.size = f.second; }
+                if (s.stable < 2) continue;
+                HANDLE h = CreateFileW(f.first.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);   // fails while someone writes it
+                if (h == INVALID_HANDLE_VALUE) continue;
+                CloseHandle(h); s.done = true;
+                std::wstring* p = new std::wstring(f.first);
+                if (!PostMessageW(g_wnd, WM_WATCHADD, 0, (LPARAM)p)) delete p;
+            }
+        }
+    });
+}
+
+// a hover tip for control c (text: a literal, it must outlive the control)
+static void tipFor(HWND tip, HWND owner, HWND c, const wchar_t* text) {
+    if (!tip || !c) return;
+    TOOLINFOW ti{}; ti.cbSize = sizeof ti; ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS; ti.hwnd = owner; ti.uId = (UINT_PTR)c; ti.lpszText = (LPWSTR)text;
+    SendMessageW(tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+}
+// ---------------------------------------------------------------- clip editor (embedded): trim, preview, blur, delete original
+// Opens in place of the settings when a clip is loaded (double-click it in the list, or "Trim / preview"). Loads like Avidemux:
+// every keyframe first (the whole clip scrubs within a moment), then the detail - always where the slider is first. Mark the
+// part to keep, preview the blur on it next to the original, then blend just that part - and, if wanted, delete the longer
+// original once the blended part is checked.
+#define WM_ED_THUMBS (WM_APP + 8)    // lParam: EdThumbs*
+#define WM_ED_PROGRESS (WM_APP + 9)  // wParam: 1 preview, lParam: percent
+#define WM_ED_PREVIEW (WM_APP + 10)  // lParam: EdPrev*
+#define WM_ED_WAVE (WM_APP + 12)     // lParam: EdWave*
+struct EdThumbs { int gen = 0; std::vector<std::pair<int, SmallFrame>> pics; int done = 0, total = 0; bool end = false; std::wstring err; double dur = 0, R = 0; int fps = 0; };
+struct EdPrev { int gen = 0; std::unique_ptr<PreviewSink> pv; std::wstring err; };
+struct EdTrack { uint64_t num = 0; std::wstring name; bool decodable = false; std::vector<float> env; };
+struct EdWave { int gen = 0; bool list = false; std::vector<EdTrack> tracks; int index = -1; std::vector<float> env; bool end = false; };
+static const int kEnvPerSec = 100;   // waveform resolution: peak per 10 ms
+struct EdState {
+    bool active = false; int itemId = 0, gen = 0; std::wstring path; int fps = 0;
+    double dur = 0, R = 30; std::vector<SmallFrame> thumbs; int nLoaded = 0, gopsDone = 0, gopsTotal = 0; bool loading = false;
+    int pos = 0; double tIn = -1, tOut = -1;
+    std::atomic<double> focusT{0.0}; std::atomic<bool> cancelScan{false}, cancelPrev{false}; std::thread scanTh, prevTh;
+    bool rendering = false; int prevPct = 0; std::unique_ptr<PreviewSink> pv;
+    int play = 0; bool quarter = false; int64_t playStartMs = 0; double playStartAt = 0; int pvFrame = 0;   // play: 0 off, 1 the clip, 2 the preview
+    std::wstring msg; std::vector<uint32_t> px;
+    std::vector<EdTrack> tracks; std::vector<uint64_t> mute, mono; bool waveLoading = false; std::thread waveTh; std::atomic<bool> cancelWave{false};
+};
+static EdState g_ed;
+static bool edIsOpen() { return g_ed.active; }
+static bool edMuted(uint64_t n) { return std::find(g_ed.mute.begin(), g_ed.mute.end(), n) != g_ed.mute.end(); }
+static bool edMono(uint64_t n) { return std::find(g_ed.mono.begin(), g_ed.mono.end(), n) != g_ed.mono.end(); }
+static double edPosT() { return g_ed.pos / g_ed.R; }
+static void drawSmall(HDC dc, const RECT& r, const SmallFrame& f, std::vector<uint32_t>& px) {
+    if (f.w <= 0 || f.h <= 0) return;
+    px.resize((size_t)f.w * f.h);
+    for (int y = 0; y < f.h; y++) { const uint8_t* yr = &f.y[(size_t)y * f.w]; const uint8_t* cr = &f.uv[(size_t)(y / 2) * f.w]; uint32_t* o = &px[(size_t)y * f.w];
+        for (int x = 0; x < f.w; x++) {                               // BT.709, limited range
+            float Y = 1.164f * (yr[x] - 16), U = cr[x & ~1] - 128.f, V = cr[(x & ~1) + 1] - 128.f;
+            int R = (int)(Y + 1.793f * V), G = (int)(Y - 0.213f * U - 0.533f * V), B = (int)(Y + 2.112f * U);
+            R = R < 0 ? 0 : R > 255 ? 255 : R; G = G < 0 ? 0 : G > 255 ? 255 : G; B = B < 0 ? 0 : B > 255 ? 255 : B;
+            o[x] = (uint32_t)(B | (G << 8) | (R << 16));
+        } }
+    int rw = r.right - r.left, rh = r.bottom - r.top, dw = rw, dh = (int)((double)rw * f.h / f.w);
+    if (dh > rh) { dh = rh; dw = (int)((double)rh * f.w / f.h); }
+    BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = f.w; bi.bmiHeader.biHeight = -f.h; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    SetStretchBltMode(dc, HALFTONE); SetBrushOrgEx(dc, 0, 0, nullptr);
+    StretchDIBits(dc, r.left + (rw - dw) / 2, r.top + (rh - dh) / 2, dw, dh, 0, 0, f.w, f.h, px.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
+}
+// the loaded picture nearest to slot i (pictures arrive in any order while loading)
+static const SmallFrame* edThumbNear(int i) {
+    int n = (int)g_ed.thumbs.size(); if (!n) return nullptr; i = std::max(0, std::min(n - 1, i));
+    for (int d = 0; d < n; d++) { if (i - d >= 0 && g_ed.thumbs[(size_t)(i - d)].w) return &g_ed.thumbs[(size_t)(i - d)]; if (i + d < n && g_ed.thumbs[(size_t)(i + d)].w) return &g_ed.thumbs[(size_t)(i + d)]; }
+    return nullptr;
+}
+static int edPvIndexAt(double t) {
+    if (!g_ed.pv || g_ed.pv->blurred.empty()) return -1;
+    int k = (int)std::floor((t - g_ed.pv->t0) * g_ed.pv->outFps + 1e-6);
+    return k >= 0 && k < (int)g_ed.pv->blurred.size() ? k : -1;
+}
+// panes: own windows, painted whole into a memory bitmap and copied in one go (no flicker)
+static LRESULT CALLBACK PaneProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg != WM_PAINT) return DefWindowProcW(hw, msg, wp, lp);
+    PAINTSTRUCT ps; HDC wdc = BeginPaint(hw, &ps); RECT rc; GetClientRect(hw, &rc);
+    HDC dc = CreateCompatibleDC(wdc); HBITMAP bm = CreateCompatibleBitmap(wdc, rc.right, rc.bottom); HGDIOBJ ob = SelectObject(dc, bm);
+    FillRect(dc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+    const int i = (int)GetWindowLongPtrW(hw, GWLP_USERDATA);
+    const SmallFrame* f = nullptr; std::wstring cap, hint;
+    const int k = g_ed.play == 2 ? g_ed.pvFrame : edPvIndexAt(edPosT());
+    if (!g_ed.active) {
+        cap = i == 0 ? L"Original" : L"Blurred preview";
+        hint = i == 0 ? L"Drop a video anywhere on this window,\nor pick a clip in the list on the left." : L"The blur preview shows here\n(Preview blur, or P).";
+    } else if (i == 0) {
+        cap = L"Original";
+        if (g_ed.play == 2 && k >= 0) f = &g_ed.pv->orig[(size_t)k];
+        else f = edThumbNear(g_ed.pos);
+        if (!f) hint = L"Loading...";
+    } else {
+        cap = L"Blurred preview";
+        if (k >= 0) f = &g_ed.pv->blurred[(size_t)k];
+        else if (g_ed.rendering) hint = fmt(L"Rendering the preview... %d%%", g_ed.prevPct);
+        else if (g_ed.pv && !g_ed.pv->blurred.empty()) hint = fmt(L"The preview covers %.2f - %.2f s.\nPress Preview blur (P) to render this spot.", g_ed.pv->t0, g_ed.pv->t0 + g_ed.pv->blurred.size() / g_ed.pv->outFps);
+        else hint = L"Press Preview blur (P) to render 2.5 s of blur\naround this spot with your current settings.";
+    }
+    if (f) drawSmall(dc, rc, *f, g_ed.px);
+    SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(255, 255, 255)); HGDIOBJ of = SelectObject(dc, g_font);
+    RECT cr = rc; cr.left += S(6); cr.top += S(4); DrawTextW(dc, cap.c_str(), -1, &cr, DT_LEFT | DT_TOP | DT_SINGLELINE);
+    if (!hint.empty()) {
+        RECT m = rc; m.left += S(16); m.right -= S(16); int th = DrawTextW(dc, hint.c_str(), -1, &m, DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
+        RECT hr = rc; hr.left += S(16); hr.right -= S(16); hr.top += (rc.bottom - th) / 2; DrawTextW(dc, hint.c_str(), -1, &hr, DT_CENTER | DT_WORDBREAK);
+    }
+    SelectObject(dc, of);
+    BitBlt(wdc, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, ob); DeleteObject(bm); DeleteDC(dc); EndPaint(hw, &ps);
+    return 0;
+}
+// the waveform under the timeline: lined up with the slider's travel, so a peak is exactly where the slider goes. Click or
+// drag on it to seek. Bright: the tracks that will be exported, dim: muted ones. The part outside the trim is darkened.
+static void edWaveSpan(HWND wave, int& x0, int& x1) {
+    HWND sl = H(IDE_SLIDER); RECT ch{}, th{}; SendMessageW(sl, TBM_GETCHANNELRECT, 0, (LPARAM)&ch); SendMessageW(sl, TBM_GETTHUMBRECT, 0, (LPARAM)&th);
+    POINT a{ch.left + (th.right - th.left) / 2, 0}, b{ch.right - (th.right - th.left) / 2, 0};
+    MapWindowPoints(sl, wave, &a, 1); MapWindowPoints(sl, wave, &b, 1);
+    x0 = (int)a.x; x1 = std::max((int)a.x + 1, (int)b.x);
+}
+static void edSetPos(int p, bool fromSlider);
+static void edStop();
+static LRESULT CALLBACK WaveProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
+    const int n = (int)g_ed.thumbs.size();
+    auto seek = [&](int x) { if (n < 1) return; int x0, x1; edWaveSpan(hw, x0, x1); edStop(); edSetPos((int)std::lround((double)(x - x0) / (x1 - x0) * (n - 1)), false); };
+    switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_LBUTTONDOWN: SetCapture(hw); seek((short)LOWORD(lp)); return 0;
+    case WM_MOUSEMOVE: if (GetCapture() == hw) seek((short)LOWORD(lp)); return 0;
+    case WM_LBUTTONUP: case WM_CAPTURECHANGED: if (msg == WM_LBUTTONUP) ReleaseCapture(); return 0;
+    case WM_PAINT: break;
+    default: return DefWindowProcW(hw, msg, wp, lp);
+    }
+    PAINTSTRUCT ps; HDC wdc = BeginPaint(hw, &ps); RECT rc; GetClientRect(hw, &rc);
+    HDC dc = CreateCompatibleDC(wdc); HBITMAP bm = CreateCompatibleBitmap(wdc, rc.right, rc.bottom); HGDIOBJ ob = SelectObject(dc, bm);
+    HBRUSH bg = CreateSolidBrush(RGB(24, 26, 30)); FillRect(dc, &rc, bg); DeleteObject(bg);
+    int x0, x1; edWaveSpan(hw, x0, x1);
+    const double dur = std::max(1e-3, g_ed.dur); const int H2 = rc.bottom, mid = H2 / 2;
+    auto xOf = [&](double t) { return x0 + (int)std::lround(t / dur * (x1 - x0)); };
+    bool any = false; for (auto& t : g_ed.tracks) if (!t.env.empty()) any = true;
+    if (n > 0 && (g_ed.tIn >= 0 || g_ed.tOut >= 0)) {                // outside the trim: darker
+        HBRUSH dk = CreateSolidBrush(RGB(10, 10, 12));
+        RECT l{rc.left, 0, xOf(g_ed.tIn < 0 ? 0 : g_ed.tIn), H2}, r{xOf(g_ed.tOut < 0 ? dur : g_ed.tOut), 0, rc.right, H2};
+        FillRect(dc, &l, dk); FillRect(dc, &r, dk); DeleteObject(dk);
+    }
+    if (any) {
+        HPEN on = CreatePen(PS_SOLID, 1, RGB(90, 200, 140)), off = CreatePen(PS_SOLID, 1, RGB(70, 74, 82));
+        for (int x = std::max(0, x0); x <= std::min((int)rc.right - 1, x1); x++) {
+            double ta = (double)(x - x0) / (x1 - x0) * dur, tb = (double)(x + 1 - x0) / (x1 - x0) * dur;
+            int ba = (int)(ta * kEnvPerSec), bb = std::max(ba + 1, (int)(tb * kEnvPerSec));
+            float kept = 0, all = 0;
+            for (auto& t : g_ed.tracks) { const bool m = edMuted(t.num);
+                for (int k = ba; k < bb && k < (int)t.env.size(); k++) { all = std::max(all, t.env[(size_t)k]); if (!m) kept = std::max(kept, t.env[(size_t)k]); } }
+            auto bar = [&](float v, HPEN pen) { if (v <= 0) return; float d = std::sqrt(v); int h = std::max(1, (int)(d * (mid - 2))); SelectObject(dc, pen); MoveToEx(dc, x, mid - h, nullptr); LineTo(dc, x, mid + h + 1); };
+            bar(all, off); bar(kept, on);
+        }
+        DeleteObject(on); DeleteObject(off);
+    }
+    SetBkMode(dc, TRANSPARENT); HGDIOBJ of = SelectObject(dc, g_font);
+    if (!any) {
+        std::wstring t = g_ed.waveLoading ? L"Loading the waveform..." : g_ed.tracks.empty() ? L"No audio in this clip" : L"No waveform: only for FLAC / PCM audio (Clipper's own clips)";
+        if (n > 0 || g_ed.waveLoading) { SetTextColor(dc, RGB(150, 150, 160)); DrawTextW(dc, t.c_str(), -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE); }
+    }
+    if (n > 0) {                                                      // playhead
+        int px = x0 + (int)std::lround((double)g_ed.pos / std::max(1, n - 1) * (x1 - x0));
+        HPEN ph = CreatePen(PS_SOLID, std::max(1, S(2) / 2), RGB(255, 255, 255)); SelectObject(dc, ph); MoveToEx(dc, px, 0, nullptr); LineTo(dc, px, H2); SelectObject(dc, GetStockObject(BLACK_PEN)); DeleteObject(ph);
+    }
+    SelectObject(dc, of);
+    BitBlt(wdc, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, ob); DeleteObject(bm); DeleteDC(dc); EndPaint(hw, &ps);
+    return 0;
+}
+static void edRepaint() { InvalidateRect(H(IDE_PANE0), nullptr, FALSE); InvalidateRect(H(IDE_PANE1), nullptr, FALSE); InvalidateRect(H(IDE_WAVE), nullptr, FALSE); }
+// the keep boxes: one per audio track (name from the clip), ticked = in the export
+// the open clip's audio tracks as a check list - every track, however many (it scrolls); ticked = in the export
+static bool g_trkFilling = false;                                   // filling the list: its check changes aren't clicks
+static int g_trkSel = 0;                                            // the selected row (the Mono box is for it)
+// the Mono box shows the selected track's setting (only for tracks it can do: stereo FLAC up to 16-bit, or PCM)
+static void edMonoBox() {
+    HWND b = H(IDE_TRKMONO); if (!b) return;
+    const bool on = g_ed.active && g_trkSel >= 0 && g_trkSel < (int)g_ed.tracks.size();
+    bool can = on && g_ed.tracks[(size_t)g_trkSel].decodable;
+    bool running = false; { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.id == g_ed.itemId && q.state == Q_RUN) running = true; }
+    EnableWindow(b, can && !running);
+    SendMessageW(b, BM_SETCHECK, on && edMono(g_ed.tracks[(size_t)g_trkSel].num) ? BST_CHECKED : BST_UNCHECKED, 0);
+    SetWindowTextW(b, on ? fmt(L"Track %d in mono (both ears)", g_trkSel + 1).c_str() : L"Mono (both ears)");
+}
+static bool edApply(bool requeue);
+static void edLabels();
+static void edToggleMono() {
+    if (!g_ed.active || g_trkSel < 0 || g_trkSel >= (int)g_ed.tracks.size()) return;
+    const uint64_t n = g_ed.tracks[(size_t)g_trkSel].num; const bool on = SendMessageW(H(IDE_TRKMONO), BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const std::vector<uint64_t> before = g_ed.mono;
+    g_ed.mono.erase(std::remove(g_ed.mono.begin(), g_ed.mono.end(), n), g_ed.mono.end());
+    if (on) g_ed.mono.push_back(n);
+    if (!edApply(false)) g_ed.mono = before;
+    else g_ed.msg = fmt(L"Track %d %s in the export.", g_trkSel + 1, on ? L"will be mono (the same sound in both ears)" : L"stays as recorded");
+    edTrackBoxes(); edLabels();
+}
+static void edTrackBoxes() {
+    HWND lv = H(IDE_TRKLIST); if (!lv) return;
+    g_trkFilling = true;
+    SendMessageW(lv, WM_SETREDRAW, FALSE, 0); ListView_DeleteAllItems(lv);
+    if (g_ed.active)
+        for (size_t i = 0; i < g_ed.tracks.size(); i++) {
+            const EdTrack& t = g_ed.tracks[i];
+            std::wstring txt = fmt(L"%d: ", (int)i + 1) + (t.name.empty() ? L"Track " + std::to_wstring(i + 1) : t.name) + (edMono(t.num) ? L"  (mono)" : L"");
+            LVITEMW it{}; it.mask = LVIF_TEXT; it.iItem = (int)i; it.pszText = (LPWSTR)txt.c_str(); ListView_InsertItem(lv, &it);
+            ListView_SetCheckState(lv, (int)i, !edMuted(t.num));
+        }
+    ListView_SetColumnWidth(lv, 0, LVSCW_AUTOSIZE_USEHEADER);
+    if (g_ed.active && !g_ed.tracks.empty()) { int sel = std::max(0, std::min((int)g_ed.tracks.size() - 1, g_trkSel)); ListView_SetItemState(lv, sel, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED); }
+    SendMessageW(lv, WM_SETREDRAW, TRUE, 0); InvalidateRect(lv, nullptr, TRUE);
+    g_trkFilling = false;
+    edMonoBox();
+    SetWindowTextW(H(IDE_TRKLBL), !g_ed.active ? L"Open a clip to pick which of its audio tracks go in the export."
+                                : g_ed.tracks.empty() ? (g_ed.waveLoading ? L"Reading the audio tracks..." : L"This clip has no audio.")
+                                : L"Untick a track to leave it out of the export (e.g. your mic).");
+}
+static std::wstring g_edShownMsg;
+static void edLabels() {
+    auto mmss = [](double s2) { int m = (int)(s2 / 60); return fmt(L"%d:%05.2f", m, s2 - m * 60); };
+    bool running = false; { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.id == g_ed.itemId && q.state == Q_RUN) running = true; }
+    const bool have = g_ed.active && !g_ed.thumbs.empty();
+    std::wstring tl;
+    if (!g_ed.active) tl = L"No clip open";
+    else {
+        tl = mmss(edPosT()) + L" / " + mmss(g_ed.dur) + L"     ";
+        if (g_ed.tIn < 0 && g_ed.tOut < 0) tl += L"Whole clip";
+        else { double a = g_ed.tIn < 0 ? 0 : g_ed.tIn, b = g_ed.tOut < 0 ? g_ed.dur : g_ed.tOut; tl += L"Trim " + mmss(a) + L" - " + mmss(b) + fmt(L"  (%.2f s)", b - a); }
+        tl += L"     " + baseName(g_ed.path) + fmt(L"  %d fps", g_ed.fps);
+        if (g_ed.loading) tl += g_ed.gopsTotal ? fmt(L"     loading %d%%", g_ed.gopsDone * 100 / g_ed.gopsTotal) : std::wstring(L"     loading...");
+        if (running) tl += L"     (being exported - editing is locked)";
+    }
+    SetWindowTextW(H(IDE_TIME), tl.c_str());
+    if (g_ed.active && !g_ed.msg.empty() && g_ed.msg != g_edShownMsg) { g_edShownMsg = g_ed.msg; status(g_ed.msg); }
+    SetWindowTextW(H(IDE_PLAY), g_ed.play ? L"Pause (Space)" : L"Play (Space)");
+    for (int id : {IDE_IN, IDE_OUT, IDE_CLEAR, IDE_BLUR, IDE_TRIMONLY, IDE_QUEUE, IDE_TRKLIST}) EnableWindow(H(id), have && !running);
+    { bool queued = false; std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.id == g_ed.itemId && q.state == Q_WAIT && !q.now) queued = true;
+      SetWindowTextW(H(IDE_QUEUE), queued ? L"Remove from queue (Q)" : L"Add to queue (Q)"); }
+    for (int id : {IDE_SLIDER, IDE_PREV, IDE_NEXT, IDE_PLAY, IDE_QUARTER}) EnableWindow(H(id), have);
+    EnableWindow(H(IDE_PREVIEW), have && !g_ed.rendering);
+    InvalidateRect(H(IDE_WAVE), nullptr, FALSE);
+    HWND sl = H(IDE_SLIDER);
+    if (have && (g_ed.tIn >= 0 || g_ed.tOut >= 0)) { int a = (int)std::lround((g_ed.tIn < 0 ? 0 : g_ed.tIn) * g_ed.R), b = (int)std::lround((g_ed.tOut < 0 ? g_ed.dur : g_ed.tOut) * g_ed.R);
+                                                    SendMessageW(sl, TBM_SETSEL, TRUE, MAKELPARAM(a, std::max(a, b))); }
+    else SendMessageW(sl, TBM_CLEARSEL, TRUE, 0);
+}
+static void edSetPos(int p, bool fromSlider) {
+    if (g_ed.thumbs.empty()) return;
+    g_ed.pos = std::max(0, std::min((int)g_ed.thumbs.size() - 1, p)); g_ed.focusT = edPosT();
+    if (!fromSlider) SendMessageW(H(IDE_SLIDER), TBM_SETPOS, TRUE, g_ed.pos);
+    edLabels(); edRepaint();
+}
+static void edStop() { if (g_ed.play) { g_ed.play = 0; KillTimer(g_wnd, 8); edLabels(); edRepaint(); } }
+static void edPlay() {                                               // the preview if it covers the slider, else the clip itself
+    if (g_ed.play) { edStop(); return; }
+    if (g_ed.thumbs.empty()) return;
+    int k = edPvIndexAt(edPosT());
+    g_ed.play = k >= 0 ? 2 : 1; g_ed.pvFrame = std::max(0, k);
+    g_ed.playStartMs = (int64_t)GetTickCount64(); g_ed.playStartAt = g_ed.play == 2 ? g_ed.pvFrame : g_ed.pos;
+    if (g_ed.play == 1 && g_ed.pos >= (int)g_ed.thumbs.size() - 1) { g_ed.playStartAt = 0; edSetPos(0, false); }
+    SetTimer(g_wnd, 8, 8, nullptr); edLabels();
+}
+static void edTick() {                                               // playback: frame from the elapsed time (steady speed, whatever the timer does)
+    if (!g_ed.play) return;
+    double el = ((int64_t)GetTickCount64() - g_ed.playStartMs) / 1000.0 * (g_ed.quarter ? 0.25 : 1.0);
+    if (g_ed.play == 2) {
+        int n = (int)g_ed.pv->blurred.size(); int f = ((int)std::floor(g_ed.playStartAt + el * g_ed.pv->outFps)) % std::max(1, n);
+        if (f != g_ed.pvFrame) { g_ed.pvFrame = f; double t = g_ed.pv->t0 + f / g_ed.pv->outFps; g_ed.pos = std::max(0, std::min((int)g_ed.thumbs.size() - 1, (int)std::lround(t * g_ed.R)));
+                                 SendMessageW(H(IDE_SLIDER), TBM_SETPOS, TRUE, g_ed.pos); edRepaint(); }
+    } else {
+        int p = (int)std::floor(g_ed.playStartAt + el * g_ed.R);
+        if (p >= (int)g_ed.thumbs.size()) { edSetPos((int)g_ed.thumbs.size() - 1, false); edStop(); return; }
+        if (p != g_ed.pos) { g_ed.pos = p; g_ed.focusT = edPosT() + 1.0; SendMessageW(H(IDE_SLIDER), TBM_SETPOS, TRUE, p); edRepaint(); static int64_t lastL = 0; int64_t now = (int64_t)GetTickCount64(); if (now - lastL > 100) { lastL = now; edLabels(); } }
+    }
+}
+// the trim onto the clip in the list (a finished clip goes back to waiting, to be blended trimmed)
+static bool edApply(bool requeue) {
+    bool running = false, requeued = false;
+    {   std::lock_guard<std::mutex> l(g_qMtx);
+        for (auto& q : g_queue) if (q.id == g_ed.itemId) {
+            if (q.state == Q_RUN) { running = true; break; }
+            q.tIn = g_ed.tIn; q.tOut = g_ed.tOut; q.mute = g_ed.mute; q.mono = g_ed.mono;
+            if (requeue && q.state != Q_WAIT) { q.state = Q_WAIT; q.prog = 0; q.note.clear(); requeued = true; }
+        }
+    }
+    if (running) { g_ed.msg = L"This clip is being blended right now - wait for it (or cancel it in the list) to change it."; edLabels(); return false; }
+    refreshQueue();
+    if (requeued) g_ed.msg = L"The clip is waiting in the list again with this trim.";
+    edLabels(); return true;
+}
+static void edCloseThreads() {
+    g_ed.cancelScan = true; g_ed.cancelPrev = true; g_ed.cancelWave = true;
+    if (g_ed.scanTh.joinable()) g_ed.scanTh.join();
+    if (g_ed.prevTh.joinable()) g_ed.prevTh.join();
+    if (g_ed.waveTh.joinable()) g_ed.waveTh.join();
+    { MSG m; while (PeekMessageW(&m, g_wnd, WM_ED_WAVE, WM_ED_WAVE, PM_REMOVE)) delete (EdWave*)m.lParam; }
+    MSG m; while (PeekMessageW(&m, g_wnd, WM_ED_THUMBS, WM_ED_PREVIEW, PM_REMOVE)) { if (m.message == WM_ED_THUMBS) delete (EdThumbs*)m.lParam; else if (m.message == WM_ED_PREVIEW) delete (EdPrev*)m.lParam; }
+}
+static void libRelease();
+static void libScan();
+static void edTrackBoxes();
+// the page under the header: 0 clips (the list, the editor, blur and export settings), 1 the clip library, 2 recording settings
+static void unpark();
+static void setPage(int p) {
+    if (g_page == 1 && p != 1) libRelease();
+    g_page = p;
+    for (HWND h : g_clipCtls) ShowWindow(h, p == 0 ? SW_SHOW : SW_HIDE);
+    for (HWND h : g_libCtls) ShowWindow(h, p == 1 ? SW_SHOW : SW_HIDE);
+    for (HWND h : g_recCtls) ShowWindow(h, p == 2 ? SW_SHOW : SW_HIDE);
+    const int tabs[3] = {IDC_TAB_CLIPS, IDC_TAB_LIB, IDC_TAB_REC};
+    for (int i = 0; i < 3; i++) SendMessageW(H(tabs[i]), BM_SETCHECK, i == p ? BST_CHECKED : BST_UNCHECKED, 0);
+    if (p == 1) { g_parkLib = false; libScan(); }
+    if (p == 0 && g_parkItem && !g_ed.active) unpark();
+    SetFocus(p == 0 ? H(IDC_QUEUE) : p == 1 ? H(IDL_LIST) : H(IDC_MON));
+    RedrawWindow(g_wnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);   // no leftovers of the last page
+}
+static void edLabels();
+static void edRepaint();
+// unloads the open clip (the list entry stays): frees the pictures, preview and waveform
+static void closeEditor() {
+    if (!g_ed.active) return;
+    edStop(); edCloseThreads();
+    g_ed.thumbs.clear(); g_ed.thumbs.shrink_to_fit(); g_ed.pv.reset(); g_ed.rendering = false; g_ed.loading = false;
+    g_ed.tracks.clear(); g_ed.tracks.shrink_to_fit(); g_ed.waveLoading = false; g_ed.px.clear(); g_ed.px.shrink_to_fit();
+    g_ed.active = false; g_ed.itemId = 0; g_openItemId = 0;
+    SendMessageW(H(IDC_QUEUE), LB_SETSEL, FALSE, -1);
+    SendMessageW(H(IDE_SLIDER), TBM_SETRANGEMAX, TRUE, 0); SendMessageW(H(IDE_SLIDER), TBM_SETPOS, TRUE, 0);
+    edTrackBoxes(); edLabels(); edRepaint();
+}
+static void openEditor(int itemId) {
+    QItem it; bool found = false;
+    { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.id == itemId) { it = q; found = true; } }
+    if (!found) { status(L"Select a clip in the list first."); return; }
+    if (g_ed.active) { edStop(); edCloseThreads(); }
+    if (g_page != 0) setPage(0);
+    g_ed.active = true; g_ed.itemId = itemId; g_openItemId = itemId; g_ed.path = it.path; g_ed.fps = it.fps; g_ed.tIn = it.tIn; g_ed.tOut = it.tOut; g_ed.gen++;
+    g_ed.thumbs.clear(); g_ed.nLoaded = 0; g_ed.gopsDone = g_ed.gopsTotal = 0; g_ed.loading = true; g_ed.pos = 0; g_ed.dur = 0;
+    g_ed.pv.reset(); g_ed.rendering = false; g_ed.play = 0; g_ed.focusT = it.tIn > 0 ? it.tIn : 0.0;
+    g_ed.cancelScan = false; g_ed.cancelPrev = false; g_ed.cancelWave = false;
+    g_ed.tracks.clear(); g_ed.mute = it.mute; g_ed.mono = it.mono; g_ed.waveLoading = true;
+    g_ed.msg = L"Opened " + baseName(it.path) + L".  Keys: Left/Right step (Shift 1 s, Ctrl 10 s), Home/End, Space play, I start, O end, P preview blur.";
+    SendMessageW(H(IDE_SLIDER), TBM_SETRANGEMIN, FALSE, 0); SendMessageW(H(IDE_SLIDER), TBM_SETRANGEMAX, TRUE, 0); SendMessageW(H(IDE_SLIDER), TBM_SETPOS, TRUE, 0);
+    { std::lock_guard<std::mutex> l(g_qMtx); for (size_t i = 0; i < g_queue.size(); i++) if (g_queue[i].id == itemId) {
+        HWND lb = H(IDC_QUEUE);                              // already among the highlighted (Ctrl / Shift click): keep the others
+        if (SendMessageW(lb, LB_GETSEL, i, 0) <= 0) { PostMessageW(lb, LB_SETSEL, FALSE, -1); PostMessageW(lb, LB_SETSEL, TRUE, (LPARAM)i); }
+        PostMessageW(lb, LB_SETCARETINDEX, i, FALSE); } }
+    g_edShownMsg.clear(); edTrackBoxes(); edLabels(); edRepaint();
+    const int gen = g_ed.gen; const std::wstring path = it.path;
+    g_ed.waveTh = std::thread([gen, path] {                          // audio tracks and their waveforms (only while the editor is open)
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        auto post = [](EdWave* r) { if (!PostMessageW(g_wnd, WM_ED_WAVE, 0, (LPARAM)r)) delete r; };
+        MkvReader rd; if (!rd.open(path.c_str())) { EdWave* r = new EdWave(); r->gen = gen; r->end = true; post(r); return; }
+        int64_t t0 = INT64_MAX; uint64_t vnum = 0; for (auto& t : rd.tracks) if (t.type == 1) { vnum = t.num; break; }
+        for (auto& b : rd.blocks) if (b.track == vnum) t0 = std::min(t0, b.t);
+        if (t0 == INT64_MAX) t0 = 0;
+        std::vector<const MkvTrackInfo*> at;
+        { EdWave* r = new EdWave(); r->gen = gen; r->list = true;
+          for (auto& t : rd.tracks) if (t.type == 2) {
+              EdTrack e; e.num = t.num; e.decodable = audioDecodable(t);
+              int n = MultiByteToWideChar(CP_UTF8, 0, t.name.c_str(), (int)t.name.size(), nullptr, 0); e.name.resize((size_t)n);
+              if (n) MultiByteToWideChar(CP_UTF8, 0, t.name.c_str(), (int)t.name.size(), &e.name[0], n);
+              r->tracks.push_back(e); at.push_back(&t); }
+          post(r); }
+        for (size_t i = 0; i < at.size() && !g_ed.cancelWave; i++) {
+            if (!audioDecodable(*at[i])) continue;
+            EdWave* r = new EdWave(); r->gen = gen; r->index = (int)i;
+            if (trackEnvelope(rd, *at[i], t0, kEnvPerSec, r->env, &g_ed.cancelWave)) post(r); else delete r;
+        }
+        EdWave* r = new EdWave(); r->gen = gen; r->end = true; post(r);
+    });
+    g_ed.scanTh = std::thread([gen, path] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        ClipScanner sc; sc.cancel = &g_ed.cancelScan;
+        auto post = [](EdThumbs* r) { if (!PostMessageW(g_wnd, WM_ED_THUMBS, 0, (LPARAM)r)) delete r; };
+        if (!sc.open(path)) { EdThumbs* r = new EdThumbs(); r->gen = gen; r->end = true; r->err = sc.err; post(r); return; }
+        const double R = std::min({30.0, std::max(1.0, sc.fps), std::max(0.5, 1000.0 / std::max(0.1, sc.dur))});   // up to 30 pictures a second, 1000 at most
+        { EdThumbs* r = new EdThumbs(); r->gen = gen; r->dur = sc.dur; r->R = R; r->fps = (int)std::lround(sc.fps); post(r); }   // size first: the slider is usable right away
+        bool ok = sc.scanFocused(R, 416, [] { return g_ed.focusT.load(); }, [&](std::vector<std::pair<int, SmallFrame>>&& pics, int done, int total) {
+            EdThumbs* r = new EdThumbs(); r->gen = gen; r->pics = std::move(pics); r->done = done; r->total = total; post(r); });
+        EdThumbs* r = new EdThumbs(); r->gen = gen; r->end = true; if (!ok && sc.err != L"cancelled") r->err = sc.err; post(r);
+    });
+}
+static void edOnThumbs(EdThumbs* r) {
+    if (!g_ed.active || r->gen != g_ed.gen) { delete r; return; }
+    if (r->R > 0) {                                                  // the clip's size: slots for its pictures
+        g_ed.R = r->R; g_ed.dur = r->dur; g_ed.fps = r->fps ? r->fps : g_ed.fps;
+        int n = std::max(1, (int)std::ceil(g_ed.dur * g_ed.R - 1e-9));   // slot i: the picture at i / R s
+        g_ed.thumbs.assign((size_t)n, SmallFrame());
+        HWND sl = H(IDE_SLIDER); SendMessageW(sl, TBM_SETRANGEMIN, FALSE, 0); SendMessageW(sl, TBM_SETRANGEMAX, TRUE, n - 1);
+        SendMessageW(sl, TBM_SETPAGESIZE, 0, (LPARAM)std::max(1, (int)std::lround(g_ed.R))); SendMessageW(sl, TBM_SETLINESIZE, 0, 1);
+        edSetPos((int)std::lround(std::max(0.0, g_ed.tIn) * g_ed.R), false);
+    }
+    for (auto& pp : r->pics) if (pp.first >= 0 && pp.first < (int)g_ed.thumbs.size()) { g_ed.thumbs[(size_t)pp.first] = std::move(pp.second); g_ed.nLoaded++; }
+    if (r->total) { g_ed.gopsDone = r->done; g_ed.gopsTotal = r->total; }
+    if (r->end) { g_ed.loading = false; if (!r->err.empty()) g_ed.msg = L"Couldn't load the clip: " + r->err; }
+    edLabels(); if (!r->pics.empty() || r->end) edRepaint();
+    delete r;
+}
+static void edPreview() {
+    if (g_ed.thumbs.empty() || g_ed.rendering) return;
+    if (g_ed.prevTh.joinable()) g_ed.prevTh.join();
+    edStop();
+    double c = edPosT(), a = std::max(0.0, c - 1.25), b = std::min(g_ed.dur, a + 2.5); a = std::max(0.0, b - 2.5);
+    syncOpts(); BlendOpts o; { std::lock_guard<std::mutex> l(g_qMtx); o = g_opts; }
+    g_ed.rendering = true; g_ed.prevPct = 0; g_ed.cancelPrev = false; edLabels(); edRepaint();
+    const int gen = g_ed.gen; const std::wstring path = g_ed.path;
+    g_ed.prevTh = std::thread([o, a, b, gen, path] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        EdPrev* r = new EdPrev(); r->gen = gen; r->pv.reset(new PreviewSink()); r->pv->maxW = 640;
+        BlendCfg c; std::wstring err;
+        if (makeBlendCfg(o, true, c, err)) {
+            c.tIn = a; c.tOut = b; c.preview = r->pv.get(); int last = -1;
+            if (!previewClip(path, c, g_ed.cancelPrev, [&](double p, double sp) { int pct = (int)(p * 100); if (sp < 0) pct /= 4; if (pct != last) { last = pct; PostMessageW(g_wnd, WM_ED_PROGRESS, 1, pct); } }, err)) r->err = err;
+        } else r->err = err;
+        if (!PostMessageW(g_wnd, WM_ED_PREVIEW, 0, (LPARAM)r)) delete r;
+    });
+}
+static void edOnPreview(EdPrev* r) {
+    if (!g_ed.active || r->gen != g_ed.gen) { delete r; return; }
+    g_ed.rendering = false;
+    if (!r->err.empty()) g_ed.msg = r->err == L"cancelled" ? L"Preview cancelled." : L"Preview failed: " + r->err;
+    else {
+        g_ed.pv = std::move(r->pv); g_ed.msg = L"Preview: " + std::wstring(g_ed.pv->info.begin(), g_ed.pv->info.end());
+        edSetPos((int)std::lround(g_ed.pv->t0 * g_ed.R), false); edPlay();
+    }
+    edLabels(); edRepaint(); delete r;
+}
+static void edOnWave(EdWave* r) {
+    if (!g_ed.active || r->gen != g_ed.gen) { delete r; return; }
+    if (r->list) { g_ed.tracks = std::move(r->tracks); edTrackBoxes(); }
+    if (r->index >= 0 && r->index < (int)g_ed.tracks.size()) g_ed.tracks[(size_t)r->index].env = std::move(r->env);
+    if (r->end) { g_ed.waveLoading = false; edTrackBoxes(); }
+    InvalidateRect(H(IDE_WAVE), nullptr, FALSE); delete r;
+}
+static void edToggleTrack(int i, bool keep) {
+    if (i < 0 || i >= (int)g_ed.tracks.size()) return;
+    const uint64_t n = g_ed.tracks[(size_t)i].num;
+    if (keep == !edMuted(n)) return;
+    const std::vector<uint64_t> before = g_ed.mute;
+    g_ed.mute.erase(std::remove(g_ed.mute.begin(), g_ed.mute.end(), n), g_ed.mute.end());
+    if (!keep) g_ed.mute.push_back(n);
+    if (!edApply(false)) { g_ed.mute = before; edTrackBoxes(); return; }   // being blended: undo the click
+    int kept = 0; for (auto& t : g_ed.tracks) kept += !edMuted(t.num);
+    g_ed.msg = fmt(L"Track %d %s: the export has %d of %d audio track%s.", i + 1, keep ? L"kept" : L"muted", kept, (int)g_ed.tracks.size(), g_ed.tracks.size() == 1 ? L"" : L"s");
+    edLabels();
+}
+// "Blur & export" / "Trim only": queue this clip with the trim, kept tracks and size, and start
+static void edExport(bool blur) {
+    if (g_ed.thumbs.empty()) return;
+    const int preset = std::max(0, std::min(kNumSizePresets - 1, g_set.outPreset));
+    const bool del = g_set.deleteOriginals, copy = g_set.copyDone;
+    const bool trimmed = g_ed.tIn > 0 || g_ed.tOut > 0;
+    if (!blur && !trimmed && g_ed.mute.empty() && g_ed.mono.empty() && preset == 0) { g_ed.msg = L"Nothing to do: mark a start / end, untick or make mono an audio track, or pick a Discord size first."; edLabels(); return; }
+    {   std::lock_guard<std::mutex> l(g_qMtx);
+        for (auto& qi : g_queue) if (qi.id == g_ed.itemId) {
+            if (qi.state == Q_RUN) return;
+            qi.tIn = g_ed.tIn; qi.tOut = g_ed.tOut; qi.mute = g_ed.mute; qi.mono = g_ed.mono; qi.blur = blur; qi.preset = preset; qi.delAfter = del; qi.copyAfter = copy;
+            qi.state = Q_WAIT; qi.now = true; qi.prog = 0; qi.note.clear();
+        }
+    }
+    syncOpts();
+    startWorker(false); refreshQueue();
+    std::wstring m = blur ? L"Blurring" : (preset ? L"Exporting" : L"Trimming (no re-encode, takes a moment)");
+    m += trimmed ? L" this part" : L" the clip";
+    if (preset) m += L" for " + std::wstring(kSizePresets[preset].name);
+    m += L" - progress in the list on the left";
+    if (del) m += L"; the original goes to the Recycle Bin once the result is checked";
+    if (copy) m += L"; it's copied to the clipboard when done";
+    g_ed.msg = m + L"."; edLabels();
+}
+// "Add to queue" (Q): the open clip goes into the queue with its trim and tracks, and the next clip that isn't queued yet opens -
+// go through your clips one by one, then press Blend queue. On a queued clip: takes it back out.
+static void edQueue() {
+    if (!g_ed.active) return;
+    int state = -1; std::wstring name = baseName(g_ed.path);
+    {   std::lock_guard<std::mutex> l(g_qMtx);
+        for (auto& qi : g_queue) if (qi.id == g_ed.itemId) {
+            if (qi.state == Q_RUN) return;
+            qi.tIn = g_ed.tIn; qi.tOut = g_ed.tOut; qi.mute = g_ed.mute; qi.mono = g_ed.mono;
+            if (qi.state == Q_WAIT && !qi.now) qi.state = Q_IDLE;                                  // take it out
+            else { qi.state = Q_WAIT; qi.now = false; qi.blur = true; qi.preset = -1; qi.delAfter = false; qi.copyAfter = false; qi.prog = 0; qi.note.clear(); }
+            state = qi.state;
+        }
+    }
+    if (state < 0) return;
+    refreshQueue();
+    if (state == Q_IDLE) { g_ed.msg = name + L" taken out of the queue (its trim stays)."; edLabels(); return; }
+    int queued = 0, next = 0; bool after = false;
+    {   std::lock_guard<std::mutex> l(g_qMtx);
+        for (auto& qi : g_queue) { queued += qi.state == Q_WAIT && !qi.now; if (qi.id == g_ed.itemId) after = true; else if (after && !next && qi.state == Q_IDLE) next = qi.id; }
+        if (!next) for (auto& qi : g_queue) if (qi.state == Q_IDLE && qi.id != g_ed.itemId) { next = qi.id; break; }
+    }
+    const std::wstring part = g_ed.tIn > 0 || g_ed.tOut > 0 ? fmt(L" (%.2f - %.2f s)", g_ed.tIn < 0 ? 0 : g_ed.tIn, g_ed.tOut < 0 ? g_ed.dur : g_ed.tOut) : std::wstring(L" (whole clip)");
+    std::wstring m = L"Queued " + name + part + fmt(L" - %d in the queue.", queued);
+    if (next) { openEditor(next); m += L" Opened the next clip: " + baseName(g_ed.path) + L". Press Blend queue when you're done."; }
+    else m += L" That was the last one - press Blend queue (bottom left) to blur them all.";
+    g_ed.msg = m; g_edShownMsg.clear(); edLabels();
+}
+// the "To DaVinci" shortcut: a key message only reaches this thread when a Clipper window has the keyboard focus, and it's also
+// checked that Clipper is the foreground window - no global hotkey, no keyboard hook, nothing seen while a game or Resolve is in front
+static void libCommand(int id);
+static bool resolveKey(const MSG& m) {
+    const WORD k = g_set.resolveKey;
+    if (!LOBYTE(k) || (m.message != WM_KEYDOWN && m.message != WM_SYSKEYDOWN) || m.wParam != LOBYTE(k) || (m.lParam & (1 << 30))) return false;
+    if (GetForegroundWindow() != g_wnd) return false;
+    { wchar_t cls[32] = {}; HWND f = GetFocus(); if (f) GetClassNameW(f, cls, 32);
+      if (!_wcsicmp(cls, HOTKEY_CLASSW)) return false;                                  // setting a shortcut
+      if ((!_wcsicmp(cls, L"Edit") || !_wcsicmp(cls, L"ComboBox")) && !(HIBYTE(k) & (HOTKEYF_CONTROL | HOTKEYF_ALT))) return false; }   // typing
+    BYTE mods = 0;
+    if (GetKeyState(VK_SHIFT) < 0) mods |= HOTKEYF_SHIFT;
+    if (GetKeyState(VK_CONTROL) < 0) mods |= HOTKEYF_CONTROL;
+    if (GetKeyState(VK_MENU) < 0) mods |= HOTKEYF_ALT;
+    if ((mods & (HOTKEYF_SHIFT | HOTKEYF_CONTROL | HOTKEYF_ALT)) != (HIBYTE(k) & (HOTKEYF_SHIFT | HOTKEYF_CONTROL | HOTKEYF_ALT))) return false;
+    if (g_page == 1) libCommand(IDL_RESOLVE);
+    else { if (g_page != 0) setPage(0); SendMessageW(g_wnd, WM_COMMAND, MAKEWPARAM(IDC_RESOLVE, BN_CLICKED), (LPARAM)H(IDC_RESOLVE)); }
+    return true;
+}
+// keys while the editor is open (before the dialog navigation sees them); true: handled
+static bool edKey(const MSG& m) {
+    if (!g_ed.active || g_page != 0 || m.message != WM_KEYDOWN) return false;
+    if (GetForegroundWindow() != g_wnd) return false;
+    { wchar_t cls[32] = {}; HWND f = GetFocus(); if (f) GetClassNameW(f, cls, 32);           // typing in a box / picking in a list: not for the editor
+      if (!_wcsicmp(cls, L"Edit") || !_wcsicmp(cls, L"ComboBox") || !_wcsicmp(cls, HOTKEY_CLASSW) || (f && f == H(IDE_TRKLIST) && (m.wParam == VK_SPACE || m.wParam == VK_UP || m.wParam == VK_DOWN))) return false; }
+    bool shift = GetKeyState(VK_SHIFT) < 0, ctrl = GetKeyState(VK_CONTROL) < 0;
+    int step = shift ? (int)std::lround(g_ed.R) : (ctrl ? (int)std::lround(g_ed.R * 10) : 1);
+    switch (m.wParam) {
+    case VK_LEFT: edStop(); edSetPos(g_ed.pos - step, false); return true;
+    case VK_RIGHT: edStop(); edSetPos(g_ed.pos + step, false); return true;
+    case VK_HOME: edStop(); edSetPos(0, false); return true;
+    case VK_END: edStop(); edSetPos((int)g_ed.thumbs.size() - 1, false); return true;
+    case VK_SPACE: edPlay(); return true;
+    case 'I': case VK_OEM_4: SendMessageW(g_wnd, WM_COMMAND, IDE_IN, 0); return true;    // I or [
+    case 'O': case VK_OEM_6: SendMessageW(g_wnd, WM_COMMAND, IDE_OUT, 0); return true;   // O or ]
+    case 'P': edPreview(); return true;
+    case 'Q': edQueue(); return true;
+    }
+    return false;
+}
+// returns true if it handled the command
+static bool edCommand(int id) {
+    switch (id) {
+    case IDE_PREV: edStop(); edSetPos(g_ed.pos - 1, false); return true;
+    case IDE_NEXT: edStop(); edSetPos(g_ed.pos + 1, false); return true;
+    case IDE_PLAY: edPlay(); return true;
+    case IDE_IN: { if (g_ed.thumbs.empty()) return true; double p = edPosT(); g_ed.tIn = p <= 0.0001 ? -1 : p;
+                   if (g_ed.tOut >= 0 && g_ed.tOut <= p + 0.05) g_ed.tOut = -1; edApply(false); g_ed.msg = fmt(L"Start set at %.2f s.", p); edLabels(); return true; }
+    case IDE_OUT: { if (g_ed.thumbs.empty()) return true; double p = edPosT() + 1.0 / g_ed.R, a = g_ed.tIn < 0 ? 0 : g_ed.tIn;
+                    if (p <= a + 0.05) { g_ed.msg = L"The end has to be after the start."; edLabels(); return true; }
+                    g_ed.tOut = p >= g_ed.dur - 0.0001 ? -1 : p; edApply(false); g_ed.msg = fmt(L"End set at %.2f s.", p); edLabels(); return true; }
+    case IDE_CLEAR: g_ed.tIn = g_ed.tOut = -1; edApply(false); g_ed.msg = L"Trim cleared: the whole clip is blended."; edLabels(); return true;
+    case IDE_PREVIEW: edPreview(); return true;
+    case IDE_QUARTER: g_ed.quarter = SendMessageW(H(IDE_QUARTER), BM_GETCHECK, 0, 0) == BST_CHECKED;
+                      if (g_ed.play) { int mode = g_ed.play; edStop(); (void)mode; edPlay(); } return true;
+    case IDE_BLUR: edExport(true); return true;
+    case IDE_TRIMONLY: edExport(false); return true;
+    case IDE_QUEUE: edQueue(); return true;
+    case IDE_TRKMONO: edToggleMono(); return true;
+    case IDE_COPY: g_set.copyDone = SendMessageW(H(IDE_COPY), BM_GETCHECK, 0, 0) == BST_CHECKED; saveSettings(g_set); syncOpts();
+        status(g_set.copyDone ? L"Each finished export is put on the clipboard: switch to Discord (or a chat or folder) and press Ctrl+V." : L"Finished exports aren't copied to the clipboard."); return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- clip library
+// Every clip in the save folder (and the watch folder), newest first, with a picture of each. Thumbnails are decoded on the
+// GPU's video decoder (one keyframe per clip) only while this view is open; everything is freed when it closes.
+#define WM_LIB_THUMB (WM_APP + 13)   // lParam: LibThumb*
+static const int kLibMax = 400;      // the newest this many clips get a picture
+struct LibItem { std::wstring path; uint64_t size = 0; FILETIME mt{}; double dur = -1, fps = 0; int img = 0; };
+struct LibThumb { int gen = 0; int index = -1; SmallFrame f; double dur = 0, fps = 0; bool ok = false; };
+struct LibState {
+    bool active = false; int gen = 0; std::vector<LibItem> all; HIMAGELIST il = nullptr; int tw = 160, th = 90;
+    std::thread worker; std::atomic<bool> cancel{false}; std::vector<uint32_t> px;
+};
+static LibState g_lib;
+static std::wstring libLabel(const LibItem& it) {
+    std::wstring n = baseName(it.path); size_t dot = n.find_last_of(L'.'); if (dot != std::wstring::npos) n = n.substr(0, dot);
+    std::wstring d;
+    if (it.dur >= 0) { int m = (int)(it.dur / 60); d = fmt(L"%d:%02d", m, (int)(it.dur - m * 60)); if (it.fps > 0) d += fmt(L", %d fps", (int)std::lround(it.fps)); d += L", "; }
+    d += it.size >= 1000000000ull ? fmt(L"%.1f GB", it.size / 1e9) : fmt(L"%.0f MB", std::max(0.1, it.size / 1e6));
+    return n + L"  (" + d + L")";
+}
+static void libStopThread() {
+    g_lib.cancel = true; if (g_lib.worker.joinable()) g_lib.worker.join();
+    MSG m; while (PeekMessageW(&m, g_wnd, WM_LIB_THUMB, WM_LIB_THUMB, PM_REMOVE)) delete (LibThumb*)m.lParam;
+}
+static void libFill() {                                              // the list view from g_lib.all and the search text
+    HWND lv = H(IDL_LIST);
+    wchar_t q[256]; GetWindowTextW(H(IDL_SEARCH), q, 256); std::wstring ql = q; for (auto& c : ql) c = (wchar_t)towlower(c);
+    SendMessageW(lv, WM_SETREDRAW, FALSE, 0); ListView_DeleteAllItems(lv);
+    int n = 0;
+    for (size_t i = 0; i < g_lib.all.size(); i++) {
+        std::wstring nm = baseName(g_lib.all[i].path); for (auto& c : nm) c = (wchar_t)towlower(c);
+        if (!ql.empty() && nm.find(ql) == std::wstring::npos) continue;
+        std::wstring lbl = libLabel(g_lib.all[i]);
+        LVITEMW it{}; it.mask = LVIF_TEXT | LVIF_IMAGE | LVIF_PARAM; it.iItem = n++; it.pszText = (LPWSTR)lbl.c_str(); it.iImage = g_lib.all[i].img; it.lParam = (LPARAM)i;
+        ListView_InsertItem(lv, &it);
+    }
+    SendMessageW(lv, WM_SETREDRAW, TRUE, 0); InvalidateRect(lv, nullptr, TRUE);
+    SetWindowTextW(H(IDL_INFO), (fmt(L"%d clip%s", n, n == 1 ? L"" : L"s") + (ql.empty() ? L"" : L" matching") + L".  Double-click to open in the editor (trim, mute tracks, Discord export). Ctrl+C copies, Delete recycles.").c_str());
+}
+static void libScan() {                                              // the folders -> g_lib.all (newest first) and start the thumbnails
+    libStopThread(); g_lib.active = true;
+    g_lib.gen++; g_lib.all.clear();
+    std::vector<std::wstring> dirs{g_set.dir};
+    if (!g_set.watchDir.empty() && _wcsicmp(normDir(g_set.watchDir).c_str(), normDir(g_set.dir).c_str()) != 0) dirs.push_back(g_set.watchDir);
+    for (auto& d : dirs) {
+        WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((d + L"\\*").c_str(), &fd); if (fh == INVALID_HANDLE_VALUE) continue;
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !isVideoExt(fd.cFileName)) continue;
+            LibItem it; it.path = d + L"\\" + fd.cFileName; it.size = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow; it.mt = fd.ftLastWriteTime; g_lib.all.push_back(it);
+        } while (FindNextFileW(fh, &fd));
+        FindClose(fh);
+    }
+    std::sort(g_lib.all.begin(), g_lib.all.end(), [](const LibItem& a, const LibItem& b) { return CompareFileTime(&a.mt, &b.mt) > 0; });
+    if (g_lib.il) { ImageList_Destroy(g_lib.il); g_lib.il = nullptr; }
+    g_lib.tw = S(160); g_lib.th = S(90);
+    g_lib.il = ImageList_Create(g_lib.tw, g_lib.th, ILC_COLOR24, 16, 16);
+    {   HDC sdc = GetDC(g_wnd); HDC dc = CreateCompatibleDC(sdc); HBITMAP bm = CreateCompatibleBitmap(sdc, g_lib.tw, g_lib.th); HGDIOBJ ob = SelectObject(dc, bm);
+        RECT r{0, 0, g_lib.tw, g_lib.th}; HBRUSH b = CreateSolidBrush(RGB(30, 32, 36)); FillRect(dc, &r, b); DeleteObject(b);
+        SelectObject(dc, ob); ImageList_Add(g_lib.il, bm, nullptr); DeleteObject(bm); DeleteDC(dc); ReleaseDC(g_wnd, sdc); }   // 0: still loading
+    ListView_SetImageList(H(IDL_LIST), g_lib.il, LVSIL_NORMAL);
+    ListView_SetIconSpacing(H(IDL_LIST), g_lib.tw + S(24), g_lib.th + S(44));
+    libFill();
+    std::vector<std::wstring> paths; for (size_t i = 0; i < g_lib.all.size() && i < (size_t)kLibMax; i++) paths.push_back(g_lib.all[i].path);
+    if (paths.empty()) return;
+    g_lib.cancel = false; const int gen = g_lib.gen, tw = g_lib.tw;
+    g_lib.worker = std::thread([paths, gen, tw] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        FrameGrabber g;
+        for (size_t i = 0; i < paths.size() && !g_lib.cancel; i++) {
+            LibThumb* r = new LibThumb(); r->gen = gen; r->index = (int)i;
+            r->ok = g.grab(paths[i], 0.33, tw, r->f, r->dur, r->fps);
+            if (!PostMessageW(g_wnd, WM_LIB_THUMB, 0, (LPARAM)r)) delete r;
+        }
+    });
+}
+static void libOnThumb(LibThumb* r) {
+    if (!g_lib.active || r->gen != g_lib.gen || r->index < 0 || r->index >= (int)g_lib.all.size()) { delete r; return; }
+    LibItem& it = g_lib.all[(size_t)r->index];
+    if (r->ok) {
+        it.dur = r->dur; it.fps = r->fps;
+        HDC sdc = GetDC(g_wnd); HDC dc = CreateCompatibleDC(sdc); HBITMAP bm = CreateCompatibleBitmap(sdc, g_lib.tw, g_lib.th); HGDIOBJ ob = SelectObject(dc, bm);
+        RECT rc{0, 0, g_lib.tw, g_lib.th}; FillRect(dc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH)); drawSmall(dc, rc, r->f, g_lib.px);
+        SelectObject(dc, ob); int k = ImageList_Add(g_lib.il, bm, nullptr); DeleteObject(bm); DeleteDC(dc); ReleaseDC(g_wnd, sdc);
+        if (k > 0) it.img = k;
+    }
+    HWND lv = H(IDL_LIST); LVFINDINFOW fi{}; fi.flags = LVFI_PARAM; fi.lParam = (LPARAM)r->index;
+    int row = ListView_FindItem(lv, -1, &fi);
+    if (row >= 0) { std::wstring lbl = libLabel(it); LVITEMW li{}; li.mask = LVIF_TEXT | LVIF_IMAGE; li.iItem = row; li.pszText = (LPWSTR)lbl.c_str(); li.iImage = it.img; ListView_SetItem(lv, &li); }
+    delete r;
+}
+static std::vector<std::wstring> libSelected() {
+    std::vector<std::wstring> out; HWND lv = H(IDL_LIST);
+    for (int i = ListView_GetNextItem(lv, -1, LVNI_SELECTED); i >= 0; i = ListView_GetNextItem(lv, i, LVNI_SELECTED)) {
+        LVITEMW li{}; li.mask = LVIF_PARAM; li.iItem = i; if (ListView_GetItem(lv, &li) && li.lParam >= 0 && li.lParam < (LPARAM)g_lib.all.size()) out.push_back(g_lib.all[(size_t)li.lParam].path);
+    }
+    return out;
+}
+// leaving the library (or parking while you game): stop the pictures and free everything
+static void libRelease() {
+    libStopThread(); g_lib.active = false; g_lib.gen++;
+    ListView_DeleteAllItems(H(IDL_LIST)); ListView_SetImageList(H(IDL_LIST), nullptr, LVSIL_NORMAL);
+    if (g_lib.il) { ImageList_Destroy(g_lib.il); g_lib.il = nullptr; }
+    g_lib.all.clear(); g_lib.all.shrink_to_fit(); g_lib.px.clear(); g_lib.px.shrink_to_fit();
+}
+static void libCommand(int id) {
+    std::vector<std::wstring> sel = libSelected();
+    auto need = [&]() { if (sel.empty()) { status(L"Select a clip first."); return false; } return true; };
+    switch (id) {
+    case IDL_REFRESH: libScan(); break;
+    case IDL_CLEARWAVS: {                                            // every "Audio tracks" folder Clipper knows about -> Recycle Bin
+        std::vector<std::wstring> dirs{normDir(g_set.dir)}; if (!g_set.watchDir.empty()) dirs.push_back(normDir(g_set.watchDir));
+        auto dirOf = [](const std::wstring& p) { size_t sl = p.find_last_of(L"\\/"); return sl == std::wstring::npos ? std::wstring() : normDir(p.substr(0, sl)); };
+        { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) { dirs.push_back(dirOf(q.path)); if (!q.out.empty()) dirs.push_back(dirOf(q.out)); } }
+        std::vector<std::wstring> files, subs; uint64_t bytes = 0;
+        for (auto& d : dirs) {
+            if (d.empty()) continue;
+            const std::wstring sub = d + L"\\Audio tracks";
+            bool seen = false; for (auto& x : subs) if (!_wcsicmp(x.c_str(), sub.c_str())) seen = true; if (seen) continue;
+            subs.push_back(sub);
+            WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((sub + L"\\*.wav").c_str(), &fd); if (fh == INVALID_HANDLE_VALUE) continue;
+            do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) { files.push_back(sub + L"\\" + fd.cFileName); bytes += ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow; } } while (FindNextFileW(fh, &fd));
+            FindClose(fh);
+        }
+        // the To DaVinci ones in %TEMP%\Clipper\Audio tracks (deleted for good: they're temp files)
+        const std::wstring troot = wavTempRoot(); int tn = 0; uint64_t tb = 0; std::vector<std::wstring> tdirs;
+        { std::function<void(const std::wstring&)> scan = [&](const std::wstring& d) { WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((d + L"\\*").c_str(), &fd); if (fh == INVALID_HANDLE_VALUE) return;
+              do { std::wstring n = fd.cFileName; if (n == L"." || n == L"..") continue;
+                   if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { if (d == troot) tdirs.push_back(d + L"\\" + n); scan(d + L"\\" + n); }
+                   else { tn++; tb += ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow; } } while (FindNextFileW(fh, &fd));
+              FindClose(fh); };
+          scan(troot); }
+        if (files.empty() && !tn) { status(L"No track WAVs to clear."); break; }
+        std::wstring q = tn ? fmt(L"Delete the %d WAV file%s (%.1f MB) To DaVinci made in %%TEMP%%\\Clipper?", tn, tn == 1 ? L"" : L"s", tb / 1048576.0) : std::wstring();
+        if (!files.empty()) q += (q.empty() ? L"" : L"\n\nAlso m") + std::wstring(q.empty() ? L"M" : L"") + fmt(L"ove %d older WAV file%s (%.1f MB) from \"Audio tracks\" folders next to clips to the Recycle Bin?", (int)files.size(), files.size() == 1 ? L"" : L"s", bytes / 1048576.0);
+        q += L"\n\nYour clips aren't touched. To DaVinci makes the WAVs again when needed (a Resolve project that uses them will show them as offline until you send the clip again).";
+        if (MessageBoxW(g_wnd, q.c_str(), L"Clear track WAVs", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) break;
+        for (auto& d : tdirs) deleteTree(d);
+        int tleft = 0; { std::function<void(const std::wstring&)> cnt = [&](const std::wstring& d) { WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((d + L"\\*").c_str(), &fd); if (fh == INVALID_HANDLE_VALUE) return;
+              do { std::wstring n = fd.cFileName; if (n == L"." || n == L"..") continue; if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) cnt(d + L"\\" + n); else tleft++; } while (FindNextFileW(fh, &fd)); FindClose(fh); };
+          cnt(troot); }
+        if (files.empty()) { status(!tleft ? fmt(L"Deleted %d WAV file%s.", tn, tn == 1 ? L"" : L"s") : fmt(L"Deleted %d of %d WAVs (%d are open in DaVinci Resolve - close that project and press it again).", tn - tleft, tn, tleft)); break; }
+        std::wstring from; for (auto& f2 : files) { from += f2; from.push_back(0); } from.push_back(0);
+        SHFILEOPSTRUCTW op{}; op.hwnd = g_wnd; op.wFunc = FO_DELETE; op.pFrom = from.c_str(); op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_SILENT;
+        const bool ok = SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+        for (auto& x : subs) RemoveDirectoryW(x.c_str());              // only goes if it's empty now
+        int left = 0; for (auto& f2 : files) if (GetFileAttributesW(f2.c_str()) != INVALID_FILE_ATTRIBUTES) left++;
+        status((tn ? fmt(L"Deleted %d of %d temp WAVs. ", tn - tleft, tn) : std::wstring())
+               + (ok && !left ? fmt(L"Moved %d older WAV file%s to the Recycle Bin.", (int)files.size(), files.size() == 1 ? L"" : L"s")
+                              : fmt(L"Moved %d of %d older WAVs to the Recycle Bin.", (int)files.size() - left, (int)files.size()))
+               + (left || tleft ? L" Some are open in DaVinci Resolve - close that project and press it again." : L""));
+        break;
+    }
+    case IDL_OPEN: if (need()) addPaths({sel[0]}, false, false, true); break;   // into the clip list and the editor (the Clips page)
+    case IDL_ADD: if (need()) addPaths(sel, false, false); break;
+    case IDL_COPY: if (need()) status(copyFilesToClipboard(g_wnd, sel) ? fmt(L"Copied %d file%s to the clipboard - paste into Discord, a chat or a folder (Ctrl+V).", (int)sel.size(), sel.size() == 1 ? L"" : L"s") : std::wstring(L"Couldn't copy to the clipboard.")); break;
+    case IDL_SHOW: if (need()) { std::wstring a = L"/select,\"" + sel[0] + L"\""; ShellExecuteW(nullptr, L"open", L"explorer.exe", a.c_str(), nullptr, SW_SHOWNORMAL); } break;
+    case IDL_RESOLVE: if (need()) { std::stable_sort(sel.begin(), sel.end(), [](const std::wstring& a, const std::wstring& b) { return clipTimeOf(a) < clipTimeOf(b); });   // in clipping order
+        status(L"Preparing for DaVinci Resolve..."); sendToResolve(sel); } break;
+    case IDL_WAVS: if (need()) { status(L"Writing track WAVs..."); trackWavsAsync(sel, true, true); } break;   // remade (fixes ones from before the click fix)
+    case IDL_DELETE: {
+        if (!need()) break;
+        bool busy = false; { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.state == Q_RUN) for (auto& p : sel) if (!_wcsicmp(p.c_str(), q.path.c_str())) busy = true; }
+        if (busy) { status(L"One of these clips is being blended right now - cancel that first."); break; }
+        std::wstring q = sel.size() == 1 ? L"Move " + baseName(sel[0]) + L" to the Recycle Bin?" : fmt(L"Move these %d clips to the Recycle Bin?", (int)sel.size());
+        if (MessageBoxW(g_wnd, q.c_str(), L"Clipper", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) break;
+        int n = 0; for (auto& p : sel) n += recycleFile(p);
+        status(fmt(L"Moved %d clip%s to the Recycle Bin.", n, n == 1 ? L"" : L"s")); libScan(); break;
+    }
+    }
+}
+
+// While you play, nothing of the editor or library stays in memory: two minutes after Clipper loses the focus (or when it's
+// minimized) the open clip's pictures, preview and waveform and the library's thumbnails are freed; they come back when you return.
+static void park() {
+    if (g_ed.rendering) { SetTimer(g_wnd, 9, 120000, nullptr); return; }   // a preview is rendering: let it finish
+    if (g_ed.active) { g_parkItem = g_ed.itemId; closeEditor(); }
+    if (g_lib.active) { libRelease(); g_parkLib = true; }
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
+static void unpark() {
+    if (g_parkItem && !g_ed.active && g_page == 0) {
+        int id = g_parkItem; g_parkItem = 0; bool there = false;
+        { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.id == id) there = true; }
+        if (there) openEditor(id);
+    }
+    if (g_parkLib && g_page == 1) { g_parkLib = false; libScan(); }
+}
+
+static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_HWINFO: updateHwInfo(); return 0;
+    case WM_RESOLVEFIX: { std::unique_ptr<std::wstring> w((std::wstring*)lp); resolveFixRequest(*w); return 0; }
+    case WM_HOTKEY: if (wp == 1) saveClip(); else if (wp == 2) recToggle(); return 0;
+    case WM_TIMER:
+        if (wp == 8) { edTick(); return 0; }                          // editor playback
+        if (wp == 10) { updateClipButton(); return 0; }              // the recording's clock in the header
+        if (wp == 9) { KillTimer(hw, 9); park(); return 0; }         // 2 minutes in another app
+        if (wp == 3) { KillTimer(hw, 3); startRecorder(true); return 0; }   // retry after a GPU/display problem
+        if (wp == 4) {
+            if (IsWindowVisible(hw) && !IsIconic(hw)) {
+                refreshTracks();
+                std::wstring t = L"Clipper";
+                int lf = g_rec.liveFps;
+                if (g_rec.run && lf >= 0) {
+                    t += fmt(L"   -   screen delivering %d new fps (recording %d)", lf, g_set.fps);
+                    if (lf < g_set.fps * 3 / 4 && lf >= 50 && lf <= 62 && g_rec.refreshHz > 70) t += L"   <- Windows is pacing the desktop at 60 Hz";
+                    { const int lp = g_rec.dgLoop.load(); if (lp > 0 && lp < g_set.fps * 9 / 10) t += fmt(L"   <- Clipper's capture only ran %d times/s (it was held up)", lp); }
+                    { const int mg = g_rec.mergedPerS.load(); if (mg > 0) t += fmt(L"   (%d/s more updates came too close together to keep apart)", mg); }
+                }
+                wchar_t cur[256]; GetWindowTextW(hw, cur, 256);
+                if (t != cur) SetWindowTextW(hw, t.c_str());
+            }
+            return 0;
+        }
+        if (wp == 1) KillTimer(hw, 1);
+        SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1); // hand unused pages back to Windows
+        return 0;
+    case WM_RESTART: {
+        std::wstring* p = (std::wstring*)lp; status(*p);
+        g_restarts++; g_lastRestart = *p; g_lastRestartT = GetTickCount64(); delete p;
+        startRecorder(true);
+        return 0;
+    }
+    case WM_RECYCLE: return recycleNow(*(const std::wstring*)lp) ? 1 : 0;
+    case WM_STATUS: { std::wstring* p = (std::wstring*)lp; status(*p); delete p; return 0; }
+    case WM_BLENDDONE: {
+        std::wstring* p = (std::wstring*)lp; status(*p); delete p;
+        g_blendRunning = false; if (g_blendThread.joinable()) g_blendThread.join();
+        setGpuPriority(true);
+        refreshQueue(); SetTimer(hw, 1, 2000, nullptr);   // trim memory afterwards
+        if (wp == 0 && g_qAddedWhileRunning && workToDo(g_runAll)) startWorker(g_runAll);   // added just as the worker finished
+        else g_runAll = false;
+        return 0;
+    }
+    case WM_QREFRESH: refreshQueue(); return 0;
+    case WM_WATCHADD: { std::wstring* p = (std::wstring*)lp; addPaths({*p}, true, true); delete p; return 0; }
+    case WM_COPYFILE: { std::wstring* p = (std::wstring*)lp;
+        status(copyFileToClipboard(hw, *p) ? L"Copied to the clipboard: " + baseName(*p) + L" - paste it into Discord, a chat or a folder (Ctrl+V)." : L"Couldn't copy " + baseName(*p) + L" to the clipboard.");
+        delete p; return 0; }
+    case WM_COPYDATA: {                                               // files from "Frame blend with Clipper" (another Clipper started by Explorer)
+        const COPYDATASTRUCT* cd = (const COPYDATASTRUCT*)lp;
+        if (!cd || cd->dwData != 0xC11B || !cd->lpData || cd->cbData < sizeof(wchar_t)) return FALSE;
+        std::wstring all((const wchar_t*)cd->lpData, cd->cbData / sizeof(wchar_t)); std::vector<std::wstring> paths; std::wstring cur;
+        for (wchar_t ch : all) { if (ch == L'\n' || ch == 0) { if (!cur.empty()) paths.push_back(cur); cur.clear(); } else cur += ch; }
+        if (!cur.empty()) paths.push_back(cur);
+        if (IsIconic(hw)) ShowWindow(hw, SW_RESTORE);
+        addPaths(paths, true, false);
+        return TRUE;
+    }
+    case WM_CLIPDONE: {
+        ClipDone* p = (ClipDone*)lp;
+        status(p->msg);
+        if (!p->path.empty()) { queueAdd(p->path, p->fps, false); refreshQueue(); }   // every saved clip shows in the Clips list (trim, export, blur, To DaVinci)
+        SetTimer(hw, 1, 2000, nullptr);
+        delete p; return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) >= IDE_PANE0 && LOWORD(wp) < IDE_LAST && edCommand(LOWORD(wp))) return 0;   // the clip editor
+        if (LOWORD(wp) >= IDL_TITLE && LOWORD(wp) <= IDL_INFO) {                                    // the clip library
+            if (LOWORD(wp) == IDL_SEARCH) { if (HIWORD(wp) == EN_CHANGE && g_lib.active) libFill(); return 0; }
+            libCommand(LOWORD(wp)); return 0;
+        }
+        if (g_lib.active && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) { if (LOWORD(wp) == IDCANCEL) setPage(0); else if (GetFocus() == H(IDL_LIST)) libCommand(IDL_OPEN); return 0; }   // Enter / Esc
+        switch (LOWORD(wp)) {
+        case IDC_APPLY: applyAndStart(); break;
+        case IDC_CLIP: saveClip(); break;
+        case IDC_CLIPONOFF: toggleClipping(); break;
+        case IDC_RECORD: recToggle(); break;
+        case IDC_BLEND: startBlend(); break;
+        case IDC_BLURCFG: openBlurConfig(); break;
+        case IDC_CFGSEL:
+            if (HIWORD(wp) == CBN_SELCHANGE) {
+                g_set.blurCfg = std::min(3, std::max(1, (int)SendMessageW(H(IDC_CFGSEL), CB_GETCURSEL, 0, 0) + 1));
+                saveSettings(g_set); syncOpts(); status(describeBlurConfig(g_set.blurCfg));
+            }
+            break;
+        case IDC_DELORIG: g_set.deleteOriginals = SendMessageW(H(IDC_DELORIG), BM_GETCHECK, 0, 0) == BST_CHECKED; saveSettings(g_set); syncOpts();
+            status(g_set.deleteOriginals ? L"Delete original after export: on. Once an export is checked (opens, full length, kept audio), its original is moved to the Recycle Bin, so you can always restore it." : L"Delete original after export: off. Originals are kept.");
+            break;
+        case IDC_HQ:
+        case IDC_AUTO:
+        case IDC_AUTOCFG:
+            g_set.fpsMode = SendMessageW(H(IDC_HQ), BM_GETCHECK, 0, 0) == BST_CHECKED;
+            g_set.autoBlur = SendMessageW(H(IDC_AUTO), BM_GETCHECK, 0, 0) == BST_CHECKED;
+            g_set.autoConfig = SendMessageW(H(IDC_AUTOCFG), BM_GETCHECK, 0, 0) == BST_CHECKED; saveSettings(g_set); syncOpts();
+            if (LOWORD(wp) == IDC_AUTOCFG) status(g_set.autoConfig ? L"Auto config on: each clip is analyzed first (frame rate, size, how fast things move, repeated frames, UI), and the blur amount, interpolated fps and deduplication are set from that. Output fps, weighting, HUD and encoder stay as your Blur config says. The settings used are shown when it's done. Output: \"... (auto config).mkv\"."
+                                                           : L"Auto config off: blur amount and interpolated fps from your Blur config.");
+            else if (LOWORD(wp) == IDC_AUTO) status(g_set.autoBlur ? L"Auto blur on: best quality - candidate motions at every motion edge, wider motion search, denser samples, camera turns from the picture and the recorded mouse. Several times slower. Output: \"... (auto blur).mkv\"."
+                                                       : L"Auto blur off: normal blending speed.");
+            else status(g_set.fpsMode ? L"FPS game on: first-person camera turns are modelled (the edges move faster than the middle), at every frame rate, using the recorded mouse too."
+                                      : L"FPS game off: camera model only for 60 fps-ish clips.");
+            break;
+        case IDC_AV1:
+            g_set.av1 = SendMessageW(H(IDC_AV1), BM_GETCHECK, 0, 0) == BST_CHECKED; saveSettings(g_set); syncOpts();
+            status(g_set.av1 ? L"AV1 output on: blended clips are encoded as AV1 (smaller files at the same quality) on NVIDIA RTX 40-series and newer GPUs. Other GPUs use HEVC, and the summary says so."
+                             : L"AV1 output off: blended clips are HEVC (plays everywhere).");
+            break;
+        case IDC_PATHDBG:
+            g_set.pathDebug = SendMessageW(H(IDC_PATHDBG), BM_GETCHECK, 0, 0) == BST_CHECKED; saveSettings(g_set); syncOpts();
+            status(g_set.pathDebug ? L"Pixel debug view on: blended clips show how each pixel was drawn - grey: normal motion, green: camera turn drawn exactly, yellow: low-confidence fallback, orange: still mix (sudden change), red: two motions (edges of moving things), blue: dragged object, magenta: HUD kept sharp. Output: \"... (blur, pixel debug).mkv\"."
+                                   : L"Pixel debug view off: normal output.");
+            break;
+        case IDC_WATCH:
+            g_set.watchOn = SendMessageW(H(IDC_WATCH), BM_GETCHECK, 0, 0) == BST_CHECKED;
+            { wchar_t b[MAX_PATH * 2]; GetWindowTextW(H(IDC_WATCHDIR), b, MAX_PATH * 2); g_set.watchDir = b; }
+            saveSettings(g_set); watchStart();
+            status(g_set.watchOn ? (g_set.watchDir.empty() ? std::wstring(L"Choose a folder to watch first.") : L"Watching " + g_set.watchDir + L": new video files that appear there are added and blended automatically (files already there are left alone).")
+                                 : std::wstring(L"Watch folder off."));
+            break;
+        case IDC_WATCHDIR:
+            if (HIWORD(wp) == EN_KILLFOCUS) {
+                wchar_t b[MAX_PATH * 2]; GetWindowTextW(H(IDC_WATCHDIR), b, MAX_PATH * 2);
+                if (g_set.watchDir != b) { g_set.watchDir = b; saveSettings(g_set); if (g_set.watchOn) { watchStart(); status(L"Now watching " + g_set.watchDir + L"."); } }
+            }
+            break;
+        case IDC_WATCHBR: {
+            BROWSEINFOW bi{}; bi.hwndOwner = hw; bi.lpszTitle = L"Folder to watch for new clips"; bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+            PIDLIST_ABSOLUTE id = SHBrowseForFolderW(&bi);
+            if (id) { wchar_t p2[MAX_PATH]; if (SHGetPathFromIDListW(id, p2)) { SetWindowTextW(H(IDC_WATCHDIR), p2); g_set.watchDir = p2; saveSettings(g_set); if (g_set.watchOn) { watchStart(); status(L"Now watching " + g_set.watchDir + L"."); } } CoTaskMemFree(id); }
+            break;
+        }
+        case IDC_ADDFILES: addFilesDialog(); break;
+        case IDC_TAB_CLIPS: setPage(0); break;
+        case IDC_TAB_LIB: setPage(1); break;
+        case IDC_TAB_REC: setPage(2); break;
+        case IDC_RESKEY:
+            if (HIWORD(wp) == EN_CHANGE) {
+                g_set.resolveKey = (WORD)SendMessageW(H(IDC_RESKEY), HKM_GETHOTKEY, 0, 0); saveSettings(g_set);
+                status(LOBYTE(g_set.resolveKey) ? L"To DaVinci key: " + hotkeyText(g_set.resolveKey) + L" (only while Clipper is the active window)." : std::wstring(L"To DaVinci key cleared."));
+            }
+            break;
+        case IDC_RESOLVE: {
+            std::vector<int> ids = queueSelIds(); if (ids.empty()) { int one = selectedItem(); if (one) ids.push_back(one); }
+            if (ids.empty()) { status(L"Pick a clip in the list first (Ctrl / Shift click for several)."); break; }
+            std::vector<std::pair<int64_t, std::wstring>> pick;               // done (green) clips send their blurred / exported file
+            { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (std::find(ids.begin(), ids.end(), q.id) != ids.end()) pick.push_back({q.clipTime, resolveSource(q)}); }
+            std::stable_sort(pick.begin(), pick.end(), [](const auto& a, const auto& b) { return a.first < b.first; });   // in recording order
+            std::vector<std::wstring> paths; for (auto& p2 : pick) paths.push_back(p2.second);
+            status(paths.size() == 1 ? L"Preparing " + baseName(paths[0]) + L" for DaVinci Resolve..." : fmt(L"Preparing %d clips for DaVinci Resolve...", (int)paths.size()));
+            sendToResolve(paths);
+            break;
+        }
+        case IDC_COPYRES: {
+            QItem it; std::wstring pth; if (selectedItem(&it) && it.state == Q_DONE && !it.out.empty()) pth = it.out;
+            else { std::lock_guard<std::mutex> l(g_qMtx); pth = g_lastResult; }
+            if (pth.empty()) { status(L"Nothing finished yet: select a done clip in the list (or blend / export one first)."); break; }
+            status(copyFileToClipboard(hw, pth) ? L"Copied to the clipboard: " + baseName(pth) + L" - paste it into Discord, a chat or a folder (Ctrl+V)." : L"Couldn't copy " + baseName(pth) + L" (moved or deleted?).");
+            break;
+        }
+        case IDC_OUTPRESET:
+            if (HIWORD(wp) == CBN_SELCHANGE) {
+                g_set.outPreset = std::max(0, (int)SendMessageW(H(IDC_OUTPRESET), CB_GETCURSEL, 0, 0)); saveSettings(g_set); syncOpts();
+                status(g_set.outPreset ? L"Output: " + std::wstring(kSizePresets[g_set.outPreset].name) + L" - blended clips are then exported as MP4 (H.264 + AAC) sized to fit, ready to upload. The blurred .mkv is replaced by the .mp4."
+                                       : std::wstring(L"Output: original quality (.mkv, HEVC / AV1 as set)."));
+            }
+            break;
+        case IDC_QREMOVE: {
+            QItem it; int id = selectedItem(&it);
+            std::vector<int> ids = queueSelIds(); if (ids.empty() && id) ids.push_back(id);
+            if (ids.empty()) { status(L"Select a clip in the list first."); break; }
+            int running = 0; { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.state == Q_RUN && std::find(ids.begin(), ids.end(), q.id) != ids.end()) running = q.id; }
+            if (running) { ids.erase(std::remove(ids.begin(), ids.end(), running), ids.end()); if (ids.empty()) { status(L"That clip is being blended right now - press \"Cancel blending\" first."); break; } }
+            const bool wasOpen = g_ed.active && std::find(ids.begin(), ids.end(), g_ed.itemId) != ids.end();
+            if (wasOpen) closeEditor();
+            int next = 0, n = 0;
+            { std::lock_guard<std::mutex> l(g_qMtx);
+              auto gone = [&](int qid) { return std::find(ids.begin(), ids.end(), qid) != ids.end(); };
+              int last = -1; for (size_t i = 0; i < g_queue.size(); i++) if (gone(g_queue[i].id)) last = (int)i;
+              for (size_t i = (size_t)(last + 1); i < g_queue.size() && !next; i++) if (!gone(g_queue[i].id)) next = g_queue[i].id;   // the clip after the removed ones
+              for (int i = last; i >= 0 && !next; i--) if (!gone(g_queue[(size_t)i].id)) next = g_queue[(size_t)i].id;               // else the one before
+              for (size_t i = g_queue.size(); i-- > 0;) if (gone(g_queue[i].id)) { g_queue.erase(g_queue.begin() + i); n++; } }
+            SendMessageW(H(IDC_QUEUE), LB_SETSEL, FALSE, -1);
+            refreshQueue();
+            if (next && (wasOpen || !g_ed.active)) openEditor(next);            // the next clip is open right away, not just highlighted
+            status(n == 1 && ids[0] == id ? L"Removed " + baseName(it.path) + L" from the list (the file itself is untouched)." : fmt(L"Removed %d clips from the list (the files themselves are untouched).", n)
+                   + (running ? L" The one being blended stays." : L""));
+            break;
+        }
+        case IDC_QCLEAR: {
+            int n = 0;
+            { std::lock_guard<std::mutex> l(g_qMtx); for (size_t i = g_queue.size(); i-- > 0;) if (g_queue[i].state == Q_DONE || g_queue[i].state == Q_FAIL || g_queue[i].state == Q_CANCEL) {
+                  g_queue.erase(g_queue.begin() + i); n++; } }
+            bool openGone = g_ed.active, any = false; int first = 0;
+            { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q2 : g_queue) { if (q2.id == g_ed.itemId) openGone = false; if (!any) { any = true; first = q2.id; } } }
+            if (openGone) closeEditor();                                  // it was cleared: nothing of it stays on screen
+            refreshQueue();
+            if (openGone && first) openEditor(first);
+            status(fmt(L"Cleared %d finished clip(s) from the list.", n));
+            break;
+        }
+        case IDC_EXPLORER: {
+            bool on = !explorerMenuOn();
+            if (explorerMenuSet(on)) status(on ? L"Added \"Frame blend with Clipper\" to the right-click menu of .mkv, .mp4, .mov and .m4v files (Windows 11: under \"Show more options\"). It adds the clip here and blends it right away."
+                                               : L"Removed \"Frame blend with Clipper\" from the right-click menu.");
+            else status(L"Couldn't change the Explorer menu (registry access denied).");
+            updateExplorerButton();
+            break;
+        }
+        case IDC_QUEUE:
+            if (HIWORD(wp) == LBN_SELCHANGE || HIWORD(wp) == LBN_DBLCLK) {        // picking a clip opens it in the editor
+                QItem it; if (selectedItem(&it)) {
+                    if (!g_ed.active || g_ed.itemId != it.id) openEditor(it.id);
+                    std::wstring m = it.path + fmt(L"  (%d fps)", it.fps) + trimText(it.tIn, it.tOut);
+                    if (!it.note.empty()) m += L"\r\n" + it.note;
+                    if (it.state == Q_DONE && !it.out.empty()) m += L"\r\nOutput: " + it.out;
+                    status(m);
+                }
+            }
+            break;
+        case IDC_OPEN:
+            if (!ensureDir(g_set.dir) || (INT_PTR)ShellExecuteW(nullptr, L"open", g_set.dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL) <= 32)
+                status(L"Save folder isn't available right now (drive unplugged?): " + g_set.dir);
+            break;
+        case IDC_BROWSE: {
+            BROWSEINFOW bi{}; bi.hwndOwner = hw; bi.lpszTitle = L"Clip save folder"; bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+            PIDLIST_ABSOLUTE id = SHBrowseForFolderW(&bi);
+            if (id) { wchar_t p[MAX_PATH]; if (SHGetPathFromIDListW(id, p)) SetWindowTextW(H(IDC_DIR), p); CoTaskMemFree(id); }
+            break;
+        }
+        case IDC_TRKWAV:
+            g_set.trackWavs = SendMessageW(H(IDC_TRKWAV), BM_GETCHECK, 0, 0) == BST_CHECKED; saveSettings(g_set);
+            status(g_set.trackWavs ? L"New clips and .mkv exports also get one WAV per audio track, named after the device, in an \"Audio tracks\" folder next to them. For old clips: Library page, select them, Track WAVs." : L"No track WAVs for new clips.");
+            break;
+        case IDC_TRACKS:
+            if (HIWORD(wp) == LBN_SELCHANGE) { int i = (int)SendMessageW(H(IDC_TRACKS), LB_GETCURSEL, 0, 0);
+                EnableWindow(H(IDC_TRKMONO), i >= 0 && i < (int)g_trackSpecs.size());
+                SendMessageW(H(IDC_TRKMONO), BM_SETCHECK, i >= 0 && i < (int)g_trackMono.size() && g_trackMono[i] ? BST_CHECKED : BST_UNCHECKED, 0); }
+            break;
+        case IDC_TRKMONO: {
+            int i = (int)SendMessageW(H(IDC_TRACKS), LB_GETCURSEL, 0, 0);
+            if (i < 0 || i >= (int)g_trackSpecs.size()) { SendMessageW(H(IDC_TRKMONO), BM_SETCHECK, BST_UNCHECKED, 0); status(L"Pick a track in the list first."); break; }
+            g_trackMono.resize(g_trackSpecs.size(), 0); g_trackMono[i] = SendMessageW(H(IDC_TRKMONO), BM_GETCHECK, 0, 0) == BST_CHECKED;
+            refreshTracks(); SendMessageW(H(IDC_TRACKS), LB_SETCURSEL, i, 0);
+            status(fmt(L"Track %d will be recorded %s - press Apply & restart.", i + 1, g_trackMono[i] ? L"in mono (same sound in both ears)" : L"in stereo"));
+            break;
+        }
+        case IDC_ADD: {
+            int i = (int)SendMessageW(H(IDC_DEVS), CB_GETCURSEL, 0, 0);
+            if (i >= 0 && i < (int)g_devs.size()) { g_trackSpecs.push_back(g_devs[i].spec); g_trackMono.resize(g_trackSpecs.size() - 1, 0); g_trackMono.push_back(0); refreshTracks(); status(L"Track added - press Apply & restart."); }
+            break;
+        }
+        case IDC_REM: {
+            int i = (int)SendMessageW(H(IDC_TRACKS), LB_GETCURSEL, 0, 0);
+            if (i >= 0 && i < (int)g_trackSpecs.size()) { g_trackSpecs.erase(g_trackSpecs.begin() + i); g_trackMono.resize(g_trackSpecs.size() + 1, 0); g_trackMono.erase(g_trackMono.begin() + i); refreshTracks(); status(L"Track removed - press Apply & restart."); }
+            break;
+        }
+        }
+        return 0;
+    case WM_DESTROY: closeEditor(); libRelease(); watchStop(); PostQuitMessage(0); return 0;
+    case WM_ED_THUMBS: edOnThumbs((EdThumbs*)lp); return 0;
+    case WM_ED_PREVIEW: edOnPreview((EdPrev*)lp); return 0;
+    case WM_ED_WAVE: edOnWave((EdWave*)lp); return 0;
+    case WM_LIB_THUMB: libOnThumb((LibThumb*)lp); return 0;
+    case WM_MEASUREITEM: if (wp == IDC_QUEUE) { ((MEASUREITEMSTRUCT*)lp)->itemHeight = S(40); return TRUE; } break;
+    case WM_DRAWITEM: if (wp == IDC_QUEUE) { drawQueueItem((const DRAWITEMSTRUCT*)lp); return TRUE; } break;
+    case WM_ACTIVATEAPP:                                               // in another app for 2 minutes: free the editor and library
+        if (wp) { KillTimer(hw, 9); unpark(); } else SetTimer(hw, 9, 120000, nullptr);
+        break;
+    case WM_SIZE: if (wp == SIZE_MINIMIZED) park(); break;
+    case WM_NOTIFY: {
+        const NMHDR* nh = (const NMHDR*)lp;
+        if (nh->idFrom == IDE_TRKLIST && nh->code == LVN_ITEMCHANGED && !g_trkFilling) {     // a track ticked / unticked
+            const NMLISTVIEW* nl = (const NMLISTVIEW*)lp;
+            if ((nl->uChanged & LVIF_STATE) && ((nl->uNewState ^ nl->uOldState) & LVIS_STATEIMAGEMASK) && nl->iItem >= 0)
+                edToggleTrack(nl->iItem, ListView_GetCheckState(nh->hwndFrom, nl->iItem) != 0);
+            if ((nl->uChanged & LVIF_STATE) && (nl->uNewState & LVIS_SELECTED) && !(nl->uOldState & LVIS_SELECTED) && nl->iItem >= 0) { g_trkSel = nl->iItem; edMonoBox(); }
+            break;
+        }
+        if (nh->idFrom == IDL_LIST && g_lib.active) {
+            if (nh->code == NM_DBLCLK) { if (((const NMITEMACTIVATE*)lp)->iItem >= 0) libCommand(IDL_OPEN); }
+            else if (nh->code == LVN_KEYDOWN) {
+                WORD k = ((const NMLVKEYDOWN*)lp)->wVKey;
+                if (k == VK_DELETE) libCommand(IDL_DELETE);
+                else if (k == 'C' && GetKeyState(VK_CONTROL) < 0) libCommand(IDL_COPY);
+                else if (k == 'A' && GetKeyState(VK_CONTROL) < 0) { ListView_SetItemState(H(IDL_LIST), -1, LVIS_SELECTED, LVIS_SELECTED); }
+                else if (k == VK_F5) libScan();
+            } else if (nh->code == LVN_ITEMCHANGED && (((const NMLISTVIEW*)lp)->uChanged & LVIF_STATE)) {
+                std::vector<std::wstring> sel = libSelected();
+                if (sel.size() == 1) status(sel[0]); else if (sel.size() > 1) status(fmt(L"%d clips selected.", (int)sel.size()));
+            }
+        }
+        break;
+    }
+    case WM_ED_PROGRESS: if (g_ed.active && wp == 1) { g_ed.prevPct = (int)lp; InvalidateRect(H(IDE_PANE1), nullptr, FALSE); } return 0;
+    case WM_HSCROLL: if (g_ed.active && (HWND)lp == H(IDE_SLIDER)) { edStop(); edSetPos((int)SendMessageW((HWND)lp, TBM_GETPOS, 0, 0), true); } return 0;
+    case WM_DPICHANGED: applyDpi(HIWORD(wp), (const RECT*)lp); return 0;   // moved to a monitor with different scaling
+    case WM_DROPFILES: onDropFiles((HDROP)wp); return 0;
+    case WM_PROBEDONE: onProbeDone((ProbeResult*)lp); return 0;
+    }
+    return DefWindowProcW(hw, msg, wp, lp);
+}
+
+static void tip(HWND c, const wchar_t* text) {
+    tipFor(g_tip, g_wnd, c, text);
+    wchar_t cls[32]; GetClassNameW(c, cls, 32);
+    if (!_wcsicmp(cls, L"ComboBox")) { HWND e = FindWindowExW(c, nullptr, L"Edit", nullptr); if (e) tipFor(g_tip, g_wnd, e, text); }   // editable combo: its edit box too
+}
+static HWND boldCtl(HWND h) { SendMessageW(h, WM_SETFONT, (WPARAM)g_fontBold, TRUE); g_boldCtls.push_back(h); return h; }
+// A group box only draws its frame and title, never its inside - so after switching pages, whatever was there before (the
+// library's thumbnails) stayed visible through it. This one paints its inside with the window colour first; WS_CLIPSIBLINGS
+// keeps that off the controls sitting in it - which only works with the box BEHIND them in the z-order (a new child goes
+// in front, so the box is moved to the back). In front, its fill covered them until each one happened to repaint (blank options
+// that showed up one by one on hover).
+static LRESULT CALLBACK GroupProc(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (m == WM_ERASEBKGND) { RECT r; GetClientRect(h, &r); FillRect((HDC)wp, &r, GetSysColorBrush(COLOR_BTNFACE)); return 1; }
+    if (m == WM_NCDESTROY) RemoveWindowSubclass(h, GroupProc, 1);
+    return DefSubclassProc(h, m, wp, lp);
+}
+static HWND group(const wchar_t* title, int x, int y, int w, int h) {
+    HWND g = boldCtl(ctl(L"BUTTON", title, BS_GROUPBOX | WS_CLIPSIBLINGS, x, y, w, h, -1));
+    SetWindowSubclass(g, GroupProc, 1, 0);
+    SetWindowPos(g, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);   // behind its contents: its fill never covers them
+    return g;
+}
+// The window: a header with the three pages and the recorder (always there), the page, and the status line (always there).
+//   Clips:     the clip list on the left; on the right the editor (preview, timeline, waveform, trim) and under it, side by side,
+//              Blur / Audio / Export - everything for one clip in one place, and "Blur all waiting" for the whole list.
+//   Library:   every saved clip with a picture.
+//   Recording: capture and audio devices (set once).
+static void buildUI() {
+    const DWORD L = SS_LEFT | SS_CENTERIMAGE, E = WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, B = WS_TABSTOP | BS_PUSHBUTTON, C = WS_TABSTOP | BS_AUTOCHECKBOX;
+    g_tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0, 0, g_wnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(g_tip, TTM_SETMAXTIPWIDTH, 0, S(380)); SendMessageW(g_tip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 30000); SendMessageW(g_tip, TTM_SETDELAYTIME, TTDT_INITIAL, 400);
+    SendMessageW(g_tip, WM_SETFONT, (WPARAM)g_font, TRUE);
+    const int R = kClientW - 12;                                     // right edge
+
+    // ================= header (every page)
+    g_ctlGroup = nullptr;
+    const DWORD TAB = WS_TABSTOP | BS_AUTORADIOBUTTON | BS_PUSHLIKE;
+    tip(boldCtl(ctl(L"BUTTON", L"Clips", TAB | WS_GROUP, 12, 9, 104, 30, IDC_TAB_CLIPS)), L"Your clips: trim, preview the blur, pick audio tracks, blur and export - all on one page.");
+    tip(boldCtl(ctl(L"BUTTON", L"Library", TAB, 120, 9, 104, 30, IDC_TAB_LIB)), L"Every clip in your save folder (and the watch folder) with a picture of each.");
+    tip(boldCtl(ctl(L"BUTTON", L"Recording", TAB, 228, 9, 104, 30, IDC_TAB_REC)), L"What Clipper records: screen, fps, quality, clip length, hotkey, save folder and audio devices.");
+    ctl(L"STATIC", L"", L | SS_RIGHT, 344, 9, R - 344 - 262 - 124, 30, IDC_RECSTATE);
+    tip(ctl(L"BUTTON", L"", B, R - 254 - 124, 9, 118, 30, IDC_RECORD), L"Records everything from now until you press it again (like OBS's Record), while the replay buffer keeps working - you can still save clips during a recording. The recording is a normal Clipper clip (\"Recording_<date>.mkv\" in your save folder: same quality, audio tracks, cursor data), so blur, trim, Discord export, track WAVs and To DaVinci all work on it. It starts at the last keyframe (up to 2 s before you press). Hotkey: Recording page, Record key. While recording it needs about twice the recording's size free on the save drive until it's finished.");
+    tip(ctl(L"BUTTON", L"Save clip now", B, R - 254, 9, 122, 30, IDC_CLIP), L"Saves the replay buffer (the last \"Clip length\" seconds) as a clip - same as the hotkey. It shows up in the clip list.");
+    tip(ctl(L"BUTTON", L"", B, R - 126, 9, 126, 30, IDC_CLIPONOFF), L"Turns recording off completely (no capture, no GPU encoder, no buffer) or back on. Off makes Clipper just an editor and blender. Remembered between launches.");
+    ctl(L"STATIC", L"", SS_ETCHEDHORZ, 0, 48, kClientW, 2, -1);
+
+    // ================= Clips page
+    g_ctlGroup = &g_clipCtls;
+    // ---- the list
+    boldCtl(ctl(L"STATIC", L"Clips", L, 12, 58, 268, 22, IDC_CLIPSLBL));
+    HWND q = ctl(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | WS_TABSTOP | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_EXTENDEDSEL, 12, 82, 268, 384, IDC_QUEUE);
+    SendMessageW(q, LB_SETITEMHEIGHT, 0, S(40));
+    tip(q, L"Clips you're working on: click one to open it in the editor on the right, set its trim, press Add to queue. Every saved clip, dropped files and clips from the library land here. The bar: light grey not queued, purple queued, blue working, green done, red failed.");
+    tip(ctl(L"BUTTON", L"Add clips...", B, 12, 472, 88, 28, IDC_ADDFILES), L"Pick video files (.mkv, .mp4, .mov, .m4v; H.264 or HEVC). You can also drop files or folders anywhere on this window.");
+    tip(ctl(L"BUTTON", L"Remove", B, 104, 472, 84, 28, IDC_QREMOVE), L"Takes the selected clip off the list (the file itself is untouched).");
+    tip(ctl(L"BUTTON", L"Clear done", B, 192, 472, 88, 28, IDC_QCLEAR), L"Takes all done, failed and cancelled clips off the list (files untouched).");
+    tip(boldCtl(ctl(L"BUTTON", L"", B, 12, 506, 268, 34, IDC_BLEND)), L"Blurs every queued clip (purple), one after another, each with its own trim and ticked tracks, using the Blur and Export settings on the right. Clips queued while it runs are done in the same run. While running: cancels (the clip in progress stops, the rest stay queued).");
+    tip(ctl(L"BUTTON", L"Copy output", B, 12, 546, 84, 28, IDC_COPYRES), L"Copies the selected clip's finished file (or the newest finished one) to the clipboard - paste it into Discord, a chat or a folder with Ctrl+V.");
+    tip(ctl(L"BUTTON", L"Open folder", B, 100, 546, 84, 28, IDC_OPEN), L"Opens the save folder in Explorer.");
+    tip(ctl(L"BUTTON", L"To DaVinci", B, 188, 546, 92, 28, IDC_RESOLVE), L"Sends the highlighted clips (Ctrl / Shift click for several; a done, green clip sends its blurred / exported file, not the original) to DaVinci Resolve, one after another in the order they were recorded, on a timeline at the clip's frame rate. Mic inputs are lined up with each other (a delayed, processed mic is moved back to match the earliest one). Shortcut: Recording page, To DaVinci key. It makes a WAV per audio track named after its device, and installs a small script in Resolve. Then in Resolve: put the playhead where you want it and choose Workspace > Scripts > Utility > Clipper Import - the clip lands there with every device on its own named audio track, lined up.");
+    // ---- the editor
+    const int X = 292, W = R - X, PW = (W - 8) / 2, PH = PW * 9 / 16;   // two 16:9 panes
+    HWND p0 = ctl(L"ClipperPane", L"", 0, X, 58, PW, PH, IDE_PANE0); SetWindowLongPtrW(p0, GWLP_USERDATA, 0);
+    HWND p1 = ctl(L"ClipperPane", L"", 0, X + PW + 8, 58, PW, PH, IDE_PANE1); SetWindowLongPtrW(p1, GWLP_USERDATA, 1);
+    tip(p0, L"The clip at the slider's position (while a preview plays: the original frame at each moment of it).");
+    tip(p1, L"The blur preview, rendered with the Blur settings below - exactly what the export will look like there. Press Preview blur (P).");
+    int y = 58 + PH + 6;
+    tip(ctl(TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_HORZ | TBS_NOTICKS | TBS_ENABLESELRANGE, X, y, W, 26, IDE_SLIDER),
+        L"Position in the clip. Drag to scrub (it shows up right away - the detail around the slider loads first). Arrow keys: one step, Shift+arrows: 1 s, Ctrl+arrows: 10 s, Home/End. The shaded part is what will be exported.");
+    y += 26;
+    tip(ctl(L"ClipperWave", L"", 0, X, y, W, 34, IDE_WAVE), L"The audio, lined up with the slider: find the shot, the callout or the kill by its sound. Click or drag here to jump there. Green: the tracks that will be in the export, grey: muted tracks. Darkened: outside the trim.");
+    y += 36;
+    ctl(L"STATIC", L"", L, X, y, W, 20, IDE_TIME);
+    y += 22;
+    tip(ctl(L"BUTTON", L"<", B, X, y, 32, 28, IDE_PREV), L"One step back (Left arrow). A step is 1/30 s for clips up to 33 s, longer for long clips.");
+    tip(ctl(L"BUTTON", L">", B, X + 36, y, 32, 28, IDE_NEXT), L"One step forward (Right arrow).");
+    tip(ctl(L"BUTTON", L"Play (Space)", B, X + 72, y, 100, 28, IDE_PLAY), L"Plays the clip from the slider at real speed (Space). Over a rendered preview it plays the preview next to the original instead, looping.");
+    tip(ctl(L"BUTTON", L"1/4 speed", C, X + 180, y + 3, 84, 22, IDE_QUARTER), L"Plays at a quarter of real speed, to check fast moments frame by frame.");
+    tip(ctl(L"BUTTON", L"Set start (I)", B, X + 280, y, 100, 28, IDE_IN), L"The export starts here (I or [). Saved on the clip right away. The original file is never changed by trimming.");
+    tip(ctl(L"BUTTON", L"Set end (O)", B, X + 384, y, 100, 28, IDE_OUT), L"The export ends here, including the picture shown (O or ]). Saved on the clip right away.");
+    tip(ctl(L"BUTTON", L"Clear trim", B, X + 488, y, 84, 28, IDE_CLEAR), L"Removes the start and end: the whole clip is exported.");
+    tip(ctl(L"BUTTON", L"Preview blur (P)", B, R - 128, y, 128, 28, IDE_PREVIEW), L"Renders 2.5 s of the blur around the slider with the Blur settings below (P) - into memory, nothing is written - and plays it next to the original. Change a setting and press it again to compare.");
+    y += 36;
+    // ---- Blur | Audio | Export, side by side under the editor
+    const int GY = y, GH = 576 - GY, GW1 = 236, GW2 = 216, GW3 = W - GW1 - GW2 - 16;
+    const int bx = X, ax = X + GW1 + 8, ex = ax + GW2 + 8;
+    group(L"Blur", bx, GY, GW1, GH);
+    HWND cs = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, bx + 12, GY + 22, 96, 200, IDC_CFGSEL);
+    for (auto s2 : {L"Config 1", L"Config 2", L"Config 3"}) SendMessageW(cs, CB_ADDSTRING, 0, (LPARAM)s2);
+    tip(cs, L"Which of your 3 Blur configs is used (blur amount, output fps, weighting, interpolation, encoder quality...). Keep different setups in each, e.g. one per game.");
+    tip(ctl(L"BUTTON", L"Edit config...", B, bx + 114, GY + 20, 110, 26, IDC_BLURCFG), L"Opens the selected Blur config file (Blur's own format) in Notepad. Save it, then press Preview blur (P) to see the change.");
+    int cy = GY + 54;
+    tip(ctl(L"BUTTON", L"Auto config", C, bx + 12, cy, 212, 22, IDC_AUTOCFG), L"Analyzes each clip first (how fast things move, repeated frames, UI, mouse data) and sets the blur amount, interpolated fps and deduplication from that. Output fps, weighting, HUD and encoder stay as your config says."); cy += 24;
+    tip(ctl(L"BUTTON", L"Auto blur (best quality, slow)", C, bx + 12, cy, 212, 22, IDC_AUTO), L"Best quality, several times slower: more candidate motions at every edge, a wider motion search, twice the samples, the camera model wherever the picture shows a turn, and sharp (bicubic) detail."); cy += 24;
+    tip(ctl(L"BUTTON", L"FPS game (camera turns)", C, bx + 12, cy, 212, 22, IDC_HQ), L"First-person games: models camera turns (the edges move faster than the middle) at every frame rate, and uses the recorded mouse movement. Off: the model still runs on its own for clips at 100 fps or below."); cy += 24;
+    tip(ctl(L"BUTTON", L"AV1 (smaller files)", C, bx + 12, cy, 212, 22, IDC_AV1), L"Encodes full-quality exports as AV1 instead of HEVC: noticeably smaller at the same quality. Needs an NVIDIA RTX 40-series or newer (other GPUs use HEVC). Discord sizes are always H.264 MP4."); cy += 24;
+    tip(ctl(L"BUTTON", L"Pixel debug view", C, bx + 12, cy, 212, 22, IDC_PATHDBG), L"For finding where an artifact comes from: the blur is tinted by how each pixel was drawn. Grey normal motion, green camera turn, yellow fallback, orange still mix (sudden change), red two motions, blue dragged object, magenta HUD. Try it with Preview blur.");
+    group(L"Audio", ax, GY, GW2, GH); g_trkY = GY + 22;
+    HWND tl = ctl(WC_LISTVIEWW, L"", WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS, ax + 12, GY + 24, GW2 - 24, GH - 100, IDE_TRKLIST);
+    ListView_SetExtendedListViewStyle(tl, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP);
+    { LVCOLUMNW c{}; c.mask = LVCF_WIDTH; c.cx = S(GW2 - 30); ListView_InsertColumn(tl, 0, &c); }
+    tip(tl, L"The open clip's audio tracks (all of them - it scrolls if there are many). Ticked: in the export. Untick to leave it out, e.g. your mic or Discord voice. Works for every export: blurred or not, trimmed or not, any size. Saved on the clip.");
+    tip(ctl(L"BUTTON", L"Mono (both ears)", C, ax + 12, GY + GH - 72, GW2 - 24, 22, IDE_TRKMONO), L"Makes the track selected above mono in the export: both ears get the same sound. For a mic that was recorded on one side only it keeps the full level. Only the export changes - the clip stays as it is. Works blurred or not, trimmed or not, any size. (To record a device in mono from now on: Recording page.)");
+    ctl(L"STATIC", L"", SS_LEFT, ax + 12, GY + GH - 46, GW2 - 24, 36, IDE_TRKLBL);
+    group(L"Export", ex, GY, GW3, GH);
+    ctl(L"STATIC", L"Size:", L, ex + 12, GY + 20, 36, 26, -1);
+    HWND op = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, ex + 50, GY + 22, GW3 - 62, 200, IDC_OUTPRESET);
+    for (int i = 0; i < kNumSizePresets; i++) SendMessageW(op, CB_ADDSTRING, 0, (LPARAM)kSizePresets[i].name);
+    tip(op, L"Original quality: a full-quality .mkv (HEVC or AV1). Discord: an MP4 (H.264 + AAC, plays in Discord's player) that fits the upload limit - free 10 MB, Nitro Basic 50 MB, Nitro 500 MB. The bitrate comes from the length; the picture is only made smaller as much as needed to stay clean, fps capped at 60, the kept tracks mixed into one. Used for every export.");
+    tip(ctl(L"BUTTON", L"Copy to clipboard when done", C, ex + 12, GY + 54, GW3 - 24, 22, IDE_COPY), L"When an export finishes, the file is put on the clipboard - switch to Discord (or a chat or folder) and press Ctrl+V.");
+    tip(ctl(L"BUTTON", L"Delete original after export", C, ex + 12, GY + 78, GW3 - 24, 22, IDC_DELORIG), L"After an export is checked (it opens, has the full length and the kept audio), the original is moved to the Recycle Bin - never deleted for good. If Windows can't recycle it (too big for the Recycle Bin, or a drive without one) it asks before anything is deleted, and you can say no.");
+    tip(boldCtl(ctl(L"BUTTON", L"Add to queue (Q)", B, ex + 12, GH + GY - 76, GW3 - 24, 34, IDE_QUEUE)), L"Puts the open clip in the queue with its trim and ticked tracks, and opens the next clip that isn't queued yet. Go through your clips like that, then press Blend queue (bottom left) to blur them all in one go. On a queued clip it takes it back out.");
+    tip(ctl(L"BUTTON", L"Blur now", B, ex + 12, GH + GY - 38, 96, 28, IDE_BLUR), L"Blurs just the open clip (the trimmed part, if you set one) right away, without the rest of the queue. Output next to the original: \"... (blur, trimmed).mkv\", or \"... (blur, trimmed, discord).mp4\".");
+    tip(ctl(L"BUTTON", L"Export without blur", B, ex + 112, GH + GY - 38, GW3 - 124, 28, IDE_TRIMONLY), L"Exports the open clip (or trimmed part) without blurring, with the ticked tracks. Original quality: copied without re-encoding - instant and lossless; the video starts at the keyframe at or before your start (Clipper records one every 2 s). A Discord size: re-encoded to an MP4 that fits, starting on the exact frame.");
+
+    // ================= Library page
+    g_ctlGroup = &g_libCtls;
+    ctl(L"STATIC", L"Search:", L, 12, 58, 52, 26, IDL_TITLE);
+    tip(ctl(L"EDIT", L"", E, 66, 60, 320, 22, IDL_SEARCH), L"Shows only clips whose file name contains this text.");
+    tip(ctl(L"BUTTON", L"Clear all WAVs...", B, R - 110 - 8 - 130, 58, 130, 28, IDL_CLEARWAVS), L"Deletes the WAVs To DaVinci made (%TEMP%\\Clipper\\Audio tracks), and moves older ones from \"Audio tracks\" folders next to clips (earlier versions put them there) to the Recycle Bin. Asks first. Clips aren't touched; To DaVinci makes them again when needed. WAVs of clips that are no longer in your save folder are also deleted by themselves whenever Clipper starts.");
+    tip(ctl(L"BUTTON", L"Refresh (F5)", B, R - 110, 58, 110, 28, IDL_REFRESH), L"Reads the folders again (new clips, deleted ones).");
+    tip(ctl(WC_LISTVIEWW, L"", WS_BORDER | WS_TABSTOP | LVS_ICON | LVS_SHOWSELALWAYS | LVS_AUTOARRANGE, 12, 92, R - 12, 440, IDL_LIST, WS_EX_CLIENTEDGE),
+        L"Your clips (save folder and watch folder), newest first. Double-click or Enter: open on the Clips page. Ctrl+C: copy to the clipboard. Delete: Recycle Bin. Ctrl+A: select all.");
+    ListView_SetExtendedListViewStyle(H(IDL_LIST), LVS_EX_DOUBLEBUFFER);
+    tip(boldCtl(ctl(L"BUTTON", L"Open", B, 12, 542, 110, 32, IDL_OPEN)), L"Opens the selected clip on the Clips page: trim, preview the blur, pick tracks, export.");
+    tip(ctl(L"BUTTON", L"Add to clip list", B, 128, 542, 120, 32, IDL_ADD), L"Adds the selected clips to the clip list on the Clips page, ready to trim and queue.");
+    tip(ctl(L"BUTTON", L"Copy to clipboard", B, 254, 542, 130, 32, IDL_COPY), L"Puts the selected clips on the clipboard as files: paste into Discord, a chat or a folder (Ctrl+V).");
+    tip(ctl(L"BUTTON", L"Show in folder", B, 390, 542, 110, 32, IDL_SHOW), L"Opens Explorer with the selected clip highlighted.");
+    tip(ctl(L"BUTTON", L"Delete...", B, 506, 542, 90, 32, IDL_DELETE), L"Moves the selected clips to the Recycle Bin (asks first).");
+    tip(ctl(L"BUTTON", L"To DaVinci", B, 602, 542, 100, 32, IDL_RESOLVE), L"Sends the selected clips to DaVinci Resolve (in order): device-named WAVs and a small script in Resolve. Then in Resolve: Workspace > Scripts > Utility > Clipper Import puts them at the playhead, one after another, each device on its own named audio track.");
+    ctl(L"STATIC", L"", SS_LEFT, 710, 542, R - 710, 34, IDL_INFO);
+
+    // ================= Recording page
+    g_ctlGroup = &g_recCtls;
+    const int c1 = 12, c1w = 500, c2 = 524, c2w = R - 524;
+    group(L"Capture", c1, 56, c1w, 312);
+    int ry = 80; const int lx = c1 + 14, fx = c1 + 120, f2l = c1 + 270, f2x = c1 + 350;
+    ctl(L"STATIC", L"Monitor", L, lx, ry, 100, 24, -1);
+    { HWND mc = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, fx, ry, f2l - fx - 10, 200, IDC_MON); SendMessageW(mc, CB_SETDROPPEDWIDTH, (WPARAM)(c1w - 134) * g_dpi, 0); }
+    tip(H(IDC_MON), L"The screen that's recorded into the replay buffer. The GPU it's plugged into records it: NVENC on NVIDIA, that GPU's own hardware encoder on AMD / Intel.");
+    ctl(L"STATIC", L"Codec", L, f2l, ry, 76, 24, -1);
+    { HWND cc = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, f2x, ry, c1 + c1w - 14 - f2x, 200, IDC_CODEC);
+      for (auto s2 : {L"HEVC", L"H.264"}) SendMessageW(cc, CB_ADDSTRING, 0, (LPARAM)s2);
+      tip(cc, L"HEVC: smaller files at the same quality. H.264: easier on the encoder - older AMD / Intel GPUs (e.g. RX 5000, RX 6000 laptops) keep up with high fps at big resolutions better, so fewer frames are lost. Raise the bitrate ~30% for the same look. Every feature works with both."); }
+    ry += 32;
+    ctl(L"STATIC", L"Resolution", L, lx, ry, 100, 24, -1);
+    HWND rr = ctl(L"COMBOBOX", L"", CBS_DROPDOWN | WS_TABSTOP | WS_VSCROLL, fx, ry, 130, 200, IDC_RES);
+    for (auto s2 : {L"Native", L"3840x2160", L"2560x1440", L"1920x1080", L"1600x900", L"1280x720"}) SendMessageW(rr, CB_ADDSTRING, 0, (LPARAM)s2);
+    tip(rr, L"Size the recording is scaled to on the GPU (\"Native\": the monitor's own size). Pick one or type WIDTHxHEIGHT.");
+    ctl(L"STATIC", L"FPS", L, f2l, ry, 76, 24, -1);
+    tip(ctl(L"EDIT", L"", E | ES_NUMBER, f2x, ry + 1, c1 + c1w - 14 - f2x, 22, IDC_FPS), L"Frames per second recorded. High rates (120-360) give frame blending real frames to work with: smoother blur, fewer guesses."); ry += 32;
+    ctl(L"STATIC", L"Bitrate (Mbps)", L, lx, ry, 100, 24, -1);
+    tip(ctl(L"EDIT", L"", E | ES_NUMBER, fx, ry + 1, 130, 22, IDC_BR), L"Recording bitrate in megabits per second: the cap in Quality mode, the fixed rate in CBR mode.");
+    ctl(L"STATIC", L"Preset", L, f2l, ry, 76, 24, -1);
+    HWND pp = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, f2x, ry, c1 + c1w - 14 - f2x, 200, IDC_PRESET);
+    for (auto s2 : {L"P1 (fastest)", L"P2", L"P3", L"P4", L"P5", L"P6", L"P7 (quality)"}) SendMessageW(pp, CB_ADDSTRING, 0, (LPARAM)s2);
+    tip(pp, L"Encoder speed/quality preset: P1 is the lightest on the GPU (best while gaming), P7 squeezes the most quality out of the bitrate. On AMD / Intel it sets the encoder's speed vs quality the same way."); ry += 32;
+    ctl(L"STATIC", L"Rate control", L, lx, ry, 100, 24, -1);
+    HWND rcb = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, fx, ry, 130, 200, IDC_RC);
+    for (auto s2 : {L"Quality (small files)", L"CBR (fixed size)"}) SendMessageW(rcb, CB_ADDSTRING, 0, (LPARAM)s2);
+    tip(rcb, L"Quality: constant quality (CQ), the bitrate is only a cap - small files when little moves. CBR: always the set bitrate.");
+    ctl(L"STATIC", L"Quality (CQ)", L, f2l, ry, 76, 24, -1);
+    tip(ctl(L"EDIT", L"", E | ES_NUMBER, f2x, ry + 1, c1 + c1w - 14 - f2x, 22, IDC_CQ), L"Constant-quality level for Quality mode: lower = better and bigger (18-24 is visually clean)."); ry += 32;
+    ctl(L"STATIC", L"Clip length (s)", L, lx, ry, 100, 24, -1);
+    tip(ctl(L"EDIT", L"", E | ES_NUMBER, fx, ry + 1, 130, 22, IDC_LEN), L"How many seconds the replay buffer keeps: a saved clip holds the last this-many seconds.");
+    ctl(L"STATIC", L"Hotkey", L, f2l, ry, 76, 24, -1);
+    HWND hk = ctl(HOTKEY_CLASSW, L"", WS_BORDER | WS_TABSTOP, f2x, ry + 1, c1 + c1w - 14 - f2x, 22, IDC_HK); SendMessageW(hk, HKM_SETRULES, 0, 0);
+    tip(hk, L"Keyboard shortcut that saves a clip, also while a game has the focus. Click here and press the keys you want."); ry += 32;
+    ctl(L"STATIC", L"Save folder", L, lx, ry, 100, 24, -1);
+    tip(ctl(L"EDIT", L"", E, fx, ry + 1, c1w - 134 - 40, 22, IDC_DIR), L"Where saved clips go.");
+    tip(ctl(L"BUTTON", L"...", B, c1 + c1w - 14 - 34, ry, 34, 24, IDC_BROWSE), L"Choose the save folder."); ry += 32;
+    tip(ctl(L"BUTTON", L"Show mouse cursor", C, fx, ry, 150, 22, IDC_CURSOR), L"Draws the mouse pointer into the recording. Its exact position is stored with every clip either way, so blending can redraw it with true motion blur.");
+    tip(ctl(L"BUTTON", L"Temp-file buffer", C, f2l, ry, 200, 22, IDC_DISK), L"Keeps the replay buffer in a temporary file (Windows caches it in RAM, it can reach the drive) instead of locked memory. For long buffers at high bitrates on PCs with little RAM."); ry += 30;
+    ctl(L"STATIC", L"To DaVinci key", L, lx, ry, 100, 24, -1);
+    { HWND rk = ctl(HOTKEY_CLASSW, L"", WS_BORDER | WS_TABSTOP, fx, ry + 1, 130, 22, IDC_RESKEY); SendMessageW(rk, HKM_SETRULES, 0, 0);
+      tip(rk, L"Shortcut for the \"To DaVinci\" button (Clips or Library page). It only works while the Clipper window is in front - it's not a global hotkey, so games and other apps never trigger it. Only while Clipper is the active window. Click here and press the keys; Backspace clears it. Saved right away."); }
+    ctl(L"STATIC", L"Record key", L, f2l, ry, 76, 24, -1);
+    { HWND rk2 = ctl(HOTKEY_CLASSW, L"", WS_BORDER | WS_TABSTOP, f2x, ry + 1, c1 + c1w - 14 - f2x, 22, IDC_RECKEY); SendMessageW(rk2, HKM_SETRULES, 0, 0);
+      tip(rk2, L"Starts / stops a recording (the Record button at the top), also while a game has the focus - like the clip hotkey. Click here and press the keys; Backspace clears it. Takes effect with Apply & restart."); }
+    ry += 32;
+    ctl(L"STATIC", L"Capture method", L, lx, ry, 100, 24, -1);
+    { HWND cm = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, fx, ry, c1 + c1w - 14 - fx, 200, IDC_CAPMETHOD);
+      for (auto s2 : {L"Desktop Duplication (DXGI)", L"Windows Graphics Capture (keeps every update)"}) SendMessageW(cm, CB_ADDSTRING, 0, (LPARAM)s2);
+      tip(cm, L"How the screen is captured (the same two methods OBS offers). Desktop Duplication hands over only the newest image: an update that comes while Clipper is busy with the previous one is lost. Windows Graphics Capture queues every update with the time Windows made it, so none are lost even when Clipper is a moment late - pick it for recording at your monitor's full refresh rate. The pointer is then found in the image itself (as with custom cursors). Windows 10 may show a yellow border around the screen while it records; Windows 11 doesn't. Takes effect with Apply & restart."); }
+    group(L"Automation", c1, 374, c1w, 158);
+    tip(ctl(L"BUTTON", L"Auto-blur new clips in this folder:", C, lx, 392, 300, 22, IDC_WATCH), L"Watches the folder below: every new video file that appears there (once it's finished writing) is added and blurred automatically with the Clips page's settings. Files already there and finished exports are left alone.");
+    tip(ctl(L"EDIT", L"", E, lx, 416, c1w - 28 - 40, 22, IDC_WATCHDIR), L"The folder watched for new clips (by default your save folder, so every saved clip is blurred automatically).");
+    ctl(L"STATIC", L"They're blurred with the settings on the Clips page (Blur and Export).", SS_LEFT, lx, 441, c1w - 28, 18, -1);
+    tip(ctl(L"BUTTON", L"...", B, c1 + c1w - 14 - 34, 415, 34, 24, IDC_WATCHBR), L"Choose the folder to watch.");
+    ctl(L"STATIC", L"", SS_ETCHEDHORZ, lx, 462, c1w - 28, 2, -1);
+    tip(ctl(L"BUTTON", L"", B, lx, 468, 190, 28, IDC_EXPLORER), L"Adds (or removes) \"Frame blend with Clipper\" in the right-click menu of video files in Explorer (Windows 11: under \"Show more options\"). Only for your Windows account, no admin rights needed.");
+    ctl(L"STATIC", L"Right-click a video in Explorer to send it to Clipper and blur it right away.", SS_LEFT, lx + 202, 466, c1w - 230, 32, -1);
+    tip(ctl(L"STATIC", L"Checking this PC's parts...", SS_LEFT | SS_NOTIFY, lx, 500, c1w - 28, 30, IDC_HWINFO), L"Checked every time Clipper opens. NVIDIA: recording with NVENC, blur on the GPU (CUDA). AMD: recording with the Radeon's own hardware encoder (through Windows), blur on the GPU through the AMD driver's HIP runtime (RDNA1 / RX 5000 and newer; older Radeons and Intel blur on the CPU, every thread). The screen is recorded by the GPU it's plugged into.");
+    group(L"Audio tracks (each is its own track in the clip)", c2, 56, c2w, 476);
+    ctl(L"STATIC", L"Format", L, c2 + 14, 80, 60, 24, -1);
+    HWND af = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, c2 + 80, 80, c2w - 94, 200, IDC_AFMT);
+    for (auto s2 : {L"FLAC (lossless, smaller)", L"PCM (lossless, plays anywhere)"}) SendMessageW(af, CB_ADDSTRING, 0, (LPARAM)s2);
+    tip(af, L"How audio is stored in clips: FLAC is lossless and about half the size, PCM is lossless and plays in every editor.");
+    tip(ctl(L"BUTTON", L"Record the selected track as mono (same sound in both ears)", C, c2 + 14, 462, c2w - 28, 22, IDC_TRKMONO), L"Pick a track above, then tick this to record it in mono: both ears get the same sound. For a mic that only comes in on one side (like input 1 of an audio interface) it keeps the full level. It's baked into the clip, so blurs and exports get it too. Takes effect with Apply & restart.");
+    tip(ctl(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY, c2 + 14, 114, c2w - 28, 342, IDC_TRACKS), L"The audio devices recorded, each as its own track (game/desktop sound, microphone...). Shows what each device really delivers.");
+    tip(ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, c2 + 14, 492, c2w - 28 - 148, 300, IDC_DEVS), L"Audio devices you can add as a track: outputs record what plays through them, inputs record the microphone.");
+    tip(ctl(L"BUTTON", L"Add", B, c2 + c2w - 14 - 140, 491, 68, 26, IDC_ADD), L"Adds the device on the left as a new audio track (after Apply & restart).");
+    tip(ctl(L"BUTTON", L"Remove", B, c2 + c2w - 14 - 68, 491, 68, 26, IDC_REM), L"Removes the track selected above (after Apply & restart).");
+    tip(boldCtl(ctl(L"BUTTON", L"Apply && restart", B, 12, 542, 150, 32, IDC_APPLY)), L"Saves the recording settings on this page and restarts recording with them (the replay buffer starts empty).");
+    ctl(L"STATIC", L"Changes on this page take effect when you press Apply & restart.", L, 172, 542, 500, 32, -1);
+
+    // ================= status line (every page)
+    g_ctlGroup = nullptr;
+    tip(ctl(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, 12, 584, R - 12, 48, IDC_STATUS, WS_EX_CLIENTEDGE), L"What Clipper is doing, and the full results of each export (settings used, what was detected). Text can be selected and copied.");
+    for (HWND h2 : g_libCtls) ShowWindow(h2, SW_HIDE);
+    for (HWND h2 : g_recCtls) ShowWindow(h2, SW_HIDE);
+    SendMessageW(H(IDC_TAB_CLIPS), BM_SETCHECK, BST_CHECKED, 0);
+}
+
+// ------------------------------------------------------------------ raw mouse movement (also while a game has the focus)
+// Games read the mouse as raw counts and hide/lock the pointer, so the cursor position says nothing about turning. Raw input
+// with RIDEV_INPUTSINK delivers the same counts to this (background) window: read-only, the standard Windows API, the game is
+// untouched. The running totals are stored per captured frame with the cursor data; frame blending uses them for camera turns.
+static LRESULT CALLBACK rawWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_INPUT) {
+        RAWINPUT ri; UINT sz = sizeof ri;
+        if (GetRawInputData((HRAWINPUT)l, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) != (UINT)-1 && ri.header.dwType == RIM_TYPEMOUSE &&
+            !(ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) && (ri.data.mouse.lLastX || ri.data.mouse.lLastY)) {
+            g_rawX += ri.data.mouse.lLastX; g_rawY += ri.data.mouse.lLastY; g_rawSeen = true;
+        }
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static void startRawMouse() {
+    std::thread([] {
+        WNDCLASSW wc{}; wc.lpfnWndProc = rawWndProc; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = L"ClipperRawMouse";
+        RegisterClassW(&wc);
+        HWND h = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+        if (!h) return;
+        RAWINPUTDEVICE rid{}; rid.usUsagePage = 0x01; rid.usUsage = 0x02; rid.dwFlags = RIDEV_INPUTSINK; rid.hwndTarget = h;
+        if (!RegisterRawInputDevices(&rid, 1, sizeof rid)) { DestroyWindow(h); return; }
+        MSG msg; while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }).detach();
+}
+
+int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int show) {
+    std::vector<std::wstring> startPaths;                           // "Clipper.exe --blend <files>" (Explorer menu)
+    { int argc = 0; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc); bool bl = false;
+      for (int i = 1; argv && i < argc; i++) { if (!_wcsicmp(argv[i], L"--blend")) bl = true; else if (bl) startPaths.push_back(argv[i]); }
+      if (argv) LocalFree(argv); }
+    HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Clipper_single_instance");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND o = nullptr; for (int i = 0; i < 50 && !(o = FindWindowW(L"ClipperWnd", nullptr)); i++) Sleep(100);   // it may be starting up too
+        if (o) { if (!startPaths.empty()) sendPathsTo(o, startPaths); ShowWindow(o, SW_RESTORE); SetForegroundWindow(o); }
+        return 0;
+    }
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_freq = f.QuadPart;
+    startRawMouse();
+    // Keep frame pacing exact while minimized (no EcoQoS / timer coalescing on Windows 11)
+    PROCESS_POWER_THROTTLING_STATE pt{}; pt.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    pt.ControlMask = 0x1 /*EXECUTION_SPEED*/ | 0x4 /*IGNORE_TIMER_RESOLUTION*/; pt.StateMask = 0;
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pt, sizeof pt);
+    INITCOMMONCONTROLSEX ic{sizeof ic, ICC_HOTKEY_CLASS | ICC_STANDARD_CLASSES | ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES}; InitCommonControlsEx(&ic);   // bar classes: trackbar, tooltips
+    {   // remove staging files left by a crash / power loss
+        wchar_t tp[MAX_PATH]; GetTempPathW(MAX_PATH, tp);
+        WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((std::wstring(tp) + L"Clipper_*.mkv.part").c_str(), &fd);
+        if (fh != INVALID_HANDLE_VALUE) { do DeleteFileW((std::wstring(tp) + fd.cFileName).c_str()); while (FindNextFileW(fh, &fd)); FindClose(fh); }
+    }
+    CP<IMMDeviceEnumerator> devEnum; DevNotify* notify = new DevNotify();
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&devEnum)))
+        devEnum->RegisterEndpointNotificationCallback(notify);
+
+    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring exeIni = exe; exeIni = exeIni.substr(0, exeIni.find_last_of(L'\\')) + L"\\clipper.ini";
+    PWSTR ad = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &ad))) {
+        std::wstring d = std::wstring(ad) + L"\\Clipper"; CoTaskMemFree(ad);
+        SHCreateDirectoryExW(nullptr, d.c_str(), nullptr);
+        g_ini = d + L"\\clipper.ini";
+        if (GetFileAttributesW(g_ini.c_str()) == INVALID_FILE_ATTRIBUTES) CopyFileW(exeIni.c_str(), g_ini.c_str(), TRUE); // migrate old settings
+    } else g_ini = exeIni;
+    loadSettings(g_set);
+    for (int i = 1; i <= 3; i++) ensureBlurConfig(i);   // standalone: Blur-format settings always exist in %APPDATA%\\Clipper
+
+    UINT sysDpi = windowDpi(nullptr); g_dpi = sysDpi / 96.0; g_font = makeFont(sysDpi); g_fontBold = makeBold(g_font);
+
+    WNDCLASSW wc{}; wc.lpfnWndProc = WndProc; wc.hInstance = hi; wc.lpszClassName = L"ClipperWnd";
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1));
+    RegisterClassW(&wc);
+    { WNDCLASSW pc{}; pc.lpfnWndProc = PaneProc; pc.hInstance = hi; pc.lpszClassName = L"ClipperPane"; pc.hCursor = LoadCursor(nullptr, IDC_ARROW); RegisterClassW(&pc);
+      pc.lpfnWndProc = WaveProc; pc.lpszClassName = L"ClipperWave"; RegisterClassW(&pc); }   // editor video panes, waveform
+    DWORD ws = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    RECT rc{0, 0, S(kClientW), S(kClientH)}; AdjustWindowRect(&rc, ws, FALSE);
+    g_wnd = CreateWindowW(L"ClipperWnd", L"Clipper", ws, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, hi, nullptr);
+    buildUI();
+    { UINT d = windowDpi(g_wnd); if (d != sysDpi) applyDpi(d, nullptr); }   // opened on a monitor with other scaling
+    DragAcceptFiles(g_wnd, TRUE);                                              // drop clips on the window to frame blend them
+    ChangeWindowMessageFilterEx(g_wnd, WM_DROPFILES, MSGFLT_ALLOW, nullptr);   // still works if Clipper runs as admin
+    ChangeWindowMessageFilterEx(g_wnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(g_wnd, 0x0049 /* WM_COPYGLOBALDATA */, MSGFLT_ALLOW, nullptr);
+    fillControls();
+    syncOpts(); refreshQueue(); updateClipButton(); updateExplorerButton(); edTrackBoxes(); edLabels();
+    ShowWindow(g_wnd, show);
+    applyAndStart();
+    watchStart();
+    hwCheckAsync();                                                    // GPU / CPU: shown on the Recording page
+    wavTempCleanup();                                                  // WAVs of clips no longer in the save folder: gone
+    resolveFixWatch();                                                 // "Clipper Fix Audio" requests from Resolve
+    if (!startPaths.empty()) addPaths(startPaths, true, false);      // opened from the Explorer menu: blend right away
+
+    MSG m;
+    while (GetMessageW(&m, nullptr, 0, 0) > 0) {
+        if (resolveKey(m)) continue;                                   // the "To DaVinci" shortcut (Clipper in front only)
+        if (edKey(m)) continue;                                        // editor shortcuts
+        if (!IsDialogMessageW(g_wnd, &m)) { TranslateMessage(&m); DispatchMessageW(&m); }
+    }
+    watchStop();
+    g_blendCancel = true; if (g_blendThread.joinable()) g_blendThread.join();   // stops within a frame, removes the partial file
+    if (recOn()) recStop(L"Clipper was closed");                     // saved below (g_saving) before Clipper exits
+    g_rec.stop();
+    for (int i = 0; i < 72000 && g_saving > 0; i++) Sleep(50);  // let in-flight saves finish (even to a slow drive; a long recording: up to an hour)
+    if (devEnum) devEnum->UnregisterEndpointNotificationCallback(notify);
+    notify->Release();
+    CloseHandle(mtx);
+    return 0;
+}

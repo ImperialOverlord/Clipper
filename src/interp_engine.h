@@ -1,0 +1,1578 @@
+// interp_engine.h - Blur-equivalent pipeline: [deduplicate] -> interpolate to "interpolated fps" -> weighted blend -> output fps.
+// Device work goes through ICBackend (CPU loops for tests/fallback, CUDA kernels for the real thing).
+#pragma once
+#include <cstdint>
+#include <cstring>
+#include <cmath>
+#include <deque>
+#include <map>
+#include <vector>
+#include <functional>
+#include <algorithm>
+#include <string>
+#include "interp_core.h"
+
+struct ICBackend {
+    virtual ~ICBackend() {}
+    virtual bool alloc(uint64_t& h, size_t bytes) = 0;
+    virtual void release(uint64_t h) = 0;
+    virtual bool zero(uint64_t h, size_t bytes) = 0;
+    // a pair's motion field (8x8 block vectors, int16 x/y) read back for frame timing: start a copy into slot (no waiting), then
+    // read it (waits only for that copy; by then the GPU is usually well past it)
+    virtual bool fieldCopy(int slot, uint64_t fab, size_t bytes) = 0;
+    virtual bool fieldRead(int slot, void* dst, size_t bytes) = 0;
+    virtual bool down(uint64_t src, int sp, int sw, int sh, uint64_t dst, int dp, int dw, int dh) = 0;
+    virtual bool ovlSharp(uint64_t accY, uint64_t accUV, uint64_t F, uint64_t fab, int p, int w, int h, int bw, int bh, int lin) = 0;   // sharp HUD (ic_ovl_sharp_quad)
+    virtual bool box(uint64_t src, uint64_t prev, uint64_t dst, int p, int w, int h, int b, int vert) = 0;   // streak copy (prev: the copy at b/2, see ic_box2_px)
+    virtual bool me(uint64_t A, uint64_t B, int p, int w, int h, uint64_t par, int pbw, int pbh, uint64_t out, int bw, int bh, int R, int lambda,
+                    uint64_t tf, int tbw, int tbh, int ls, float ts, int still, uint64_t ovl) = 0;
+    virtual bool median(uint64_t in, uint64_t out, int bw, int bh) = 0;
+    virtual bool tiles(uint64_t fab, uint64_t fba, int bw, int bh) = 0;
+    virtual bool occFill(uint64_t F, uint64_t G, uint64_t T, uint64_t TG, int bw, int bh, float sc) = 0;
+    // dragged objects (see ic_warp_drag): per-block SADs for up to 3 shifts + unshifted, the object's pixel mask, a small upload
+    virtual bool dragSad(uint64_t A, uint64_t B, int p, int w, int h, const int* c, int n, uint64_t out, int bw, int bh) = 0;
+    virtual bool dragMask(uint64_t A, uint64_t B, int p, int w, int h, uint64_t R, int bw, int dx, int dy, uint64_t M, int bx0, int by0, int bx1, int by1, uint64_t ext) = 0;
+    virtual bool upload(uint64_t dst, const void* src, size_t bytes) = 0;
+    virtual bool blkTex(uint64_t A, int p, int w, int h, int bw, int bh, uint64_t out) = 0;
+    virtual bool conf(uint64_t A, uint64_t B, int p, int w, int h, uint64_t F, int bw, int bh, uint64_t out) = 0;
+    virtual bool smooth(uint64_t F, uint64_t C, int bw, int bh, uint64_t out) = 0;
+    virtual bool camFix(uint64_t F, uint64_t A, uint64_t B, int p, int w, int h, int bw, int bh, const float* Hm, uint64_t OM, int strict) = 0;
+    virtual bool wideClean(uint64_t in, uint64_t out, int bw, int bh, uint64_t tf, int tbw, int tbh, int ls, float ts, int R, uint64_t A, uint64_t B, int p, int w, int h) = 0;
+    virtual bool refine(uint64_t A, uint64_t B, int p, int w, int h, uint64_t f, uint64_t tiles, int sg, int bw, int bh, uint64_t ovl) = 0;
+    virtual bool overlay(uint64_t A, uint64_t B, int p, int w, int h, uint64_t fab, int bw, int bh, uint64_t C) = 0;   // static overlay mask
+    // after a pair's overlay pass: merge masks with the previous pair (pop-in / pop-out; prev 0 = none), near-masks and tile flags
+    virtual bool ovlLink(uint64_t fabPrev2, uint64_t fabPrev, uint64_t fab, int w, int h, int bw, int bh, uint64_t C) = 0;
+    virtual bool synth(uint64_t A, uint64_t B, int p, int w, int h, uint64_t fab, uint64_t fba, int bw, int bh, int cut, const ic_sublist& sl, uint64_t accY, uint64_t accUV,
+                       int hasCur, const ic_curpair& cp, uint64_t spA, uint64_t spB, uint64_t bg) = 0;
+    virtual bool bgUpdate(uint64_t F, uint64_t bg, int p, int w, int h, const ic_rect2& ex) = 0;
+    virtual bool finalq(uint64_t accY, uint64_t accUV, uint64_t out, int p, int w, int h, int filt, float b, float c, float s) = 0;
+    virtual bool meanDiff(uint64_t A, uint64_t B, int p, int w, int h, const ic_rect2& ex, double& mean, bool side) = 0;
+    // GPU backends: a marker after all work queued so far; waiting on it before reusing a buffer from another queue
+    virtual uint64_t fence() { return 0; }
+    virtual void waitFence(uint64_t) {}
+};
+
+#ifndef REFINE_IT
+#define REFINE_IT 2
+#ifndef IC_RT_DB
+#define IC_RT_DB 0.5                                       // frame timing: step deviations below this (px) are vector rounding
+#endif
+#ifndef IC_LOWFPS
+#define IC_LOWFPS 100.0                                    // source frame rates up to this count as low (big motion per frame)
+#endif                                          // cleanup rounds after the motion search
+#endif
+#ifndef IC_STEP_DEF
+#define IC_STEP_DEF 1.0f
+#endif
+#ifndef IC_COARSE_R
+#define IC_COARSE_R 8
+#endif
+struct InterpSettings {
+    double srcFps = 240, interpFps = 240, outFps = 60;  // interpFps == srcFps -> plain Blur blending of real frames
+    std::vector<double> weights;                        // Blur weights over the window (odd count)
+    bool dedup = false; double dedupThreshold = 0.001;  // Blur: frame vs previous frame, normalized mean luma difference
+    int dedupRange = 2;                                 // Blur: how far ahead to look for a changed frame (-1 = unlimited)
+    int filt = 0; float bright = 0, cont = 1, sat = 1;
+    bool accurate = false;                              // slower, wider motion search (pre-interpolation stage)
+    float sampleStep = IC_STEP_DEF;                            // samples are at most this many pixels apart along the motion (0 = one per sub-frame)
+    int stillSad = 96;                                  // 8x8 block changed by <= 1.5 levels on average: still (no motion search)
+    bool hq = false;                                    // high quality blur: candidate motions near moving objects (slower)
+#ifndef IC_LINEAR_DEFAULT
+#define IC_LINEAR_DEFAULT false
+#endif
+    bool linear = IC_LINEAR_DEFAULT;                    // blend in linear light: true brightness/contrast in motion-blurred areas
+    int linearMode = 1;                                 // with linear: 1 balanced (default), 2 full true light
+    bool overlayDebug = false;                          // paint pixels treated as overlay magenta (diagnosis)
+    bool confFallback = true;   // fade to a plain mix where a block's motion doesn't explain it (no squares)
+    bool sharp = false;                                  // sharp detail: bicubic luma sampling in the warps (Auto blur)
+    bool pathDebug = false;                              // debug: tint every pixel by how it was drawn (ic_path_tint)
+    bool camDraw = true;                                 // camera-model pairs: draw the in-between moments from the turn itself (ic_warp_cam)
+    int camModel = 1;                                   // camera model (fast turns): 0 off, 1 auto (sources up to IC_LOWFPS fps: big motion per frame), 2 on
+    bool dragLock = true;                               // objects dragged with the mouse move exactly with it (needs the cursor track)
+    bool occFill = true;                                // fix the motion of covered/uncovered background from the neighbouring pairs
+    bool retime = true;                                 // frame timing from the motion (uneven captures: uncapped games, frame-rate wobble)
+    bool hudSharp = false;                              // solid overlays from the real frame nearest the output's centre (no mixing); clipper hud: sharp
+    bool overlay = true;                                // keep static overlays (crosshair, small HUD bits) sharp over a moving picture
+    bool continuous = true;                             // each sub-frame stands for its whole 1/interpFps slice of time: gap-free motion blur
+};
+
+struct InterpEngine {
+    ICBackend* be = nullptr; int W = 0, H = 0, P = 0; InterpSettings st; int r = 0;
+    struct Fr { uint64_t buf = 0; int64_t pos = 0; double tau = 0; bool tauOk = false; uint64_t pyr[4] = {0, 0, 0, 0}; uint64_t sb[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; ic_cursor cur{0, 0, 0, 0, 0}; uint64_t sprite = 0; };
+    bool hasCursor = false;                             // clip carries exact cursor data
+    // 0: frames have the cursor painted in - lift it off and redraw it on its true path
+    // 1: lift it off and leave it off (first stage of a two-stage pipeline)
+    // 2: frames are cursor-free - draw it on every output frame (second stage)
+    int curMode = 0;
+    // cursor per source frame: 'drawn' = exactly where the recorder painted it (masking), 'path' = smooth sub-pixel path (redraw)
+    std::vector<ic_cursor> curDrawn, curPath; std::vector<uint64_t> curSpr;
+    struct Pd { uint64_t buf; int64_t pos; };
+    std::deque<Pd> pend; int64_t lastIn = -1;
+    std::deque<int64_t> dupPos, stillPos;                  // dedup: dropped repeats / repeats kept (still stretches), by slot
+    uint64_t bgBuf = 0; bool bgInit = false;            // last clean (cursor-free) view of every pixel   // dedup: duplicates waiting for a changed frame
+    struct Pr { int64_t p0, p1; uint64_t fab = 0, fba = 0, cA = 0, cB = 0, sA = 0, sB = 0; bool cut = false, camDone = false, confDone = false; int slot = -1, texSlot = -1, imgSlot = -1; double m = -1, mx = 0, my = 0;
+                bool camOn = false; float camW[3] = {0, 0, 0}, camF = 0;   // the camera turn applied to the fields (camFinish): rotation vector, focal length
+                // dragged object: candidate shifts (dc, dn), their block SADs (dsad, read back via dslot), the decision (drag, d, box,
+                // block map dR, pixel mask dM)
+                int dn = 0, dc[6] = {0, 0, 0, 0, 0, 0}, dslot = -1; uint64_t dsad = 0, dR = 0, dM = 0; bool dragDone = false, drag = false; int ddx = 0, ddy = 0, dbox[4] = {0, 0, 0, 0}; };   // m: typical motion (px), from slot
+    std::deque<Fr> frames; std::deque<Pr> pairs; std::vector<uint64_t> freeFrames, freeFields, freePyr[4], freeSb, freeDsad, freeDR, freeDM, freeConf;
+    std::vector<uint64_t> freeFence;                    // per freeFrames entry: work that may still read it
+    bool sideDiff = false;                              // frames arrive on the backend's side queue (decoder input)
+    int L = 0; int lw[5], lh[5], bw[5], bh[5]; uint64_t tmpF[2][5] = {{0}}; uint64_t tmpW[2] = {0, 0};   // per-level temp fields, 2 directions
+    uint64_t accY = 0, accUV = 0;
+    uint64_t ovlC = 0;                                  // static overlay detector state per pixel (see ic_ovl_count)
+    int64_t nextOut = 0, srcCount = 0, lastPos = -1; bool ended = false;
+    std::function<uint64_t(int64_t)> outBuf;           // where to render output k (NV12, pitch P)
+    std::function<bool(uint64_t, int64_t)> emit;
+    std::string err; int64_t dupDropped = 0, cuts = 0;
+
+    size_t frameBytes() const { return (size_t)P * H * 3 / 2; }
+    size_t fieldBytes() const {                         // field + room for the high quality mode's per-tile motion candidates
+        return (size_t)bw[0] * bh[0] * 4 + (size_t)ic_tiles_w(bw[0]) * ((bh[0] + IC_TILE - 1) / IC_TILE) * (2 + 2 * IC_TCAND) * 2
+             + (st.overlay ? (size_t)W * H * 6 + (size_t)ic_ovl_tw(W) * ic_ovl_th(H) + 2 * (size_t)ic_ovl_b4w(W) * ic_ovl_b4h(H) : 0);   // + static overlay mask and its tile flags
+    }
+    bool init(ICBackend* b, int w, int h, int pitch, const InterpSettings& s) {
+        be = b; W = w; H = h; P = pitch; st = s;
+        // auto at high frame rates: the motion search alone does better on the fields, so the camera model only runs when the clip
+        // has raw mouse data - then for turns the picture can't tell, and to draw big turns exactly (camFinish)
+        camMouseOnly = st.camModel == 1 && st.srcFps > IC_LOWFPS;
+        if (st.interpFps < st.srcFps) st.interpFps = st.srcFps;
+        r = (int)st.weights.size() / 2;
+        lw[0] = W; lh[0] = H; L = 0;
+        // pyramid down to 1/8 (a 1/16 level was tested: too coarse, its wrong guesses spread down and cost time)
+        // low frame-rate sources (60 fps: 4x the motion per frame of 240) get one level more: the same search, relative to the motion
+        const int maxL = st.srcFps <= IC_LOWFPS ? 4 : 3, minW = maxL > 3 ? 32 : 64, minH = maxL > 3 ? 18 : 36;
+        while (L < maxL && lw[L] / 2 >= minW && lh[L] / 2 >= minH) { lw[L + 1] = (lw[L] + 1) / 2; lh[L + 1] = (lh[L] + 1) / 2; L++; }
+        for (int i = 0; i <= L; i++) { bw[i] = (lw[i] + 7) / 8; bh[i] = (lh[i] + 7) / 8; }
+        for (int d = 0; d < 2; d++) for (int i = 0; i <= L; i++) if (!be->alloc(tmpF[d][i], (size_t)bw[i] * bh[i] * 4)) return fail("out of GPU memory");
+        for (int d = 0; d < 2; d++) if (!be->alloc(tmpW[d], (size_t)bw[L] * bh[L] * 4)) return fail("out of GPU memory");
+        if (!be->alloc(accY, (size_t)W * H * 4) || !be->alloc(accUV, (size_t)W * (H / 2) * 4)) return fail("out of GPU memory");
+        if (st.overlay && (!be->alloc(ovlC, (size_t)ic_ovl_state_bytes(W, H)) || !be->zero(ovlC, (size_t)ic_ovl_state_bytes(W, H)))) return fail("out of GPU memory");
+        return true;
+    }
+    ~InterpEngine() {
+        if (!be) return;
+        for (auto& f : frames) relFrame(f);
+        for (auto& d : pend) be->release(d.buf);
+        for (auto& p : pairs) { be->release(p.fab); be->release(p.fba); relDrag(p); relConf(p); }
+        for (auto h : freeConf) be->release(h); for (auto h : freeSm) be->release(h);
+        be->release(camTexBuf);
+        for (auto h : freeDsad) be->release(h); for (auto h : freeDR) be->release(h); for (auto h : freeDM) be->release(h); be->release(dragExt);
+        for (auto f : freeFence) if (f) be->waitFence(f);
+        for (auto h : freeFrames) be->release(h);
+        for (auto h : freeFields) be->release(h);
+        for (int i = 0; i < 4; i++) for (auto h : freePyr[i]) be->release(h);
+        for (auto h : freeSb) be->release(h);
+        for (int d = 0; d < 2; d++) for (int i = 0; i <= L; i++) be->release(tmpF[d][i]);
+        for (int d = 0; d < 2; d++) be->release(tmpW[d]);
+        be->release(accY); be->release(accUV); be->release(bgBuf); be->release(ovlC);
+    }
+    bool fail(const char* m) { err = m; return false; }
+    // caller fills this NV12 buffer (pitch P) and hands it back with pushFrame()
+    void recycle(uint64_t b) { freeFrames.push_back(b); freeFence.push_back(sideDiff ? be->fence() : 0); }
+    uint64_t acquireFrame() {
+        // the frame freed longest ago first: its fence (the blending that last read it) is the one most likely done already, so
+        // the decoder doesn't wait for the whole blending queue (taking the newest one serialised decoding behind blending)
+        if (freeFrames.size() > (sideDiff ? 2u : 0u)) {
+            uint64_t h = freeFrames.front(); freeFrames.erase(freeFrames.begin());
+            uint64_t f = freeFence.front(); freeFence.erase(freeFence.begin()); if (f) be->waitFence(f);
+            return h;
+        }
+        uint64_t h = 0; return be->alloc(h, frameBytes()) ? h : 0;
+    }
+    void relFrame(Fr& f) {
+        if (f.buf) recycle(f.buf);
+        for (int i = 0; i < 4; i++) if (f.pyr[i]) freePyr[i].push_back(f.pyr[i]);   // pooled: a GPU free waits for the whole GPU to go idle
+        for (int i = 0; i < 10; i++) if (f.sb[i]) freeSb.push_back(f.sb[i]);
+        for (auto& q : f.sb) q = 0;
+        f.buf = 0; for (auto& q : f.pyr) q = 0;
+    }
+    uint64_t getField() { if (!freeFields.empty()) { uint64_t h = freeFields.back(); freeFields.pop_back(); return h; } uint64_t h = 0; return be->alloc(h, fieldBytes()) ? h : 0; }
+    uint64_t lvl(const Fr& f, int i) const { return i == 0 ? f.buf : f.pyr[i - 1]; }
+    int lp(int i) const { return i == 0 ? P : lw[i]; }
+
+    // field: a(x) ~ b(x + v), at full resolution, 8x8 blocks. tf/ts: previous pair's field in the same direction and the gap ratio
+    bool motion(const Fr& a, const Fr& b, uint64_t out, int d, uint64_t tf, float ts) {
+        for (int i = L; i >= 0; i--) {
+            int R = i == L ? IC_COARSE_R : (st.accurate ? 4 : 2), lambda = i == L ? 4 : 8;
+            if (i == L && L > 0 && st.srcFps <= IC_LOWFPS) R |= 1 << 8;   // wide search: only where motion can exceed the normal reach (low frame rates)
+            if (!be->me(lvl(a, i), lvl(b, i), lp(i), lw[i], lh[i], i == L ? 0 : tmpF[d][i + 1], i == L ? 0 : bw[i + 1], i == L ? 0 : bh[i + 1],
+                        i == L && L > 0 && st.srcFps <= IC_LOWFPS ? tmpW[d] : tmpF[d][i], bw[i], bh[i], R, lambda, tf, bw[0], bh[0], i, ts, i == 0 ? st.stillSad : 0, i == 0 ? ovlC : 0)) return fail("motion search failed");
+            if (i == L && L > 0 && st.srcFps <= IC_LOWFPS && !be->wideClean(tmpW[d], tmpF[d][i], bw[i], bh[i], tf, bw[0], bh[0], i, ts, R, lvl(a, i), lvl(b, i), lp(i), lw[i], lh[i])) return fail("motion search failed");
+        }
+        return be->median(tmpF[d][0], out, bw[0], bh[0]) || fail("median failed");
+    }
+
+    // ---- cursor track (set once by the caller, one entry per source frame index)
+    void setCursorTrack(std::vector<ic_cursor> drawn, std::vector<uint64_t> spr) {
+        curDrawn = std::move(drawn); curSpr = std::move(spr); curPath = curDrawn;
+        curSpr.resize(curDrawn.size(), 0);
+        // Windows only reports a new pointer position when it composes a frame, so older recordings (and moments where the
+        // desktop ran slower than the capture) show the pointer moving in steps: move, hold, hold, move. Short holds that sit
+        // inside a continuous movement are timing artefacts, not real stops - spread the motion evenly across them.
+        size_t n = curPath.size();
+        auto same = [&](size_t a, size_t b) { return curPath[a].vis && curPath[b].vis && curSpr[a] == curSpr[b] && curPath[a].x == curPath[b].x && curPath[a].y == curPath[b].y; };
+        auto link = [&](size_t a, size_t b) { return curPath[a].vis && curPath[b].vis && curSpr[a] && curSpr[b]; };   // (its image may change on the way)
+        size_t i = 1;
+        while (i + 1 < n) {
+            if (!same(i, i - 1)) { i++; continue; }
+            size_t a = i - 1, b = i;                                   // hold: a .. b-1 identical
+            while (b < n && same(b, a)) b++;
+            if (b < n && a >= 1 && b - a - 1 <= 3 && link(a - 1, a) && link(a, b) && !same(a - 1, a)) {
+                for (size_t k = a + 1; k < b; k++) {
+                    float f = (float)(k - a) / (float)(b - a);
+                    curPath[k].x = curDrawn[a].x + (curDrawn[b].x - curDrawn[a].x) * f;
+                    curPath[k].y = curDrawn[a].y + (curDrawn[b].y - curDrawn[a].y) * f;
+                }
+            }
+            i = b;
+        }
+        // Short stretches where the pointer wasn't found (up to 4 frames: a software pointer whose image just changed, a missed
+        // readback) between two known positions: the redraw path goes straight through them instead of stopping - a stop
+        // and a jump is a gap in the streak. (Nothing is lifted there: where it wasn't found, it isn't known where it was.)
+        // Holds next to such a stretch are spread over it as well.
+        for (size_t k = 1; k + 1 < n; k++) {
+            if (curPath[k].vis && curSpr[k]) continue;
+            size_t a = k - 1; if (!curPath[a].vis || !curSpr[a]) continue;
+            while (a > 0 && curPath[a - 1].vis && curSpr[a - 1] && curPath[a - 1].x == curPath[a].x && curPath[a - 1].y == curPath[a].y && k - a < 4) a--;   // a hold just before
+            size_t b = k; while (b < n && (!curPath[b].vis || !curSpr[b])) b++;
+            if (b >= n || b - k > 4) { k = b; continue; }
+            for (size_t m = a + 1; m < b; m++) {
+                const float f = (float)(m - a) / (float)(b - a); const size_t src = f < 0.5f ? a : b;
+                curPath[m] = curPath[src]; curSpr[m] = curSpr[src];
+                curPath[m].x = curPath[a].x + (curPath[b].x - curPath[a].x) * f; curPath[m].y = curPath[a].y + (curPath[b].y - curPath[a].y) * f;
+            }
+            k = b;
+        }
+    }
+    void cursorOf(int64_t pos, ic_cursor& c, uint64_t& sp) const {
+        c = ic_cursor{0, 0, 0, 0, 0}; sp = 0;
+        if (pos >= 0 && pos < (int64_t)curDrawn.size()) { c = curDrawn[(size_t)pos]; sp = curSpr[(size_t)pos]; if (!sp) c.vis = 0; }
+    }
+    // the cursor at (fractional) source position s, on the smooth path
+    void cursorAt(double s, ic_cursor& c, uint64_t& sp) const {
+        c = ic_cursor{0, 0, 0, 0, 0}; sp = 0;
+        if (!hasCursor || curPath.empty()) return;
+        int64_t n0 = (int64_t)std::floor(s + 1e-9); float f = (float)(s - (double)n0);
+        if (n0 < 0) { n0 = 0; f = 0; }
+        if (n0 >= (int64_t)curPath.size() - 1) { n0 = (int64_t)curPath.size() - 1; f = 0; }
+        const ic_cursor& a = curPath[(size_t)n0];
+        if (f <= 1e-6f) { c = a; sp = curSpr[(size_t)n0]; }
+        else {
+            const ic_cursor& b = curPath[(size_t)n0 + 1]; uint64_t sa = curSpr[(size_t)n0], sb = curSpr[(size_t)n0 + 1];
+            if (a.vis && b.vis && sa && sb) { c = f < 0.5f ? a : b; c.x = a.x + (b.x - a.x) * f; c.y = a.y + (b.y - a.y) * f; sp = f < 0.5f ? sa : sb; }   // (image switches halfway, position stays on the path)
+            else if (f < 0.5f) { c = a; sp = sa; } else { c = b; sp = sb; }
+        }
+        if (!sp) c.vis = 0;
+    }
+    ic_rect2 cursorRects(int64_t p0, int64_t p1) const {
+        ic_rect2 r; r.n = 0;
+        for (int64_t q : {p0, p1}) {
+            ic_cursor c; uint64_t sp; cursorOf(q, c, sp);
+            if (!c.vis) continue;
+            r.x0[r.n] = (int)c.x - 1; r.y0[r.n] = (int)c.y - 1; r.x1[r.n] = (int)c.x + c.sw + 1; r.y1[r.n] = (int)c.y + c.sh + 1; r.n++;
+        }
+        return r;
+    }
+
+    // ---- input. Deduplication follows Blur: a frame that barely differs from the frame before it is a duplicate; a
+    // duplicate is dropped and rebuilt by interpolation only if a changed frame follows within 'range' frames, so still
+    // or slowly-changing stretches (a selection box growing, the slow end of a scroll) keep their real frames.
+    bool pushFrame(uint64_t buf, int64_t pos) {
+        if (pos <= lastIn) { recycle(buf); return true; }
+        lastIn = pos; srcCount = pos + 1;
+        if (frames.empty() && pend.empty()) return commit(buf, pos, false);
+        Pd prev = pend.empty() ? Pd{frames.back().buf, frames.back().pos} : pend.back();
+        double md = 0;
+        if (!be->meanDiff(prev.buf, buf, P, W, H, cursorRects(prev.pos, pos), md, sideDiff)) return fail("diff failed");
+        int range = st.dedupRange < 0 ? 32 : st.dedupRange;          // "unlimited": capped so held frames stay bounded
+        if (st.dedup && range > 0 && md < st.dedupThreshold * 255.0) {
+            pend.push_back({buf, pos});                                // wait: does a changed frame come within 'range'?
+            if ((int)pend.size() > range) { Pd d = pend.front(); pend.pop_front(); stillPos.push_back(d.pos); return commit(d.buf, d.pos, false); }   // no: keep it
+            return true;
+        }
+        for (auto& d : pend) { recycle(d.buf); dupDropped++; dupPos.push_back(d.pos); }
+        pend.clear();
+        return commit(buf, pos, md > 48.0);                            // big jump: scene cut, don't morph
+    }
+    bool flushPend() {
+        std::deque<Pd> q; q.swap(pend);
+        for (auto& d : q) { stillPos.push_back(d.pos); if (!commit(d.buf, d.pos, false)) return false; }
+        return true;
+    }
+    bool commit(uint64_t buf, int64_t pos, bool cut) {
+        Fr f; f.buf = buf; f.pos = pos; cursorOf(pos, f.cur, f.sprite);
+        if (hasCursor && curMode != 2) {
+            if (!bgBuf && !be->alloc(bgBuf, frameBytes())) return fail("out of GPU memory");
+            ic_rect2 ex; ex.n = 0; if (bgInit) ex = cursorRects(pos, pos); ex.n = std::min(ex.n, 1);
+            if (!be->bgUpdate(buf, bgBuf, P, W, H, ex)) return fail("background update failed");
+            bgInit = true;
+        }
+        for (int i = 1; i <= L; i++) {
+            if (!freePyr[i - 1].empty()) { f.pyr[i - 1] = freePyr[i - 1].back(); freePyr[i - 1].pop_back(); }   // same queue: reuse is ordered
+            else if (!be->alloc(f.pyr[i - 1], (size_t)lw[i] * lh[i])) return fail("out of GPU memory");
+            if (!be->down(lvl(f, i - 1), lp(i - 1), lw[i - 1], lh[i - 1], f.pyr[i - 1], lw[i], lw[i], lh[i])) return fail("downsample failed");
+        }
+        if (cont()) for (int i = 0; i < 10; i++) {                 // streak copies (fast sampling of long smears, see ic_box_px): 2..32 px, x then y
+            if (!freeSb.empty()) { f.sb[i] = freeSb.back(); freeSb.pop_back(); }
+            else if (!be->alloc(f.sb[i], frameBytes())) return fail("out of GPU memory");
+            if (!be->box(buf, (i % 5) ? f.sb[i - 1] : 0, f.sb[i], P, W, H, 2 << (i % 5), i >= 5)) return fail("streak copy failed");
+        }
+        if (!frames.empty() && (st.interpFps > st.srcFps + 1e-6 || st.dedup)) {
+            Pr pr; pr.p0 = frames.back().pos; pr.p1 = pos; pr.cut = cut; if (cut) cuts++;
+            const Pr* tp = (!pairs.empty() && pairs.back().p1 == pr.p0 && !pairs.back().cut) ? &pairs.back() : nullptr;
+            float ts = tp ? (float)(pr.p1 - pr.p0) / (float)(tp->p1 - tp->p0) : 0.f;
+            pr.fab = getField(); pr.fba = getField();
+            if (!pr.fab || !pr.fba) return fail("out of GPU memory");
+            if (cut) { be->zero(pr.fab, fieldBytes()); be->zero(pr.fba, fieldBytes()); }
+            else if (!motion(frames.back(), f, pr.fab, 0, tp ? tp->fab : 0, ts) || !motion(f, frames.back(), pr.fba, 1, tp ? tp->fba : 0, ts)) return false;
+            else {
+                // neighbourhood motion candidates, then the cleanup pass on both fields (fixes repeating content), then the
+                // candidates again from the cleaned fields (used by high quality mode)
+                uint64_t T = pr.fab + (uint64_t)bw[0] * bh[0] * 4;
+                const Fr& fa = frames.back();
+                for (int it = 0; it < REFINE_IT; it++)
+                    if (!be->tiles(pr.fab, pr.fba, bw[0], bh[0]) ||
+                        !be->refine(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, T, 1, bw[0], bh[0], ovlC) ||
+                        !be->refine(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, T, -1, bw[0], bh[0], ovlC)) return fail("motion cleanup failed");
+                if (st.hq && !be->tiles(pr.fab, pr.fba, bw[0], bh[0])) return fail("motion candidates failed");
+                if (st.overlay && (!be->overlay(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, bw[0], bh[0], ovlC) ||
+                                   !be->ovlLink(tp && pairs.size() >= 2 && pairs[pairs.size() - 2].p1 == tp->p0 && !pairs[pairs.size() - 2].cut ? pairs[pairs.size() - 2].fab : 0,
+                                                tp ? tp->fab : 0, pr.fab, W, H, bw[0], bh[0], ovlC))) return fail("overlay detection failed");
+            }
+            if (!cut && tp && camActive()) camFinish(pairs.back());    // the previous pair's camera model (its field was read back meanwhile)
+            // occlusion fill (see ic_occ_fill_block): this pair's covered blocks from the previous pair, the previous pair's
+            // uncovered blocks from this one; then the neighbourhood candidate lists again
+            if (!cut && tp && st.occFill) {
+                if (!be->occFill(pr.fab, pr.fba, tp->fba, tp->fab, bw[0], bh[0], ts) ||
+                    !be->occFill(tp->fba, tp->fab, pr.fab, pr.fba, bw[0], bh[0], ts > 0.f ? 1.f / ts : 1.f) ||
+                    !be->tiles(pr.fab, pr.fba, bw[0], bh[0]) || !be->tiles(tp->fab, tp->fba, bw[0], bh[0])) return fail("occlusion fill failed");
+            }
+            if (!pairs.empty() && !confFinish(pairs.back())) return false;   // the previous pair's fields are final now
+            if (dragOn()) { if (!pairs.empty()) dragFinish(pairs.back()); if (!cut && !dragStart(pr, frames.back().buf, f.buf)) return false; }
+            if (((st.retime && st.srcFps > IC_LOWFPS) || camActive()) && !cut) { pr.slot = (int)(nextSlot++ % kSlots); if (!be->fieldCopy(pr.slot, pr.fab, (size_t)bw[0] * bh[0] * 4)) pr.slot = -1; }
+            if (camActive() && !cut && pr.slot >= 0) {                 // block detail for the camera fit, read back with the field
+                if (!camTexBuf) be->alloc(camTexBuf, (size_t)bw[0] * bh[0]);
+                if (camTexBuf && be->blkTex(frames.back().buf, P, W, H, bw[0], bh[0], camTexBuf)) { pr.texSlot = 2000 + pr.slot; if (!be->fieldCopy(pr.texSlot, camTexBuf, (size_t)bw[0] * bh[0])) pr.texSlot = -1; }
+                // both pictures at half size, for the photometric refinement of the turn (camRefine)
+                if (st.camDraw && L >= 1 && frames.back().pyr[0] && f.pyr[0] && (st.srcFps <= IC_LOWFPS || hasMouse)) {
+                    size_t ib = (size_t)lw[1] * lh[1];
+                    pr.imgSlot = 4000 + pr.slot; if (!be->fieldCopy(pr.imgSlot, frames.back().pyr[0], ib) || !be->fieldCopy(pr.imgSlot + 2000, f.pyr[0], ib)) pr.imgSlot = -1;
+                }
+            }
+            pairs.push_back(pr);
+        }
+        if (frames.empty()) { f.tau = (double)pos; f.tauOk = true; }
+        else f.tau = (double)pos;
+        frames.push_back(f); lastPos = pos;
+        return pump();
+    }
+    bool finish() { if (!flushPend()) return false; if (camActive() && !pairs.empty()) camFinish(pairs.back()); if (!pairs.empty() && !confFinish(pairs.back())) return false; if (dragOn() && !pairs.empty()) dragFinish(pairs.back()); ended = true; return pump(); }
+
+    // ---- camera model (see ic_cam_fix_block). The field (block centre c in A -> c + v in B) is fitted with one projective
+    // transform by RANSAC (4-point DLT, 160 tries, inliers within max(1.5 px, 4%)), refined on all inliers. Used when at least
+    // 35% of the blocks follow it and it moves things (else: still or no camera motion - nothing to gain).
+    int64_t camPairs = 0, camDrawn = 0; std::vector<short> camTmp; std::vector<uint8_t> camTex; uint32_t camRng = 12345; uint64_t camTexBuf = 0;
+    static bool solve8(double M[8][9], double* x) {               // Gaussian elimination, 8 unknowns
+        for (int c = 0; c < 8; c++) {
+            int pv = c; for (int r = c + 1; r < 8; r++) if (std::fabs(M[r][c]) > std::fabs(M[pv][c])) pv = r;
+            if (std::fabs(M[pv][c]) < 1e-12) return false;
+            if (pv != c) for (int k = 0; k < 9; k++) std::swap(M[c][k], M[pv][k]);
+            for (int r = 0; r < 8; r++) { if (r == c) continue; double f = M[r][c] / M[c][c]; for (int k = c; k < 9; k++) M[r][k] -= f * M[c][k]; }
+        }
+        for (int c = 0; c < 8; c++) x[c] = M[c][8] / M[c][c];
+        return true;
+    }
+    // least squares H (h8 = 1) from n correspondences (normal equations; coordinates centred and scaled for conditioning)
+    static bool fitH(const float* ax, const float* ay, const float* bx, const float* by, const int* idx, int n, double sx, double sy, double sc, double* Hout) {
+        double N[8][9] = {{0}};
+        for (int k = 0; k < n; k++) {
+            int i = idx[k]; double x = (ax[i] - sx) * sc, y = (ay[i] - sy) * sc, u = (bx[i] - sx) * sc, v = (by[i] - sy) * sc;
+            double r1[9] = {x, y, 1, 0, 0, 0, -u * x, -u * y, u}, r2[9] = {0, 0, 0, x, y, 1, -v * x, -v * y, v};
+            for (int a = 0; a < 8; a++) for (int b = 0; b < 9; b++) N[a][b] += r1[a] * r1[b] + r2[a] * r2[b];
+        }
+        double h[8]; if (!solve8(N, h)) return false;
+        // undo the normalisation: H = T^-1 Hn T, T = [sc 0 -sc*sx; 0 sc -sc*sy; 0 0 1]
+        double Hn[9] = {h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1}, T[9] = {sc, 0, -sc * sx, 0, sc, -sc * sy, 0, 0, 1}, Ti[9] = {1 / sc, 0, sx, 0, 1 / sc, sy, 0, 0, 1}, Q[9];
+        for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) { Q[r * 3 + c] = 0; for (int k = 0; k < 3; k++) Q[r * 3 + c] += Hn[r * 3 + k] * T[k * 3 + c]; }
+        for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) { Hout[r * 3 + c] = 0; for (int k = 0; k < 3; k++) Hout[r * 3 + c] += Ti[r * 3 + k] * Q[k * 3 + c]; }
+        return true;
+    }
+    static bool invH(const double* m, double* o) {
+        double d = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
+        if (std::fabs(d) < 1e-12) return false;
+        o[0] = (m[4] * m[8] - m[5] * m[7]) / d; o[1] = (m[2] * m[7] - m[1] * m[8]) / d; o[2] = (m[1] * m[5] - m[2] * m[4]) / d;
+        o[3] = (m[5] * m[6] - m[3] * m[8]) / d; o[4] = (m[0] * m[8] - m[2] * m[6]) / d; o[5] = (m[2] * m[3] - m[0] * m[5]) / d;
+        o[6] = (m[3] * m[7] - m[4] * m[6]) / d; o[7] = (m[1] * m[6] - m[0] * m[7]) / d; o[8] = (m[0] * m[4] - m[1] * m[3]) / d;
+        return true;
+    }
+    // rotation (Horn: unit quaternion from the 4x4 matrix of sum a b^T, largest eigenvector by Jacobi) mapping rays a -> b
+    static void jacobi4(double A[4][4], double V[4][4]) {
+        for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) V[i][j] = i == j;
+        for (int sweep = 0; sweep < 24; sweep++) {
+            double off = 0; for (int i = 0; i < 4; i++) for (int j = i + 1; j < 4; j++) off += A[i][j] * A[i][j];
+            if (off < 1e-22) break;
+            for (int p2 = 0; p2 < 4; p2++) for (int q2 = p2 + 1; q2 < 4; q2++) {
+                if (std::fabs(A[p2][q2]) < 1e-30) continue;
+                double th = (A[q2][q2] - A[p2][p2]) / (2 * A[p2][q2]), t = (th >= 0 ? 1 : -1) / (std::fabs(th) + std::sqrt(th * th + 1)), c = 1 / std::sqrt(t * t + 1), sn = t * c;
+                for (int k = 0; k < 4; k++) { double akp = A[k][p2], akq = A[k][q2]; A[k][p2] = c * akp - sn * akq; A[k][q2] = sn * akp + c * akq; }
+                for (int k = 0; k < 4; k++) { double apk = A[p2][k], aqk = A[q2][k]; A[p2][k] = c * apk - sn * aqk; A[q2][k] = sn * apk + c * aqk; }
+                for (int k = 0; k < 4; k++) { double vkp = V[k][p2], vkq = V[k][q2]; V[k][p2] = c * vkp - sn * vkq; V[k][q2] = sn * vkp + c * vkq; }
+            }
+        }
+    }
+    static void rotFit(const double* ra, const double* rb, const int* idx, int n, double* R) {
+        double S[3][3] = {{0}};
+        for (int k = 0; k < n; k++) { const double* a = ra + 3 * idx[k]; const double* b = rb + 3 * idx[k]; for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) S[i][j] += a[i] * b[j]; }
+        double N[4][4] = {{S[0][0] + S[1][1] + S[2][2], S[1][2] - S[2][1], S[2][0] - S[0][2], S[0][1] - S[1][0]},
+                          {S[1][2] - S[2][1], S[0][0] - S[1][1] - S[2][2], S[0][1] + S[1][0], S[2][0] + S[0][2]},
+                          {S[2][0] - S[0][2], S[0][1] + S[1][0], -S[0][0] + S[1][1] - S[2][2], S[1][2] + S[2][1]},
+                          {S[0][1] - S[1][0], S[2][0] + S[0][2], S[1][2] + S[2][1], -S[0][0] - S[1][1] + S[2][2]}}, V[4][4];
+        jacobi4(N, V); int bi = 0; for (int i = 1; i < 4; i++) if (N[i][i] > N[bi][bi]) bi = i;
+        double w = V[0][bi], x = V[1][bi], y = V[2][bi], z = V[3][bi], l = std::sqrt(w * w + x * x + y * y + z * z); w /= l; x /= l; y /= l; z /= l;
+        double Rm[9] = {1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w), 2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w), 2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)};
+        memcpy(R, Rm, sizeof Rm);
+    }
+    // the camera turn from the picture (see camFinish); false: no clear single turn (or too little detail to tell)
+    bool camFit(Pr& q, double* Rout, double& fout) {
+        const int BW = bw[0], BH = bh[0]; size_t nb = (size_t)BW * BH; camTmp.resize(nb * 2); camTex.resize(nb);
+        if (!be->fieldRead(q.slot, camTmp.data(), nb * 4) || !be->fieldRead(q.texSlot, camTex.data(), nb)) return false;
+        std::vector<float> ax, ay, bx, by; ax.reserve(nb); ay.reserve(nb); bx.reserve(nb); by.reserve(nb);
+        double mv = 0;
+        for (int y = 0; y < BH; y++) for (int x = 0; x < BW; x++) {
+            size_t i = (size_t)y * BW + x; if (camTex[i] < 24) continue;   // flat: any motion fits, no evidence
+            float u = camTmp[2 * i], v = camTmp[2 * i + 1], cx = x * 8.f + 3.5f, cy = y * 8.f + 3.5f;
+            ax.push_back(cx); ay.push_back(cy); bx.push_back(cx + u); by.push_back(cy + v); mv += std::fabs(u) + std::fabs(v);
+        }
+        int n = (int)ax.size(); if (n < 64 || n < (int)(nb / 8) || mv / n < 1.5) return false;   // too little detail to tell, or no real camera motion
+        if (n > 1500) {                                              // 4 numbers to fit: 1500 spread-out blocks are plenty (and keep the CPU free)
+            int k = (n + 1499) / 1500, m = 0;
+            for (int i = 0; i < n; i += k) { ax[m] = ax[i]; ay[m] = ay[i]; bx[m] = bx[i]; by[m] = by[i]; m++; }
+            ax.resize(m); ay.resize(m); bx.resize(m); by.resize(m); n = m;
+        }
+        // a camera turning: B = K R K^-1 A (focal length f, centre in the middle). Fitted over a range of fields of view (games
+        // differ): rays from 2 random blocks give R (RANSAC), inliers within max(1.5 px, 4%), the best (f, R) refined on its inliers
+        const double cx0 = W * 0.5, cy0 = H * 0.5;
+        auto tol = [&](int i) { double l = std::max(std::fabs(bx[i] - ax[i]), std::fabs(by[i] - ay[i])); return std::max(1.5, 0.04 * l); };
+        std::vector<double> ra(3 * (size_t)n), rb(3 * (size_t)n);
+        double bestF = 0, bestR[9]; int bestN = -1; std::vector<int> inl; inl.reserve(n);
+        auto proj = [&](const double* R, double f, int i, double* px, double* py) {
+            double X = ax[i] - cx0, Y = ay[i] - cy0, Z = f, x2 = R[0] * X + R[1] * Y + R[2] * Z, y2 = R[3] * X + R[4] * Y + R[5] * Z, z2 = R[6] * X + R[7] * Y + R[8] * Z;
+            if (z2 < 1e-6) return false; *px = cx0 + f * x2 / z2; *py = cy0 + f * y2 / z2; return true;
+        };
+        auto count = [&](const double* R, double f, int step) { int c = 0; for (int i = 0; i < n; i += step) { double px, py; if (proj(R, f, i, &px, &py) && std::max(std::fabs(px - bx[i]), std::fabs(py - by[i])) <= tol(i)) c++; } return c; };
+        auto rays = [&](double f) {
+            for (int i = 0; i < n; i++) {
+                double a0 = ax[i] - cx0, a1 = ay[i] - cy0, la = std::sqrt(a0 * a0 + a1 * a1 + f * f), b0 = bx[i] - cx0, b1 = by[i] - cy0, lb = std::sqrt(b0 * b0 + b1 * b1 + f * f);
+                ra[3 * i] = a0 / la; ra[3 * i + 1] = a1 / la; ra[3 * i + 2] = f / la; rb[3 * i] = b0 / lb; rb[3 * i + 1] = b1 / lb; rb[3 * i + 2] = f / lb;
+            }
+        };
+        const double fovs[] = {60, 70, 80, 90, 100, 110, 120};
+        for (double fov : fovs) {
+            double f = (W * 0.5) / std::tan(fov * M_PI / 360.0); rays(f);
+            for (int it = 0; it < 60; it++) {
+                int pk[2];
+                for (int k = 0; k < 2; k++) { camRng = camRng * 1664525u + 1013904223u; pk[k] = (int)((camRng >> 8) % (uint32_t)n); }
+                if (std::fabs(ax[pk[0]] - ax[pk[1]]) + std::fabs(ay[pk[0]] - ay[pk[1]]) < 64) continue;
+                double R[9]; rotFit(ra.data(), rb.data(), pk, 2, R);
+                int c = count(R, f, 3);
+                if (c > bestN) { bestN = c; bestF = f; memcpy(bestR, R, sizeof bestR); }
+            }
+        }
+        if (bestN < 0) return false;
+        // refine: R on the inliers, then the focal length around the best (+-15%, golden steps), R again
+        auto refineR = [&](double f, double* R) {
+            rays(f);
+            for (int pass = 0; pass < 3; pass++) {
+                inl.clear(); for (int i = 0; i < n; i++) { double px, py; if (proj(R, f, i, &px, &py) && std::max(std::fabs(px - bx[i]), std::fabs(py - by[i])) <= tol(i)) inl.push_back(i); }
+                if ((int)inl.size() < 16) return 0;
+                rotFit(ra.data(), rb.data(), inl.data(), (int)inl.size(), R);
+            }
+            return count(R, f, 1);
+        };
+        int bc = refineR(bestF, bestR);
+        // focal length: the edges' motion depends strongly on it - minimise the (capped) residual, 1% steps over +-12%
+        auto cost = [&](const double* R, double f) { double c = 0; for (int i = 0; i < n; i++) { double px, py, t2 = tol(i) * 2; double e2 = proj(R, f, i, &px, &py) ? std::min(t2 * t2, (px - bx[i]) * (px - bx[i]) + (py - by[i]) * (py - by[i])) : t2 * t2; c += e2 / (t2 * t2); } return c; };
+        double bestC = cost(bestR, bestF), f0 = bestF;
+        for (int k = -12; k <= 12; k++) {
+            if (!k) continue;
+            double f = f0 * (1 + 0.01 * k), R[9]; memcpy(R, bestR, sizeof R); int c = refineR(f, R); if (c < 16) continue;
+            double cc = cost(R, f); if (cc < bestC) { bestC = cc; bestF = f; memcpy(bestR, R, sizeof R); bc = c; }
+        }
+        bc = refineR(bestF, bestR);
+        if (bc < 0.35 * n) return false;                                   // not one camera turn (strafing parallax, several movers)
+        memcpy(Rout, bestR, sizeof bestR); fout = bestF; return true;
+    }
+    // ---- raw mouse (recorded with the clip, see startRawMouse in main.cpp). Counts -> rotation is learned from the pairs where the
+    // picture gives a clear turn (yaw and pitch per count, and how many frames the picture trails the mouse: 0..2); then a pair
+    // where the picture can't tell (smoke, a flat wall, too little detail) gets its turn from the mouse.
+    std::vector<int64_t> mouseX, mouseY; bool hasMouse = false; int64_t mousePairs = 0;
+    double camLastR[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}, camTmpR = 0; int64_t camLastP1 = -1, camPredicted = 0; int camPredRun = 0;
+    double mSxx[3] = {0, 0, 0}, mSxy[3] = {0, 0, 0}, mSyy[3] = {0, 0, 0}, mPxx[3] = {0, 0, 0}, mPxy[3] = {0, 0, 0}, mPyy[3] = {0, 0, 0}; int mN[3] = {0, 0, 0}; double lastF = 0;
+    bool camMouseOnly = false;                                       // auto above IC_LOWFPS fps: only with mouse data
+    bool camActive() const { return st.camModel && (!camMouseOnly || hasMouse); }
+    void setMouse(const std::vector<int64_t>& x, const std::vector<int64_t>& y) { mouseX = x; mouseY = y; hasMouse = !x.empty() && x.size() == y.size(); }
+    // the live pointer per source frame (where the mouse was when the frame was taken; vis 0 = unknown): with a software pointer
+    // the painted one only moves on desktop updates and a dragged window may follow the live one instead - another candidate
+    std::vector<ic_cursor> curLive;
+    // Content times. A software pointer (WacOS) is painted by Windows when it composes the desktop, where the mouse was at that
+    // moment; the live pointer is where the mouse was when Clipper took the frame. So the moment a frame's picture shows is the
+    // moment the live path passed the painted pointer - and the whole desktop in that frame shows that same moment. Windows
+    // composes unevenly (a held frame, then a double step), so placing frames at their capture slots makes a dragged window
+    // judder in the blur; placing them at their content times makes it move exactly as the mouse moved. Measured where the
+    // mouse moves (>= 2 px a frame, the painted pointer on the live path within 2.5 px), the lag in between interpolated.
+    // With content times in use, the redraw path is the live pointer (the mouse's true path, every frame) - consistent,
+    // since each frame is shown at the moment its painted pointer was on that path.
+    static constexpr bool kContentTimes = false;
+    std::vector<float> curTau; bool tauOn = false; int64_t tauMeasured = 0;
+    void setLive(const std::vector<ic_cursor>& l) {
+        curLive = l; curTau.clear(); tauOn = false;
+        if (!kContentTimes) return;                                        // off: retiming frames from the painted pointer made text judder in drags (the old look is cleaner)
+        const size_t n = std::min(curDrawn.size(), l.size()); if (n < 8) return;
+        std::vector<float> lag(n, NAN); int64_t moving = 0, known = 0;
+        auto lv = [&](size_t k) { return k < n && l[k].vis; };
+        for (size_t j = 2; j < n; j++) {
+            if (!curDrawn[j].vis || !curSpr[j] || !lv(j) || !lv(j - 2)) continue;
+            const float sp = 0.5f * std::hypot(l[j].x - l[j - 2].x, l[j].y - l[j - 2].y); if (sp < 2.f) continue;
+            moving++;
+            float best = 1e9f, bt = 0;
+            for (float t = (float)j - 4.f; t <= (float)j + 1e-3f; t += 0.05f) {
+                if (t < 0) continue; const size_t k = (size_t)t; const float f = t - (float)k;
+                if (!lv(k) || (f > 0 && !lv(k + 1))) continue;
+                const float px = f > 0 ? l[k].x + (l[k + 1].x - l[k].x) * f : l[k].x, py = f > 0 ? l[k].y + (l[k + 1].y - l[k].y) * f : l[k].y;
+                const float d = std::hypot(px - curDrawn[j].x, py - curDrawn[j].y); if (d < best) { best = d; bt = t; }
+            }
+            if (best <= 2.5f) { lag[j] = (float)j - bt; known++; }
+        }
+        if (moving < 20 || known * 10 < moving * 5) return;                // not a software pointer (or not enough to go on)
+        std::vector<float> ks; for (float v : lag) if (!std::isnan(v)) ks.push_back(v);
+        std::nth_element(ks.begin(), ks.begin() + ks.size() / 2, ks.end()); const float med = ks[ks.size() / 2];
+        { double ma = 0; for (float v : ks) ma += std::fabs(v); if (ma / ks.size() < 0.2) return; }   // painted = live (a hardware pointer): nothing to fix
+        curTau.assign(n, NAN);
+        size_t prev = SIZE_MAX;
+        for (size_t j = 0; j < n; j++) {
+            if (std::isnan(lag[j])) continue;
+            if (prev != SIZE_MAX && j - prev <= 12) for (size_t m = prev + 1; m < j; m++) { const float f = (float)(m - prev) / (float)(j - prev); lag[m] = lag[prev] + (lag[j] - lag[prev]) * f; }
+            prev = j;
+        }
+        for (size_t j = 0; j < n; j++) curTau[j] = (float)j - (std::isnan(lag[j]) ? med : lag[j]);
+        tauOn = true; tauMeasured = known;
+        for (size_t i = 0; i < curPath.size() && i < n; i++)
+            if (curPath[i].vis && l[i].vis && std::fabs(l[i].x - curDrawn[i].x) < 256 && std::fabs(l[i].y - curDrawn[i].y) < 256) { curPath[i].x = l[i].x; curPath[i].y = l[i].y; }
+    }
+    bool mouseDelta(int64_t p0, int64_t p1, int L, double& dx, double& dy) const {
+        int64_t a = p0 - L, b = p1 - L; if (!hasMouse || a < 0 || b >= (int64_t)mouseX.size()) return false;
+        dx = (double)(mouseX[(size_t)b] - mouseX[(size_t)a]); dy = (double)(mouseY[(size_t)b] - mouseY[(size_t)a]); return true;
+    }
+    static void yawPitch(const double* R, double& yaw, double& pitch) { yaw = std::atan2(R[2], R[8]); pitch = std::asin(std::max(-1.0, std::min(1.0, -R[5]))); }
+    int mouseLag(double& r) const {                                 // best-correlated lag (yaw vs horizontal counts)
+        int best = -1; r = 0;
+        for (int L = 0; L < 3; L++) { if (mN[L] < 6 || mSxx[L] <= 0 || mSyy[L] <= 0) continue; double c = mSxy[L] / std::sqrt(mSxx[L] * mSyy[L]); if (std::fabs(c) > std::fabs(r)) { r = c; best = L; } }
+        return best;
+    }
+    // ---- the turn, refined on the pictures themselves. The fit above works from the 8x8 search's whole-pixel vectors, which drift
+    // where the picture grows or shrinks between frames (the edges of a fast turn): its turn is off by ~0.3 degrees and its focal
+    // length by a few %, 1-3 px at the edges - enough for the exact drawing (ic_warp_cam) to miss there. Gauss-Newton on the
+    // brightness difference (B at the turned spot - A), over the detailed pixels of half- then quarter-size copies: rotation
+    // (3 numbers, left update exp([d]x) R) and focal length; robust (Huber) weights, so moving things and the HUD don't pull it.
+    // Pixels in blocks the field says hold still while the turn moves them (HUD, gun) are left out. q: 0..1 how well it fits.
+    std::vector<uint8_t> crA, crB, crA2, crB2; std::vector<float> crPts, crRes;
+    bool camRefine(const Pr& q, double* R, double& f, double& quality) {
+        quality = 0; if (q.imgSlot < 0 || L < 1) return false;
+        const int w1 = lw[1], h1 = lh[1]; size_t ib = (size_t)w1 * h1; crA.resize(ib); crB.resize(ib);
+        if (!be->fieldRead(q.imgSlot, crA.data(), ib) || !be->fieldRead(q.imgSlot + 2000, crB.data(), ib)) return false;
+        const int w2 = (w1 + 1) / 2, h2 = (h1 + 1) / 2; crA2.resize((size_t)w2 * h2); crB2.resize((size_t)w2 * h2);
+        for (int y = 0; y < h2; y++) for (int x = 0; x < w2; x++) {
+            int x0 = std::min(2 * x, w1 - 1), x1 = std::min(2 * x + 1, w1 - 1), y0 = std::min(2 * y, h1 - 1), y1 = std::min(2 * y + 1, h1 - 1);
+            crA2[(size_t)y * w2 + x] = (uint8_t)((crA[(size_t)y0 * w1 + x0] + crA[(size_t)y0 * w1 + x1] + crA[(size_t)y1 * w1 + x0] + crA[(size_t)y1 * w1 + x1] + 2) >> 2);
+            crB2[(size_t)y * w2 + x] = (uint8_t)((crB[(size_t)y0 * w1 + x0] + crB[(size_t)y0 * w1 + x1] + crB[(size_t)y1 * w1 + x0] + crB[(size_t)y1 * w1 + x1] + 2) >> 2);
+        }
+        const double cx0 = W * 0.5, cy0 = H * 0.5, f0 = f; const int BW = bw[0], BH = bh[0];
+        const bool haveField = camTmp.size() >= (size_t)BW * BH * 2;
+        auto proj = [&](const double* Rm, double ff, double X, double Y, double& ox, double& oy, double& u, double& v) {
+            double a = X - cx0, b = Y - cy0, dX = Rm[0] * a + Rm[1] * b + Rm[2] * ff, dY = Rm[3] * a + Rm[4] * b + Rm[5] * ff, dZ = Rm[6] * a + Rm[7] * b + Rm[8] * ff;
+            if (dZ < 1e-3 * ff) return false; u = dX / dZ; v = dY / dZ; ox = cx0 + ff * u; oy = cy0 + ff * v; return true;
+        };
+        double med = 0;
+        for (int lev = 2; lev >= 1; lev--) {
+            const uint8_t* IA = lev == 2 ? crA2.data() : crA.data(); const uint8_t* IB = lev == 2 ? crB2.data() : crB.data();
+            const int lw_ = lev == 2 ? w2 : w1, lh_ = lev == 2 ? h2 : h1; const double sc = lev == 2 ? 4.0 : 2.0, off = (sc - 1) * 0.5;
+            auto at = [&](const uint8_t* I, double x, double y) {
+                x = std::max(0.0, std::min(x, lw_ - 1.001)); y = std::max(0.0, std::min(y, lh_ - 1.001)); int ix = (int)x, iy = (int)y; double fx = x - ix, fy = y - iy;
+                const uint8_t* r0 = I + (size_t)iy * lw_ + ix; const uint8_t* r1 = r0 + lw_;
+                return (1 - fy) * ((1 - fx) * r0[0] + fx * r0[1]) + fy * ((1 - fx) * r1[0] + fx * r1[1]);
+            };
+            // the pixels: detailed ones (gradient), spread out, not in still blocks the turn would move
+            crPts.clear(); int step = 1; { long long cnt = 0; for (int y = 2; y < lh_ - 2; y++) for (int x = 2; x < lw_ - 2; x++) { int gx = IA[(size_t)y * lw_ + x + 1] - IA[(size_t)y * lw_ + x - 1], gy = IA[(size_t)(y + 1) * lw_ + x] - IA[(size_t)(y - 1) * lw_ + x]; if (std::abs(gx) + std::abs(gy) >= 12) cnt++; }
+                while (cnt / ((long long)step * step) > (lev == 2 ? 6000 : 12000)) step++; }
+            for (int y = 2; y < lh_ - 2; y += step) for (int x = 2 + (y / step) % step; x < lw_ - 2; x += step) {
+                int gx = IA[(size_t)y * lw_ + x + 1] - IA[(size_t)y * lw_ + x - 1], gy = IA[(size_t)(y + 1) * lw_ + x] - IA[(size_t)(y - 1) * lw_ + x];
+                if (std::abs(gx) + std::abs(gy) < 12) continue;
+                double X = x * sc + off, Y = y * sc + off;
+                if (haveField) { int bx = std::min(BW - 1, (int)(X / 8)), by = std::min(BH - 1, (int)(Y / 8)); short fx = camTmp[2 * ((size_t)by * BW + bx)], fy = camTmp[2 * ((size_t)by * BW + bx) + 1];
+                    double ox, oy, u, v; if (std::abs(fx) <= 1 && std::abs(fy) <= 1 && proj(R, f, X, Y, ox, oy, u, v) && std::fabs(ox - X) + std::fabs(oy - Y) > 4) continue; }
+                crPts.push_back((float)X); crPts.push_back((float)Y); crPts.push_back((float)IA[(size_t)y * lw_ + x]);
+            }
+            const int np = (int)crPts.size() / 3; if (np < 200) return false;
+            for (int it = 0; it < (lev == 2 ? 6 : 4); it++) {
+                // robust scale from this round's residuals
+                crRes.resize(np); int nv = 0;
+                for (int i = 0; i < np; i++) { double ox, oy, u, v; if (!proj(R, f, crPts[3 * i], crPts[3 * i + 1], ox, oy, u, v)) continue; double xl = (ox - off) / sc, yl = (oy - off) / sc;
+                    if (xl < 1 || yl < 1 || xl > lw_ - 2 || yl > lh_ - 2) continue; crRes[nv++] = (float)std::fabs(at(IB, xl, yl) - crPts[3 * i + 2]); }
+                if (nv < 200) return false;
+                std::nth_element(crRes.begin(), crRes.begin() + nv / 2, crRes.begin() + nv); med = crRes[nv / 2];
+                const double sig = std::max(2.0, 1.4826 * med), hk = 1.345 * sig;
+                double JtJ[16] = {0}, Jtr[4] = {0};
+                for (int i = 0; i < np; i++) {
+                    double X = crPts[3 * i], Y = crPts[3 * i + 1], ox, oy, u, v, ox2, oy2, u2, v2;
+                    if (!proj(R, f, X, Y, ox, oy, u, v) || !proj(R, f * 1.001, X, Y, ox2, oy2, u2, v2)) continue;
+                    double xl = (ox - off) / sc, yl = (oy - off) / sc; if (xl < 1 || yl < 1 || xl > lw_ - 2 || yl > lh_ - 2) continue;
+                    double r = at(IB, xl, yl) - crPts[3 * i + 2];
+                    double gx = (at(IB, xl + 0.5, yl) - at(IB, xl - 0.5, yl)) / sc, gy = (at(IB, xl, yl + 0.5) - at(IB, xl, yl - 0.5)) / sc;   // per full-size pixel
+                    double J[4] = { f * (gx * (-u * v) + gy * (-(1 + v * v))), f * (gx * (1 + u * u) + gy * (u * v)), f * (gx * (-v) + gy * u),
+                                    (gx * (ox2 - ox) + gy * (oy2 - oy)) / 0.001 };   // d/d(log f)
+                    double ar = std::fabs(r), wgt = ar <= hk ? 1.0 : hk / ar;
+                    for (int a = 0; a < 4; a++) { Jtr[a] += wgt * J[a] * r; for (int b = 0; b < 4; b++) JtJ[a * 4 + b] += wgt * J[a] * J[b]; }
+                }
+                for (int a = 0; a < 4; a++) JtJ[a * 5] *= 1.0 + 1e-3;   // a little damping
+                // solve JtJ d = -Jtr (4x4, Gaussian elimination with pivoting)
+                double M[4][5]; for (int a = 0; a < 4; a++) { for (int b = 0; b < 4; b++) M[a][b] = JtJ[a * 4 + b]; M[a][4] = -Jtr[a]; }
+                bool sing = false;
+                for (int c = 0; c < 4 && !sing; c++) { int pv = c; for (int r2 = c + 1; r2 < 4; r2++) if (std::fabs(M[r2][c]) > std::fabs(M[pv][c])) pv = r2;
+                    if (std::fabs(M[pv][c]) < 1e-12) { sing = true; break; } if (pv != c) for (int k = 0; k < 5; k++) std::swap(M[c][k], M[pv][k]);
+                    for (int r2 = 0; r2 < 4; r2++) if (r2 != c) { double m = M[r2][c] / M[c][c]; for (int k = c; k < 5; k++) M[r2][k] -= m * M[c][k]; } }
+                if (sing) return false;
+                double d[4]; for (int a = 0; a < 4; a++) d[a] = M[a][4] / M[a][a];
+                double th = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                if (th > 0.05 || std::fabs(d[3]) > 0.1) { double k = std::min(0.05 / std::max(th, 1e-12), 0.1 / std::max(std::fabs(d[3]), 1e-12)); k = std::min(k, 1.0); for (auto& x : d) x *= k; th *= k; }
+                double E[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+                if (th > 1e-12) { double kx = d[0] / th, ky = d[1] / th, kz = d[2] / th, c = std::cos(th), s2 = std::sin(th), C = 1 - c;
+                    double Em[9] = {c + kx * kx * C, kx * ky * C - kz * s2, kx * kz * C + ky * s2, ky * kx * C + kz * s2, c + ky * ky * C, ky * kz * C - kx * s2, kz * kx * C - ky * s2, kz * ky * C + kx * s2, c + kz * kz * C};
+                    memcpy(E, Em, sizeof E); }
+                double Rn[9]; for (int r2 = 0; r2 < 3; r2++) for (int c = 0; c < 3; c++) { Rn[r2 * 3 + c] = 0; for (int k = 0; k < 3; k++) Rn[r2 * 3 + c] += E[r2 * 3 + k] * R[k * 3 + c]; }
+                memcpy(R, Rn, sizeof Rn); f = std::max(f0 * 0.85, std::min(f0 * 1.15, f * std::exp(d[3])));
+                if (th < 2e-6 && std::fabs(d[3]) < 1e-4) break;
+            }
+        }
+        quality = std::max(0.0, std::min(1.0, 1.0 - (med - 2.0) / 8.0));   // median brightness miss at half size: <= 2 fine, >= 10 no fit
+        return true;
+    }
+    // ---- the turn by direct search on the pictures, for the pairs where the block search is lost (peak flick speed: nearly every
+    // block's vector is wrong, so the fit has nothing to work with). Turns along the previous pair's turn, 0.3x..3x as big, with
+    // small pitch changes, are tried on quarter-size copies; the one under which A turned lands on B best wins (median brightness
+    // miss over detailed pixels, the gun / HUD - blocks the field holds still - left out). camRefine then fine-tunes it.
+    static void rotOf(const double* w, double* R) {
+        double th = std::sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+        if (th < 1e-12) { double I[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}; memcpy(R, I, sizeof I); return; }
+        double kx = w[0] / th, ky = w[1] / th, kz = w[2] / th, c = std::cos(th), s2 = std::sin(th), C = 1 - c;
+        double Rm[9] = {c + kx * kx * C, kx * ky * C - kz * s2, kx * kz * C + ky * s2, ky * kx * C + kz * s2, c + ky * ky * C, ky * kz * C - kx * s2, kz * kx * C - ky * s2, kz * ky * C + kx * s2, c + kz * kz * C};
+        memcpy(R, Rm, sizeof Rm);
+    }
+    static void vecOf(const double* R, double* w) {
+        double c = std::max(-1.0, std::min(1.0, (R[0] + R[4] + R[8] - 1) * 0.5)), th = std::acos(c), s2 = std::sin(th), k = th < 1e-6 ? 0.5 : th / (2 * s2);
+        w[0] = (R[7] - R[5]) * k; w[1] = (R[2] - R[6]) * k; w[2] = (R[3] - R[1]) * k;
+    }
+    bool camScan(const Pr& q, double f, const double* Rprev, double* Rout) {
+        if (q.imgSlot < 0 || L < 1) return false;
+        const int w1 = lw[1], h1 = lh[1]; size_t ib = (size_t)w1 * h1; crA.resize(ib); crB.resize(ib);
+        if (!be->fieldRead(q.imgSlot, crA.data(), ib) || !be->fieldRead(q.imgSlot + 2000, crB.data(), ib)) return false;
+        const int w2 = (w1 + 1) / 2, h2 = (h1 + 1) / 2; crA2.resize((size_t)w2 * h2); crB2.resize((size_t)w2 * h2);
+        for (int y = 0; y < h2; y++) for (int x = 0; x < w2; x++) {
+            int x0 = std::min(2 * x, w1 - 1), x1 = std::min(2 * x + 1, w1 - 1), y0 = std::min(2 * y, h1 - 1), y1 = std::min(2 * y + 1, h1 - 1);
+            crA2[(size_t)y * w2 + x] = (uint8_t)((crA[(size_t)y0 * w1 + x0] + crA[(size_t)y0 * w1 + x1] + crA[(size_t)y1 * w1 + x0] + crA[(size_t)y1 * w1 + x1] + 2) >> 2);
+            crB2[(size_t)y * w2 + x] = (uint8_t)((crB[(size_t)y0 * w1 + x0] + crB[(size_t)y0 * w1 + x1] + crB[(size_t)y1 * w1 + x0] + crB[(size_t)y1 * w1 + x1] + 2) >> 2);
+        }
+        const double cx0 = W * 0.5, cy0 = H * 0.5, sc = 4.0, off = 1.5; const int BW = bw[0], BH = bh[0];
+        const bool haveField = camTmp.size() >= (size_t)BW * BH * 2;
+        std::vector<float> pts; pts.reserve(12000);
+        int step = 1; { long long cnt = 0; for (int y = 2; y < h2 - 2; y++) for (int x = 2; x < w2 - 2; x++) { int gx = crA2[(size_t)y * w2 + x + 1] - crA2[(size_t)y * w2 + x - 1], gy = crA2[(size_t)(y + 1) * w2 + x] - crA2[(size_t)(y - 1) * w2 + x]; if (std::abs(gx) + std::abs(gy) >= 12) cnt++; }
+            while (cnt / ((long long)step * step) > 4000) step++; }
+        for (int y = 2; y < h2 - 2; y += step) for (int x = 2 + (y / step) % step; x < w2 - 2; x += step) {
+            int gx = crA2[(size_t)y * w2 + x + 1] - crA2[(size_t)y * w2 + x - 1], gy = crA2[(size_t)(y + 1) * w2 + x] - crA2[(size_t)(y - 1) * w2 + x];
+            if (std::abs(gx) + std::abs(gy) < 12) continue;
+            double X = x * sc + off, Y = y * sc + off;
+            if (haveField) { int bx = std::min(BW - 1, (int)(X / 8)), by = std::min(BH - 1, (int)(Y / 8)); if (std::abs(camTmp[2 * ((size_t)by * BW + bx)]) <= 1 && std::abs(camTmp[2 * ((size_t)by * BW + bx) + 1]) <= 1) continue; }   // gun / HUD
+            pts.push_back((float)X); pts.push_back((float)Y); pts.push_back((float)crA2[(size_t)y * w2 + x]);
+        }
+        const int np = (int)pts.size() / 3; if (np < 300) return false;
+        auto at = [&](double x, double y) {
+            x = std::max(0.0, std::min(x, w2 - 1.001)); y = std::max(0.0, std::min(y, h2 - 1.001)); int ix = (int)x, iy = (int)y; double fx = x - ix, fy = y - iy;
+            const uint8_t* r0 = crB2.data() + (size_t)iy * w2 + ix; const uint8_t* r1 = r0 + w2;
+            return (1 - fy) * ((1 - fx) * r0[0] + fx * r0[1]) + fy * ((1 - fx) * r1[0] + fx * r1[1]);
+        };
+        std::vector<float> res(np);
+        auto score = [&](const double* Rm) {                              // median miss (only pixels that land inside B; at least 40% must)
+            int nv = 0;
+            for (int i = 0; i < np; i++) {
+                double a = pts[3 * i] - cx0, b = pts[3 * i + 1] - cy0, dX = Rm[0] * a + Rm[1] * b + Rm[2] * f, dY = Rm[3] * a + Rm[4] * b + Rm[5] * f, dZ = Rm[6] * a + Rm[7] * b + Rm[8] * f;
+                if (dZ < 1e-3 * f) continue; double xl = (cx0 + f * dX / dZ - off) / sc, yl = (cy0 + f * dY / dZ - off) / sc;
+                if (xl < 1 || yl < 1 || xl > w2 - 2 || yl > h2 - 2) continue; res[nv++] = (float)std::fabs(at(xl, yl) - pts[3 * i + 2]);
+            }
+            if (nv < np * 2 / 5) return 1e9;
+            std::nth_element(res.begin(), res.begin() + nv / 2, res.begin() + nv); return (double)res[nv / 2];
+        };
+        double w0[3]; vecOf(Rprev, w0);
+        const double pitchStep = 0.004;                                   // ~0.23 degrees
+        double best = 1e9, bw_[3] = {0, 0, 0};
+        for (int k = 0; k < 36; k++) {
+            const double m = 0.3 * std::pow(10.0, k / 35.0);              // 0.3 .. 3.0, geometric
+            for (int pdx = -3; pdx <= 3; pdx++) {
+                double w[3] = {w0[0] * m + pdx * pitchStep, w0[1] * m, w0[2] * m}, Rm[9]; rotOf(w, Rm);
+                double sc2 = score(Rm); if (sc2 < best) { best = sc2; memcpy(bw_, w, sizeof bw_); }
+            }
+        }
+        if (best > 12.0) return false;                                    // nothing lines up: not a turn (or the view changed)
+        rotOf(bw_, Rout); return true;
+    }
+    std::function<bool(int64_t, int64_t, double*, double&)> camOracle; int camStrict = 0;   // tests: the true turn / replace every block
+    void camFinish(Pr& q) {
+        if (q.camDone || q.cut || q.slot < 0 || q.texSlot < 0) { q.camDone = true; return; }
+        q.camDone = true;
+        const int BW = bw[0], BH = bh[0];
+        if (camMouseOnly && lastF > 0) {                                // high fps, mouse data: skip pairs the mouse says barely turn (the fit costs CPU)
+            double r0 = 0; int L0 = mouseLag(r0); double dx, dy;
+            if (L0 >= 0 && std::fabs(r0) >= 0.9 && mouseDelta(q.p0, q.p1, L0, dx, dy)) {
+                double yaw = std::fabs(mSxy[L0] / mSxx[L0] * dx), pitch = mPxx[L0] > 0 ? std::fabs(mPxy[L0] / mPxx[L0] * dy) : 0;
+                if ((yaw + pitch) * lastF < 4.0) return;
+            }
+        }
+        double bestR[9], bestF = 0;
+        bool ok = camOracle ? camOracle(q.p0, q.p1, bestR, bestF) : camFit(q, bestR, bestF), fromMouse = false;   // camOracle: tests only
+        bool predicted = false;
+        // at peak turn speed nearly every block's motion is wrong and only the gun and the HUD (still on screen) agree: the fit
+        // then says "no turn" right after a big one. A camera doesn't stop dead between two frames: if the previous pair turned
+        // a lot, take its turn instead, as long as the frames confirm it (camRefine below, and the q check before drawing)
+        auto turnPx0 = [](const double* R, double f) { double c = std::max(-1.0, std::min(1.0, (R[0] + R[4] + R[8] - 1) * 0.5)); return std::acos(c) * f; };
+        if (ok && camLastP1 == q.p0 && lastF > 0 && turnPx0(camLastR, lastF) >= 12.0 && turnPx0(bestR, bestF) < 0.25 * turnPx0(camLastR, lastF)) ok = false;
+        if (getenv("CAMPRINT")) { double r0 = 0; int L0 = mouseLag(r0); double dx = 0, dy = 0; mouseDelta(q.p0, q.p1, 0, dx, dy); printf("pair %lld mouse: lag %d r %.2f dx %.0f dy %.0f fit %d\n", (long long)q.p0, L0, r0, dx, dy, (int)ok); }
+        if (getenv("CAMPRINT") && ok) { double yw, pt; yawPitch(bestR, yw, pt); printf("pair %lld: f %.1f yaw %.3f pitch %.3f deg R02 %.4f R12 %.4f R10 %.4f\n", (long long)q.p0, bestF, yw * 180 / M_PI, pt * 180 / M_PI, bestR[2], bestR[5], bestR[3]); }
+        if (!ok && camLastP1 == q.p0 && lastF > 0 && turnPx0(camLastR, lastF) >= 12.0 && camScan(q, lastF, camLastR, bestR)) {
+            bestF = lastF; ok = true;                                     // measured on the pictures (not a guess): carries on to the next pair
+            if (getenv("CAMPRINT")) { double yw, pt; yawPitch(bestR, yw, pt); printf("   scanned: yaw %.3f pitch %.3f\n", yw * 180 / M_PI, pt * 180 / M_PI); }
+        }
+        if (!ok && camLastP1 == q.p0 && camPredRun < 2 && lastF > 0 && !(hasMouse && mouseLag(camTmpR) >= 0 && std::fabs(camTmpR) >= 0.9)) {
+            // the fit fails most where it's needed most - at peak turn speed the plain search is at its worst and too few blocks
+            // agree. A turn doesn't change speed abruptly between two frames: the previous pair's turn predicts this one (the
+            // per-block rule still keeps each block's own motion where that clearly fits better)
+            memcpy(bestR, camLastR, sizeof bestR); bestF = lastF; ok = true; predicted = true; camPredicted++;
+        }
+        // above IC_LOWFPS fps the turn is only drawn exactly (with mouse data) where it's big enough for straight motion vectors to
+        // miss: >= 6 px per frame at the picture's middle (the misplacement grows with the square of the turn per frame)
+        const bool high = st.srcFps > IC_LOWFPS;
+        auto turnPx = [](const double* R, double f) { double c = std::max(-1.0, std::min(1.0, (R[0] + R[4] + R[8] - 1) * 0.5)); return std::acos(c) * f; };
+        double mr_ = 0; const bool mouseCal = hasMouse && mouseLag(mr_) >= 0 && std::fabs(mr_) >= 0.9;
+        double camQual = 0.0;
+        // a big turn the picture itself shows clearly (>= 12 px per frame at the middle) is drawn from the model too, mouse data or
+        // not: there the block search fails (wrong vectors everywhere: doubles and squares across the screen), while the model
+        // (checked against the frames by camRefine, and per pixel by ic_warp_cam) follows it exactly
+        const bool bigTurn = turnPx(bestR, bestF) >= 12.0;
+        if (ok && st.camDraw && (!high || ((mouseCal || bigTurn) && turnPx(bestR, bestF) >= 6.0))) { double R2[9], f2 = bestF; memcpy(R2, bestR, sizeof R2);
+            if (camRefine(q, R2, f2, camQual)) { memcpy(bestR, R2, sizeof R2); bestF = f2; } else camQual = 0;
+            if (predicted && camQual >= 0.7) { predicted = false; camPredicted--; }   // the pictures confirm it: as good as a fit
+        }
+        if (getenv("CAMPRINT") && ok) { double yw, pt; yawPitch(bestR, yw, pt); printf("   refined: f %.1f yaw %.3f pitch %.3f q %.2f%s\n", bestF, yw * 180 / M_PI, pt * 180 / M_PI, camQual, predicted ? " (predicted)" : ""); }
+        if (ok && !predicted && !fromMouse) { memcpy(camLastR, bestR, sizeof bestR); }
+        if (ok) camLastP1 = q.p1; else camLastP1 = -1;
+        camPredRun = predicted ? camPredRun + 1 : 0;
+        if (ok && !predicted) {                                       // learn counts -> rotation
+            lastF = bestF; double yaw, pitch; yawPitch(bestR, yaw, pitch);
+            for (int L = 0; L < 3; L++) { double dx, dy; if (!mouseDelta(q.p0, q.p1, L, dx, dy) || (dx == 0 && dy == 0)) continue;
+                mSxx[L] += dx * dx; mSxy[L] += dx * yaw; mSyy[L] += yaw * yaw; mPxx[L] += dy * dy; mPxy[L] += dy * pitch; mPyy[L] += pitch * pitch; mN[L]++; }
+        } else if (!ok && hasMouse && lastF > 0) {                    // the picture can't tell: the mouse can, once learned
+            double r; int L = mouseLag(r); double dx, dy;
+            if (L < 0 || std::fabs(r) < 0.9 || !mouseDelta(q.p0, q.p1, L, dx, dy) || (std::fabs(dx) < 1 && std::fabs(dy) < 1)) return;
+            double yaw = mSxy[L] / mSxx[L] * dx, pr = mPxx[L] > 0 && mPyy[L] > 0 ? mPxy[L] / std::sqrt(mPxx[L] * mPyy[L]) : 0;
+            double pitch = std::fabs(pr) >= 0.8 ? mPxy[L] / mPxx[L] * dy : 0;
+            double cy_ = std::cos(yaw), sy_ = std::sin(yaw), cp = std::cos(pitch), sp = std::sin(pitch);
+            double Ry[9] = {cy_, 0, sy_, 0, 1, 0, -sy_, 0, cy_}, Rx[9] = {1, 0, 0, 0, cp, -sp, 0, sp, cp};
+            for (int r2 = 0; r2 < 3; r2++) for (int c = 0; c < 3; c++) { bestR[r2 * 3 + c] = 0; for (int k = 0; k < 3; k++) bestR[r2 * 3 + c] += Ry[r2 * 3 + k] * Rx[k * 3 + c]; }
+            bestF = lastF; ok = true; fromMouse = true; mousePairs++;
+            if (st.camDraw && (!high || turnPx(bestR, bestF) >= 6.0)) { double R2[9], f2 = bestF; memcpy(R2, bestR, sizeof R2); if (camRefine(q, R2, f2, camQual)) { memcpy(bestR, R2, sizeof R2); bestF = f2; } else camQual = 0; }
+        }
+        if (!ok) return;
+        // high frame rates: the motion search already follows the camera (overriding its fields measurably costs) - the fields take
+        // the model only where the picture couldn't tell and the mouse could. Drawing the turn exactly (ic_warp_cam, which per pixel
+        // only takes the turn where the picture matches along it at least as well) is used there too, for big turns, with mouse data.
+        const bool fixFields = !high || fromMouse;
+        const bool drawIt = st.camDraw && camQual >= 0.5 && (!high || ((mouseCal || fromMouse || turnPx(bestR, bestF) >= 12.0) && turnPx(bestR, bestF) >= 6.0));
+        if (!fixFields && !drawIt) return;
+        const double cx0 = W * 0.5, cy0 = H * 0.5;
+        // H = K R K^-1
+        double f = bestF, K[9] = {f, 0, cx0, 0, f, cy0, 0, 0, 1}, Ki[9] = {1 / f, 0, -cx0 / f, 0, 1 / f, -cy0 / f, 0, 0, 1}, T1[9], Hm[9], inv[9];
+        for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) { T1[r * 3 + c] = 0; for (int k = 0; k < 3; k++) T1[r * 3 + c] += bestR[r * 3 + k] * Ki[k * 3 + c]; }
+        for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) { Hm[r * 3 + c] = 0; for (int k = 0; k < 3; k++) Hm[r * 3 + c] += K[r * 3 + k] * T1[k * 3 + c]; }
+        if (!invH(Hm, inv)) return;
+        float Hf[9], Hi[9]; for (int k = 0; k < 9; k++) { Hf[k] = (float)Hm[k]; Hi[k] = (float)inv[k]; }
+        uint64_t A = frameOf(q.p0), B = frameOf(q.p1); if (!A || !B) return;
+        if (fixFields) {
+            // HUD pixels (the render mask: A's grid for the forward field; for the backward one the same mask - the HUD doesn't move)
+            uint64_t OM = st.overlay ? (uint64_t)(uintptr_t)ic_ovl_mask((const short*)(uintptr_t)q.fab, BW, BH) : 0;
+            const int strict = camStrict;
+            if (!be->camFix(q.fab, A, B, P, W, H, BW, BH, Hf, OM, strict) || !be->camFix(q.fba, B, A, P, W, H, BW, BH, Hi, OM, strict)) return;
+            be->tiles(q.fab, q.fba, BW, BH);
+            camPairs++;
+        }
+        if (drawIt) {   // the turn itself, for drawing (ic_warp_cam): rotation vector of R (axis * angle)
+            const double* R = bestR; double c = std::max(-1.0, std::min(1.0, (R[0] + R[4] + R[8] - 1) * 0.5)), th = std::acos(c), s = std::sin(th);
+            double k = th < 1e-6 ? 0.5 : th / (2 * s);
+            q.camW[0] = (float)((R[7] - R[5]) * k); q.camW[1] = (float)((R[2] - R[6]) * k); q.camW[2] = (float)((R[3] - R[1]) * k);
+            q.camF = (float)bestF; q.camOn = true; camDrawn++;
+        }
+    }
+
+    // ---- motion confidence per block (ic_conf_block), once a pair's fields are final (after the next pair's occlusion fill and the
+    // camera model)
+    std::vector<uint64_t> freeSm;
+    void relConf(Pr& q) { if (q.cA) freeConf.push_back(q.cA); if (q.cB) freeConf.push_back(q.cB); if (q.sA) freeSm.push_back(q.sA); if (q.sB) freeSm.push_back(q.sB); q.cA = q.cB = q.sA = q.sB = 0; }
+    bool confFinish(Pr& q) {
+        if (q.confDone || q.cut || !st.confFallback) { q.confDone = true; return true; }
+        q.confDone = true;
+        uint64_t A = frameOf(q.p0), B = frameOf(q.p1); if (!A || !B) return true;
+        size_t nb = (size_t)bw[0] * bh[0];
+        q.cA = poolGet(freeConf, nb); q.cB = poolGet(freeConf, nb); if (!q.cA || !q.cB) { relConf(q); return fail("out of GPU memory"); }
+        if (!be->conf(A, B, P, W, H, q.fab, bw[0], bh[0], q.cA) || !be->conf(B, A, P, W, H, q.fba, bw[0], bh[0], q.cB)) { relConf(q); return fail("motion confidence failed"); }
+        q.sA = poolGet(freeSm, nb * 4); q.sB = poolGet(freeSm, nb * 4); if (!q.sA || !q.sB) { relConf(q); return fail("out of GPU memory"); }
+        if (!be->smooth(q.fab, q.cA, bw[0], bh[0], q.sA) || !be->smooth(q.fba, q.cB, bw[0], bh[0], q.sB)) { relConf(q); return fail("motion confidence failed"); }
+        return true;
+    }
+
+    // ---- dragged objects (see ic_warp_drag in interp_core.h). Needs the cursor track. Per pair: the mouse's movement now and one
+    // or two frames earlier (a dragged window can trail the pointer) are the candidate shifts; the GPU scores every block of A
+    // against B shifted by each (dragSad), read back a pair later. dragFinish: the shift that explains the blocks around the
+    // pointer, the connected piece it grabbed (plus enclosed flat parts), a ring of edge blocks decided per pixel (dragMask).
+    // Only where the background around it holds still (desktop, menus); otherwise the normal path.
+    int64_t dragNext = 0, dragPairs = 0, dragFrames = 0, dragRejected = 0; std::vector<unsigned short> dragTmp; uint64_t dragExt = 0;
+    bool dragOn() const { return st.dragLock && hasCursor && curMode != 2 && (st.interpFps > st.srcFps + 1e-6 || st.dedup); }
+    uint64_t poolGet(std::vector<uint64_t>& pool, size_t bytes) { if (!pool.empty()) { uint64_t h = pool.back(); pool.pop_back(); return h; } uint64_t h = 0; return be->alloc(h, bytes) ? h : 0; }
+    void relDrag(Pr& q) {
+        if (q.dsad) freeDsad.push_back(q.dsad); if (q.dR) freeDR.push_back(q.dR); if (q.dM) freeDM.push_back(q.dM);
+        q.dsad = q.dR = q.dM = 0; q.drag = false;
+    }
+    bool curOk(int64_t i) const { return i >= 0 && i < (int64_t)curDrawn.size() && curDrawn[(size_t)i].vis && curSpr[(size_t)i]; }
+    bool dragStart(Pr& q, uint64_t A, uint64_t B) {
+        q.dn = 0;
+        // candidates, first three different ones: the painted pointer's step, the live pointer's step now and a frame earlier
+        // (when recorded), the painted one's a frame or two earlier (a dragged window can trail the pointer). dragFinish keeps
+        // one only if it explains the window (else the normal path)
+        auto liveOk = [&](int64_t i) { return i >= 0 && i < (int64_t)curLive.size() && curLive[(size_t)i].vis; };
+        const int cand[5][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}, {0, 2}};   // {live?, frames earlier}
+        for (int c = 0; c < 5 && q.dn < 3; c++) {
+            const bool lv = cand[c][0] != 0; const int L = cand[c][1];
+            int64_t ia = q.p0 - L, ib = q.p1 - L;
+            if (lv ? (!liveOk(ia) || !liveOk(ib)) : (!curOk(ia) || !curOk(ib))) continue;
+            const std::vector<ic_cursor>& tr = lv ? curLive : curDrawn;
+            int dx = (int)std::lround(tr[(size_t)ib].x - tr[(size_t)ia].x), dy = (int)std::lround(tr[(size_t)ib].y - tr[(size_t)ia].y);
+            if (!dx && !dy) continue;
+            bool dup = false; for (int k = 0; k < q.dn; k++) if (q.dc[2 * k] == dx && q.dc[2 * k + 1] == dy) dup = true;
+            if (!dup) { q.dc[2 * q.dn] = dx; q.dc[2 * q.dn + 1] = dy; q.dn++; }
+        }
+        if (!q.dn || !curOk(q.p0)) return true;                       // the pointer didn't move: nothing to drag
+        size_t bytes = (size_t)bw[0] * bh[0] * (q.dn + 1) * 2;
+        q.dsad = poolGet(freeDsad, (size_t)bw[0] * bh[0] * 4 * 2); if (!q.dsad) return fail("out of GPU memory");
+        if (!be->dragSad(A, B, P, W, H, q.dc, q.dn, q.dsad, bw[0], bh[0])) return fail("drag detection failed");
+        q.dslot = 1000 + (int)(dragNext++ % 16);
+        if (!be->fieldCopy(q.dslot, q.dsad, bytes)) q.dslot = -1;
+        return true;
+    }
+    // The pointer's step didn't explain the window (dragDecide == 1): measure the window's own step instead - the median of the
+    // motion field over the blocks that changed in its box (its edges and icons are tracked well even where its text rows
+    // repeat and fool single blocks) - and try that, and its neighbours, the same way. Synchronous (a few small GPU jobs).
+    bool dragLoose = false, dragPrevOk = false; int64_t dragPrevEnd = -1, dragPrevLen = 1; int dragPrevDx = 0, dragPrevDy = 0; int dragBox[4] = {0, 0, 0, 0}; std::vector<short> dragFld; int64_t dragRefined = 0;
+    void dragFinish(Pr& q) {
+        if (q.dragDone || q.dslot < 0 || q.cut) { q.dragDone = true; return; }
+        q.dragDone = true;
+        int r = dragDecide(q);
+        // the step found in the pictures is the best rigid match of the whole window, so it may leave more unexplained: glass
+        // (85% when the pair before was locked: a drag in progress keeps going - the step is still the best rigid match)
+        // (WacOS's translucent sidebars show the wallpaper behind, which doesn't move with the window) - up to 45%
+        if (r == 1 && dragRefine(q)) { dragLoose = true; r = dragDecide(q); dragLoose = false; if (q.drag) dragRefined++; }
+        if (!q.drag) relDrag(q);
+    }
+    // The window's own step, found in the pictures: half-size luma of A and B (read back), the changed, textured pixels of A
+    // around the pointer, matched into B over shifts up to +-512 px around the pointer's step (a robust sum: each pixel's
+    // difference capped, so the background it uncovers can't outvote it) - at 1/8 size first, then +-6 half-px around the best.
+    // Then the result and its +-1 px neighbours go through the same block check as a pointer step.
+    std::vector<uint8_t> dsA, dsB;
+    bool dragRefine(Pr& q) {
+        const int BW = bw[0], BH = bh[0]; const size_t nb = (size_t)BW * BH;
+        if (!q.dsad || L < 1) return false;
+        auto prevOnly = [&]() -> bool {                                   // no usable picture match: the window's step just before
+            if (!dragPrevOk || dragPrevEnd != q.p0) return false;
+            const double g = (double)(q.p1 - q.p0) / std::max<int64_t>(1, dragPrevLen);
+            const int px2 = (int)std::lround(dragPrevDx * g), py2 = (int)std::lround(dragPrevDy * g); if (!px2 && !py2) return false;
+            q.dc[0] = px2; q.dc[1] = py2; q.dn = 1;
+            if (!be->dragSad(frameOf(q.p0), frameOf(q.p1), P, W, H, q.dc, q.dn, q.dsad, BW, BH)) return false;
+            return be->fieldCopy(q.dslot, q.dsad, nb * (q.dn + 1) * 2); };
+        const Fr* FA = nullptr; const Fr* FB = nullptr; for (auto& f : frames) { if (f.pos == q.p0) FA = &f; if (f.pos == q.p1) FB = &f; }
+        if (!FA || !FB || !FA->pyr[0] || !FB->pyr[0]) return false;
+        const int w = lw[1], h = lh[1]; const size_t ib = (size_t)w * h; dsA.resize(ib); dsB.resize(ib);
+        if (!be->fieldCopy(5001, FA->pyr[0], ib) || !be->fieldCopy(5002, FB->pyr[0], ib) || !be->fieldRead(5001, dsA.data(), ib) || !be->fieldRead(5002, dsB.data(), ib)) return false;
+        const double k = (double)w / W;                                   // half size
+        const ic_cursor& ca = curDrawn[(size_t)q.p0]; const ic_cursor& cb = curDrawn[(size_t)q.p1];
+        // where to look: the box found so far, and at least 640 x 400 px around the pointer either way (the box can be a sliver of a
+        // big window whose textured part - a sidebar - is far from the pointer)
+        const int hbx = (int)ca.x >> 3, hby = (int)ca.y >> 3;
+        const int b0 = std::max(0, std::min(dragBox[0], hbx - 80)), b1 = std::max(0, std::min(dragBox[1], hby - 50)), b2 = std::min(BW - 1, std::max(dragBox[2], hbx + 80)), b3 = std::min(BH - 1, std::max(dragBox[3], hby + 50));
+        const int x0 = std::max(1, (int)(b0 * 8 * k)), y0 = std::max(1, (int)(b1 * 8 * k)), x1 = std::min(w - 2, (int)((b2 * 8 + 8) * k)), y1 = std::min(h - 2, (int)((b3 * 8 + 8) * k));
+        const int cxa = (int)(ca.x * k), cya = (int)(ca.y * k), cw = (int)(ca.sw * k) + 2, chh = (int)(ca.sh * k) + 2;
+        std::vector<int> pts;                                             // textured pixels that changed (not the pointer)
+        for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) {
+            if (x >= cxa - 2 && x < cxa + cw && y >= cya - 2 && y < cya + chh) continue;
+            const size_t i = (size_t)y * w + x; const int a = dsA[i];
+            if (std::abs(a - dsB[i]) < 12) continue;
+            if (std::abs(a - dsA[i + 1]) + std::abs(a - dsA[i + w]) < 16) continue;
+            pts.push_back((int)i);
+        }
+        if (pts.size() < 40) return prevOnly();
+        if (pts.size() > 4000) { std::vector<int> t2; const size_t st = pts.size() / 4000 + 1; for (size_t i = 0; i < pts.size(); i += st) t2.push_back(pts[i]); pts.swap(t2); }
+        auto cost = [&](int dx, int dy, const std::vector<int>& P, int step, int lim) {
+            int c = 0;
+            for (size_t j = 0; j < P.size(); j += step) {
+                const int i = P[j], x = i % w + dx, y = i / w + dy;
+                c += (x < 0 || y < 0 || x >= w || y >= h) ? 30 : std::min(30, std::abs((int)dsA[(size_t)i] - (int)dsB[(size_t)y * w + x]));
+                if (c >= lim) return lim;
+            }
+            return c; };
+        const int px = (int)std::lround((cb.x - ca.x) * k), py = (int)std::lround((cb.y - ca.y) * k);   // the pointer's step (half px)
+        const int R = (int)(512 * k), stp = std::max(1, (int)pts.size() / 400);
+        int bx = px, by = py, best = cost(px, py, pts, stp, INT32_MAX);
+        for (int dy = py - R; dy <= py + R; dy += 2) for (int dx = px - R; dx <= px + R; dx += 2) { int c = cost(dx, dy, pts, stp, best); if (c < best) { best = c; bx = dx; by = dy; } }
+        int fx = bx, fy = by; best = cost(bx, by, pts, 1, INT32_MAX);
+        for (int dy = by - 6; dy <= by + 6; dy++) for (int dx = bx - 6; dx <= bx + 6; dx++) { int c = cost(dx, dy, pts, 1, best); if (c < best) { best = c; fx = dx; fy = dy; } }
+        // half-size steps are 2 px apart: thin text 1 px off already scores badly here, so the bar is loose; the full-size
+        // check below decides. Sub-pixel by a parabola through the neighbours, then the nearest full-size steps.
+        if (best > (int)pts.size() * 22) return prevOnly();               // no match at all: not one rigid thing
+        auto sub = [&](int cm, int c0, int cp) { const double d = cm - 2.0 * c0 + cp; return d > 0 ? std::max(-0.5, std::min(0.5, 0.5 * (cm - cp) / d)) : 0.0; };
+        const double fxs = fx + sub(cost(fx - 1, fy, pts, 1, INT32_MAX), best, cost(fx + 1, fy, pts, 1, INT32_MAX));
+        const double fys = fy + sub(cost(fx, fy - 1, pts, 1, INT32_MAX), best, cost(fx, fy + 1, pts, 1, INT32_MAX));
+        const double ex = fxs / k, ey = fys / k;                          // full size
+        const int mx = (int)std::lround(ex), my = (int)std::lround(ey);
+        if (!mx && !my) return prevOnly();
+        const int ax = ex >= mx ? 1 : -1, ay = ey >= my ? 1 : -1;        // the next nearest in each direction
+        // and the step the window took just before (a dragged window's speed changes little from one frame to the next): where
+        // glass or a shadow makes the pictures disagree, that is often the better one
+        int c[6] = {mx, my, mx + ax, my, mx, my + ay};
+        if (dragPrevOk && dragPrevEnd == q.p0 && (dragPrevDx != mx || dragPrevDy != my)) {
+            const double g = (double)(q.p1 - q.p0) / std::max<int64_t>(1, dragPrevLen);
+            c[4] = (int)std::lround(dragPrevDx * g); c[5] = (int)std::lround(dragPrevDy * g);
+        }
+        for (int j = 0; j < 6; j++) q.dc[j] = c[j]; q.dn = 3;
+        if (!be->dragSad(frameOf(q.p0), frameOf(q.p1), P, W, H, q.dc, q.dn, q.dsad, BW, BH)) return false;
+        return be->fieldCopy(q.dslot, q.dsad, nb * (q.dn + 1) * 2);
+    }
+    // 0: decided (q.drag says whether it's locked), 1: the best step doesn't explain the object (try the measured one)
+    int dragDecide(Pr& q) {
+        const int n = q.dn, BW = bw[0], BH = bh[0], K = n + 1; size_t nb = (size_t)BW * BH;
+        dragTmp.resize(nb * K);
+        if (!be->fieldRead(q.dslot, dragTmp.data(), nb * K * 2)) return 0;
+        auto S = [&](int bx, int by, int k) { return (int)dragTmp[((size_t)by * BW + bx) * K + k]; };
+        const ic_cursor& ca = curDrawn[(size_t)q.p0]; const ic_cursor& cb = curDrawn[(size_t)q.p1];
+        int hx = ic_clampi((int)ca.x >> 3, 0, BW - 1), hy = ic_clampi((int)ca.y >> 3, 0, BH - 1);
+        auto underCur = [&](int bx, int by) {                       // block overlaps the painted pointer in A or B
+            for (int k = 0; k < 2; k++) { const ic_cursor& c = k ? cb : ca;
+                if (bx * 8 + 8 > (int)c.x - 1 && bx * 8 < (int)c.x + c.sw + 1 && by * 8 + 8 > (int)c.y - 1 && by * 8 < (int)c.y + c.sh + 1) return true; }
+            return false;
+        };
+        const int Tm = 64 * 5, Tc = 64 * 4;
+        auto core = [&](int bx, int by, int k) { int sd = S(bx, by, k), s0 = S(bx, by, n); return sd <= Tm && s0 >= 2 * sd + Tc && !underCur(bx, by); };   // the painted pointer itself is no evidence
+        int best = -1, bestN = 0;
+        for (int k = 0; k < n; k++) {
+            int cnt = 0;
+            for (int by = std::max(0, hy - 8); by <= std::min(BH - 1, hy + 8); by++) for (int bx = std::max(0, hx - 8); bx <= std::min(BW - 1, hx + 8); bx++)
+                if (core(bx, by, k)) cnt++;
+            if (cnt > bestN) { bestN = cnt; best = k; }
+        }
+        if (best < 0 || bestN < 3) {                                   // no candidate fits: is something big moving under the pointer?
+            int ch = 0;
+            for (int by = std::max(0, hy - 12); by <= std::min(BH - 1, hy + 12); by++) for (int bx = std::max(0, hx - 12); bx <= std::min(BW - 1, hx + 12); bx++)
+                if (S(bx, by, n) >= 2 * Tc && !underCur(bx, by)) ch++;
+            if (ch >= 24) { dragBox[0] = std::max(0, hx - 40); dragBox[1] = std::max(0, hy - 30); dragBox[2] = std::min(BW - 1, hx + 40); dragBox[3] = std::min(BH - 1, hy + 30); return 1; }
+            return 0;
+        }
+        int dx = q.dc[2 * best], dy = q.dc[2 * best + 1];
+        // the grabbed piece: core blocks connected (gaps of one block allowed) to the ones next to the pointer
+        std::vector<uint8_t> R(nb, 0); std::vector<int> st_; st_.reserve(256);
+        for (int r = 1; r <= 8 && st_.empty(); r++)
+            for (int by = std::max(0, hy - r); by <= std::min(BH - 1, hy + r); by++) for (int bx = std::max(0, hx - r); bx <= std::min(BW - 1, hx + r); bx++)
+                if (!R[(size_t)by * BW + bx] && core(bx, by, best)) { R[(size_t)by * BW + bx] = 2; st_.push_back(by * BW + bx); }
+        while (!st_.empty()) {
+            int i = st_.back(); st_.pop_back(); int bx = i % BW, by = i / BW;
+            for (int oy = -2; oy <= 2; oy++) for (int ox = -2; ox <= 2; ox++) {
+                int x = bx + ox, y = by + oy; if (x < 0 || y < 0 || x >= BW || y >= BH) continue;
+                size_t j = (size_t)y * BW + x; if (R[j] || !core(x, y, best)) continue;
+                R[j] = 2; st_.push_back((int)j);
+            }
+        }
+        int x0 = BW, y0 = BH, x1 = -1, y1 = -1, cnt = 0;
+        for (int by = 0; by < BH; by++) for (int bx = 0; bx < BW; bx++) if (R[(size_t)by * BW + bx]) { cnt++; x0 = std::min(x0, bx); y0 = std::min(y0, by); x1 = std::max(x1, bx); y1 = std::max(y1, by); }
+        if (cnt < 4) return 0;
+        // flat stretches inside the object (a window's empty right side) cut it into pieces: the moving blocks within 4 blocks
+        // of its box belong to it too (borders, title bar), until nothing more joins
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (int by = std::max(0, y0 - 4); by <= std::min(BH - 1, y1 + 4); by++) for (int bx = std::max(0, x0 - 4); bx <= std::min(BW - 1, x1 + 4); bx++) {
+                size_t j = (size_t)by * BW + bx; if (R[j] || !core(bx, by, best)) continue;
+                R[j] = 2; cnt++; grew = true; x0 = std::min(x0, bx); y0 = std::min(y0, by); x1 = std::max(x1, bx); y1 = std::max(y1, by);
+            }
+        }
+        if (hx < x0 - 1 || hx > x1 + 1 || hy < y0 - 1 || hy > y1 + 1) return 0;   // a dragged thing is under the pointer (else: something else moving the same way)
+        const int cx0 = x0, cy0 = y0, cx1 = x1, cy1 = y1;           // box of the clearly moving blocks
+        // everything inside its box that the shift explains too: flat parts (a flat area matches any shift) and content that
+        // happens to repeat at the shift (text, tiles: looks the same moved or not), and the pointer's own blocks
+        for (int by = y0; by <= y1; by++) for (int bx = x0; bx <= x1; bx++) {
+            size_t j = (size_t)by * BW + bx; if (R[j]) continue;
+            if (S(bx, by, best) <= Tm || underCur(bx, by)) { R[j] = 2; cnt++; }
+        }
+        // a window is solid: blocks inside its outline (within both its row's and its column's extent) belong to it even where
+        // the shift didn't explain them - glass (a translucent sidebar shows the wallpaper behind, which doesn't move with it)
+        // would otherwise go the motion-estimated way, and two layers moving differently come out as copies of its text
+        { std::vector<int> rx0(BH, INT32_MAX), rx1(BH, -1), cy0v(BW, INT32_MAX), cy1v(BW, -1);
+          for (int by = y0; by <= y1; by++) for (int bx = x0; bx <= x1; bx++) if (R[(size_t)by * BW + bx] == 2) {
+              rx0[by] = std::min(rx0[by], bx); rx1[by] = std::max(rx1[by], bx); cy0v[bx] = std::min(cy0v[bx], by); cy1v[bx] = std::max(cy1v[bx], by); }
+          for (int by = y0; by <= y1; by++) for (int bx = x0; bx <= x1; bx++) {
+              size_t j = (size_t)by * BW + bx;
+              if (!R[j] && bx > rx0[by] && bx < rx1[by] && by > cy0v[bx] && by < cy1v[bx]) { R[j] = 2; cnt++; }
+          } }
+        // its inside (blocks with all 8 neighbours its own) moves with it as a whole, pixel by pixel decisions only at its edge
+        for (int by = y0 + 1; by < y1; by++) for (int bx = x0 + 1; bx < x1; bx++) {
+            size_t j = (size_t)by * BW + bx; if (R[j] != 2) continue;
+            bool in = true; for (int oy = -1; oy <= 1 && in; oy++) for (int ox = -1; ox <= 1; ox++) if (!R[(size_t)(by + oy) * BW + bx + ox]) { in = false; break; }
+            if (in) R[j] = 3;
+        }
+        // the edge: one ring of blocks around it, decided per pixel
+        std::vector<uint8_t> R2 = R;
+        for (int by = 0; by < BH; by++) for (int bx = 0; bx < BW; bx++) {
+            if (R[(size_t)by * BW + bx]) continue;
+            bool nbr = false; for (int oy = -1; oy <= 1 && !nbr; oy++) for (int ox = -1; ox <= 1; ox++) { int x = bx + ox, y = by + oy; if (x >= 0 && y >= 0 && x < BW && y < BH && R[(size_t)y * BW + x] >= 2) { nbr = true; break; } }
+            if (nbr) R2[(size_t)by * BW + bx] = 1;
+        }
+        // the background around it must hold still (else leave it to the normal path): blocks 2 out, not under the object in
+        // A or B, mostly unchanged
+        if ((size_t)(x1 - x0 + 1) * (y1 - y0 + 1) * 10 > nb * 6) return 0;   // most of the picture moving as one: a pan or a scroll, not a dragged thing
+        int bgN = 0, bgS = 0, sbx = (int)std::lround(dx / 8.0), sby = (int)std::lround(dy / 8.0);
+        for (int by = std::max(0, y0 - 2); by <= std::min(BH - 1, y1 + 2); by++) for (int bx = std::max(0, x0 - 2); bx <= std::min(BW - 1, x1 + 2); bx++) {
+            if (R2[(size_t)by * BW + bx]) continue;
+            int px = bx - sbx, py = by - sby; bool underB = false;
+            for (int oy = -1; oy <= 1 && !underB; oy++) for (int ox = -1; ox <= 1; ox++) { int x = px + ox, y = py + oy; if (x >= 0 && y >= 0 && x < BW && y < BH && R2[(size_t)y * BW + x]) { underB = true; break; } }
+            if (underB || underCur(bx, by)) continue;
+            bgN++; if (S(bx, by, n) <= Tm || (dragLoose && S(bx, by, best) <= Tm)) bgS++;   // still, or (measured step) moving with it: its shadow, more of a window the core missed
+        }
+        if (!dragLoose && bgN >= 4 && bgS * 10 < bgN * 7) {   // (a step measured in the pictures: the window's own sweep and shadow change its surroundings - its block check decides)
+            dragBox[0] = x0; dragBox[1] = y0; dragBox[2] = x1; dragBox[3] = y1; return 1; }   // (a window's soft shadow and glass change too: the measured step is held to half)
+        // upload, pixel mask, the swept box (both positions + the edge ring, 4 px spare)
+        q.dR = poolGet(freeDR, nb); q.dM = poolGet(freeDM, (size_t)W * H);
+        if (!dragExt && !be->alloc(dragExt, (size_t)(2 * H + 2 * W) * 4)) dragExt = 0;
+        if (!dragExt) { relDrag(q); return 0; }
+        if (!q.dR || !q.dM || !be->upload(q.dR, R2.data(), nb) || !be->dragMask(frameOf(q.p0), frameOf(q.p1), P, W, H, q.dR, BW, dx, dy, q.dM, std::max(0, cx0 * 8 - 16), std::max(0, cy0 * 8 - 16), std::min(W, cx1 * 8 + 24), std::min(H, cy1 * 8 + 24), dragExt)) { relDrag(q); return 0; }
+        int px0 = (x0 - 1) * 8, py0 = (y0 - 1) * 8, px1 = (x1 + 2) * 8, py1 = (y1 + 2) * 8;
+        q.dbox[0] = std::max(0, std::min(px0, px0 + dx) - 4); q.dbox[1] = std::max(0, std::min(py0, py0 + dy) - 4);
+        q.dbox[2] = std::min(W, std::max(px1, px1 + dx) + 4); q.dbox[3] = std::min(H, std::max(py1, py1 + dy) + 4);
+        // the shift must explain the object it moves: of the blocks in its box that changed, at most 8% may not match it. The
+        // pointer and the window don't always change on the same desktop update (a software pointer - WacOS - is painted on
+        // the newest one, the window can come a frame later), and then the pointer's step is the wrong shift: moving the
+        // window by it puts copies of it apart. Those pairs go the normal (motion-estimated) way, which follows the window.
+        // (inside the box only: its edges hold background the object uncovers or covers, which no shift explains)
+        { int mov = 0, unexp = 0; const int ex = std::abs(dx) / 8 + 2, ey = std::abs(dy) / 8 + 2;
+          for (int by = cy0 + ey; by <= cy1 - ey; by++) for (int bx = cx0 + ex; bx <= cx1 - ex; bx++) if (S(bx, by, n) >= Tc && !underCur(bx, by)) { mov++; if (S(bx, by, best) > Tm) unexp++; }
+          if (mov < 24 || unexp * 100 > mov * (dragLoose ? (dragPrevOk && dragPrevEnd == q.p0 ? 85 : 60) : 8)) { dragRejected++;   // (too little inside to judge: no lock on faith)
+                                                  if (q.dR) freeDR.push_back(q.dR); if (q.dM) freeDM.push_back(q.dM); q.dR = q.dM = 0;
+                                                  dragBox[0] = cx0; dragBox[1] = cy0; dragBox[2] = cx1; dragBox[3] = cy1; return 1; } }
+        q.ddx = dx; q.ddy = dy; q.drag = true; dragPairs++; dragPrevOk = true; dragPrevEnd = q.p1; dragPrevLen = q.p1 - q.p0; dragPrevDx = dx; dragPrevDy = dy;
+        return 0;
+    }
+    uint64_t frameOf(int64_t pos) const { for (auto& f : frames) if (f.pos == pos) return f.buf; return 0; }
+
+    // ---- frame timing from the motion. A capture of a game running at a rate that isn't locked to the recording's (365 fps
+    // recorded at 240, frame-rate wobble) holds a new game frame that can be up to a game frame old: the steps between recorded
+    // frames are uneven (here alternately 1 and 2 game frames), while the blend assumes even steps - the streak gets dense and
+    // thin bands (gaps). Each pair's typical motion (the middle half of its block vectors' lengths) over the local camera speed
+    // (the motion of the pairs around it per recorded frame) gives that step's real duration; frames are then blended at those
+    // "content times" instead of their slot numbers. No measurable motion (still, slow) or a cut: even steps. Content times stay
+    // within 0.9 frame of the slot (the game's clock runs with the recording's), steps are clamped to 0.3..1.8 of a slot.
+    static const int kSlots = 48, kWin = 3;
+    int64_t nextSlot = 0; double retimeSum = 0; int64_t retimeN = 0, retimeUsed = 0; std::vector<short> fieldTmp;
+    double pairMotion(Pr& q) {
+        if (q.m >= 0) return q.m;
+        q.m = 0; if (q.slot < 0) return 0;
+        size_t nb = (size_t)bw[0] * bh[0]; fieldTmp.resize(nb * 2);
+        if (!be->fieldRead(q.slot, fieldTmp.data(), nb * 4)) return 0;
+        std::vector<float> mag; mag.reserve(nb);
+        for (size_t i = 0; i < nb; i++) { float x = fieldTmp[2 * i], y = fieldTmp[2 * i + 1]; mag.push_back(std::sqrt(x * x + y * y)); }
+        std::sort(mag.begin(), mag.end());
+        size_t a = nb / 4, z = nb * 3 / 4; double sum = 0; for (size_t i = a; i < z; i++) sum += mag[i];
+        q.m = z > a ? sum / (double)(z - a) : 0;
+        // typical motion as a vector (mean of the blocks whose length is in that middle half): signed, so a camera reversing
+        // passes smoothly through zero instead of a V in the length
+        if (z > a) { float lo = mag[a], hi = mag[z - 1]; double sx2 = 0, sy2 = 0; int n2 = 0;
+            for (size_t i = 0; i < nb; i++) { float x = fieldTmp[2 * i], y = fieldTmp[2 * i + 1], l = std::sqrt(x * x + y * y); if (l >= lo && l <= hi) { sx2 += x; sy2 += y; n2++; } }
+            if (n2) { q.mx = sx2 / n2; q.my = sy2 / n2; } }
+        return q.m;
+    }
+    Pr* pairAt(int64_t p0, int64_t p1, size_t* idx) { for (size_t i = 0; i < pairs.size(); i++) if (pairs[i].p0 == p0 && pairs[i].p1 == p1) { if (idx) *idx = i; return &pairs[i]; } return nullptr; }
+    void updateTau() {
+        for (size_t i = 1; i < frames.size(); i++) {
+            Fr& B = frames[i]; if (B.tauOk) continue;
+            Fr& A = frames[i - 1]; if (!A.tauOk) { A.tau = (tauOn && A.pos >= 0 && A.pos < (int64_t)curTau.size()) ? std::min((double)A.pos + 0.5, std::max((double)A.pos - 3.0, (double)curTau[(size_t)A.pos])) : (double)A.pos; A.tauOk = true; }
+            double e = (double)(B.pos - A.pos), d = e; size_t pi = 0; Pr* pr = pairAt(A.pos, B.pos, &pi);
+            if (tauOn && B.pos >= 0 && B.pos < (int64_t)curTau.size()) {   // content time from the pointer (see setLive)
+                const double t = std::min((double)B.pos + 0.5, std::max((double)B.pos - 3.0, (double)curTau[(size_t)B.pos]));
+                B.tau = std::max(t, A.tau + 0.2 * e); B.tauOk = true; continue;
+            }
+            double ft = 0; bool fitOk = false, rtUsed = false;
+            if (st.dedup && deskOn) {                                    // desktop refreshing slower than the capture (repeats)?
+                if (!ended && i + kDesk >= frames.size()) break;          // needs the frames after it
+                fitOk = deskFit(i, ft);
+            }
+            if (st.retime && st.srcFps > IC_LOWFPS && pr && !pr->cut && pr->slot >= 0) {   // low fps: +-3 pairs is too long to tell timing from camera moves
+                if (!ended && pi + kWin >= pairs.size()) break;            // need the pairs after it too
+                // local speed: a straight-line fit of motion per frame over the pairs around (weighted by their length), read at this
+                // pair - so the camera speeding up or slowing down isn't taken for uneven timing (a plain average would: early pairs
+                // of a speed-up look short, late ones long). Only the zig-zag around the trend is corrected.
+                double sw = 0, sx = 0, sxx = 0, syx = 0, syy = 0, sxyx = 0, sxyy = 0, sm = 0, se = 0, cj = 0.5 * (double)(pr->p0 + pr->p1);
+                auto addq = [&](const Pr& qq) { double e2 = (double)(qq.p1 - qq.p0), m2 = pairMotion(const_cast<Pr&>(qq)), x = 0.5 * (double)(qq.p0 + qq.p1) - cj;
+                                                 double ux = qq.mx / e2, uy = qq.my / e2;
+                                                 sw += e2; sx += e2 * x; sxx += e2 * x * x; syx += e2 * ux; syy += e2 * uy; sxyx += e2 * x * ux; sxyy += e2 * x * uy; sm += m2; se += e2; };
+                for (size_t q = pi; q + 1 > 0 && q + kWin >= pi; q--) { if (pairs[q].cut || pairs[q].slot < 0) break; addq(pairs[q]); if (q == 0) break; }
+                for (size_t q = pi + 1; q < pairs.size() && q <= pi + kWin; q++) { if (pairs[q].cut || pairs[q].slot < 0 || pairs[q].p0 != pairs[q - 1].p1) break; addq(pairs[q]); }
+                double speed = se > 0 ? sm / se : 0, mj = pairMotion(*pr);
+                double den = sw * sxx - sx * sx, ax = 0, ay = 0; bool fit = false;
+                if (sw > 0 && den > 1e-9 * sw * sw) {                  // straight line per component, read at this pair
+                    double bx = (sw * sxyx - sx * syx) / den, by = (sw * sxyy - sx * syy) / den;
+                    ax = (syx - bx * sx) / sw; ay = (syy - by * sx) / sw; fit = true;
+                }
+                if (fit) {                                             // this pair's motion along the expected one, as frames of time
+                    double a2 = ax * ax + ay * ay; speed = std::sqrt(a2);
+                    mj = a2 > 1e-9 ? (pr->mx * ax + pr->my * ay) / speed : 0;   // = speed * (this pair's duration in frames)
+                }
+                double rel = speed < 3.0 ? 0.0 : std::min(1.0, (speed - 3.0) / 5.0);   // whole-pixel vectors: reliable from 3 px per recorded frame, fully at 8
+                if (rel > 0 && speed > 0) {
+                    // whole-pixel motion vectors: a step can look up to ~half a pixel off by rounding alone - only what's beyond
+                    // that is timing (an uneven capture shifts steps by several pixels)
+                    double dev = mj - speed * e, devS = dev > 0 ? std::max(0.0, dev - IC_RT_DB) : std::min(0.0, dev + IC_RT_DB);
+                    double raw = std::min(1.8 * e, std::max(0.3 * e, (speed * e + devS) / speed));
+                    d = e + rel * (raw - e);
+                    retimeSum += std::fabs(d - e) / e; retimeN++; retimeUsed++; rtUsed = true;
+                }
+            }
+            if (fitOk && !rtUsed) {                                      // measured camera timing wins; otherwise the even updates
+                ft = std::min((double)B.pos + 0.9, std::max((double)B.pos - 0.9, ft));
+                B.tau = std::max(ft, A.tau + 0.2 * e); B.tauOk = true; deskUsed++;
+                continue;
+            }
+            double t = A.tau + d;
+            t += 0.1 * ((double)B.pos - t);                                  // the game's clock runs with the recording's: no drift
+            t = std::min((double)B.pos + 0.9, std::max((double)B.pos - 0.9, t));
+            t = std::max(t, A.tau + 0.2 * e);
+            B.tau = t; B.tauOk = true;
+        }
+    }
+    // A desktop that refreshes slower than the capture shows some frames twice; dedup drops the repeat, and the frames left
+    // are then evenly spaced in content time but not in slot time (144 fps of a 120 Hz desktop: slots 0 2 3 4 5 7 ... hold
+    // updates 0 1 2 3 4 5 ...). Placing them at their slots puts the moving content up to a frame off - a visible judder in
+    // the blur. Here the updates are counted (a kept frame is one; a slot lost by the encoder counts as the local share of
+    // slots that are updates) and the slots are fitted as a straight line of the count over the neighbouring frames: the
+    // line gives each frame its even content time. Applies only where repeats were dropped; still stretches (repeats kept)
+    // and cuts bound the window.
+    static const int kDesk = 6; int64_t deskUsed = 0;
+#ifdef IC_NODESK
+    bool deskOn = false;
+#else
+    bool deskOn = true;
+#endif
+    bool isIn(const std::deque<int64_t>& q, int64_t a, int64_t b, int& n) const { n = 0; for (int64_t v : q) if (v > a && v < b) n++; return n > 0; }
+    bool deskFit(size_t i, double& out) {
+        auto brk = [&](size_t a, size_t b) {                        // no fitting across: a cut, a kept repeat, a long loss
+            int n; const Pr* q = pairAt(frames[a].pos, frames[b].pos, nullptr);
+            if (q && q->cut) return true;
+            if (frames[b].pos - frames[a].pos > 4) return true;
+            for (int64_t v : stillPos) if (v == frames[a].pos || v == frames[b].pos) return true;
+            (void)n; return false; };
+        size_t lo = i, hi = i;
+        while (lo > 0 && i - lo < (size_t)kDesk && !brk(lo - 1, lo)) lo--;
+        while (hi + 1 < frames.size() && hi - i < (size_t)kDesk && !brk(hi, hi + 1)) hi++;
+        if (hi - lo < 3) return false;
+        int nd = 0; isIn(dupPos, frames[lo].pos, frames[hi].pos, nd);
+        if (nd == 0) return false;
+        int64_t slots = frames[hi].pos - frames[lo].pos; int steps = (int)(hi - lo);
+        int nm = (int)slots - steps - nd; if (nm < 0) nm = 0;
+        if (nm > 0) return false;                                     // slots the encoder lost: the update count is a guess there (real losses come in bursts), keep the slots
+        double r = (double)steps / (double)(steps + nd);             // share of observed slots that are new updates
+        std::vector<double> u(hi - lo + 1, 0.0);
+        for (size_t k = lo + 1; k <= hi; k++) {
+            int dk = 0; isIn(dupPos, frames[k - 1].pos, frames[k].pos, dk);
+            int mk = (int)(frames[k].pos - frames[k - 1].pos - 1) - dk; if (mk < 0) mk = 0;
+            u[k - lo] = u[k - 1 - lo] + 1.0 + r * mk;
+        }
+        double sw = 0, su = 0, sp = 0, suu = 0, sup = 0;
+        for (size_t k = lo; k <= hi; k++) { double x = u[k - lo], y = (double)frames[k].pos; sw++; su += x; sp += y; suu += x * x; sup += x * y; }
+        double den = sw * suu - su * su; if (den < 1e-9) return false;
+        double b = (sw * sup - su * sp) / den, a = (sp - b * su) / sw;
+        if (b < 1.0 || b > 2.5) return false;                         // not a slower desktop (or not a steady one)
+        // a steady desktop rate puts every kept slot within half a slot of the line (each update shows at the next capture,
+        // a lost slot adds its own uncertainty); repeats from slow motion (a selection box growing by a pixel now and then) are irregular: left alone
+        double mr = 0; for (size_t k = lo; k <= hi; k++) mr = std::max(mr, std::fabs((double)frames[k].pos - (a + b * u[k - lo])));
+        if (mr > 0.55 + 0.25 * std::min(nm, 2)) return false;           // (slots are whole: up to half a slot off the line)
+        out = a + b * u[i - lo];
+        while (!dupPos.empty() && dupPos.front() < frames.front().pos) dupPos.pop_front();
+        while (!stillPos.empty() && stillPos.front() < frames.front().pos) stillPos.pop_front();
+        return true;
+    }
+    double lastTau() const { for (size_t i = frames.size(); i-- > 0;) if (frames[i].tauOk) return (double)frames[i].pos; return -1e18; }
+    double avgRetime() const { return retimeN ? retimeSum / retimeN : 0; }
+
+    // number of interpolated frames / outputs (known once the clip has ended)
+    int64_t interpCount() const { return (int64_t)std::floor(srcCount * st.interpFps / st.srcFps + 1e-9); }
+    int64_t outCount() const { return (int64_t)std::floor(interpCount() * st.outFps / st.interpFps + 1e-9); }
+    double posOf(int64_t m) const { return m * st.srcFps / st.interpFps; }
+    bool cont() const { return st.continuous && st.interpFps > st.srcFps + 1e-6 && st.sampleStep > 0.f; }
+    double halfCell() const { return cont() ? 0.5 * st.srcFps / st.interpFps : 0.0; }   // in source frames
+
+    bool pump() {
+        for (;;) {
+            if (frames.empty()) return true;
+            updateTau();
+            int64_t c = (int64_t)std::floor(nextOut * st.interpFps / st.outFps + 1e-9);
+            if (ended) { if (nextOut >= outCount()) return true; }
+            else {
+                double need = posOf(c + r) + halfCell();
+                if (need > (double)lastPos) return true;
+#ifndef IC_NODELAY
+                if (st.overlay && (frames.size() < 3 || need > (double)frames[frames.size() - 3].pos)) return true;   // wait for the next two pairs' overlay masks
+#endif
+                if ((st.occFill || dragOn() || camActive()) && (frames.size() < 3 || need + 1.0 > (double)frames[frames.size() - 2].pos)) return true;   // pairs are finished by the next one's occlusion fill
+                if ((st.retime || st.dedup) && need + 1.0 > lastTau()) return true;   // frames are placed at their content times (up to 0.9 frame off the slot)
+                // lifting the cursor off a real frame needs the frame after it too
+                if (hasCursor && curMode != 2 && need >= (double)lastPos - 1e-9) return true;
+            }
+            if (!render(nextOut, c)) return false;
+            nextOut++;
+            // drop frames / pairs no longer needed by future windows
+            int64_t c2 = (int64_t)std::floor(nextOut * st.interpFps / st.outFps + 1e-9);
+            double smin = posOf(std::max<int64_t>(0, c2 - r)) - halfCell();
+            while (frames.size() > 1 && (double)frames[1].pos <= smin - 1.0 && frames[1].tau <= smin) { relFrame(frames.front()); frames.pop_front(); }
+            while (!pairs.empty() && (double)pairs.front().p1 <= smin - 1.0 - kWin && (pairs.size() < 2 || frames.front().pos >= pairs[1].p0)) { freeFields.push_back(pairs.front().fab); freeFields.push_back(pairs.front().fba); relDrag(pairs.front()); relConf(pairs.front()); pairs.pop_front(); }
+        }
+    }
+    bool render(int64_t k, int64_t c) {
+        if (!be->zero(accY, (size_t)W * H * 4) || !be->zero(accUV, (size_t)W * (H / 2) * 4)) return fail("clear failed");
+        int64_t mmax = ended ? interpCount() - 1 : INT64_MAX;
+        // group sub-frames by the frame pair they fall in
+        const Fr* gA = nullptr; const Fr* gB = nullptr; const Pr* gP = nullptr; ic_sublist sl; sl.n = 0; sl.drag = 0; sl.confA = sl.confB = sl.smA = sl.smB = 0; sl.cam = 0; sl.step = st.sampleStep; sl.hq = st.hq ? 1 : 0; sl.lin = st.linear ? st.linearMode : 0; sl.ovl = st.overlay ? 1 : 0; sl.dbg = st.overlayDebug ? 1 : 0; sl.sharp = st.sharp ? 1 : 0; sl.pathDbg = st.pathDebug ? 1 : 0;
+        auto flush = [&]() -> bool {
+            if (!sl.n) return true;
+            ic_curpair cp; cp.a = gA->cur; cp.b = gB->cur;
+            sl.drag = 0; sl.confA = gP ? gP->cA : 0; sl.confB = gP ? gP->cB : 0; sl.smA = gP ? gP->sA : 0; sl.smB = gP ? gP->sB : 0;
+            sl.cam = gP && gP->camOn ? 1 : 0; if (sl.cam) { sl.cw[0] = gP->camW[0]; sl.cw[1] = gP->camW[1]; sl.cw[2] = gP->camW[2]; sl.cf = gP->camF; sl.ccx = W * 0.5f; sl.ccy = H * 0.5f; }
+            if (gP && gP->drag && gP->dM) { sl.drag = 1; sl.dgx = (float)gP->ddx; sl.dgy = (float)gP->ddy; sl.dbx0 = gP->dbox[0]; sl.dby0 = gP->dbox[1]; sl.dbx1 = gP->dbox[2]; sl.dby1 = gP->dbox[3]; sl.dmask = gP->dM; dragFrames++; }
+            sl.sbOk = gA->sb[0] && gB->sb[0] ? 1 : 0; for (int i = 0; i < 10; i++) { sl.sA[i] = gA->sb[i]; sl.sB[i] = gB->sb[i]; }
+            int mask = hasCursor && curMode != 2 ? 1 : 0;
+            // Dragging a window: the pointer rides on it (moves exactly with it), so the window's pixels under it are never seen
+            // in any frame - lifting it could only put stale background there. Here the painted pointer is simply part of the
+            // dragged object: warped and blurred with it, exactly like the real pointer moved, and not drawn a second time.
+            if (sl.drag && curMode == 0 && gA->cur.vis && gB->cur.vis && gA->sprite && gA->sprite == gB->sprite &&
+                gB->cur.x - gA->cur.x == (float)gP->ddx && gB->cur.y - gA->cur.y == (float)gP->ddy) {
+                mask = 0; for (int j = 0; j < sl.n; j++) { sl.c0[j].vis = sl.c1[j].vis = 0; sl.s0[j] = sl.s1[j] = 0; }
+            }
+            sl.liftO = gP ? (gP->cut ? 0 : 1) : (gB != gA ? 1 : 0);    // a real frame's painted cursor: lifted using the neighbour frame
+            bool ok = gP ? be->synth(gA->buf, gB->buf, P, W, H, gP->fab, gP->fba, bw[0], bh[0], gP->cut, sl, accY, accUV, mask, cp, gA->sprite, gB->sprite, bgBuf)
+                         : be->synth(gA->buf, gB->buf, P, W, H, 0, 0, bw[0], bh[0], 1, sl, accY, accUV, mask, cp, gA->sprite, gB->sprite, mask ? bgBuf : 0);
+            sl.n = 0; return ok || fail("synthesis failed");
+        };
+        auto findPair = [&](const Fr* A, const Fr* B) -> const Pr* { for (auto& q : pairs) if (q.p0 == A->pos && q.p1 == B->pos) return &q; return nullptr; };
+        // keepB: no interpolation between A and B, B only given so A's painted cursor can be lifted using it
+        auto add = [&](const Fr* A, const Fr* B, const Pr* pr, float t0, float t1, float wt, double sa, double sb, bool keepB = false) -> bool {
+            if (!pr && !keepB) B = A;
+            if (A != gA || B != gB || pr != gP || sl.n == IC_MAXSUB) { if (!flush()) return false; gA = A; gB = B; gP = pr; }
+            int n = sl.n;
+            sl.t0[n] = t0; sl.t1[n] = t1; sl.w[n] = wt;
+            uint64_t p0 = 0, p1 = 0; cursorAt(sa, sl.c0[n], p0); cursorAt(sb, sl.c1[n], p1); sl.s0[n] = p0; sl.s1[n] = p1;
+            bool painted = !pr || pr->cut || t1 <= 0.f;            // a real frame used as is: its own cursor is already in it
+            bool keepPainted = curMode == 1;
+            if (curMode == 0 && painted) {
+                // where the cursor moves during this entry's time it's lifted off the frame (kernel) and drawn as a continuous
+                // streak; standing still exactly where the recorder painted it, the frame is used as it is
+                const Fr* S = (pr && pr->cut && 0.5f * (t0 + t1) >= 0.5f) ? B : A;
+                const ic_cursor& pc = S->cur; const ic_cursor& c0 = sl.c0[n]; const ic_cursor& c1 = sl.c1[n];
+                const bool v0 = c0.vis && sl.s0[n], v1 = c1.vis && sl.s1[n], pv = pc.vis && S->sprite;
+                keepPainted = v0 == pv && v1 == pv && (!pv || (sl.s0[n] == S->sprite && sl.s1[n] == S->sprite && c0.x == pc.x && c0.y == pc.y && c1.x == pc.x && c1.y == pc.y));
+            }
+            if (keepPainted) { sl.c0[n].vis = sl.c1[n].vis = 0; sl.s0[n] = sl.s1[n] = 0; }
+            sl.n++; return true;
+        };
+        const double hc = halfCell();
+        for (int j = -r; j <= r; j++) {
+            int64_t m = std::min(std::max<int64_t>(0, c + j), mmax);
+            double s = posOf(m); float wj = (float)st.weights[j + r];
+            if (hc > 0) {
+                // continuous: this sub-frame covers [s - hc, s + hc]; split it where real frames fall
+                double lo = s - hc, hi = s + hc;
+                const Fr& first = frames.front(); const Fr& last = frames.back();
+                if (lo < first.tau) {                              // before the first frame: hold it
+                    double e = std::min(hi, first.tau);
+                    if (!add(&first, &first, nullptr, 0.f, 0.f, wj * (float)((e - lo) / (2 * hc)), lo, e)) return false;
+                    lo = e;
+                }
+                for (size_t fi = 0; fi + 1 < frames.size() && lo < hi; fi++) {
+                    const Fr* A = &frames[fi]; const Fr* B = &frames[fi + 1];
+                    if (B->tau <= lo) continue;
+                    double a = std::max(lo, A->tau), b = std::min(hi, B->tau);
+                    if (b <= a) continue;
+                    double g = B->tau - A->tau;                    // content times (see updateTau): even motion, even if the capture wasn't
+                    const Pr* pr = findPair(A, B);
+                    if (!add(A, B, pr, (float)((a - A->tau) / g), (float)((b - A->tau) / g), wj * (float)((b - a) / (2 * hc)), a, b)) return false;
+                    lo = b;
+                }
+                if (lo < hi) {                                     // past the last frame: hold it
+                    if (!add(&last, &last, nullptr, 0.f, 0.f, wj * (float)((hi - lo) / (2 * hc)), lo, hi)) return false;
+                }
+                continue;
+            }
+            // one instant per sub-frame
+            size_t fi = 0; while (fi + 1 < frames.size() && frames[fi + 1].tau <= s + 1e-9) fi++;
+            const Fr* A = &frames[fi]; const Fr* B = A; const Pr* pr = nullptr; float t = 0;
+            bool exact = s <= A->tau + 1e-9;
+            bool moveCur = false;                                  // real frame, but the smooth cursor path isn't where the recorder painted it
+            if (exact && hasCursor && curMode != 2 && fi + 1 < frames.size()) {
+                ic_cursor pc; uint64_t ps; cursorAt(s, pc, ps);
+                moveCur = curMode == 1 ? A->cur.vis != 0 : (pc.vis != A->cur.vis || (pc.vis && (pc.x != A->cur.x || pc.y != A->cur.y)));
+            }
+            if (fi + 1 < frames.size() && (!exact || moveCur)) {
+                B = &frames[fi + 1];
+                t = exact ? 1e-4f : (float)((s - A->tau) / (B->tau - A->tau));   // ~A, but cursor lifted off and redrawn
+                pr = findPair(A, B);
+                if (!pr) t = 0;                                    // no interpolation requested: nearest-previous frame (Blur w/o interp)
+            }
+            if (!hasCursor || curMode == 1) { if (!add(A, B, pr, t, t, wj, s, s)) return false; continue; }
+            // The cursor's path is known exactly, so it's drawn over the whole time this sub-frame stands for - a continuous streak
+            // even without interpolation (one instant per sub-frame would leave separate copies). Split where the path has a node
+            // (a source frame) so the streak follows its corners. The background stays the frame / in-between frame at s.
+            bool keepB = false;
+            if (!pr && curMode == 0 && fi + 1 < frames.size()) { B = &frames[fi + 1]; keepB = true; }   // to lift A's painted cursor
+            const double hs = 0.5 * st.srcFps / st.interpFps, lo = std::max(0.0, s - hs), hi = s + hs;
+            for (double a = lo; a < hi - 1e-9;) {
+                double b = std::min(hi, std::floor(a + 1e-9) + 1.0);
+                if (!add(A, B, pr, t, t, wj * (float)((b - a) / (hi - lo)), a, b, keepB)) return false;
+                a = b;
+            }
+        }
+        if (!flush()) return false;
+        if (st.overlay && st.hudSharp && !st.overlayDebug && !frames.empty()) {   // sharp HUD: the real frame nearest the window centre
+            double s = posOf(c); const Fr* nf = &frames.front(); const Pr* cp = nullptr;
+            for (auto& f : frames) if (std::fabs(f.tau - s) < std::fabs(nf->tau - s)) nf = &f;
+            for (auto& q : pairs) if (!q.cut && (double)q.p0 <= s && s <= (double)q.p1) { cp = &q; break; }
+            if (cp && !be->ovlSharp(accY, accUV, nf->buf, cp->fab, P, W, H, bw[0], bh[0], st.linear ? st.linearMode : 0)) return fail("sharp HUD failed");
+        }
+        uint64_t ob = outBuf(k);
+        if (!ob) return fail("no output buffer");
+        if (!be->finalq(accY, accUV, ob, P, W, H, (st.filt ? 1 : 0) | ((st.linear ? st.linearMode : 0) << 1), st.bright, st.cont, st.sat)) return fail("finalize failed");
+        return emit(ob, k) || (err.empty() ? fail("output failed") : false);
+    }
+};
+
+// ------------------------------------------------------------------ Blur's pipeline: [dedup] -> [pre-interpolate] -> interpolate -> blur
+// Pre-interpolation (Blur: a slower, more accurate interpolator up to "pre-interpolated fps", then the main one from there)
+// runs as a first engine whose every frame feeds the second. The cursor is lifted off in stage 1 and drawn once in stage 2.
+#include <memory>
+struct InterpPipeline {
+    std::unique_ptr<InterpEngine> pre, post; std::string err;
+    InterpEngine* in() { return pre ? pre.get() : post.get(); }
+    bool fail(const std::string& e) { err = e; return false; }
+    bool init(ICBackend* be, int W, int H, int P, const InterpSettings& s, double preFps,
+              const std::vector<ic_cursor>* drawn = nullptr, const std::vector<uint64_t>* spr = nullptr) {
+        bool cur = drawn && spr && !drawn->empty();
+        if (preFps > s.srcFps + 0.5) {
+            InterpSettings a = s; a.interpFps = preFps; a.outFps = preFps; a.weights = {1.0}; a.filt = 0; a.accurate = true; a.continuous = false;   // stage 1 makes sharp frames for stage 2, not blur
+            pre.reset(new InterpEngine());
+            if (!pre->init(be, W, H, P, a)) return fail(pre->err);
+            InterpSettings b = s; b.srcFps = preFps; b.interpFps = std::max(s.interpFps, preFps); b.dedup = false;
+            post.reset(new InterpEngine());
+            if (!post->init(be, W, H, P, b)) return fail(post->err);
+            if (cur) {
+                pre->hasCursor = true; pre->curMode = 1; pre->setCursorTrack(*drawn, *spr);
+                size_t n2 = (size_t)std::ceil(drawn->size() * preFps / s.srcFps) + 2;
+                std::vector<ic_cursor> d2(n2); std::vector<uint64_t> s2(n2);
+                for (size_t k = 0; k < n2; k++) pre->cursorAt(k * s.srcFps / preFps, d2[k], s2[k]);
+                post->hasCursor = true; post->curMode = 2; post->setCursorTrack(std::move(d2), std::move(s2));
+            }
+            post->st.dragLock = false; post->st.camModel = 0;
+            post->st.retime = false;                           // fed by the pre-interpolated (already evenly timed) frames
+            pre->outBuf = [this](int64_t) { return post->acquireFrame(); };
+            pre->emit = [this](uint64_t b, int64_t k) { if (post->pushFrame(b, k)) return true; pre->err = post->err; return false; };
+        } else {
+            post.reset(new InterpEngine());
+            if (!post->init(be, W, H, P, s)) return fail(post->err);
+            if (cur) { post->hasCursor = true; post->curMode = 0; post->setCursorTrack(*drawn, *spr); }
+        }
+        return true;
+    }
+    uint64_t acquireFrame() { return in()->acquireFrame(); }
+    bool pushFrame(uint64_t buf, int64_t pos) { return in()->pushFrame(buf, pos) || fail(in()->err); }
+    bool finish() {
+        if (pre && !pre->finish()) return fail(pre->err);
+        return post->finish() || fail(post->err);
+    }
+    int64_t dupDropped() const { return pre ? pre->dupDropped : post->dupDropped; }
+    double avgRetime() { return in()->avgRetime(); }
+    int64_t dragPairs() { return in()->dragPairs; }
+    int64_t camPairs() { return in()->camPairs; }
+    int64_t camDrawn() { return in()->camDrawn; }
+    int64_t mousePairs() { return in()->mousePairs; }
+    bool mouseUsed() { return in()->hasMouse; }
+    void setMouse(const std::vector<int64_t>& x, const std::vector<int64_t>& y) { in()->setMouse(x, y); }
+    void setLive(const std::vector<ic_cursor>& l) { if (pre) pre->setLive(l); post->setLive(l); }
+    int64_t retimed() { return in()->retimeUsed; }
+};
+
+// ------------------------------------------------------------------ CPU backend (tests / fallback). Handles are host pointers.
+#include <thread>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+struct CpuProf { double t[8] = {}; ~CpuProf() { if (getenv("CPUPROF")) printf("prof: down %.2f me %.2f median %.2f refine %.2f overlay %.2f tiles %.2f synth %.2f final %.2f s\n", t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]); } };
+static CpuProf g_cpuProf;
+struct CpuProfT { int i; std::chrono::steady_clock::time_point s = std::chrono::steady_clock::now(); ~CpuProfT() { g_cpuProf.t[i] += std::chrono::duration<double>(std::chrono::steady_clock::now() - s).count(); } };
+struct CpuBackend : ICBackend {
+    int threads = 1;
+    CpuBackend() { unsigned hc = std::thread::hardware_concurrency(); threads = (int)std::max(1u, std::min(8u, hc)); }
+    template <class F> void par(int n, F f) {
+        if (threads <= 1 || n < 64) { for (int i = 0; i < n; i++) f(i); return; }
+        std::vector<std::thread> th; int k = std::min(threads, n);
+        for (int t = 0; t < k; t++) th.emplace_back([&, t] { for (int i = n * t / k; i < n * (t + 1) / k; i++) f(i); });
+        for (auto& x : th) x.join();
+    }
+    bool alloc(uint64_t& h, size_t bytes) override { void* p = calloc(1, bytes ? bytes : 1); h = (uint64_t)(uintptr_t)p; return p != nullptr; }
+    void release(uint64_t h) override { free((void*)(uintptr_t)h); }
+    bool zero(uint64_t h, size_t bytes) override { memset((void*)(uintptr_t)h, 0, bytes); return true; }
+    std::atomic<long long> lstat[5] = {};                             // pixel paths (as the GPU's statistics): LEANSTAT=1 prints them
+    int leanCount(int r) { lstat[r < 5 ? r : 0]++; return r; }
+    ~CpuBackend() { if (getenv("LEANSTAT")) { long long t = 0; for (auto& v : lstat) t += v; if (t) printf("pixels: lean %.1f%% | edges %.1f%% settings %.1f%% cursor %.1f%% drag %.1f%%\n", 100.0 * lstat[1] / t, 100.0 * lstat[0] / t, 100.0 * lstat[2] / t, 100.0 * lstat[3] / t, 100.0 * lstat[4] / t); } }
+    std::vector<std::vector<uint8_t>> fslots;
+    bool fieldCopy(int slot, uint64_t fab, size_t bytes) override {
+        if ((int)fslots.size() <= slot) fslots.resize(slot + 1);
+        fslots[slot].assign((const uint8_t*)(uintptr_t)fab, (const uint8_t*)(uintptr_t)fab + bytes); return true;
+    }
+    bool fieldRead(int slot, void* dst, size_t bytes) override {
+        if (slot < 0 || slot >= (int)fslots.size() || fslots[slot].size() < bytes) return false;
+        memcpy(dst, fslots[slot].data(), bytes); return true;
+    }
+    bool ovlSharp(uint64_t accY, uint64_t accUV, uint64_t F, uint64_t fab, int p, int w, int h, int bw, int bh, int lin) override { CpuProfT pt_{6};
+        const ic_u8* M = ic_ovl_mask((const short*)(uintptr_t)fab, bw, bh);
+        par(h / 2, [&](int qy) { for (int qx = 0; qx < w / 2; qx++) ic_ovl_sharp_quad((float*)(uintptr_t)accY, (float*)(uintptr_t)accUV, (const ic_u8*)(uintptr_t)F, M, p, w, h, lin, qx, qy); });
+        return true;
+    }
+    bool box(uint64_t src, uint64_t prev, uint64_t dst, int p, int w, int h, int b, int vert) override { CpuProfT pt_{0};
+        const ic_u8* s = (const ic_u8*)(uintptr_t)src; const ic_u8* pv = (const ic_u8*)(uintptr_t)prev; ic_u8* d = (ic_u8*)(uintptr_t)dst;
+        if (pv) par(h + h / 2, [&](int y) { for (int x = 0; x < w; x++) ic_box2_px(s, pv, d, p, w, h, b, vert, x, y); });
+        else par(h + h / 2, [&](int y) { for (int x = 0; x < w; x++) ic_box_px(s, d, p, w, h, b, vert, x, y); });
+        return true;
+    }
+    bool down(uint64_t src, int sp, int sw, int sh, uint64_t dst, int dp, int dw, int dh) override { CpuProfT pt_{0};
+        const ic_u8* s = (const ic_u8*)(uintptr_t)src; ic_u8* d = (ic_u8*)(uintptr_t)dst;
+        par(dh, [&](int y) { for (int x = 0; x < dw; x++) ic_down(s, sp, sw, sh, d, dp, x, y); }); return true;
+    }
+    bool me(uint64_t A, uint64_t B, int p, int w, int h, uint64_t par_, int pbw, int pbh, uint64_t out, int bw, int bh, int R, int lambda,
+            uint64_t tf, int tbw, int tbh, int ls, float ts, int still, uint64_t ovl) override { CpuProfT pt_{1};
+        par(bh, [&](int by) { for (int bx = 0; bx < bw; bx++) ic_me_block((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h,
+                                                                        (const short*)(uintptr_t)par_, pbw, pbh, (short*)(uintptr_t)out, bw, bx, by, R, lambda,
+                                                                        (const short*)(uintptr_t)tf, tbw, tbh, ls, ts, still, (const ic_u8*)(uintptr_t)ovl); });
+        return true;
+    }
+    bool refine(uint64_t A, uint64_t B, int p, int w, int h, uint64_t f, uint64_t tiles, int sg, int bw, int bh, uint64_t ovl) override { CpuProfT pt_{3};
+        par(bh, [&](int by) { for (int bx = 0; bx < bw; bx++) ic_refine_block((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h, (short*)(uintptr_t)f, (const short*)(uintptr_t)tiles, sg, bw, bh, bx, by, (const ic_u8*)(uintptr_t)ovl); });
+        return true;
+    }
+    bool overlay(uint64_t A, uint64_t B, int p, int w, int h, uint64_t fab, int bw, int bh, uint64_t C) override { CpuProfT pt_{4};
+        const ic_u8* a = (const ic_u8*)(uintptr_t)A; const ic_u8* b = (const ic_u8*)(uintptr_t)B; const short* f = (const short*)(uintptr_t)fab; ic_u8* c = (ic_u8*)(uintptr_t)C;
+        ic_u8* M = ic_ovl_mask(f, bw, bh);
+        par(bh, [&](int by) { for (int bx = 0; bx < bw; bx++) ic_ovl_ctx_block(f, bw, bh, c, w, h, bx, by); });
+        par(h, [&](int y) { for (int x = 0; x < w; x++) ic_ovl_count(a, b, p, w, h, f, bw, bh, c, x, y); });
+        par(h, [&](int y) { for (int x = 0; x < w; x++) ic_ovl_mask_px(c, M, w, h, x, y); });
+        par(h, [&](int y) { for (int x = 0; x < w; x++) ic_ovl_fill_px(c, M, a, b, p, w, h, x, y); });
+        par(h, [&](int y) { for (int x = 0; x < w; x++) ic_ovl_commit_px(c, M, w, h, x, y); });
+        return true;
+    }
+    bool ovlLink(uint64_t fabPrev2, uint64_t fabPrev, uint64_t fab, int w, int h, int bw, int bh, uint64_t C) override { CpuProfT pt_{4};
+        ic_u8* c = (ic_u8*)(uintptr_t)C; int tw = ic_ovl_tw(w), th = ic_ovl_th(h); ic_u8* PF = ic_ovl_pflags(c, w, h);
+        const short* fc = (const short*)(uintptr_t)fab; ic_u8* Mc = ic_ovl_mask(fc, bw, bh);
+        auto rebuild = [&](const short* f, ic_u8* M, ic_u8* pf) {
+            ic_u8* F = ic_ovl_flags(f, bw, bh, w, h); memset(ic_ovl_dil(M, w, h), 0, (size_t)w * h); memset(F, 0, (size_t)tw * th); if (pf) memset(pf, 0, (size_t)tw * th);
+            ic_u8* BA = ic_ovl_blkA(f, bw, bh, w, h); ic_u8* BD = ic_ovl_blkD(f, bw, bh, w, h); int b4w = ic_ovl_b4w(w), b4h = ic_ovl_b4h(h); memset(BA, 0, (size_t)b4w * b4h);
+            par(h, [&](int y) { for (int x = 0; x < w; x++) ic_ovl_scatter_px(M, F, pf, BA, w, h, x, y); });
+            par(b4h, [&](int by) { for (int bx = 0; bx < b4w; bx++) ic_ovl_blkdil(BA, BD, w, h, bx, by); });
+        };
+        const short* f2 = fabPrev2 ? (const short*)(uintptr_t)fabPrev2 : nullptr; const short* fp = fabPrev ? (const short*)(uintptr_t)fabPrev : nullptr;
+        ic_u8* M2 = f2 ? ic_ovl_mask(f2, bw, bh) : nullptr; ic_u8* Mp = fp ? ic_ovl_mask(fp, bw, bh) : nullptr;
+        par(h, [&](int y) { for (int x = 0; x < w; x++) ic_ovl_link_px(M2, Mp, Mc, f2, fp, fc, bw, bh, w, h, x, y); });
+        if (f2) rebuild(f2, M2, nullptr);
+        if (fp) rebuild(fp, Mp, nullptr);
+        rebuild(fc, Mc, PF);
+        return true;
+    }
+    bool dragSad(uint64_t A, uint64_t B, int p, int w, int h, const int* c, int n, uint64_t out, int bw, int bh) override {
+        int cc[6]; for (int i = 0; i < 2 * n; i++) cc[i] = c[i];
+        par(bh, [&](int by) { for (int bx = 0; bx < bw; bx++) ic_drag_sad_block((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h, bw, bx, by, cc, n, (unsigned short*)(uintptr_t)out); });
+        return true;
+    }
+    bool dragMask(uint64_t A, uint64_t B, int p, int w, int h, uint64_t R, int bw, int dx, int dy, uint64_t M, int bx0, int by0, int bx1, int by1, uint64_t ext) override {
+        if (!A || !B) return false;
+        const ic_u8* a = (const ic_u8*)(uintptr_t)A; const ic_u8* b = (const ic_u8*)(uintptr_t)B; int* e = (int*)(uintptr_t)ext;
+        par(h, [&](int y) { ic_drag_ext_line(a, b, p, w, h, dx, dy, y, 0, bx0, by0, bx1, by1, e); });
+        par(w, [&](int x) { ic_drag_ext_line(a, b, p, w, h, dx, dy, x, 1, bx0, by0, bx1, by1, e); });
+        par(h, [&](int y) { for (int x = 0; x < w; x++) ic_drag_mask_px(a, b, p, w, h, (const ic_u8*)(uintptr_t)R, bw, dx, dy, (ic_u8*)(uintptr_t)M, x, y, bx0, by0, bx1, by1, e); });
+        return true;
+    }
+    bool wideClean(uint64_t in, uint64_t out, int bw, int bh, uint64_t tf, int tbw, int tbh, int ls, float ts, int R, uint64_t A, uint64_t B, int p, int w, int h) override {
+        par(bh, [&](int by) { for (int bx = 0; bx < bw; bx++) ic_wide_clean_block((const short*)(uintptr_t)in, (short*)(uintptr_t)out, bw, bh, bx, by, (const short*)(uintptr_t)tf, tbw, tbh, ls, ts, R, (const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h); });
+        return true;
+    }
+    bool smooth(uint64_t F, uint64_t C, int bw, int bh, uint64_t out) override {
+        par(bh, [&](int by) { for (int bx = 0; bx < bw; bx++) ic_smooth_block((const short*)(uintptr_t)F, (const ic_u8*)(uintptr_t)C, bw, bh, bx, by, (short*)(uintptr_t)out); }); return true;
+    }
+    bool conf(uint64_t A, uint64_t B, int p, int w, int h, uint64_t F, int bw, int bh, uint64_t out) override {
+        par(bh, [&](int by) { for (int bx = 0; bx < bw; bx++) ic_conf_block((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h, (const short*)(uintptr_t)F, bw, bx, by, (ic_u8*)(uintptr_t)out); }); return true;
+    }
+    bool blkTex(uint64_t A, int p, int w, int h, int bw, int bh, uint64_t out) override {
+        par(bh, [&](int by) { for (int bx = 0; bx < bw; bx++) ic_blk_tex((const ic_u8*)(uintptr_t)A, p, w, h, bw, bx, by, (ic_u8*)(uintptr_t)out); }); return true;
+    }
+    bool camFix(uint64_t F, uint64_t A, uint64_t B, int p, int w, int h, int bw, int bh, const float* Hm, uint64_t OM, int strict) override {
+        float hm[9]; memcpy(hm, Hm, sizeof hm);
+        par(bh, [&](int by) { for (int bx = 0; bx < bw; bx++) ic_cam_fix_block((short*)(uintptr_t)F, (const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h, bw, bh, bx, by, hm, (const ic_u8*)(uintptr_t)OM, strict); });
+        return true;
+    }
+    bool upload(uint64_t dst, const void* src, size_t bytes) override { memcpy((void*)(uintptr_t)dst, src, bytes); return true; }
+    bool occFill(uint64_t F, uint64_t G, uint64_t T, uint64_t TG, int bw, int bh, float sc) override {
+        par(bh, [&](int by) { for (int bx = 0; bx < bw; bx++) ic_occ_fill_block((short*)(uintptr_t)F, (const short*)(uintptr_t)G, (const short*)(uintptr_t)T, (const short*)(uintptr_t)TG, bw, bh, bx, by, sc); });
+        return true;
+    }
+    bool tiles(uint64_t fab, uint64_t fba, int bw, int bh) override { CpuProfT pt_{5};
+        int tw = ic_tiles_w(bw), th = (bh + IC_TILE - 1) / IC_TILE;
+        par(th, [&](int ty) { for (int tx = 0; tx < tw; tx++) ic_tiles_block((const short*)(uintptr_t)fab, (const short*)(uintptr_t)fba, (short*)ic_tiles_of((const short*)(uintptr_t)fab, bw, bh), bw, bh, tx, ty); });
+        return true;
+    }
+    bool median(uint64_t in, uint64_t out, int bw, int bh) override { CpuProfT pt_{2};
+        par(bh, [&](int by) { for (int bx = 0; bx < bw; bx++) ic_median_block((const short*)(uintptr_t)in, (short*)(uintptr_t)out, bw, bh, bx, by); }); return true;
+    }
+    bool synth(uint64_t A, uint64_t B, int p, int w, int h, uint64_t fab, uint64_t fba, int bw, int bh, int cut, const ic_sublist& sl, uint64_t accY, uint64_t accUV,
+               int hasCur, const ic_curpair& cp, uint64_t spA, uint64_t spB, uint64_t bg) override { CpuProfT pt_{6};
+        ic_g_sharp = sl.sharp;                                          // sharp detail (bicubic luma)
+        par(h / 2, [&](int qy) { for (int qx = 0; qx < w / 2; qx++) if (leanCount(ic_synth_fast((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h, (const short*)(uintptr_t)fab, (const short*)(uintptr_t)fba, bw, bh, cut, &sl,
+                                    (float*)(uintptr_t)accY, (float*)(uintptr_t)accUV, qx, qy, hasCur ? &cp : nullptr) ) != 1) ic_synth_quad((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h,
+                                    (const short*)(uintptr_t)fab, (const short*)(uintptr_t)fba, bw, bh, cut, &sl, (float*)(uintptr_t)accY, (float*)(uintptr_t)accUV, qx, qy,
+                                    hasCur ? &cp : nullptr, (const ic_u8*)(uintptr_t)spA, (const ic_u8*)(uintptr_t)spB, (const ic_u8*)(uintptr_t)bg); });
+        return true;
+    }
+    bool bgUpdate(uint64_t F, uint64_t bg, int p, int w, int h, const ic_rect2& ex) override {
+        par(h / 2, [&](int qy) { for (int qx = 0; qx < w / 2; qx++) ic_bg_quad((const ic_u8*)(uintptr_t)F, (ic_u8*)(uintptr_t)bg, p, w, h, &ex, qx, qy); });
+        return true;
+    }
+    bool finalq(uint64_t accY, uint64_t accUV, uint64_t out, int p, int w, int h, int filt, float b, float c, float s) override { CpuProfT pt_{7};
+        par(h / 2, [&](int qy) { for (int qx = 0; qx < w / 2; qx++) ic_final_quad((const float*)(uintptr_t)accY, (const float*)(uintptr_t)accUV, (ic_u8*)(uintptr_t)out, p, w, h, filt, b, c, s, qx, qy); });
+        return true;
+    }
+    bool meanDiff(uint64_t A, uint64_t B, int p, int w, int h, const ic_rect2& ex, double& mean, bool) override {
+        uint64_t s = 0; int rows = 0;
+        for (int y = 0; y < h; y += 4, rows++) s += ic_rowdiff((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, y, &ex);
+        mean = rows ? (double)s / (rows * ((w + 1) / 2)) : 0; return true;
+    }
+};
