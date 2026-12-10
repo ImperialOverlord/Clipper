@@ -1,6 +1,6 @@
 # Clipper
 
-A minimal replay-buffer clipper for Windows 10/11 with an NVIDIA, AMD or Intel GPU (see *AMD and Intel GPUs* below). It is one ~470 KB exe with no runtime or installer.
+A minimal replay-buffer clipper for Windows 10/11 with an NVIDIA, AMD or Intel GPU (see *AMD and Intel GPUs* below). It is one exe with no runtime or installer.
 
 ## How it works (and why it's cheap)
 - **Capture:** DXGI Desktop Duplication. The frame never leaves the GPU.
