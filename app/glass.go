@@ -1,0 +1,893 @@
+package main
+
+// Liquid glass: a CPU port of the glass in "YouTube Zen Glass" (the attached user script) - its WebGL shader
+// (GL_FS_GLASS: a rounded box whose rim bends what's behind it towards the edge, (1 - depth/band)^2.2, with the
+// three colours bent slightly apart, the sharp picture along the rim fading into the frost inside, saturation and
+// brightness), its CSS material on top (GLASS_BG: pointer light, gloss, tint) and its rim light (RIM) and drop
+// shadow (DROP). Every number below comes from the script; the settings are its settings.
+//
+// What's behind a piece of glass is whatever has already been drawn there in this frame, read straight from the
+// frame, so glass over a card, a list or a video bends and frosts that. A finished piece is cached until what's
+// behind it, its size or the settings change, so a still window costs nothing.
+
+import (
+	"math"
+	"time"
+	"unsafe"
+)
+
+// GlassSettings: the user script's DEFAULTS, all of them (Themes > Liquid glass).
+type GlassSettings struct {
+	Blur         float64 `json:"blur"`         // px of blur in the backdrop
+	Dim          float64 `json:"dim"`          // extra darkening of the backdrop (0-1)
+	Tint         string  `json:"tint"`         // tint laid over the backdrop
+	TintAmt      float64 `json:"tintAmt"`      // how strong that tint is (0-1)
+	Glass        float64 `json:"glass"`        // panel opacity (0-1)
+	Grain        float64 `json:"grain"`        // film grain over the backdrop (0-0.15)
+	AccentAuto   bool    `json:"accentAuto"`   // accent from the theme
+	AccentCustom string  `json:"accentCustom"` // else this one
+	Clarity      float64 `json:"clarity"`      // -1 clearer ... 0 default ... +1 more tinted
+	GlassBlur    float64 `json:"glassBlur"`    // how much glass blurs what's behind it (px)
+	Specular     bool    `json:"specular"`     // rim light and gloss
+	Highlights   float64 `json:"highlights"`   // their strength 0..2
+	Refraction   float64 `json:"refraction"`   // how much the rim bends what's behind 0..2
+	Zoom         bool    `json:"zoom"`         // zoom transitions (page changes, views opening)
+	InlineBar    bool    `json:"inlineBar"`    // the live view's progress bar inside the view instead of under it
+	Motion       float64 `json:"motion"`       // animation speed -1 instant ... 0 normal ... +1 twice as long
+	Wallpaper    string  `json:"wallpaper"`    // an image of your own behind everything ("" none)
+}
+
+// the script's defaults, except the backdrop group (dim, tint) which starts neutral so each U-W-U theme looks as designed
+func defaultGlass() GlassSettings {
+	return GlassSettings{Blur: 40, Dim: 0, Tint: "#37326a", TintAmt: 0, Glass: 0.45, Grain: 0.02, AccentAuto: true, AccentCustom: "#8c8cff",
+		Clarity: 0, GlassBlur: 22, Specular: true, Highlights: 1, Refraction: 1, Zoom: true, InlineBar: false, Motion: 0}
+}
+
+// speedOf: the script's motion setting -> a duration multiplier (0 instant, 1 normal, 2 twice as long)
+func speedOf(m float64) float64 {
+	if m <= -0.99 {
+		return 0
+	}
+	if m < 0 {
+		return 1 + m
+	}
+	return 1 + m
+}
+
+// glassVars: the script's glassVars() - what the clarity slider does to the material
+type glassVars struct {
+	fill, deep, fillA, float, sat float64
+	gt                            mCol // glass tint colour (the accent as coloured glass) and its strength in A
+	hl, lensK, blur, ca           float64
+	specTop, specDiag, specBot    float64
+	specGlow, specCaustic         float64
+}
+
+func (g GlassSettings) vars(accent mCol) glassVars {
+	c := clampF(g.Clarity, -1, 1)
+	t := (c + 1) / 2
+	var v glassVars
+	if c < 0 {
+		v.fill = 0.09 + c*0.06
+	} else {
+		v.fill = 0.09 + c*0.02
+	}
+	if c > 0 {
+		v.deep = c * 0.62
+	}
+	v.fillA = 0.2 + 0.66*t
+	v.float = math.Min(0.95, v.fillA*0.8+0.3)
+	v.sat = (150 + 50*(1-t)) / 100
+	m := math.Min(accent.R, math.Min(accent.G, accent.B)) / 255
+	a := 1 - m
+	if a >= 0.004 {
+		v.gt = mCol{clampF((accent.R-m*255)/a, 0, 255), clampF((accent.G-m*255)/a, 0, 255), clampF((accent.B-m*255)/a, 0, 255), a}
+	}
+	if g.Specular {
+		v.hl = clampF(g.Highlights, 0, 2)
+	}
+	w := func(x float64) float64 { return math.Min(1, x*v.hl) }
+	v.specTop, v.specDiag, v.specBot, v.specGlow, v.specCaustic = w(0.44), w(0.16), w(0.10), w(0.22), w(0.08)
+	v.lensK = clampF(g.Refraction, 0, 2)
+	v.blur = math.Max(0, g.GlassBlur)
+	v.ca = 0.06 * math.Min(1, v.lensK)
+	return v
+}
+
+// ---- the shader's maths (soft corners, so the bend never shows a crease)
+func splus(x, w float64) float64 { return math.Max(x, 0) + w*math.Log1p(math.Exp(-math.Abs(x)/w)) }
+func smax2(a, b, w float64) float64 {
+	m := math.Max(a, b)
+	return m + w*math.Log(math.Exp((a-m)/w)+math.Exp((b-m)/w))
+}
+func sdBox(px, py, hbx, hby, rad float64) float64 {
+	qx, qy := math.Abs(px)-hbx+rad, math.Abs(py)-hby+rad
+	return math.Hypot(math.Max(qx, 0), math.Max(qy, 0)) + math.Min(math.Max(qx, qy), 0) - rad
+}
+
+// glassPiece: a rendered piece of glass, premultiplied BGRA over its box (x0, y0, w, h)
+type glassPiece struct {
+	x0, y0, w, h int
+	px           []byte // premultiplied BGRA
+}
+
+type glassKey struct {
+	x, y, w, h, r int
+	style         int
+	hov, prs      int // quantized
+	gen           uint64
+}
+
+var glassCache = map[glassKey]*glassPiece{}
+
+// a box blur of an RGB float image (3 passes ~ gaussian)
+// gauss13: the script's blur pass (GL_FS_BLUR): 13 taps a side, spread so the last reaches 3 sigma, across then
+// down, the edge held (texture clamp)
+func gauss13(img []float32, w, h int, sigma float64) {
+	sigma = math.Max(.35, sigma)
+	step := math.Max(1, sigma*3/12)
+	// taps out to 3 sigma (all 13 for a wide blur; a narrow one needs far fewer)
+	n := min(13, int(math.Ceil(3*sigma/step))+1)
+	var wt [13]float32
+	sum := 0.0
+	ws := make([]float64, 13)
+	for i := 0; i < n; i++ {
+		x := float64(i) * step
+		ws[i] = math.Exp(-x * x / (2 * sigma * sigma))
+		if i > 0 {
+			sum += 2 * ws[i]
+		} else {
+			sum += ws[i]
+		}
+	}
+	for i := range wt {
+		wt[i] = float32(ws[i] / sum)
+	}
+	tmp := make([]float32, len(img))
+	// the taps along a line of m texels: for each texel, 25 (index, index+1, frac, weight) - the same for every line
+	type tap struct {
+		i0, i1 int32
+		t, k   float32
+	}
+	taps := func(m int) []tap {
+		out := make([]tap, 0, m*(2*n-1))
+		for b := 0; b < m; b++ {
+			for i := 0; i < n; i++ {
+				for sg := -1; sg <= 1; sg += 2 {
+					if i == 0 && sg > 0 {
+						continue
+					}
+					p := clampF(float64(b)+float64(sg*i)*step, 0, float64(m-1))
+					p0 := int(p)
+					out = append(out, tap{int32(p0), int32(min(p0+1, m-1)), float32(p - float64(p0)), wt[i]})
+				}
+			}
+		}
+		return out
+	}
+	nt := 2*n - 1
+	pass := func(src, dst []float32, lines, m, sa, sb int) { // lines of m texels; texel (a, b) at a*sa + b*sb
+		tp := taps(m)
+		for a := 0; a < lines; a++ {
+			base := a * sa
+			q := 0
+			for b := 0; b < m; b++ {
+				var c0, c1, c2 float32
+				for _, t := range tp[q : q+nt] {
+					i0, i1 := (base+int(t.i0)*sb)*3, (base+int(t.i1)*sb)*3
+					u, v := t.k*(1-t.t), t.k*t.t
+					c0 += src[i0]*u + src[i1]*v
+					c1 += src[i0+1]*u + src[i1+1]*v
+					c2 += src[i0+2]*u + src[i1+2]*v
+				}
+				q += nt
+				o := (base + b*sb) * 3
+				dst[o], dst[o+1], dst[o+2] = c0, c1, c2
+			}
+		}
+	}
+	pass(img, tmp, h, w, w, 1)
+	pass(tmp, img, w, h, 1, w)
+}
+
+func blur3(img []float32, w, h int, r int) {
+	if r < 1 {
+		return
+	}
+	tmp := make([]float32, len(img))
+	for p := 0; p < 3; p++ {
+		boxBlur(img, tmp, w, h, r, true)
+		boxBlur(tmp, img, w, h, r, false)
+	}
+}
+
+// drawGlass: liquid glass over (x, y, w, h) with corner radius r. tint: the element's own fill colour and alpha
+// (white .09 for a plain button, the accent for a primary one); hov / prs 0..1; (lx, ly) the pointer inside it.
+func (u *UI) drawGlass(c *mCanvas, x, y, w, h, r float64, tint mCol, style int, hov, prs, lx, ly float64) {
+	if c.NoDraw || w < 4 || h < 4 {
+		return
+	}
+	s := u.s
+	gv := u.gv
+	shadows := func() { // DROP: an outline, a near shadow and a soft one below (cached: a shadow looks the same anywhere)
+		sk := u.shadowK()
+		pad := 24 * s
+		u.layer(c, "gshadow|"+ftoa(math.Round(r))+"|"+ftoa(sk), x, y, w, h, pad, func(c *mCanvas, x, y float64) {
+			c.fill([][]mPt{roundRect(x-.5*s, y-.5*s, w+s, h+s, r+.5*s)}, solid(withA(c8(0, 0, 0, 255), .32*sk)))
+			for _, l := range [][3]float64{{1, 2, .18}, {8, 22, .45}} {
+				k := l[2] * sk
+				sp := -10 * s
+				if l[0] == 1 {
+					sp = 0
+				}
+				for i := 0; i < 4; i++ { // a blurred shadow as a few growing, fading rounded boxes
+					g := (l[1]*s/2)*float64(i)/3 + sp*.5
+					a := k * (1 - float64(i)/4) * .35
+					c.fill([][]mPt{roundRect(x-g, y+l[0]*s-g, w+2*g, h+2*g, r+math.Max(0, g))}, solid(withA(c8(0, 0, 0, 255), a)))
+				}
+			}
+		})
+	}
+	keyFor := func(x, y, w, h float64) glassKey {
+		return glassKey{int(x), int(math.Floor(y) + u.glassDY), int(w), int(h), int(r), style, int(tint.A*64) + int(tint.R)<<8 + int(tint.G)<<16 + int(tint.B)<<24, u.page, u.staticGen} // (what's behind differs per page)
+	}
+	key := keyFor(x, y, w, h)
+	pointerLit := hov > 0.02
+	// the pointer's light is drawn over the cached glass, so hovering never re-renders the glass itself
+	light := func() { // hover and press are drawn over the cached glass: a hover never re-renders it
+		if prs > .01 {
+			c.fill([][]mPt{roundRect(x, y, w, h, r)}, solid(withA(c8(0, 0, 0, 255), .10*prs)))
+		}
+		if hov > .01 {
+			c.fill([][]mPt{roundRect(x, y, w, h, r)}, solid(withA(c8(255, 255, 255, 255), .06*hov)))
+		}
+		if !pointerLit || gv.hl <= 0 {
+			return
+		}
+		rr := .58 * math.Max(1.2*w, 1.5*h)
+		a := math.Min(1, hov*0.26*gv.hl*1.6)
+		c.fill([][]mPt{roundRect(x, y, w, h, r)}, radial(mPt{x + lx, y + ly}, rr, withA(c8(255, 255, 255, 255), a), withA(c8(255, 255, 255, 255), 0)))
+	}
+	if g := u.gsq; g.w > 0 && (g.w != w || g.h != h) { // squished: the full-size glass, drawn smaller
+		if pc, ok := glassCache[keyFor(g.x, g.y, g.w, g.h)]; ok {
+			shadows()
+			q := *pc
+			q.x0, q.y0 = int(math.Floor(g.x)), int(math.Floor(g.y))
+			u.blitPieceScaled(c, &q, x, y, w, h)
+			light()
+			return
+		}
+	}
+	if pc, ok := glassCache[key]; ok && style != stFloat { // (floating glass is always made afresh: what's behind it shows through live)
+		q := *pc // in a scroll area the same piece follows the content
+		q.x0, q.y0 = int(math.Floor(x)), int(math.Floor(y))
+		if u.grab {
+			u.grabbed = &q
+			return
+		}
+		shadows()
+		u.blitPiece(c, &q)
+		light()
+		return
+	}
+	// over this frame's time budget for new glass (a resize, a theme change): a quick stand-in now, the real glass in
+	// the next frames, a few pieces at a time, so the window never stalls
+	if !u.grab && u.noBudget == 0 && (u.resizing || u.glassSpent > 6*time.Millisecond) {
+		shadows()
+		u.quickGlass(c, x, y, w, h, r, tint)
+		light()
+		u.redo = append(u.redo, rect{x - 40*s, y - 40*s, w + 80*s, h + 80*s})
+		u.busy = true
+		return
+	}
+	// the region read: the box plus room for the bend
+	band := math.Max(1.5*s, math.Min(44*s, math.Min(w, h)*0.46))
+	if style == stFloat { // floating glass: frosted all through (CSS backdrop blur), the lens only at its rim
+		band = math.Min(band, 14*s)
+	}
+	pull := band * 1.15 * gv.lensK
+	m := int(math.Ceil(pull+2+1.2*gv.blur*s)) + 2 // (and room for the frost to gather what's round the edge)
+	X0, Y0 := int(math.Floor(x))-m, int(math.Floor(y))-m
+	X1, Y1 := int(math.Ceil(x+w))+m, int(math.Ceil(y+h))+m
+	// only what this pass has painted is read (never last frame's pixels, which hold the glass's own label):
+	// outside the repaint clip the picture is extended from its edge, and such a piece isn't kept
+	pc := u.paintClip                                                                                                       // what this pass has painted (a scroll area's own clip doesn't matter: its surroundings are fresh too)
+	clamped := X0 < pc[0] && pc[0] > 0 || Y0 < pc[1] && pc[1] > 0 || X1 > pc[2] && pc[2] < u.W || Y1 > pc[3] && pc[3] < u.H // (the window's own edge is no clamp)
+	if u.revealing > 0 {                                                                                                    // a row unrolling: only its own band is drawn yet (the rows round it come later): read that, keep nothing
+		pc = [4]int{max(pc[0], c.clip[0]), max(pc[1], c.clip[1]), min(pc[2], c.clip[2]), min(pc[3], c.clip[3])}
+		clamped = true
+	}
+	X0, Y0 = max(X0, pc[0]), max(Y0, pc[1])
+	X1, Y1 = min(X1, pc[2]), min(Y1, pc[3])
+	rw, rh := X1-X0, Y1-Y0
+	if rw <= 2 || rh <= 2 {
+		return
+	}
+	sharp := make([]float32, rw*rh*3)
+	for yy := 0; yy < rh; yy++ {
+		o := ((Y0+yy-c.OY)*c.W + X0 - c.OX) * 4
+		for xx := 0; xx < rw; xx++ {
+			i := (yy*rw + xx) * 3
+			sharp[i], sharp[i+1], sharp[i+2] = float32(c.Pix[o+2]), float32(c.Pix[o+1]), float32(c.Pix[o])
+			o += 4
+		}
+	}
+	t0 := time.Now()
+	defer func() { u.glassSpent += time.Since(t0) }()
+	if !u.grab {
+		shadows()
+	}
+	// the frost: what's behind, blurred by Glass blur (at half size: the frost is soft, so it's the same)
+	// the frost, as the script's GPU glass makes it: what's behind at full size, shrunk by sigma/3, a 13-tap gaussian
+	// of sigma 3 there, and read back with bilinear filtering (sigma = Glass blur x 1.36, the CSS glass's multiple)
+	sigma := gv.blur * s * 1.36
+	fi := max(1, int(math.Ceil(sigma/2.5))) // a small blur is worked out at half size too (full size, it cost more than a big one)
+	f := float64(fi)
+	fw, fh := max(1, (rw+fi-1)/fi), max(1, (rh+fi-1)/fi)
+	frost := make([]float32, fw*fh*3)
+	for yy := 0; yy < fh; yy++ {
+		for xx := 0; xx < fw; xx++ {
+			var a [3]float32
+			n := float32(0)
+			for dy := 0; dy < fi; dy++ {
+				sy := yy*fi + dy
+				if sy >= rh {
+					break
+				}
+				for dx := 0; dx < fi; dx++ {
+					sx := xx*fi + dx
+					if sx >= rw {
+						break
+					}
+					i := (sy*rw + sx) * 3
+					a[0] += sharp[i]
+					a[1] += sharp[i+1]
+					a[2] += sharp[i+2]
+					n++
+				}
+			}
+			j := (yy*fw + xx) * 3
+			frost[j], frost[j+1], frost[j+2] = a[0]/n, a[1]/n, a[2]/n
+		}
+	}
+	crisp := gv.blur < 0.05
+	if sigma >= .3 {
+		gauss13(frost, fw, fh, sigma/f)
+	}
+	pickB := func(px, py float64, ch int) float32 { // bilinear in the frost
+		fx := clampF((px-float64(X0))/f-.5, 0, float64(fw-1))
+		fy := clampF((py-float64(Y0))/f-.5, 0, float64(fh-1))
+		x0, y0 := int(fx), int(fy)
+		x1, y1 := min(x0+1, fw-1), min(y0+1, fh-1)
+		tx, ty := float32(fx-float64(x0)), float32(fy-float64(y0))
+		a := frost[(y0*fw+x0)*3+ch]*(1-tx) + frost[(y0*fw+x1)*3+ch]*tx
+		b := frost[(y1*fw+x0)*3+ch]*(1-tx) + frost[(y1*fw+x1)*3+ch]*tx
+		return a*(1-ty) + b*ty
+	}
+	pickS := func(px, py float64, ch int) float32 {
+		ix := clampI(int(px)-X0, 0, rw-1)
+		iy := clampI(int(py)-Y0, 0, rh-1)
+		return sharp[(iy*rw+ix)*3+ch]
+	}
+	bx0, by0 := int(math.Floor(x)), int(math.Floor(y))
+	bw, bh := int(math.Ceil(x+w))-bx0, int(math.Ceil(y+h))-by0
+	piece := &glassPiece{bx0, by0, bw, bh, make([]byte, bw*bh*4)}
+	cx, cy := x+w/2, y+h/2
+	hbx, hby := w/2, h/2
+	rad := math.Min(r, math.Min(hbx, hby))
+	mh := math.Min(hbx, hby)
+	bd := math.Max(.5, math.Min(band, mh))
+	sw := clampF(bd*.25, 1, 32)
+	sat := float32(gv.sat)
+	// the material on top (GLASS_BG), as plain colour layers per pixel
+	glossK := gv.hl
+	sK := 1.0
+	// the shape's part (where it bends, how much of the sharp picture shows, and every layer of material on top) is
+	// the same wherever the glass sits: worked out once and kept; each render only reads what's behind it
+	pkey := progKey{bw, bh, math.Float64bits(x - float64(bx0)), math.Float64bits(y - float64(by0)), w, h, r, style,
+		int(tint.A*64) + int(tint.R)<<8 + int(tint.G)<<16 + int(tint.B)<<24, u.staticGen, s}
+	pg := glassProgs[pkey]
+	if pg == nil {
+		pg = &glassProg{cov: make([]float32, bw*bh), ox: make([]float32, bw*bh), oy: make([]float32, bw*bh), mm: make([]float32, bw*bh),
+			A: make([]float32, bw*bh), B: make([]float32, bw*bh*3)}
+		parallelRows(0, bh, func(pya, pyb int) {
+			for py := pya; py < pyb; py++ {
+				for pxi := 0; pxi < bw; pxi++ {
+					X, Y := float64(bx0+pxi)+.5, float64(by0+py)+.5
+					p0, p1 := X-cx, Y-cy
+					d := sdBox(p0, p1, hbx, hby, rad)
+					cov := clampF(.5-d, 0, 1)
+					i := py*bw + pxi
+					if cov <= 0 {
+						continue
+					}
+					var nx, ny, k float64
+					if -d < bd+sw*4 { // near the rim: the soft-cornered normal and how far in (deeper in, nothing bends)
+						qx, qy := math.Abs(p0)-hbx+rad, math.Abs(p1)-hby+rad
+						ux, uy := splus(qx, sw), splus(qy, sw)
+						sgx, sgy := p0/math.Sqrt(p0*p0+sw*sw), p1/math.Sqrt(p1*p1+sw*sw)
+						ul := math.Max(math.Hypot(ux, uy), 1e-6)
+						nx, ny = sgx*ux/ul, sgy*uy/ul
+						inner := -splus(-smax2(qx, qy, sw), sw)
+						ds := math.Hypot(ux, uy) + inner - rad
+						k = clampF(1+ds/bd, 0, 1)
+					}
+					var kp, mm float64
+					if k > 0 {
+						kp, mm = math.Pow(k, 2.2), 0.9*math.Pow(k, 1.6)
+					}
+					if crisp {
+						mm = 1
+					}
+					if style == stFloat {
+						mm = 0
+					}
+					pg.cov[i], pg.ox[i], pg.oy[i], pg.mm[i] = float32(cov), float32(-nx*pull*kp), float32(-ny*pull*kp), float32(mm)
+					// GLASS_BG, bottom layer first, then the RIM - each a colour laid over at a strength, so together
+					// they're one multiply and one add on what's behind
+					A, Br, Bg, Bb := 1.0, 0.0, 0.0, 0.0
+					lay := func(cr, cg, cb, a float64) {
+						if a <= 0 {
+							return
+						}
+						a = math.Min(1, a)
+						A *= 1 - a
+						Br, Bg, Bb = Br*(1-a)+cr*a, Bg*(1-a)+cg*a, Bb*(1-a)+cb*a
+					}
+					// the accent as coloured glass, at the same strength on every piece of glass (the script's v6.58:
+					// --zg-gtk = its share of light held back x the floating body's strength); pop-ups (POP_BG) have
+					// no deep frost under it
+					if style != stFloat {
+						lay(gv.gt.R, gv.gt.G, gv.gt.B, gv.deep*sK*gv.gt.A)
+					}
+					lay(gv.gt.R, gv.gt.G, gv.gt.B, gv.gt.A*gv.float*sK)
+					lay(tint.R, tint.G, tint.B, tint.A*sK)
+					fy := (Y - y) / h
+					var lin float64 // .12 at the top, .02 at 52%, .07 at the bottom
+					if fy < .52 {
+						lin = .12 + (.02-.12)*fy/.52
+					} else {
+						lin = .02 + (.07-.02)*(fy-.52)/.48
+					}
+					lay(255, 255, 255, lin*glossK)
+					{ // radial 90% x 140% at (18%, -20%)
+						dx, dy := ((X-x)/w-.18)/.9, ((Y-y)/h+.2)/1.4
+						dd := math.Hypot(dx, dy) / .55
+						if dd < 1 {
+							lay(255, 255, 255, .17*glossK*(1-dd))
+						}
+					}
+					dIn := -d // distance inside the edge
+					// the script's inset shadows are lines along the edge that faces their offset: the top edge (and the
+					// top of the corners) lit, the bottom one faintly, the top-left a little more; the sides stay dark
+					if hair := 1 * s; dIn < hair*1.2 {
+						e := clampF(1-dIn/(hair*1.2), 0, 1)
+						lay(255, 255, 255, gv.specTop*e*clampF(-ny, 0, 1))
+						lay(255, 255, 255, gv.specBot*e*clampF(ny, 0, 1))
+						lay(255, 255, 255, gv.specDiag*e*clampF(-(nx+ny)*.7071, 0, 1))
+					}
+					if dIn < 1*s {
+						lay(255, 255, 255, .10)
+					} else if dIn < 3*s {
+						lay(0, 0, 0, .09)
+					}
+					{ // inset 0 10px 14px -12px (the glow under the top edge) and inset 0 -8px 12px -10px (the caustic)
+						dt, db := Y-y, y+h-Y
+						lay(255, 255, 255, gv.specGlow*.5*gaussTail((dt-2*s)/(7*s)))
+						lay(255, 255, 255, gv.specCaustic*.5*gaussTail((db-2*s)/(6*s)))
+					}
+					lay(255, 255, 255, .07*gv.lensK*clampF(1-dIn/(7*s), 0, 1)*.6)
+					lay(0, 0, 0, .10*gv.lensK*clampF(1-dIn/(22*s), 0, 1)*.5)
+					pg.A[i], pg.B[i*3], pg.B[i*3+1], pg.B[i*3+2] = float32(A), float32(Br), float32(Bg), float32(Bb)
+				}
+			}
+		})
+		if len(glassProgs) > 400 {
+			n := 0
+			for k := range glassProgs {
+				delete(glassProgs, k)
+				if n++; n > 200 {
+					break
+				}
+			}
+		}
+		glassProgs[pkey] = pg
+	}
+	ca := float32(gv.ca)
+	parallelRows(0, bh, func(pya, pyb int) {
+		for py := pya; py < pyb; py++ {
+			Y := float64(by0+py) + .5
+			for pxi := 0; pxi < bw; pxi++ {
+				i := py*bw + pxi
+				cov := pg.cov[i]
+				if cov <= 0 {
+					continue
+				}
+				X := float64(bx0+pxi) + .5
+				ox, oy, mm := pg.ox[i], pg.oy[i], pg.mm[i]
+				var col [3]float32
+				if ox == 0 && oy == 0 && mm <= 0.001 { // nothing bends here: one bilinear read for all three
+					fx := clampF((X-float64(X0))/f-.5, 0, float64(fw-1))
+					fy := clampF((Y-float64(Y0))/f-.5, 0, float64(fh-1))
+					x0, y0 := int(fx), int(fy)
+					x1, y1 := min(x0+1, fw-1), min(y0+1, fh-1)
+					tx, ty := float32(fx-float64(x0)), float32(fy-float64(y0))
+					i00, i01, i10, i11 := (y0*fw+x0)*3, (y0*fw+x1)*3, (y1*fw+x0)*3, (y1*fw+x1)*3
+					for ch := 0; ch < 3; ch++ {
+						a := frost[i00+ch]*(1-tx) + frost[i01+ch]*tx
+						b := frost[i10+ch]*(1-tx) + frost[i11+ch]*tx
+						col[ch] = a*(1-ty) + b*ty
+					}
+				} else {
+					for ch := 0; ch < 3; ch++ { // red, green, blue bent slightly apart
+						kk := float32(1)
+						if ch == 0 {
+							kk = 1 - ca
+						} else if ch == 2 {
+							kk = 1 + ca
+						}
+						sx, sy := X+float64(ox*kk), Y+float64(oy*kk)
+						v := pickB(sx, sy, ch)
+						if mm > 0.001 {
+							v += (pickS(sx, sy, ch) - v) * mm
+						}
+						col[ch] = v
+					}
+				}
+				l := col[0]*.2126 + col[1]*.7152 + col[2]*.0722
+				A := pg.A[i]
+				r0 := (l+(col[0]-l)*sat)*A + pg.B[i*3]
+				g0 := (l+(col[1]-l)*sat)*A + pg.B[i*3+1]
+				b0 := (l+(col[2]-l)*sat)*A + pg.B[i*3+2]
+				o := i * 4
+				piece.px[o] = byte(min(max(b0, 0), 255) * cov)
+				piece.px[o+1] = byte(min(max(g0, 0), 255) * cov)
+				piece.px[o+2] = byte(min(max(r0, 0), 255) * cov)
+				piece.px[o+3] = byte(cov * 255)
+			}
+		}
+	})
+	if !clamped {
+		if len(glassCache) > 900 { // over the limit: half go (any half), never all at once
+			n := 0
+			for k := range glassCache {
+				delete(glassCache, k)
+				if n++; n > 450 {
+					break
+				}
+			}
+		}
+		glassCache[key] = piece
+	}
+	if u.grab {
+		u.grabbed = piece
+		return
+	}
+	u.blitPiece(c, piece)
+	light()
+}
+
+// glassPiece: the liquid glass for a box, reading what's under it in c, returned rather than drawn (menus and the
+// colour picker fade and move as a whole, so their glass goes into their own layer)
+func (u *UI) glassPieceFor(c *mCanvas, x, y, w, h, r float64, tint mCol) *glassPiece {
+	u.grab, u.grabbed = true, nil
+	u.drawGlass(c, x, y, w, h, r, tint, stFloat, 0, 0, 0, 0)
+	u.grab = false
+	return u.grabbed
+}
+
+// blitPieceScaled: the piece drawn into the box (x, y, w, h) (bilinear, premultiplied over)
+func (u *UI) blitPieceScaled(c *mCanvas, p *glassPiece, x, y, w, h float64) {
+	sx, sy := float64(p.w)/math.Max(1, w), float64(p.h)/math.Max(1, h)
+	X0, Y0 := max(int(math.Floor(x)), c.clip[0]), max(int(math.Floor(y)), c.clip[1])
+	X1, Y1 := min(int(math.Ceil(x+w)), c.clip[2]), min(int(math.Ceil(y+h)), c.clip[3])
+	ga := c.Alpha
+	for Y := Y0; Y < Y1; Y++ {
+		fy := (float64(Y)+.5-y)*sy - .5
+		y0 := clampI(int(math.Floor(fy)), 0, p.h-1)
+		y1 := min(y0+1, p.h-1)
+		ty := clampF(fy-float64(y0), 0, 1)
+		do := ((Y-c.OY)*c.W + X0 - c.OX) * 4
+		for X := X0; X < X1; X++ {
+			fx := (float64(X)+.5-x)*sx - .5
+			x0 := clampI(int(math.Floor(fx)), 0, p.w-1)
+			x1 := min(x0+1, p.w-1)
+			tx := clampF(fx-float64(x0), 0, 1)
+			var v [4]float64
+			for ch := 0; ch < 4; ch++ {
+				a := float64(p.px[(y0*p.w+x0)*4+ch])*(1-tx) + float64(p.px[(y0*p.w+x1)*4+ch])*tx
+				b := float64(p.px[(y1*p.w+x0)*4+ch])*(1-tx) + float64(p.px[(y1*p.w+x1)*4+ch])*tx
+				v[ch] = (a*(1-ty) + b*ty) * ga
+			}
+			if v[3] > .5 {
+				k := 1 - v[3]/255
+				for ch := 0; ch < 3; ch++ {
+					c.Pix[do+ch] = byte(clampF(float64(c.Pix[do+ch])*k+v[ch], 0, 255))
+				}
+			}
+			do += 4
+		}
+	}
+}
+
+// blitPiece: premultiplied over, inside the clip (two channels at a time; big pieces split over the cores)
+func (u *UI) blitPiece(c *mCanvas, p *glassPiece) {
+	x0, y0 := max(p.x0, c.clip[0]), max(p.y0, c.clip[1])
+	x1, y1 := min(p.x0+p.w, c.clip[2]), min(p.y0+p.h, c.clip[3])
+	if x1 <= x0 || y1 <= y0 {
+		return
+	}
+	ga := uint32(clampF(c.Alpha, 0, 1)*256 + .5)
+	n := x1 - x0
+	rows := func(ya, yb int) {
+		for y := ya; y < yb; y++ {
+			so := ((y-p.y0)*p.w + x0 - p.x0) * 4
+			do := ((y-c.OY)*c.W + x0 - c.OX) * 4
+			src := unsafe.Slice((*uint32)(unsafe.Pointer(&p.px[so])), n)
+			dst := unsafe.Slice((*uint32)(unsafe.Pointer(&c.Pix[do])), n)
+			for i, sv := range src {
+				if sv>>24 == 0 && sv == 0 {
+					continue
+				}
+				if ga < 256 { // the piece faded as a whole
+					sv = (sv&0x00FF00FF)*ga>>8&0x00FF00FF | (sv>>8&0x00FF00FF)*ga&0xFF00FF00
+				}
+				a := sv >> 24
+				if a >= 255 {
+					dst[i] = sv
+					continue
+				}
+				if a == 0 {
+					continue
+				}
+				inv := 256 - a - a>>7
+				dv := dst[i]
+				rb := (dv&0x00FF00FF)*inv>>8&0x00FF00FF + sv&0x00FF00FF
+				ga2 := (dv>>8&0x00FF00FF)*inv>>8&0x00FF00FF + sv>>8&0x00FF00FF
+				if rb&0x01000100 != 0 { // (rounding past 255: clamp)
+					if rb&0x0100 != 0 {
+						rb = rb&^0x1FF | 0xFF
+					}
+					if rb&0x01000000 != 0 {
+						rb = rb&^0x1FF0000 | 0xFF0000
+					}
+				}
+				if ga2&0x01000100 != 0 {
+					if ga2&0x0100 != 0 {
+						ga2 = ga2&^0x1FF | 0xFF
+					}
+					if ga2&0x01000000 != 0 {
+						ga2 = ga2&^0x1FF0000 | 0xFF0000
+					}
+				}
+				dst[i] = rb | ga2<<8
+			}
+		}
+	}
+	if (y1-y0)*n > 160000 {
+		parallelRows(y0, y1, rows)
+	} else {
+		rows(y0, y1)
+	}
+}
+
+func (u *UI) shadowK() float64 {
+	if T.dark {
+		return 1
+	}
+	return .45
+}
+
+// ---- U-W-U's cards: paint_glass on the glass themes, _paint_flat on the flat ones
+func (u *UI) card(c *mCanvas, x, y, w, h, r float64, a float64, grad bool) {
+	if c.NoDraw {
+		return
+	}
+	u.piece(c, rect{x - 8*u.s, y - 6*u.s, w + 16*u.s, h + 20*u.s})
+	if c.Alpha < .999 { // fading (a tooltip, a toast): drawn directly, it's small
+		u.cardDraw(c, x, y, w, h, r, a, grad)
+		return
+	}
+	if u.resizing { // while the window is dragged to a new size: the body and edge only (the full card when it stops)
+		fill := surface(a * (0.55 + u.set.Glass.Glass))
+		c.fill([][]mPt{roundRect(x, y, w, h, r)}, solid(fill))
+		if T.line.A > 0 {
+			c.outline(roundRect(x+.5, y+.5, w-1, h-1, r), true, 1, false, solid(T.line))
+		} else {
+			c.outline(roundRect(x+.5, y+.5, w-1, h-1, r), true, 1, false, solid(withA(c8(255, 255, 255, 255), .3)))
+		}
+		return
+	}
+	key := "card|" + ftoa(r) + "|" + ftoa(a) + "|" + ftoa(u.set.Glass.Glass) + "|" + itoa(int(b2f(grad)))
+	if rh := u.cardRefH; rh > 0 && math.Abs(rh-h) > .5 { // growing or shrinking: its full-size picture, stretched
+		u.layerStretched(c, key, x, y, w, h, rh, 16*u.s, r+4*u.s, func(c *mCanvas, x0, y0 float64) { u.cardDraw(c, x0, y0, w, rh, r, a, grad) })
+		return
+	}
+	u.layer(c, key, x, y, w, h, 16*u.s, func(c *mCanvas, x0, y0 float64) { u.cardDraw(c, x0, y0, w, h, r, a, grad) })
+}
+
+func (u *UI) cardDraw(c *mCanvas, x, y, w, h, r float64, a float64, grad bool) {
+	s := u.s
+	fill := surface(a * (0.55 + u.set.Glass.Glass)) // the Glass (panel opacity) setting scales how solid cards are
+	if !T.glass {
+		big := h > 60
+		layers := [][2]float64{{3.5, .022}, {1.6, .036}}
+		if big {
+			layers = [][2]float64{{12, .010}, {8, .016}, {4.5, .024}, {2, .032}}
+		}
+		for _, l := range layers {
+			g := l[0] * s
+			c.fill([][]mPt{roundRect(x-g*.7, y-g*.35+g*.55, w+g*1.4, h+g*1.35, r+g*.7)}, solid(withA(T.shadow, clampF(l[1]*T.shadowK, 0, 1))))
+		}
+		fb := fill
+		fb.A *= .93
+		if grad {
+			c.fill([][]mPt{roundRect(x, y, w, h, r)}, linear(mPt{x, y}, mPt{x + w, y}, accA(0, fill.A), accA(1, fill.A)))
+		} else {
+			c.fill([][]mPt{roundRect(x, y, w, h, r)}, linear(mPt{x, y}, mPt{x, y + h}, fill, fb))
+		}
+		if T.sheenK > 0 {
+			c.fill([][]mPt{roundRect(x, y, w, h, r)}, linear(mPt{x, y}, mPt{x, y + math.Min(h, 28*s)}, sheen(.30*.24*255), withA(c8(255, 255, 255, 0), 0)))
+		}
+		if T.line.A > 0 {
+			c.outline(roundRect(x+.5, y+.5, w-1, h-1, r), true, 1, false, solid(T.line))
+		}
+		return
+	}
+	big := h > 60
+	layers := [][2]float64{{2.5, .035}, {1.2, .05}}
+	if big {
+		layers = [][2]float64{{7, .012}, {5, .016}, {3, .022}, {1.5, .03}}
+	}
+	for _, l := range layers {
+		g := l[0] * s
+		c.fill([][]mPt{roundRect(x-g, y-g+g*.9, w+2*g, h+2*g, r+g)}, solid(shade(l[1]*255)))
+	}
+	top, bot := fill, fill
+	top.A = math.Min(1, fill.A*1.30)
+	bot.A = fill.A * .78
+	if grad {
+		c.fill([][]mPt{roundRect(x, y, w, h, r)}, linear(mPt{x, y}, mPt{x + w, y}, accA(0, fill.A), accA(1, fill.A)))
+	} else {
+		c.fill([][]mPt{roundRect(x, y, w, h, r)}, linear(mPt{x, y}, mPt{x, y + h}, top, bot))
+	}
+	if T.sheenK > 0 {
+		c.fill([][]mPt{roundRect(x, y, w, h, r)}, linear(mPt{x, y}, mPt{x, y + h*.62}, sheen(math.Min(1, .24*.30)*255), withA(c8(255, 255, 255, 0), 0)))
+	}
+	rimA, rimB := math.Min(1, .24*1.8), math.Min(1, (.10+.12)*1.3)
+	if T.glassRim[0] > 0 {
+		rimA, rimB = T.glassRim[0], T.glassRim[1]
+	}
+	c.outline(roundRect(x+.5, y+.5, w-1, h-1, math.Max(0, r-.5)), true, 1, false,
+		linear(mPt{x, y}, mPt{x + w, y + h}, withA(c8(255, 255, 255, 255), rimA), withA(c8(255, 255, 255, 255), rimB*.5)))
+}
+
+// quickGlass: the same material without the bend and frost (a stand-in for one or two frames)
+func (u *UI) quickGlass(c *mCanvas, x, y, w, h, r float64, tint mCol) {
+	gv := u.gv
+	body := surface(18)
+	if T.dark {
+		body = mixC(withA(T.base, .55), withA(c8(255, 255, 255, 255), .10), .5)
+	}
+	c.fill([][]mPt{roundRect(x, y, w, h, r)}, solid(body))
+	c.fill([][]mPt{roundRect(x, y, w, h, r)}, solid(tint))
+	c.fill([][]mPt{roundRect(x, y, w, h, r)}, linear(mPt{x, y}, mPt{x, y + h}, withA(c8(255, 255, 255, 255), .12*gv.hl), withA(c8(255, 255, 255, 255), .04*gv.hl)))
+	c.outline(roundRect(x+.5, y+.5, w-1, h-1, r), true, 1, false, linear(mPt{x, y}, mPt{x, y + h}, withA(c8(255, 255, 255, 255), gv.specTop), withA(c8(255, 255, 255, 255), gv.specBot)))
+}
+
+// ---- cached layers: something drawn once into its own transparent buffer (premultiplied) and blitted after, wherever
+// it is. Cards, theme previews and waveforms look the same at any position, so moving or repainting them is a copy.
+type layerKey struct {
+	key  string
+	w, h int
+}
+
+var layerCache = map[layerKey]*glassPiece{}
+
+// layer: draw(c, x0, y0) paints the thing with its box at (x0, y0) inside a w x h buffer (plus pad all round)
+func (u *UI) layer(c *mCanvas, key string, x, y, w, h, pad float64, draw func(c *mCanvas, x0, y0 float64)) {
+	if c.NoDraw {
+		return
+	}
+	p := u.layerPiece(key, x, y, w, h, pad, draw)
+	if p == nil {
+		return
+	}
+	q := *p
+	q.x0, q.y0 = int(math.Floor(x-pad)), int(math.Floor(y-pad))
+	u.blitPiece(c, &q)
+}
+
+// layerStretched: a cached layer made at height refH, drawn at height h: the top and bottom (corners, rims) as
+// they are, the middle stretched - a card that grows or shrinks every frame costs no redraw
+func (u *UI) layerStretched(c *mCanvas, key string, x, y, w, h, refH, pad, edge float64, draw func(c *mCanvas, x0, y0 float64)) {
+	if c.NoDraw {
+		return
+	}
+	p := u.layerPiece(key, x, y, w, refH, pad, draw)
+	if p == nil {
+		return
+	}
+	x0, y0 := int(math.Floor(x-pad)), int(math.Floor(y-pad))
+	dh := int(math.Ceil(h + 2*pad))
+	e := int(math.Ceil(edge + pad))
+	if e*2 > dh {
+		e = dh / 2
+	}
+	for j := 0; j < dh; j++ {
+		var sj int
+		switch {
+		case j < e:
+			sj = j
+		case j >= dh-e:
+			sj = p.h - (dh - j)
+		default:
+			mid, smid := dh-2*e, p.h-2*e
+			sj = e + (j-e)*smid/max(1, mid)
+		}
+		if sj < 0 || sj >= p.h {
+			continue
+		}
+		row := glassPiece{x0, y0 + j, p.w, 1, p.px[sj*p.w*4 : (sj+1)*p.w*4]}
+		u.blitPiece(c, &row)
+	}
+}
+
+func (u *UI) layerPiece(key string, x, y, w, h, pad float64, draw func(c *mCanvas, x0, y0 float64)) *glassPiece {
+	pw, ph := int(math.Ceil(w+2*pad)), int(math.Ceil(h+2*pad))
+	if pw <= 0 || ph <= 0 || pw*ph > 16<<20 {
+		return nil
+	}
+	fx, fy := x-math.Floor(x), y-math.Floor(y)
+	k := layerKey{key + "|" + T.key + "|" + ftoa(u.s) + "|" + ftoa(math.Round(fx*4)/4) + "|" + ftoa(math.Round(fy*4)/4), pw, ph}
+	p, ok := layerCache[k]
+	if !ok && debugLayers {
+		println("layer miss", k.key, k.w, k.h)
+	}
+	if !ok {
+		buf := make([]byte, pw*ph*4)
+		oc := &mCanvas{W: pw, H: ph, Pix: buf, Alpha: 1, base: [4]int{0, 0, pw, ph}}
+		oc.resetClip()
+		draw(oc, pad+fx, pad+fy)
+		p = &glassPiece{0, 0, pw, ph, buf}
+		if len(layerCache) > 500 {
+			n := 0
+			for k := range layerCache {
+				delete(layerCache, k)
+				if n++; n > 250 {
+					break
+				}
+			}
+		}
+		layerCache[k] = p
+	}
+	return p
+}
+
+// gaussTail: how much of a blurred edge's light reaches a point x sigmas past it (1 at or before the edge)
+func gaussTail(x float64) float64 {
+	if x <= 0 {
+		return 1
+	}
+	if x > 4 {
+		return 0
+	}
+	return .5 * math.Erfc(x/math.Sqrt2) * 2
+}
+
+var debugLayers = false
+
+// glassProg: the part of a piece of glass that depends only on its shape and the settings (see drawGlass)
+type progKey struct {
+	bw, bh      int
+	fx, fy      uint64
+	w, h, r     float64
+	style, tint int
+	gen         uint64
+	s           float64
+}
+type glassProg struct {
+	cov, ox, oy, mm, A, B []float32
+}
+
+var glassProgs = map[progKey]*glassProg{}

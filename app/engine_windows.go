@@ -1,0 +1,287 @@
+//go:build windows
+
+package main
+
+// The engine process: Clipper's own C++ engine (GPU capture, NVENC, the blur, exports), carried inside this exe
+// and run hidden. Like AuralMix's worker it's supervised: if it ever stops unexpectedly it's started again within
+// a second and the window carries on. Pictures come through shared memory, read without locks (seqlock).
+
+import (
+	"bufio"
+	"crypto/rand"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime/debug"
+	"sync/atomic"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+//go:embed engine/ClipperEngine.exe
+var engineExe []byte
+
+var (
+	pOpenFileMappingW = kernel32.NewProc("OpenFileMappingW")
+	pMapViewOfFile    = kernel32.NewProc("MapViewOfFile")
+)
+
+type enginePlat struct {
+	token string
+	shm   uintptr
+	alive atomic.Bool
+	pid   atomic.Int32
+}
+
+var slotBytes = [3]int{4 << 20, 4 << 20, 24 << 20}
+
+func (e *Engine) running() bool { return e.plat.alive.Load() }
+
+// extractEngine writes the engine next to the app's data, once per version
+func extractEngine() (string, error) {
+	sum := sha256.Sum256(engineExe)
+	base := os.Getenv("LOCALAPPDATA")
+	if base == "" {
+		base = os.TempDir()
+	}
+	dir := filepath.Join(base, "Clipper", "engine")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	p := filepath.Join(dir, "ClipperEngine-"+hex.EncodeToString(sum[:6])+".exe")
+	if st, err := os.Stat(p); err == nil && st.Size() == int64(len(engineExe)) {
+		return p, nil
+	}
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, engineExe, 0o755); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		return "", err
+	}
+	// older versions go
+	if l, _ := filepath.Glob(filepath.Join(dir, "ClipperEngine-*.exe")); l != nil {
+		for _, f := range l {
+			if f != p {
+				os.Remove(f)
+			}
+		}
+	}
+	return p, nil
+}
+
+func (e *Engine) start() {
+	go e.writer()
+	go e.supervise()
+	go e.frameReader()
+}
+
+func (e *Engine) writer() {
+	var w io.Writer
+	for line := range e.out {
+		for {
+			w = e.stdin()
+			if w != nil || e.quit.Load() {
+				break
+			}
+			time.Sleep(50 * time.Millisecond) // the engine is (re)starting: hold the command
+		}
+		if w != nil {
+			w.Write([]byte(line))
+		}
+	}
+}
+
+var curStdin atomic.Pointer[io.WriteCloser]
+
+func (e *Engine) stdin() io.Writer {
+	p := curStdin.Load()
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+func (e *Engine) supervise() {
+	path, err := extractEngine()
+	if err != nil {
+		e.setDown("Couldn't unpack Clipper's engine: " + err.Error())
+		return
+	}
+	logDir := filepath.Dir(settingsPath())
+	os.MkdirAll(logDir, 0o755)
+	var crashes []time.Time
+	for !e.quit.Load() {
+		tok := make([]byte, 8)
+		rand.Read(tok)
+		e.plat.token = hex.EncodeToString(tok)
+		cmd := exec.Command(path, "--engine", e.plat.token)
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		in, _ := cmd.StdinPipe()
+		out, _ := cmd.StdoutPipe()
+		lf, lerr := os.OpenFile(filepath.Join(logDir, "engine.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if lerr == nil {
+			fmt.Fprintf(lf, "\n===== engine start %s =====\n", time.Now().Format(time.RFC3339))
+			cmd.Stderr = lf
+		}
+		if err := cmd.Start(); err != nil {
+			e.setDown("Couldn't start Clipper's engine: " + err.Error())
+			time.Sleep(3 * time.Second)
+			continue
+		}
+		e.plat.alive.Store(true)
+		e.plat.pid.Store(int32(cmd.Process.Pid))
+		pAllowSetFg.Call(uintptr(cmd.Process.Pid)) // its dialogs (folder pickers, confirmations) may come to the front
+		curStdin.Store(&in)
+		e.st.mu.Lock()
+		e.st.ctl = map[int]Ctl{}
+		e.st.mu.Unlock()
+		sc := bufio.NewScanner(out)
+		sc.Buffer(make([]byte, 1<<20), 64<<20)
+		for sc.Scan() {
+			b := sc.Bytes()
+			if len(b) > 9 && string(b[:9]) == `{"hello":` {
+				e.openShm()
+			}
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						log.Printf("engine line: %v\n%s", r, debug.Stack())
+					}
+				}()
+				e.st.apply(b)
+			}()
+			if e.wake != nil {
+				e.wake()
+			}
+		}
+		err := cmd.Wait()
+		if lf != nil {
+			lf.Close()
+		}
+		curStdin.Store(nil)
+		e.plat.alive.Store(false)
+		e.plat.shm = 0
+		if e.quit.Load() {
+			return
+		}
+		var ee *exec.ExitError
+		code := -1
+		if errors.As(err, &ee) {
+			code = ee.ExitCode()
+		} else if err == nil {
+			code = 0
+		}
+		if code == 3 {
+			e.setDown("The classic Clipper window is open. Close it (Clipper keeps one engine at a time) and this window takes over.")
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		if code == 0 { // asked to restart (Settings > Restart the engine) or closed normally
+			e.setDown("")
+			continue
+		}
+		now := time.Now()
+		crashes = append(crashes, now)
+		for len(crashes) > 0 && now.Sub(crashes[0]) > time.Minute {
+			crashes = crashes[1:]
+		}
+		e.setDown("Clipper's engine stopped (" + fmt.Sprint(code) + "); starting it again...")
+		if len(crashes) >= 5 { // something's badly wrong: don't spin
+			e.setDown("Clipper's engine keeps stopping. Details are in " + filepath.Join(logDir, "engine.log"))
+			time.Sleep(30 * time.Second)
+		} else {
+			time.Sleep(700 * time.Millisecond)
+		}
+	}
+}
+
+func (e *Engine) setDown(why string) {
+	e.st.mu.Lock()
+	e.st.up, e.st.err = false, why
+	e.st.mu.Unlock()
+	e.st.gen.Add(1)
+	if e.wake != nil {
+		e.wake()
+	}
+}
+
+func (e *Engine) openShm() {
+	total := 0
+	for _, b := range slotBytes {
+		total += b
+	}
+	h, _, _ := pOpenFileMappingW.Call(0x0006 /* FILE_MAP_READ|WRITE */, 0, uintptr(unsafe.Pointer(u16("Local\\ClipperEngine-"+e.plat.token))))
+	if h == 0 {
+		return
+	}
+	p, _, _ := pMapViewOfFile.Call(h, 0x0006, 0, 0, uintptr(total))
+	e.plat.shm = p
+}
+
+// frameReader: watches the three slots, copies a finished frame, scales it for its view on other cores
+func (e *Engine) frameReader() {
+	defer func() { // never the end of the app: log it and start reading again
+		if r := recover(); r != nil {
+			log.Printf("frameReader: %v\n%s", r, debug.Stack())
+			time.Sleep(100 * time.Millisecond)
+			go e.frameReader()
+		}
+	}()
+	var last [3]uint32
+	var lastSize [3]uint64
+	var raw [3][]byte
+	var rw, rh [3]int
+	for !e.quit.Load() {
+		base := e.plat.shm
+		if base == 0 {
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		off := uintptr(0)
+		for i := 0; i < 3; i++ {
+			hdr := (*[16]int32)(unsafe.Pointer(base + off))
+			seq := uint32(atomic.LoadInt32(&hdr[0]))
+			want := e.want[i].Load()
+			if seq&1 == 0 && seq != last[i] {
+				w, h := int(hdr[2]), int(hdr[3])
+				n := w * h * 3 / 2
+				if w > 0 && h > 0 && n <= slotBytes[i]-64 {
+					if cap(raw[i]) < n {
+						raw[i] = make([]byte, n)
+					}
+					raw[i] = raw[i][:n]
+					copy(raw[i], unsafe.Slice((*byte)(unsafe.Pointer(base+off+64)), n))
+					if uint32(atomic.LoadInt32(&hdr[0])) == seq { // not rewritten while copying
+						last[i], rw[i], rh[i] = seq, w, h
+						if i == 2 {
+							atomic.StoreInt32(&hdr[1], int32(seq)) // taken: the engine may send the next
+						}
+						lastSize[i] = 0 // rescale
+					}
+				} else if w == 0 { // cleared
+					last[i] = seq
+					rw[i], rh[i] = 0, 0
+					e.putFrame(i, nil)
+				}
+			}
+			if rw[i] > 0 && want != 0 && want != lastSize[i] {
+				lastSize[i] = want
+				tw, th := int(want>>32), int(want&0xFFFFFFFF)
+				if f := scaleNV12(raw[i], rw[i], rh[i], tw, th, last[i]); f != nil {
+					e.putFrame(i, f)
+				}
+			}
+			off += uintptr(slotBytes[i])
+		}
+		time.Sleep(time.Millisecond) // (a 360 fps clip has a new frame every 2.8 ms)
+	}
+}

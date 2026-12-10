@@ -1,320 +1,420 @@
 # Clipper
 
-A minimal replay-buffer clipper for Windows 10/11 with an NVIDIA, AMD or Intel GPU (see *AMD and Intel GPUs* below). It is one exe with no runtime or installer.
+A replay-buffer clipper, recorder, frame blender (motion blur) and clip editor for Windows 10/11.
 
-## How it works (and why it's cheap)
-- **Capture:** DXGI Desktop Duplication. The frame never leaves the GPU.
-- **Scale and color conversion:** the D3D11 Video Processor (the GPU's fixed-function video block, not shaders) converts BGRA to NV12 at your clip resolution.
-- **Encode:** NVENC HEVC, zero-copy from the D3D11 texture. Settings: constant quality capped at your bitrate (or CBR), 2 B-frames (RTX 20 series and newer; skipped on older GPUs), 2 s keyframe interval. No lookahead, AQ or multipass, so no extra VRAM or encoder load. Unchanged frames aren't re-converted.
-- **Cursor:** the shape comes from Desktop Duplication; the position is read live every captured frame (Windows only reports it when it composes a frame, which can be ~60/s while e.g. Discord is sharing, so on its own the cursor moves in steps). The live position is checked against Windows' own report whenever the mouse rests, and Clipper falls back to the reported one if they ever disagree. The shape becomes a tiny texture only when it changes, and each frame it's drawn as one ~32×32 GPU quad (two for inverting cursors like the text I-beam). Only the small patch under the cursor is saved and restored. There is no CPU readback and no extra full-frame copy.
-- **Audio:** WASAPI shared mode, 16-bit. Each source is a separate track. When a clip saves, the audio is compressed to **FLAC (lossless, bit-identical)**. Silence costs almost nothing, and 30 s of stereo takes ~75 ms of one core on a low-priority thread.
-- **Buffer:** the last N seconds of encoded video *and* audio live in RAM, in 2 MB chunks that are taken as data arrives and handed back the moment nothing needs them. So RAM follows what the encoder really produces (in Quality mode that's usually far below the bitrate cap), for exactly clip length + 1 s (the save starts at the nearest keyframe), not a worst-case reservation. Every chunk is locked (`VirtualLock`), so Windows can't page it to disk: recording writes nothing to your drive. A save pins the data it's reading until it's done. A hard ceiling (bitrate cap × (clip length + 6 s)) means memory can never run away. Stress test (`test/ringtest.cpp`, 3 min of variable-bitrate video + 2 audio tracks with saves mid-recording): peak 184 MB where the old fixed buffer took 429 MB, within 5% of the data really needed, every saved byte correct. **Temp-file buffer (uses disk)** is the old low-RAM mode (a self-deleting temp file in Windows' cache, which Windows writes to the drive whenever it decides to).
-- **GPU queue:** flushed once per encoded frame, so released GPU objects are freed right away instead of piling up.
-- **Idle cost:** the video thread wakes exactly once per output frame, using a high-resolution waitable timer and a non-blocking grab of the newest desktop image. It doesn't wake for every monitor refresh or mouse move, and it never changes the system timer resolution. Audio threads poll ~25×/s. There are no animations, timers or repaint loops.
-- **Saving:** the clip is written to a local staging file, then renamed (same drive) or copied unbuffered (any other drive) and flushed. This makes USB sticks, SD cards, external SSDs/HDDs and network shares safe, and "Saved" means it's safe to unplug.
+Clipper 2.0 is one exe, `ClipperApp.exe`, about 22 MB, with no installer or runtime. It's two parts:
 
-## Frame blending / Blur (built in, no other apps needed)
-Record at more than 60 fps and every clip you save is remembered for this session. The **Frame blend clips (N)** button shows how many are waiting. When you're done playing, click it and each one is processed with the selected Blur config (**Config 1/2/3**), saved next to the original as `Clip_... (blur).mkv` (config 1), `(blur 2).mkv` or `(blur 3).mkv`. With **High quality blur** ticked the name says so: `(hq blur).mkv`, `(hq blur 2).mkv`. While it runs, the status line shows the live speed, e.g. `Config 1 HQ 2/5 40% - 0.52x real time - Clip_...` (1.00x = one second of clip per second).
+- **The app** draws the window. It's written in Go with no cgo and no third-party modules, the same way AuralMix is built.
+- **The engine** does everything Clipper does: capture, encoding, the replay buffer, hotkeys, blending, exports, the editor
+  and the library. It's Clipper's own C++ engine (about 19 MB, most of it the GPU kernels), carried inside the app and run
+  hidden.
 
-- **Fully standalone:** nothing else needs to be installed (no Blur app, SVP, RIFE, ffmpeg or Python). **Drag and drop:** drop clips (or a folder of them) onto the window to add them to the frame-blend list, e.g. clips from earlier sessions. Clipper's own `.mkv` clips at any frame rate are accepted; anything else is skipped with the reason shown. If *Delete originals* is ticked, dropped clips are moved to the Recycle Bin after blending too.
+## Contents
+- [Quick start](#quick-start)
+- [Requirements](#requirements)
+- [The window](#the-window)
+- [Recording](#recording)
+- [Frame blending (motion blur)](#frame-blending-motion-blur)
+- [Exports](#exports)
+- [Library](#library)
+- [DaVinci Resolve](#davinci-resolve)
+- [Themes and liquid glass](#themes-and-liquid-glass)
+- [How the app stays smooth](#how-the-app-stays-smooth)
+- [Files and folders](#files-and-folders)
+- [Troubleshooting](#troubleshooting)
+- [Building from source](#building-from-source)
+- [Licenses and credits](#licenses-and-credits)
 
-Clipper keeps three Blur-format configs in `%APPDATA%\Clipper\` (`blur-config.cfg`, `blur-config-2.cfg`, `blur-config-3.cfg`) and creates them on first start: config 1 is copied from the Blur app's config if Blur happens to be installed, otherwise a full default; configs 2 and 3 start as copies of config 1. **Blur settings...** opens the selected one in Notepad; switching configs shows a one-line summary of it. Paste in any Blur config, save, and the next run uses it.
-- **What runs:** Blur's pipeline, all inside Clipper, on the GPU:
-  1. **deduplicate** (optional), exactly like Blur: a frame that differs from the one before it by less than `deduplicate threshold` is a duplicate, and it's rebuilt by interpolation only if a changed frame follows within `deduplicate range` frames. Still or slowly-changing moments (dragging a selection box, the slow end of a scroll) keep their real frames. Cursor-only changes don't count, because the cursor is redrawn from its own data. `deduplicate range` and `deduplicate threshold` are read when `advanced: true`, as in Blur. Tip: if you record at 200+ fps while the desktop is stuck at 60 Hz (e.g. Discord sharing), set `deduplicate range: 3` or `4`.
-     - **Desktop slower than the recording** (e.g. 144 fps recorded while Windows only composes ~120 new frames a second, or an encoder that drops some): the frames left after dedup hold evenly spaced desktop updates, but sit at uneven slots, and blurring them at their slots made moving windows judder. Clipper counts the updates (a slot the encoder lost counts as the local share of slots that are updates), fits the slots as a straight line of that count over ±6 frames, and places each frame at its even content time. It's only used where repeats were dropped, no slots were lost by the encoder there (real losses come in bursts, so the update count would be a guess), the pattern is steady (every slot within half a slot of the line) and there's no measured camera timing; still stretches and cuts bound it. Test (`test/interp_curstreak.cpp`, window dragged at 144 fps on a 120 Hz desktop): 29.0 → 30.5 dB around the cursor; other dedup tests unchanged.
-  2. **pre-interpolate** (optional, as in Blur): a first, slower pass with a wider motion search up to `pre-interpolated fps` (e.g. `360` or `3x`); the main pass then starts from there. Skipped when `interpolation method` is RIFE, like Blur. Blur's first pass is the RIFE AI model, which can't be built into a standalone exe; with Clipper's own interpolator in both passes the result is about the same or slightly softer (tests: 240 fps clip, single pass 55.5 dB, pre 480 55.3 dB, pre 360 53.1 dB), so leaving it off is best.
-  3. **interpolate** to `interpolated fps` (e.g. `1920`, or `8x`), using Clipper's own motion-compensated interpolation: hierarchical block motion search like SVP, a smoothed motion field, and bidirectional warping with occlusion handling.
-  4. **blur:** Blur's exact window (int(interpolated fps / output fps) x blur amount, made odd), Blur's exact weights (every weighting incl. custom lists, identical to `weighting.py`), Blur's frame selection (ChangeFPS), then the brightness / contrast / saturation `filters`.
-  5. **encode:** `custom ffmpeg filters` (`-b:v`, `-maxrate`, `-rc cbr`, `-cq`, `-preset`), or Blur's default NVENC mode `-rc vbr -cq {quality}`. The HEVC level is pinned so nothing caps the bitrate.
-  - **Gap-free motion blur:** each of Blur's sub-frames stands for its whole slice of time (1/interpolated-fps), not a single instant. Samples are placed along each pixel's own motion so consecutive ones are at most 1 px apart on screen; a moving edge becomes one continuous smear instead of a stack of separate copies, and the cursor's streak is sub-sampled the same way. Weights add up to exactly Blur's. Off when `blur: false`, so frames stay sharp.
-    - **No sudden changes with speed:** everything that depends on motion is a smooth curve. More speed means proportionally more samples (up to 32 per slice). Beyond a budget of ~64 samples per frame pair, spacing simply widens; in such a long streak each copy adds only a sliver of brightness, so that's invisible and keeps fast flicks quick. Where the forward and backward motion estimates agree (≤ 0.4 px apart) one warp along their average is used, with a linear fade into the two-warp mix between 0.4 and 0.6 px. Sweep test (`test/interp_sweep.cpp`: a bar accelerating to 30,000 px/s over a panning textured background, against ideal continuous blur): 42.4–44.9 dB across the whole range, no cliff.
-    - **Ripple test** (`test/interp_gaps.cpp`): cursor at 3,000 px/s went from 28 ripples (visible copies) per trail to 1.1, the same as the ideal; a bright bar at 4,000 px/s went from 15.5 to 4.4. The one remaining limit is motion tracking: a lone thin object jumping ~50 px between recorded frames isn't followed, so it cross-fades.
-  - **Brightness in motion:** blending averages the stored pixel values, like Blur. Those values are already close to how bright things look, so every area keeps its perceived brightness when blurred. (A dark mountain smeared over a bright sky stays as dark as it should be.) Optional, per config: `linear light: balanced` (power 1.5) or `linear light: full` (true light, like a camera: bright-on-dark detail stays brighter in fast turns, but dark objects over bright backgrounds smear into a lighter haze). Test (`test/interp_light.cpp`), dark mountain (45) over sky (200) at 3,000 px/s: smear brightness 160.8 default, 169.0 balanced, 174.7 full. Still areas are bit-identical in every mode.
-  - **Crosshairs and HUD stay sharp, any style:** a crosshair is much smaller than a motion block, so during a turn it used to take the scene's motion and get smeared. Every pixel is checked on every frame pair by two detectors:
-    - **Solid overlays** (dots, crosshairs with outlines, HUD text): the pixel doesn't change, while the motion around it can't explain it.
-    - **Overlays that follow the background** (Minecraft's crosshair, which inverts what's behind it; see-through crosshairs; anti-aliased edges): the pixel is always the same fixed function of the background passing behind it. Clipper learns that function per pixel (a running least-squares fit). An overlay is where the motion doesn't predict the pixel but a fixed function does; wrongly estimated motion doesn't fit any function.
-    - **Motion context, not rings:** a pixel counts as a possible overlay only when the surroundings really move (dominant motion of 33 sampled blocks around it), it is unchanged between the two frames, it has texture, and a 3×3 patch prediction from the motion can't explain it. Static content beside something moving (window edge, selection box, dark sky a fast object jumps over, repeating text) isn't mistaken for an overlay, and flat sky or dark scenes still work.
-    - **Fill and mask-aware motion:** unchanged pixels enclosed by flagged pixels (the flat inside of a HUD panel, gaps in glyphs) join the mask. The motion search ignores masked pixels, and blocks that are mostly masked get zero motion, so a HUD panel no longer takes the world's motion.
-    - **Sudden changes:** every learned overlay is re-checked on every frame pair. A crosshair that disappears (switching to 3rd person, opening a menu, a death screen, a scene cut) is dropped the moment the frames contradict it, so no crosshair-shaped patch is left behind on your character. The same goes the other way: a character that stood still in 3rd person is forgotten quickly once you're back in 1st person, even in dark scenes. An overlay that isn't contradicted is held, so it doesn't fade out when a turn slows down and have to rebuild (that rebuild caused dark specks on Minecraft's crosshair in dark scenes).
-    - Confidence builds over the first few frame pairs of a turn and is kept while nothing moves, so it's only building during the first turn after the crosshair appears or changes.
-    - Solid overlay pixels are taken straight from the real frames (exact). Background-following ones are drawn as their learned function of the blurred background behind them, e.g. inverted blur for Minecraft. Warps never drag overlay pixels along, and see through reversible ones to the background they hide, so there's no ghost trail either.
-    - Test (`test/interp_crosshair.cpp`, 4,000 px/s, compression-like noise), crosshair pixels vs ideal: solid dot 132 dB (exact); thin 1 px "+" 80–131 dB; Minecraft-style inverted "+" 31–49 dB (was ~14–31); see-through "+" 39–53 dB; HUD panel 41–52 dB (was 27–35). Not perfect: the inverted crosshair's arm ends and the first frames of the first turn after an overlay appears are the weak spots. All other tests unchanged or better (scroll 37 → 40.4 dB, bar 1,000 px/s 63.7 dB).
-  - **Motion cleanup** (always on): after the motion search, three rounds where each block also tries the most common motions of its 96×96 px neighbourhood. On textured blocks a tie goes to the neighbourhood's dominant motion; that fixes repeating content (text rows, characters, list items), where a block can lock onto the same-looking row next door. Flat blocks (blank window areas) replace only motions that match none of the neighbourhood's real ones, so something passing through a flat area keeps its trail. Window-drag test (`test/interp_windrag.cpp`): 29.3 → 35.5 dB around the window. Thin bar at 4,000 px/s: 50.3 → 54.5 dB. Gameplay tests unchanged.
-  - **High quality blur** (checkbox, off by default, slower): halfway between two frames a thin or fast object sits where both real frames show background, so each pixel's own motion estimate misses it and the object shows up as separate copies. With this on, near moving objects every nearby motion (from a per-tile list) is tried at each sample: does the block it would come from really move that way, and do the frames agree along it? The candidates are mixed smoothly by that score. Tests: fast bar over a panning textured background +0.5–1 dB around the bar, with a streak instead of copies (42.7 vs 41.9 dB overall), at about 2–4× the blending time. On a thin object over a flat, featureless background it can be slightly worse, because every motion "matches" there.
-  - **Speed:**
-    - **Still areas (HUD, static UI, unchanged background):** checked for every pair of frames, so nothing that moves through is ever missed. An 8×8 block that changed by ≤ 1.5 levels on average and has no motion around it skips the motion search, and its blend is a two-read mix of the real frames instead of a warp per sample. The "no motion around it" test matters: a block can be identical in two frames while something passes through it in between, and its trail needs the motion. See-through HUD over a moving game changes every frame, so it correctly keeps full processing.
-    - **One warp instead of two** wherever the forward and backward motion estimates agree (about 96% of the picture in tests). That halves the cost of every sample.
-    - **One sampler for the whole frame pair:** all of a pair's sub-frames are treated as one continuous time range, cut into exactly as many samples as the motion needs (≤ 1 px apart on screen), each carrying the exact Blur weight of the time it covers. Slow pixels get one sample, fast ones get more, with no per-sub-frame overhead. Tests: same quality, 18–24% less blending time.
-    - **Faster cleanup:** blocks that already have their neighbourhood's top motion only check the few close alternatives (cleanup pass 0.40 → 0.11 s in the test).
-    - **Overlap:** NVDEC decodes up to 4 frames ahead, decoded frames are copied and dedup-checked on their own GPU queue, and each finished frame goes to NVENC one frame late with its output collected later still.
-    - **Steady speed:** source frames' downscaled copies are now reused from a pool instead of freed every frame (a GPU free waits for the whole GPU to go idle, which is why blending used to start fast and then drop), and the decoder reuses the frame buffer that's been free longest, so it no longer waits behind the blending queue. The live "x real time" readout is the speed over the last ~3 s.
-    - **Faster GPU blending:** samples near overlays used to run the overlay-aware path (16 extra mask reads plus a slower fetch per sample) whenever the quad's motion path crossed any HUD tile, which during fast turns over a HUD-heavy game was almost every pixel. Now one read of a precomputed "overlay within reach" map per sample decides, so only samples that actually touch an overlay pay for it. The 4 pixels of a quad share one 3x3 read per frame, and exact-cursor checks only run where the cursor can reach. The summary after a blend lists GPU time per stage (motion search, cleanup, overlay detection, blending).
-    - **Streak copies (fast turns):** each source frame also gets box-filtered copies along x and y (2, 4, 8, 16 px). Blur along a straight motion is the picture averaged along a line, and sampling a copy filtered b px along the motion every b px adds up to exactly that continuous average with b times fewer samples. Used where one motion covers the pixel and nothing special (crosshair/HUD, cursor, motion boundary, diagonal steps over 1 px) is in reach; elsewhere the exact per-pixel sampling stays. A 100 px streak takes ~7 samples instead of ~43.
-    - **Lean blending kernel:** nearly all pixels go through a small GPU kernel; only the cursor's surroundings, high quality mode, light blending and scene cuts use the full one. Samples that touch a crosshair/HUD pixel call the overlay-aware warp (rare), so overlays don't push whole regions onto the slow path. A smaller kernel lets the GPU keep many more pixels in flight. Same output.
-    - **Any video file:** drop .mkv, .mp4, .mov or .m4v files (or a folder) to blend them - H.264 or HEVC video (8-bit 4:2:0), any frame rate including 60 fps and below (interpolated up to your interpolated fps and blurred back down, which still smooths it). Audio is copied: Clipper's FLAC/PCM, AAC, AC-3 and raw PCM; other audio formats are left out (and the original is never deleted then). Dropped files are checked in the background, so a broken or unusual file can't freeze the window.
-    - **Start/Stop clipping button:** turns recording off entirely (no capture, encoder or buffer) so the app is only a frame blender; remembered between launches.
-    - **HUD style:** `clipper hud: sharp` in a Blur config takes detected UI straight from the real frame nearest each output frame (no mixing of changing numbers); the default `blend` mixes it over the exposure like a real camera would. Changing HUD content (counters ticking, icons swapping) is protected either way: pixels next to UI that change into or out of that UI's colour belong to it.
-    - **Small fast things (ejected casings, particles, far players):** a 6x14 px casing covers part of an 8x8 block, so the block's motion followed the still background and the casing got no motion. It just faded between its two places in 8x8 steps (the squares). Two fixes: (1) in the final motion step, a block where only a minority of pixels disagree (and they have detail) is searched again using only those pixels, with a truncated error, since they're the moving thing; (2) at motion edges each 2x2 quad tries the four surrounding block motions (and their blend) at the middle of the pair and keeps the one under which the frames agree. That stops small things tearing and gives the quads along their path the right motion. Test (`interp_flick.cpp` with `CASES=1`, 138 fps): casings 45.0 → 48.2 dB, gun edge 44.5 → 47.0 dB. The 60 fps flick's HUD surroundings went 27.5 → 29.7 dB and the gun edge 26.2 → 27.6 dB. A thin bar on a flat background at 4000 px/s (`interp_gaps`) costs 2.4 dB (55.4 → 53.0).
-    - **Raw mouse recording:** games lock and hide the pointer, so the cursor position says nothing about turning. Clipper now reads the mouse's raw counts with Windows raw input (`RIDEV_INPUTSINK`: works while the game has the focus, read-only, the game is untouched) and stores the running totals per frame with the cursor data (cursor data v2). In blending, the camera model learns counts → yaw and pitch, and how many frames the picture trails the mouse (0–2), from the pairs where the picture shows a clear turn. Pairs where the picture can't tell (smoke, flat walls, too little detail) then get their turn from the mouse. Only clips recorded with this version have the data; the summary says when it's used.
-    - **FPS game** (checkbox, replaces "High quality blur"): the first-person camera model at every frame rate. At 100 fps and below it reshapes the motion field (as `auto` does). Above 100 fps the normal motion search already follows camera turns (forcing the model there measured 0.3–0.5 dB worse), so it only steps in where the picture can't tell and the recorded mouse can.
-    - **Auto blur** (checkbox, slow): the best settings regardless of speed. That means candidate motions at every motion edge (the old high-quality mode), a wider final motion search, half-pixel sample spacing, and the camera model on wherever the picture shows one turn, plus mouse data if recorded. Everything else (timing, drags, HUD, duplicates, camera turns) is decided per frame pair from the clip and reported in the summary. Output: `... (auto blur).mkv`.
-    - **Auto config** (checkbox): each clip is analyzed before blending, and its blur amount, interpolated fps and deduplication are set from what's in it. The output fps, weighting, HUD style, encoder and everything else stay as your Blur config says. Auto blur (the quality settings) and Auto config (the amounts) can be on together. Output: `... (auto config).mkv`. The summary says what was measured and chosen, e.g. `auto config: motion 3 px/frame typical, 41 fast, 96 peak (9840 px/s fast), UI ~6% of the picture -> blur amount 1.00 (360 deg shutter), interpolated 1920 fps`.
-      - *What it looks at:* a decode-only pass reads windows of 4 consecutive frames spread over the clip (3 per second, 24–72 windows). If mouse data was recorded, it adds up to 12 windows at the fastest raw-mouse turns, since an even spread can miss a 0.2 s flick. For each frame step it measures the mean frame difference (the same measure deduplication uses) and the motion: a block search on a quarter-size, 3-level pyramid with ±256 px of reach and sub-pixel precision, over textured blocks away from the border. It also uses the recorded pointer path (desktop clips; only the frames where the pointer moves count, since it sits still most of a clip), the frame rate and the resolution. The pass stops once the last sampled frame has been decoded, and the status line shows "analyzing the clip".
-      - *Blur amount:* always 1 (a 360° shutter). An output frame's streak covers amount × V / out px of a motion of V px/s and the next frame's starts V / out px further on, so anything below 1 leaves (1 − amount) × V / out px uncovered between them, and that gap is what gives 60 fps away. Earlier versions picked the smallest amount that closed the gap for the clip's 97th-percentile speed, so the very fastest flicks still strobed; now the streaks always touch, at every speed. Slow motion just gets a short streak.
-      - *Interpolated fps:* without interpolation, the output averages real frames that are V / src px apart. If that's already under the gap (a very high frame-rate recording of slow content), interpolation stays off and only real frames are used, which can't have interpolation artifacts. Otherwise it picks the lowest rate that:
-        - gives ≥ 32 steps per output frame (the exposure lands within 3% of the chosen amount),
-        - is a multiple of the output fps (whole steps per output frame, as Blur needs),
-        - is a multiple of the source fps (real frames sit exactly on steps),
-        - keeps ≤ 64 steps per frame pair (one blending pass per pair; Clipper samples continuously between steps, so finer steps only add cost).
+## Quick start
+1. Run `ClipperApp.exe`. The first start unpacks the engine to `%LOCALAPPDATA%\Clipper\engine\`, which takes a moment once.
+2. Open **Recording**. Pick the monitor, the frame rate and the clip length, set a hotkey, then press **Apply & restart**.
+3. Play. Press the clip hotkey (default **Alt+F10**) or **Save clip** at the top. The last *clip length* seconds are saved
+   to your save folder as `Clip_YYYY-MM-DD_HH-MM-SS.mkv`.
+4. Open **Clips**. Pick a clip, trim it, and press **Blur now**, or **Add to queue** and then **Blend queue**.
+5. Open **Live** to watch the blur being made.
 
-        Examples: 60 → 1920, 240 → 1920, 144 → 2160, 165 → 1980, 25 → 1500. Pre-interpolation is turned off, because a second interpolation stage only stacks errors on top of Clipper's continuous one.
-      - *Deduplication:* a recording faster than the game repeats frames. A repeat is a step whose difference is tiny while the steps around it move. If ≥ 3% of moving steps are repeats, dedup is turned on. Its range covers the longest run seen (and the run the repeat share implies), and its threshold sits between the repeats' and the real steps' differences. Repeats are left out of the motion statistics, and the speed used for the blur amount accounts for them.
-    - **Camera turns drawn exactly (the squares in 60 fps clips):** the blocks of squares and doubled lines in fast turns didn't come from bad motion search. With the true camera motion forced onto every block, the 60 fps flick still scored the same. They came from drawing every in-between moment along a straight motion vector per 8x8 block. A first-person turn moves the picture along curves, at speeds that change across the screen and within the frame: at 20° per frame (a 60 fps flick), a point's speed changes by about half within one frame, so straight vectors misplace the in-between moments by pixels, and the block grid shows. Now, where the camera model applies, the turn itself draws the frame. Pixel x at moment t shows the ray K·R(t)·K⁻¹·x, so it comes from frame A at K·R(−t)·K⁻¹·x and goes to frame B at K·R(1−t)·K⁻¹·x, with R(t) the turn's rotation scaled by t. That uses no vectors and no block grid. Each pixel uses it only where the picture really follows the turn, judged by its own motion or by the picture itself where the search drifted. The HUD, the gun, still panels and moving objects keep their own motion: a side whose spot lands on something still, or on a HUD, isn't used, and where neither side fits the normal path draws. Sample counts and streak boxes follow the real travel.
-      - *The turn refined on the pictures:* the fit from 8x8 whole-pixel vectors was off by ~0.3° and a few % in focal length, 1–3 px at the screen edges. Each turn is now refined photometrically (Gauss-Newton on the brightness difference over the detailed pixels of half- and quarter-size copies, robust weights, still blocks left out). In the test the yaw is now within ~0.03° and the focal length within 0.5%. A pair whose fit failed at peak speed is predicted from the previous turn and then refined, so it ends up as accurate as a fit. A turn that the pictures don't confirm isn't used for drawing.
-      - Tests (`interp_flick.cpp`, 60 fps, 1200°/s): whole frame 33.8 → 35.3 dB, the worst frame 31.3 → 33.9 dB. The background's error went from rms ~7 at the edges with a block pattern to rms ~2 with no grid. HUD area, gun edge, compass and crosshair are unchanged (±0.2 dB). Blending is ~40% faster on those pairs (the turn is cheaper than the vector picks). Pans, drags, the crosshair test and the high-fps tests are unchanged (the drawing only runs where the camera model is on: sources at or below 100 fps, or with mouse data).
-    - **Sudden changes (a menu, map or scoreboard popping up, a flash, a spectator switch):** where nothing in one frame is anywhere in the next, any motion is invented, and warping along it made blocks. The low-confidence fallback now also checks whether the smoothed motion really explains the change. If it doesn't, the spot becomes a plain in-place mix of the two real frames (old fading into new), which is what such a frame averages to anyway. This also applies where the two motion estimates disagree but both are poor (before, only one-sided misses at occlusion edges were handled there). Test (`test/interp_switch.cpp`, a 400x240 panel popping up mid-pan at 60 fps): the two frames around the switch 35.9 → 39.4 dB and 28.3 → 31.6 dB, with the panel now in place instead of dragged along with the pan.
-    - **Speed (lean blending restored):** the occlusion-aware two-warp code (an extra candidate loop and field checks per sample) had been inlined into the lean GPU kernel, which runs for 90%+ of pixels. That made the kernel much heavier for every pixel, taking a 200 fps clip from 0.7x to 0.3x. The lean kernel is back to the plain two-warp mix. Each quad gets one round-trip test (A → B → A and B → A → B), and only quads where it misses (covered or uncovered background next to moving things: 1–2% of pixels at 200 fps, about 13% at 60 fps) go to the full path, which keeps the occlusion-aware warps. Chroma (half size) is sampled every other step in long streaks, still one sample per chroma pixel. The wide motion search only runs for sources at or below 100 fps, where motion can exceed the normal reach. Quality tests are unchanged, except a thin bar at 12000 px/s at 240 fps (−1.4 dB). The blend summary now lists the full path's reasons as dragged object / cursor / settings / moving edges.
-    - **Low frame-rate sources (60 fps clips) and fast turns:**
-      - *Frame timing fix:* the frame-timing correction compared each pair's motion with the average of the pairs around it, so a camera speeding up or slowing down looked like uneven timing. That shifted frames that were fine, causing wobble and smeared HUD in 60 fps clips. It now fits a straight-line trend of the motion (as a vector, so a turn reversing passes cleanly through zero) and corrects only deviations beyond whole-pixel rounding. It's off for sources at or below 100 fps, where ±3 pairs is too long to tell timing jitter from camera moves.
-      - *Camera model:* a camera turning maps one frame onto the next by a 3D rotation (plus the game's field of view). It's fitted per pair from the motion field: RANSAC over FOVs from 60 to 120°, using only blocks with detail (flat areas carry no motion), up to 1500 of them. Blocks take the camera's motion where it matches about as well as their own, or where nothing matches (background just covered or uncovered by the gun, the HUD, or the screen edge). Blocks touching detected HUD pixels, or with pixels that stay put where the camera's motion doesn't fit (HUD edges, the gun, the crosshair), keep their own. Default `auto`: on for sources at or below 100 fps, where it matters. Set `clipper camera model: on | off` to override.
-      - *Screen edges:* where new scenery enters at the edge in a fast turn or pan, a side whose sample falls outside the picture is no longer used (a clamped read smeared the edge pixels in).
-      - *One more motion-search level* (down to 1/16 size) for sources at or below 100 fps.
-      - Tests: `test/interp_flick.cpp` (60 fps shooter-style flick at 1200°/s, real perspective, gun, HUD, compass; moving frames vs ideal blur) whole frame 25.8 → 33.2 dB, crosshair area 26.6 → 43.0 dB, HUD surroundings 25.5 → 27.1 dB. `interp_crosshair` at 60 fps 33.9 → 46.4 dB (at 240: 53.4 → 54.4). The uneven-capture timing gains stay (`interp_timing`: 365 fps game recorded at 240, 40.4 → 46.4 dB). On the 240 fps flick the build is 0.4 dB below the previous release (the occlusion handling added for window drags costs a little there).
-    - **Drag lock (things dragged with the mouse):** a dragged window, icon, slider or inventory item moves exactly with the mouse, by whole pixels, as one rigid piece. Clipper records the pointer's exact position every frame, so it can blend these perfectly. For each frame pair, the pointer's movement now and one or two frames earlier (a dragged window can trail the pointer) are tried as the object's shift. The GPU scores every 8x8 block against each, and the shift that explains the blocks around the pointer wins. The grabbed piece is grown out from there, including flat stretches and borders. A pixel mask is then built: textured pixels must move with the shift, and flat pixels must lie between such pixels along the direction of motion, so the background just ahead of the window isn't swept along. It's only used when the background around the object holds still (desktop, menus) and the object's box contains the pointer (another thing moving the same way doesn't count). In-between frames move the object by exactly t x shift over the background, taken from whichever frame shows it, with the painted pointer removed. The pointer is redrawn on its own path as before. Tests (`test/interp_fastdrag.cpp`, a window dragged with the pointer vs ideal blur, `CUR=1`): 240 fps at 12 px/frame 47.2 → 54.7 dB, 360 fps at 17 px/frame 51.0 → 56.7 dB, 60 fps at 50 px/frame 39.3 → 48.8 dB, at 100 px/frame 36.5 → 46.5 dB. Diagonal drags gain about 4–5 dB, reaching 46–49 dB, limited by sub-pixel placement of text between whole-pixel frames. The summary after a blend says how many frame pairs were drag-locked. Turn it off with `clipper drag lock: off`.
-    - **Wide search safety:** a far motion found by the wide search is only kept if neighbouring blocks agree with it or are clearly explained by it, or if its match is near-exact. This stops look-alike background (an icon a window just uncovered) from getting a wild motion. It fixes stray copies of background icons seen in the previous version.
-    - **Fast movement over a background (dragged windows, things crossing the screen, 60 fps sources):** three fixes for the blocky, half-transparent squares at the leading and trailing edges of fast-moving things. (1) *Occlusion fill:* background that gets covered (or uncovered) between two frames has no match on the other side, so its motion was garbage, in strips as wide as the movement. Those blocks now take their real motion from the neighbouring frame pair, which still sees them. (2) *Occlusion-aware blending:* each in-between pixel only uses a frame where the motion it follows really leads there (covered background comes only from the earlier frame, uncovered only from the later one), and a motion seen in both frames wins over a one-sided one. Where neither of the pixel's own estimates holds up, "no motion" and the area's dominant motions are tried too. (3) *Wide search:* where nothing near the expected motion matches, the coarsest motion search also looks up to ±384 px. It only accepts a far match that's clearly better and unique, so repeating patterns like text rows and tiles don't fool it. Tests (`test/interp_fastdrag.cpp`, window dragged over a desktop vs ideal blur): 60 fps source at 50 px/frame 35.8 → 39.3 dB, at 100 px/frame 31.1 → 36.2 dB, 240 fps at 25 px/frame 43.8 → 46.5 dB. A thin fast bar (`interp_gaps`) improves from 51.3 to 53.9 dB, and the other tests are unchanged or slightly better. CPU time is about the same.
-    - **Frame timing from the motion:** a game running at a rate that isn't locked to the recording (365 fps recorded at 240, or any frame-rate wobble) makes uneven steps between recorded frames: each holds the newest game frame, so some steps are 1 game frame and some 2. Blending assumed even steps, which packs the streak unevenly (the faint background gaps). Now each frame pair's typical motion (the middle half of its block motions, so HUD and single objects don't count) is compared with the local camera speed over the 3 pairs either side. That gives the step's real duration, and frames are blended at those "content times". The motion is read back from the GPU in the background, so this adds no measurable time. It only kicks in from about 3 px of motion per recorded frame (fully from 8). Still or slow scenes and cuts keep even steps, steps are clamped to 0.3–1.8 frames, and content times stay within 0.9 frame of the recording's clock. The summary says how far the steps were off. Test (`test/interp_timing.cpp`, full-screen pan vs ideal blur): a 365 fps game recorded at 240 goes from 40.2 to 47.1 dB, 300 fps from 37.3 to 48.4 dB, and an evenly captured clip is unchanged (55.8 dB). Turn it off with `clipper frame timing: even`.
-    - **Overlay debug view:** add `clipper debug overlay: true` to a Blur config and every pixel treated as UI/overlay is painted magenta in the output (to see exactly what's protected). The summary after a blend also shows what share of pixels took the lean blending path and why the rest didn't.
-    - **Pop-up UI (hit markers, kill icons):** an overlay is confirmed by two frame pairs in a row (a moving object can't do that), turns off the very pair it changes or disappears, and its mask is also applied to the two pairs before it and the one after, so a marker that pops in or out is a clean mix of the real frames: no smear in, no dark pixels, nothing left behind. An overlay that changes in place (fading in or out, pulsing, a ticking number: its patch is predicted better by "it stayed here" than by the motion around it) stays protected until the motion explains it better. Rendering waits two source frames for this.
-    - **Timing:** after blending, the status line shows how long it took, the speed relative to real time, and how long Clipper waited on GPU blending, the encoder and the decoder+CPU, so the slowest part is visible. Test (CPU, game-like scene with ~20% HUD): blending 1.5× faster than the previous version, output identical to the eye (74 dB).
-- **Accuracy (tests in `test/`):** a 240 fps clip interpolated to 1920 and blurred matches Blur run on real 1920 fps footage at 55 dB PSNR (visually identical). Blending without interpolation scores only 43 dB, with visible ghost copies. With dedup on (range 3), a 240 fps recording of a 60 Hz-limited screen goes from 28 dB to 48.5 dB. Desktop scenes (`test/interp_desktop.cpp`): dragging a selection box 49 dB, scrolling a file list 38 dB, cursor recorded in 60 Hz steps 52 dB.
-- **Content times (software pointer):** Windows paints a software pointer (WacOS) where the mouse was when it composed the desktop; Clipper also records where the mouse was when it took the frame (live). The moment a frame's picture shows is when the live path passed the painted pointer, and the whole desktop in that frame shows that moment. Windows composes unevenly (a held frame, then a double step: ~10% of frames in a WacOS drag), so frames placed at their capture slots made dragged windows judder; they're now placed at their measured content times (where the mouse moves >= 2 px a frame and the match is within 2.5 px; the lag interpolated in between), and the pointer is redrawn along the live path. Only when the painted pointer actually lags the live one (a hardware pointer doesn't). On a real WacOS drag the window followed the mouse 24% more steadily.
-- **Dragged windows (drag lock):** a window dragged with the mouse is moved by the pointer's step between two frames, so it comes out exactly as sharp as the pointer. That step is only used if it really explains the window: of the window's changed 8x8 blocks (inside its box; the edges hold background it uncovers), at most 8% may not match it. Otherwise that frame pair goes the normal motion-estimated way. Needed because with a software pointer (WacOS) the pointer and the window don't always change on the same desktop update, and moving the window by the wrong step put copies of it apart (on a real WacOS drag the good pairs had 0-2% unexplained blocks, the wrong ones 40-70%). When no pointer step fits (or none explains anything, or the background check fails), Clipper finds the window's own step in the pictures: half-size luma of both frames, the changed textured pixels in its box and at least 640 x 400 px around the pointer, matched over +-512 px around the pointer's step with a capped (robust) difference, at 2 half-px then 1 half-px, sub-pixel by a parabola, then the nearest whole-pixel steps go through the same block check, allowed up to 45% unexplained (glass: WacOS's translucent sidebars and soft shadows don't move rigidly) and at least 24 judged blocks (no lock on faith). Never for most of the picture moving as one (a pan or a scroll). On a real 138 fps WacOS fling at up to 28,000 px/s the measured steps matched the true window steps within 1 px. Game tests (crosshair, flick, cursor) unchanged. Clips now also store the live pointer position per frame (cursor data v3), offered as a further candidate step (the streak itself keeps following the painted positions: the engine relies on them matching the frames). Tests unchanged: window drag 44.15 dB, desktop drags 48.58 / 45.88 dB. A dragged window is treated as solid: blocks inside its outline belong to it even where the step didn't explain them (WacOS's translucent glass sidebars show the wallpaper behind, which doesn't move with the window; with one motion per pixel, the two layers came out as copies of the sidebar text), and its inside (blocks whose 8 neighbours are its own) moves with it whole; per-pixel decisions only at its edge. When the picture search fails, the window's previous step (scaled to the pair's length) is tried. The cursor streak also stays continuous when the pointer's image changes or it's missed for up to 4 frames.
-- **Software pointer:** some cursor themes (WacOS's Mac cursor, for one) and settings (pointer trails, Magnifier) make Windows paint the pointer into the screen image itself, and Desktop Duplication then reports no pointer at all. Clipper notices (Windows says a pointer is showing, Duplication never does, for 0.5 s), takes the pointer's image from `GetCursorInfo` / `GetIconInfo`, and after each new desktop image copies the area around the live position back (a few KB, read a frame later) and finds the pointer in it: every pixel offset, colour difference over up to 256 of its solid pixels, the best under ~24 levels a channel wins. That position is where Windows painted it, so the clip gets the same exact cursor data as with a normal pointer and blurs with the smooth streak. It switches on within ~50 ms of Windows hiding the pointer, follows a pointer whose image changes every frame (WacOS's shake-to-find grows it up to 6x by swapping the image behind the same handle, so the image is re-read every third frame and right after any miss, compared by hash; pointers up to 256 px), searches ±160 px around the live position and where the pointer was heading (the painted one lags the live one in fast moves), drops a frame's position rather than keep a stale one, and finds it partly off a screen edge (up to half outside). (Synthetic tests: 300/300 exact on dark gradients, noise and checkerboards, and 300/300 with the pointer partly off the bottom edge. On a real WacOS recording every found position matched the pointer in the frame exactly.) Clips recorded before this have no pointer data; the blur summary says so.
-- **Mouse cursor:** Clipper draws the cursor itself, so every clip stores the cursor's exact position each frame plus its images, as a small Matroska attachment that players ignore. When blurring, the cursor is kept out of the motion interpolation (the background behind it comes from the neighbouring frame, or from the last frame where that spot was uncovered) and redrawn on its own full-frame-rate path, even across frames that dedup removed. That gives it true motion blur along its real path, instead of the teleporting/warping a motion estimator produces on a tiny fast object. In the cursor test it matches true 1920 fps footage at 46 dB, versus 39 dB without the cursor data.
-- **Not identical to SVP:** Clipper's interpolation is its own, so SVP-specific knobs (`svp interpolation preset/algorithm`, RIFE models) are ignored. Like any interpolator, very fast HUD elements or particles can show small artifacts.
-- **Requirements:** blur runs on the GPU with an NVIDIA GPU (GTX 900 series or newer); on AMD / Intel it runs on the CPU (see *AMD and Intel GPUs*). The GPU kernels are embedded in the exe and compiled by your driver on first use. Audio tracks are copied bit-for-bit, and the status line shows exactly what was used (fps chain, window size, encoder settings).
-- **Delete originals:** when ticked, an original is moved to the Recycle Bin only after its blurred copy is verified: it opens, it has video, it has every audio track, and it's the full length.
+Windows SmartScreen may warn on the first run because the exe isn't code-signed. Click *More info*, then *Run anyway*.
+
+## Requirements
+- **OS:** Windows 10 or 11, 64-bit.
+- **NVIDIA:**
+  - Recording and exports use NVENC; the editor and thumbnails use NVDEC. Driver 522 or newer is needed (NVENC API 12.0).
+  - Blending runs as CUDA kernels compiled for `sm_52`, so a GTX 900 series card or newer.
+  - AV1 output needs an RTX 40-series card or newer.
+- **AMD / Intel:**
+  - Recording uses the GPU's own HEVC or H.264 encoder through Windows Media Foundation.
+  - Blending runs on Radeon GPUs from RDNA1 (RX 5000) on through HIP, otherwise on the CPU.
+  - This path follows Microsoft's and AMD's documentation but hasn't been tested on AMD or Intel hardware.
+- **Not supported:** hybrid-GPU laptops whose screen is wired to the integrated GPU.
 
 ## The window
-Across the top are three pages, **Clips**, **Library** and **Recording**, plus the recorder: what it's doing, **Record**, **Save clip now**, and **Stop/Start clipping**. The status line sits at the bottom. Hover over anything to see what it does.
 
-### Clips (everything for editing, blurring and exporting)
-**Batch workflow:**
-1. Click a clip in the list.
-2. Set its start and end, and untick any audio tracks you don't want.
-3. Press **Add to queue** (or **Q**). The clip is queued with its own trim and tracks, and the next clip that isn't queued yet opens.
-4. Repeat until you've been through all of them, then press **Blend queue**. Every queued clip is blurred one after another, each with its own trim.
+The window draws its own title bar (minimize, maximize and close in the top right), so the top strip follows every theme, true black on AMOLED Dark. Drag an empty part of the header to move the window and double-click it to maximize; the edges resize and Snap still works.
+A normal Windows window. Resize it to any size down to 900 x 600, maximize it, or snap it. The layout reflows as you drag,
+and the window remembers its size and place.
 
-- **Left: the clip list.** Each clip shows its name, a coloured bar and a line saying what's happening, with a progress bar while it works.
-  - Bar colours: light grey not queued, purple queued, blue working, green done, red failed.
-  - Every saved clip (any frame rate), dropped files and clips from the Library land here *not queued*, so nothing is blurred until you say so.
-  - Clips from the Explorer menu and the watch folder are blurred right away, as before.
-  - **Blend queue** blurs every queued clip. While it's running, it turns into Cancel; the clip in progress stops and the rest stay queued.
-  - **Copy output** puts the finished file on the clipboard.
-  - **Remove** opens the next clip right away. **Clear done** closes a cleared clip that was open and opens the first one left.
-- **Right, top: the editor.** Original and blur preview, timeline, waveform (click it to seek), time and trim, and the controls:
-  - **< >**, **Play**, **1/4 speed**
-  - **Set start (I)**, **Set end (O)**, **Clear trim**
-  - **Preview blur (P)**
-- **Right, bottom: Blur | Audio | Export.**
-  - **Blur**: config, **Edit config...**, and the checkboxes.
-  - **Audio**: a check list of every track in the clip (it scrolls when there are many). Untick one to leave it out of the export. Select a track and tick **Track N in mono** to make it mono in the export: both ears get the same sound. A track recorded on one side only keeps its full level. Only the export changes; the clip itself stays as it is. This works for blurred and unblurred exports, trimmed or not, and Discord sizes. Clipper's own FLAC/PCM tracks are re-encoded losslessly with the mono mix. Tested: a left-only track came out at the same level on both sides, identical sample for sample.
-  - **Export**:
-    - **Size**: Original quality, or a Discord limit.
-    - Two checkboxes: *Copy to clipboard when done* and *Delete original after export*.
-    - **Add to queue (Q)** (on a queued clip: **Remove from queue**).
-    - **Blur now**: just this clip, right away, without the rest of the queue.
-    - **Export without blur**: lossless at Original quality, frame-exact MP4 at a Discord size.
+**Across the top:**
+- The page tabs. **Ctrl+1** to **Ctrl+6** switch pages.
+- **Replay buffer**: the switch that turns clipping on or off.
+- **Save clip** and **Record**. Record turns into **Stop** while recording.
+- The light in the corner shows what's running. Hover over it to see the recorder's own words, such as how long it's been
+  recording.
 
-  There's one set of settings for every export.
-- **Delete original after export always means the Recycle Bin.** First the export is checked: it opens, has the full length and has the kept audio. Then the original is moved to the Recycle Bin, so you can restore it. If Windows can't recycle it (bigger than the Recycle Bin allows, or a drive without one), Windows asks before deleting anything, and saying No keeps the file. The library's Delete works the same way.
-- **Clip order:** the list is always oldest first, by when each clip was recorded (from Clipper's `Clip_YYYY-MM-DD_HH-MM-SS` name, or the file date for other videos). That holds however many you add at once and whenever you add them, so the queue blends in clipping order. Each export also gets its original's file dates (plus the trim start), so sorted by date in Explorer, Discord or an editor they're in the order they were clipped, even ones you did with *Blur now* in between.
-- Keys: Left/Right step (Shift 1 s, Ctrl 10 s), Home/End, Space play, I/O start/end, P preview, Q add to queue. They work whenever a clip is open and you aren't typing in a box.
+| Light | Meaning |
+|---|---|
+| Slow red pulse | Recording |
+| Steady green | Replay buffer running |
+| Dim | Idle |
+
+The engine's last message is along the bottom. Hover over any control for a tooltip; the tooltips are the classic window's own
+text.
+
+### Clips
+Everything for one clip: pick it, trim it, preview the blur, choose its audio tracks, and blur or export it. The view
+only ever shows full-sharpness frames (up to 1920 px wide). Wherever the playhead goes, the frame there is decoded: a
+step forward carries on from the last frame, a jump shows the keyframe before it at once and then the exact frame,
+and the last 16 are kept. **Play** plays the clip at its own frame rate (a 360 fps recording at 360 fps), decoded
+ahead and put up as each frame is due; late frames are dropped, never the clock. Closing or removing a clip lets go
+of its file at once.
+
+**The list (left):**
+- Bar colours: grey not queued, amber waiting, accent working, green done, red failed.
+- Ctrl+click picks several clips. Right-click a clip for *Open file*, *Open export* (done clips only), *Show in folder* and
+  *Copy file*.
+- **Blend queue** blurs every queued clip. While it's running it becomes Cancel.
+- **Copy file** copies the picked clips to the clipboard: a done clip's export, any other clip (raw recordings too) as it
+  is.
+- **Open folder** becomes **Show in folder** while a clip is picked.
+- **Remove**, **Clear done** and **DaVinci** (To DaVinci).
+
+**The view (middle):**
+- One view of the clip. Press **Preview blur** (or **P**) and a second view opens with 2.5 s of blur rendered around the
+  playhead. The two views sit side by side in a wide window and stacked in a tall one. Close the second view with its ×,
+  or keep it open from Settings.
+- Under the view is the timeline: each audio track's waveform (dimmed when left out), the trim, the blur preview's range
+  and the playhead. Click or drag on it to seek.
+- Under that are the transport buttons: step, play, 1/4 speed, set start, set end, clear trim.
+
+**The column (right):**
+- **Blur:** the config (1-3), Edit config, Auto config, Auto blur, FPS game, AV1, Pixel debug view.
+- **Audio tracks:** keep or leave out each track, and make it mono in the export.
+- **Export:** size, file type, 4K, copy when done, delete original after export.
+- **Blur now**, **Add to queue** and **Export only** (export without blur).
+
+**Keys:**
+
+| Key | Action |
+|---|---|
+| Left / Right | Step one frame. Hold Shift for 1 s steps, Ctrl for 10 s |
+| Home / End | Jump to the start / end |
+| Space | Play |
+| I / O | Set start / end |
+| P | Preview blur |
+| Q | Add to queue |
+| Delete | Remove |
+| Ctrl+C | Copy file |
+
+The keys work whenever you aren't typing in a box.
+
+### Live
+The output of the blur that's running, nearly full window, with a progress bar under it.
+- **The bar** follows the real rate of progress. It never jumps back, and it springs to the end when the blur finishes.
+  Settings can show percentages instead, as the classic window did.
+- **How often the view updates:** *Off*, *Every 1 s*, *Every 0.5 s* or *Every frame*. Change it here or in Settings.
+- **What it costs:** frames are copied only while this page is open, straight from the GPU into one overwritten slot in
+  memory, and never written to disk. The blur never waits for the view.
+  - *Every 1 s* and *Every 0.5 s* cost nothing measurable.
+  - *Every frame* copies at most about 60 frames a second, roughly 1-2% of a blur's speed (an estimate, not measured).
 
 ### Library
-Every clip in the save folder (and the watch folder), newest first, with a picture of each. You can search, **Open** a clip on the Clips page (double-click or Enter), add clips to the list, copy them to the clipboard, show them in a folder, or delete them (Recycle Bin).
+Every clip in your save folder and watch folder, newest first, each with a picture.
+- **Search** filters the list.
+- Click picks a clip and Ctrl+click picks several. Double-click (or Enter) opens a clip on the Clips page.
+- **Buttons:** Open, Add to clip list, Copy, Show in folder, To DaVinci, Delete... (to the Recycle Bin), Refresh (F5) and
+  Clear all WAVs.
 
 ### Recording
-- **Capture**: monitor, resolution, fps, bitrate, preset, rate control and quality, clip length, hotkey, save folder, cursor, buffer.
-- **Automation**: auto-blur new clips in a folder, and the Explorer right-click menu.
-- **Audio tracks**: the format, plus the devices that are recorded. Pick a track and tick **Record the selected track as mono** to get the same sound in both ears. It's baked into the clip, so blurs and exports have it too. The mix follows how much each side carries over about 2 s: a mic that only comes in on one side (such as input 1 of an audio interface) keeps its full level, the same sound on both sides stays at its level, and real stereo becomes the average.
+Laid out like U-W-U's Tweaks page: five folders (Capture, Encoding, Hotkeys, Folders, Audio tracks), each with a short
+description and, where it has switches, how many are on. Press a folder's head to fold it up or open it again.
 
-Press **Apply & restart** to use the changes.
+Together they hold the monitor, capture method, resolution, fps, clip length, cursor, buffer mode, codec, rate control,
+bitrate or quality, preset, audio format, hotkeys, save folder, watch folder, the Explorer menu and the recorded audio
+devices. Changes take effect with **Apply & restart**.
 
-### Recording (Record button)
-**Record** at the top works like OBS's Record. It records everything from the moment you press it until you press it again, while the replay buffer keeps running, so clips still save during a recording. Set a **Record key** on the Recording page (a global hotkey like the clip hotkey; it takes effect with Apply & restart). The header shows `REC 0:12:34 (1.2 GB)`.
+**Audio tracks** starts empty. The **+** opens a list of your audio devices; each one you pick becomes a track, and the
+**+** moves below it. Drag a track by its handle to reorder; each has a Mono switch and a **×** to remove it.
 
-- The result is a normal Clipper clip, `Recording_<date>.mkv` in the save folder. It has the same video, every audio track (named after its device) and the cursor data. It goes into the Clips list and the Library like a saved clip, and blur, trim, Discord export, mute and mono tracks, track WAVs, To DaVinci, the watch folder and clip-order sorting all treat it the same.
-- It starts at the last keyframe, up to 2 s before you press Record.
-- RAM doesn't grow, however long you record. Each new packet is copied out of the replay buffer into a hidden `<name>.mkv.recording` file next to it as it arrives. When you stop, the .mkv is written from that file in the background. Until it's finished, the save drive needs about twice the recording's size free.
-- If clipping is off, Record turns it on, since capture has to run. Changing recording settings (Apply & restart), turning clipping off, a display change or closing Clipper finishes and saves the recording first.
-- Not crash-proof yet: if Clipper or Windows crashes mid-recording, the data stays in the `.recording` file but isn't a playable video.
+### Themes and Settings
+See [Themes and liquid glass](#themes-and-liquid-glass).
 
-### Capture method (Recording page)
+**Settings has:**
+- the live view's update rate
+- numeric progress
+- keep the preview view open
+- restart the engine
+- reload tooltips
 
-- **Desktop Duplication (DXGI)** - the default. Windows hands over only the newest desktop image, so an update that arrives
-  while Clipper is still busy with the previous one is lost.
-- **Windows Graphics Capture** - the other method OBS offers. Windows queues every update (Clipper keeps up to 8) with the time
-  it was made, so none are lost when Clipper is a moment late; each is filed under the frame of its own time. Use it to record
-  at your monitor's full refresh rate. The pointer comes painted into the image and is found there (like a custom cursor).
+## Recording
+- **Capture methods:**
+  - *Desktop Duplication* (DXGI), the default.
+  - *Windows Graphics Capture*. Windows queues every desktop update with its timestamp, so none are lost when Clipper is a
+    moment late. Clipper asks Windows for updates every 1 ms (`MinUpdateInterval`), which lifts the 60-a-second default on
+    Windows 11 24H2.
+- **Frame rate:**
+  - The setting goes from 1 to 360 fps. The engine clamps it to that range; 1080p at 360 fps is well inside HEVC level 6.2.
+  - Either method only gets frames as fast as Windows composes the desktop. The real rate is at most your monitor's refresh
+    rate, and only if the game draws that many frames.
+  - Desktop Duplication can lose an update that arrives while it's still busy with the last one. Graphics Capture doesn't,
+    so use it to record at the full refresh rate.
+  - The status line shows what was really captured.
+- **Codec:** HEVC (default) or H.264 on every GPU; AV1 on NVIDIA. Clips are Matroska (`.mkv`).
+- **Rate control:**
+  - *Constant quality* (CQ 1-51, default 24) uses the bitrate as a cap.
+  - *Constant bitrate* records at exactly the bitrate.
+  - On AMD / Intel, constant quality becomes capped VBR.
+- **Replay buffer:**
+  - By default the last *clip length* seconds of video and audio are kept in RAM, in 2 MB chunks locked with `VirtualLock`.
+    Windows never pages them to disk, so recording writes nothing to your drive.
+  - Memory follows what the encoder really produces, plus a little for the keyframe before the start. The bitrate cap sets
+    a hard ceiling.
+  - *Temp-file buffer* keeps it in a temporary file instead, which uses less RAM.
+- **Clips:**
+  - Saved as `Clip_YYYY-MM-DD_HH-MM-SS.mkv`. If that name exists, `_2`, `_3` and so on are added; nothing is overwritten.
+  - The start snaps to a keyframe. Clipper records one every 2 s.
+  - If the save folder isn't available (drive unplugged, full, read-only), the clip goes to `Videos\Clips` and the status
+    line says so.
+- **Record:**
+  - Records from the moment you press it until you press it again. The replay buffer keeps running, so you can still save
+    clips during a recording.
+  - The result is `Recording_YYYY-MM-DD_HH-MM-SS.mkv`, a normal clip in every other way.
+  - It starts at the last keyframe, up to 2 s before you press.
+  - Until the recording is finished, the save drive needs about twice the recording's size free.
+- **Audio:**
+  - Any number of tracks, each from an output (loopback) or an input, each named after its device inside the file.
+  - Saved as 48 kHz, 16-bit, lossless FLAC (or PCM).
+  - A track can be recorded as mono, so both ears get the same sound.
+- **Cursor:** Clipper stores the pointer's position and image for every frame as a small Matroska attachment that players
+  ignore. Blending uses it to draw the pointer's streak exactly.
+- **Comments:** every clip, recording and export carries Clipper's message about it inside the file. In Explorer:
+  Properties > Details > Comments.
 
-Either way, Clipper captures desktop updates as Windows makes them: the most you can get is the monitor's refresh rate, and
-only if the game draws that many frames (VSync on, or a frame cap, with G-SYNC off for windowed games, works best).
+## Frame blending (motion blur)
+Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configured like Blur:
+- **Configs:** three Blur-format configs, `blur-config.cfg`, `blur-config-2.cfg` and `blur-config-3.cfg` in
+  `%APPDATA%\Clipper`. *Edit config* opens the one that's selected.
+- **The steps for each clip:**
+  1. Optional deduplication.
+  2. Clipper's own motion-compensated interpolation up to the *interpolated fps*.
+  3. Blur's frame window and weights.
+  4. Encoding with NVENC (HEVC, or AV1 with the AV1 box ticked).
+- **Pointer, drags and HUD:** the recorded pointer, windows dragged with it and still HUD elements get their own handling, so
+  they stay sharp or streak exactly instead of being warped.
+- **Modes:**
+  - *Auto blur*: the best quality, several times slower. Output: `(auto blur).mkv`.
+  - *Auto config*: the blur amount, interpolated fps and deduplication are chosen from each clip.
+  - *FPS game*: the first-person camera model.
+  - *AV1*: smaller files, RTX 40-series and newer.
+  - *Pixel debug view*: tints each pixel by how it was drawn.
+- **Output:** next to the original, e.g. `Clip_... (blur).mkv` or `(blur, trimmed).mkv`.
+- **Delete original after export:** the original is moved to the Recycle Bin only after the output is checked: it opens, has
+  video, every kept audio track, and the full length.
+- **Watch folder:** new clips in a folder are blurred as they arrive. Files already there, and blurred outputs, are left
+  alone.
+- **Explorer menu:** adds *Frame blend with Clipper* to the right-click menu of .mkv, .mp4, .mov and .m4v files. On
+  Windows 11 it's under *Show more options*. It's registered for your account only.
 
-### Fast turns and flicks
+## Exports
+- **Size:** *Original quality*, or a Discord limit: 10 MB (free), 50 MB (Nitro Basic) or 500 MB (Nitro).
+  - The video bitrate is the limit minus the audio, divided by the length, with a 6% margin.
+  - The frame rate is capped at 60, and the kept audio tracks are mixed into one AAC track.
+  - A file that still comes out too big is redone smaller.
+- **File type** (tick it and pick one): MP4, MOV, MKV, WebM (AV1) or AV1 (.mp4). It works with or without blur, and with a
+  Discord size: the size limit stays, only the type changes.
+  - *MP4 / MOV* copy the video without re-encoding and mix the audio into one AAC track.
+  - *MKV* keeps every track.
+  - *WebM and AV1* need AV1 video: a blur is made in AV1 directly; other clips are re-encoded (RTX 40-series or newer).
+  - *WebM audio* is 16-bit PCM, because Windows has no Opus encoder. Chrome, Discord, VLC and mpv play it.
+- **Export at 4K:** scales to fit 3840 x 2160 with the framing unchanged, every frame at the clip's fps, at about 1.2x the
+  clip's own bitrate. This is for YouTube, which gives 4K uploads a better codec and a higher bitrate.
+- **Export without blur** at Original quality copies the packets as they are. The start goes to the keyframe at or before
+  your start; the end is exact.
+- **Copy when done** puts the finished file on the clipboard.
 
-When a big part of the picture turns together (a camera turn in a game), Clipper fits one turn to the whole picture and draws
-the turning parts from it instead of from the per-block motion search, which loses track at flick speed (the source of squares,
-specks and see-through doubles). At peak speed, where even the fit fails, it searches the turn directly on the pictures,
-starting from the previous frame's turn. Spots inside a turning area follow their neighbourhood, so single spots can't break
-out as specks; the gun, the HUD and anything else holding still keep their own handling.
+## Library
+See [Library](#library) under *The window*. Thumbnails, durations and sizes are read in the background, so a big folder
+never freezes the window.
 
-### Comments in saved files
+## DaVinci Resolve
+**To DaVinci** makes one WAV per audio track, named after its device, in `%TEMP%\Clipper\Audio tracks`. It also installs a
+small script, *Clipper Import*, in Resolve's *Workspace > Scripts > Utility* menu. Run it in Resolve:
+- The clip goes on V1 at the playhead.
+- Each device goes on its own audio track below it, lined up.
+- The timeline is set to the clip's frame rate.
 
-Every clip, recording and export (.mkv, .webm, .mp4, .mov) carries the message Clipper showed for it (and how it was captured) inside the file: in
-Windows Explorer, right-click > Properties > Details > Comments, or add the Comments column.
+A second script, *Clipper Fix Audio*, remakes a timeline clip's WAVs after it was moved or trimmed. The free Resolve only runs
+scripts from inside Resolve, so the last click happens there.
 
-### Export options: file type and 4K
+## Themes and liquid glass
+**Themes** has the seven themes of Ultimate Windows Utility, with their own colours, backdrops and card styles:
+- Liquid Blue
+- Minimal Light
+- Minimal Dark
+- Blush Glass
+- Minimalist Red
+- Charcoal Orange
+- Prism Glow
 
-- **File type** (tick it, pick one): MP4, MOV, MKV, WebM (AV1) or AV1 (.mp4). Works blurred or not, and with a Discord size
-  (the size limit stays, only the file type changes). MP4 / MOV copy the video as it is (HEVC / H.264 / AV1, no re-encode)
-  with the audio tracks mixed into one AAC track; MKV keeps everything. WebM and AV1 need AV1 video: a blur is made in AV1
-  directly, other clips are re-encoded at their own quality (RTX 40-series or newer). WebM's audio is 16-bit PCM, since
-  Windows has no Opus encoder: Chrome, Discord, VLC, mpv and YouTube play it.
-- **Export at 4K**: scales the export up to fit 3840x2160 (framing unchanged) at about the clip's own bitrate, every frame at
-  the clip's fps. It looks the same as the 1080p export, but YouTube gives 4K uploads its better codec and a much higher bitrate.
+The title bar takes each theme's colours on Windows 11.
 
-### Clip list
+**Liquid glass:** every button, dropdown, the page tabs and the menus are liquid glass. It's ported from the attached
+"YouTube Zen Glass" user script:
+- **The bend:** its GPU shader's rounded-box refraction ((1 - depth / band)^2.2 towards the rim), red, green and blue bent
+  slightly apart, sharp at the rim and frosted inside, with saturation and brightness.
+- **The material:** its CSS layers on top: the pointer light, gloss and tint.
+- **The edges:** its rim light and drop shadow.
+- **What's behind:** the glass bends and frosts whatever is really behind it in the window.
 
-Copy file copies the highlighted clips (a done clip's export, any other clip as it is - raw recordings too). With a clip
-highlighted, Open folder becomes Show in folder (Explorer with the file selected); click the empty space under the clips to
-deselect. Right-click a clip: Open file (default player), Open export, Show in folder, Copy file.
+**All of the script's settings** are under Themes > Liquid glass:
+- Clear ↔ Tinted (clarity)
+- Glass blur
+- Specular rim light
+- Highlights
+- Refraction
+- Panel opacity
+- Wallpaper and wallpaper blur; backdrop dim, tint colour and tint strength
+- Film grain
+- Accent from the theme, or a custom accent. Like the script, a custom accent tints glass the way coloured glass
+  does: white is perfectly clear glass with no tint at all, and text on accent fills turns dark or light to stay
+  readable. Click either colour swatch (tint or accent) for the script's colour picker: a square for saturation and
+  brightness, a hue strip, the hex code and an eyedropper that picks any colour in the window (Escape cancels). The
+  theme follows as you drag.
+- Page intros
+- Animation speed
+- Progress bar inside the live view (stands in for the script's *inline bar*)
 
-### Light while you play
-Two minutes after Clipper loses the focus (or as soon as it's minimized), the open clip's pictures, preview and waveform, and the library's thumbnails, are freed. They load again when you come back. Only a preview that's still rendering is left to finish.
+All of them use the script's defaults, except backdrop dim and tint, which start at zero so each theme looks as designed.
+*Reset glass* restores them.
 
-### Details
-- **Every audio track is recorded at 48 kHz** (devices at 44.1 kHz are resampled). DaVinci Resolve plays all tracks of a file at the first track's rate, so a 44.1 kHz physical output on track 1 made every 48 kHz track about 8% slow and low. Clips already recorded with mixed rates come out right through **To DaVinci** / **Track WAVs**, because each WAV carries its own rate.
-- **Track WAVs are click-free.** Matroska stores block times rounded to whole milliseconds, and the WAV writer and the Discord export used to place each audio block at its rounded time, which clicked about 12 times a second. Blocks now follow each other exactly. Tested: the WAV is identical, sample for sample, to ffmpeg's decode of the track. The Library's Track WAVs and To DaVinci remake existing WAVs.
-- **To DaVinci** (Clips page, and the Library page for several clips in clipping order). Clipper makes the device-named WAVs and writes a list of what to place. It also installs a small script called *Clipper Import* in Resolve's **Workspace > Scripts > Utility** menu; the free Resolve only runs scripts from inside Resolve, so the last click happens there. Put the playhead where you want the clip and run the script. It imports the clip and its WAVs, then places the video on V1 at the playhead and each device on its own stereo audio track below it, lined up, with each audio clip named after its device. Empty "Audio N" tracks are renamed after the device, and the clips are linked. Several clips go one after another. With no timeline open, a "Clipper" timeline is made. The first time, Resolve may need a restart before the script shows in the menu. You can give it a keyboard shortcut in Resolve's Keyboard Customization.
-- **To DaVinci, more.**
-  - **Several clips:** Ctrl / Shift click in the Clips list to highlight several; To DaVinci sends them all, one after another in the order they were recorded. Remove works on all highlighted clips too.
-  - **Blurred clips:** a done (green) clip sends its blurred or exported file, not the original. If the original was recycled after blurring, the blurred / trimmed version next to it is used.
-  - **Length:** Clipper sends each clip's real frame rate and length, and the audio tracks get exactly the length of the video as placed on the timeline. Resolve misreads high-fps clips (360 fps), which made the audio run several times longer than the video.
-  - **Frame rate:** the timeline is set to the clip's frame rate (the nearest rate Resolve offers), and so is its playback frame rate. Played at the project's 24 fps, a 120 fps timeline stutters and crackles. Resolve can only change an empty timeline. If the open one already has clips at another rate, a new "Clipper <fps> fps" timeline is made and the clips go there.
-  - **Shortcut:** Recording page, *To DaVinci key*. It works on the Clips and Library pages and is saved right away. It only reacts while the Clipper window is in front: it's not a global hotkey and there's no keyboard hook, so games and other apps never trigger it and Clipper doesn't see the key anywhere else.
-  - **Clear all WAVs** (Library page, top right): after asking, it deletes every WAV To DaVinci made in `%TEMP%\Clipper\Audio tracks` and moves older ones from "Audio tracks" folders next to clips (made by earlier versions) to the Recycle Bin. A Resolve project that used them shows them offline until you send that clip again.
-  - **Blurred clips:** clip → blur → To DaVinci takes the blurred output (60 fps, say). It makes that output's WAVs in the temp folder, sets the timeline and its playback rate to 60 fps, lines up the mics, and places everything at the playhead. The Resolve script matches files by full path only, so an older same-named WAV is never used.
-  - **Clipper Fix Audio** (a second Resolve script, installed when Clipper starts if Resolve is installed; give it a shortcut in Resolve's Keyboard Customization). Put the playhead over a Clipper clip on the timeline and run it. This fixes a clip that was moved, trimmed, or whose WAVs were deleted or went offline:
-    1. The script finds the top-most video clip under the playhead, its file, where it sits and how it's trimmed.
-    2. It asks Clipper, which must be running, for that clip's WAVs. The request is a small file in `%APPDATA%\Clipper`, and Clipper notices it with a blocking folder watch, so it costs nothing while idle. Clipper makes them in the temp folder, cut to exactly the trimmed part on the timeline, with the mics synced again. Cut WAVs are named `... cut 12.345s-16.545s.wav`.
-    3. The script removes the clip's old audio under it (audio linked to it, and its own WAVs overlapping it). It places the new tracks right under it, one per device, named after it and linked to the video.
-    4. The clip's old WAVs also leave the media pool: ones whose file is gone (offline), and earlier versions nothing uses any more.
-  - **Mics lined up:** tracks recorded from input devices (mics, matched by device name against your current inputs) are lined up with the earliest of them. A raw mic and the same mic through processing that adds latency end up in sync: the later one is moved earlier, and its end is filled with silence. The delay is found from the loudness envelopes (smoothed over 15 ms, ±500 ms, the 20 s where both are loudest), then refined to the sample on the waveform when it matches clearly. If no clear match is found, the track is left as recorded and the status line shows its match score. Outputs (game / desktop sound) are never moved. The status line says what moved and by how much. This happens in the WAVs only; the clip itself isn't changed.
-- **Device names in editors, WAVs only when needed.** Every clip already stores each track's device name inside the file. DaVinci Resolve, however, names audio inside a video after the video file. So **To DaVinci** (the button or its shortcut) writes one `<clip> (N <device>).wav` per track, 16-bit PCM at the track's rate, exactly as long as the video, with the device name in its iXML too, into `%TEMP%\Clipper\Audio tracks\<clip>\`. Nothing is written while clipping, recording or blurring, so no extra storage is used until you send a clip to Resolve. Old clips work the same, since every clip has the names inside. **Cleanup:** whenever Clipper starts, on every To DaVinci / Fix Audio, and whenever an export or blur starts, it deletes the WAV folders of clips that are no longer in the save folder (clips, recordings and blurred outputs; the watch folder and Videos\Clips count too). Clips sent to Resolve during the current session keep their WAVs, so a clip from another folder keeps them until Clipper is started again. If the save folder can't be read (drive missing), nothing is deleted. **Clear all WAVs** on the Library page deletes all of them by hand.
-- **Low-pitched track fixed (new recordings).** Clipper re-measured each device's real sample rate to catch drivers that misreport it. A loopback capture (anything recorded from an output, including virtual devices like SteelSeries Sonar) only delivers while something plays, so it measured too few samples per second and got "corrected" from 48 to 44.1 kHz, about 9% slow and low. Loopback devices are never re-measured now. Inputs only count uninterrupted stretches and must agree three times in a row. Clips already recorded with the wrong rate can't be repaired cleanly, because Clipper also trimmed audio to stay in sync.
-- **Static UI is never moved.** Take a 2x2 spot whose pixels and colour are the same in both frames (within 3 levels of encoder noise). If the motion found around it clearly does *not* explain it (it explains it at least 48 levels worse than staying in place), every in-between frame takes the spot as it is: A fading into B in place. That's why plain frame blending, and Blur/SVP, never smear UI. The rule overrides the motion, the camera-turn model and the fallbacks. A moving surface that happens to repeat (a flat area, a scrolled list) is explained just as well by its motion, so it keeps its motion. The overlay detection stays for see-through HUD.
-- **Cursor streaks at every frame rate and setting.** The recorded pointer is always drawn as one continuous streak over the whole time each output frame covers. Three cases used to leave visible copies or edges, most often at 240-360 fps:
-  - **Interpolation off** (or a config / auto config that didn't need it): each blended frame drew the pointer once, so a 360 fps clip blended to 60 fps showed six separate pointers. Now the pointer is streaked across each frame's time, with or without interpolation.
-  - **Soft edges and colour:** the pointer's shadow and antialiased edge (alpha 8 or less) and its effect on colour were left in the frames, which showed as faint outlines. Soft pixels are now taken off exactly by inverting the recorder's blend, background = (painted - pointer) / (1 - alpha). Colour is checked over the whole 2x2 block it belongs to.
-  - **Dragging a window:** the window's pixels under the pointer are never visible, so a stale patch of desktop was put there. Now the pointer is treated as part of the dragged window and blurred with it.
+**Your own themes:** the **+** after the last theme makes a new theme from what's showing: its look, every liquid
+glass setting and its own copy of the wallpaper, all kept separately, so each of your themes comes back exactly as
+you left it. Name it, pick the theme it's built on, or delete it, under the themes. Its card shows its own backdrop;
+that picture is made once and kept (as a PNG next to the settings), and made again only when something it shows
+changes.
 
-  Under the pointer, the background comes from the other frame where possible. Where both frames hide it, it comes from the last clean view when the picture there stands still, otherwise from the exact soft-pixel recovery. The test is `test/interp_curstreak.cpp`: a pointer with a soft shadow on a coloured background, on a still desktop, on a dragged window and over a panning game picture, measured around the pointer against the true continuous blur:
-  - 360 fps without interpolation: 34.5 → 41.0 dB on the desktop, 34.3 → 39.2 dB in the game.
-  - Window drag: 31.5 → 35.7 dB at 360 fps and 30.4 → 33.9 dB at 138 fps, with interpolation.
-  - Game with interpolation: 34.3 → 37.0 dB at 138 fps and 36.6 → 38.2 dB at 360 fps.
-  - Nothing got worse anywhere, and the other cursor, drag, desktop, crosshair and pre-interpolation tests are unchanged or better.
-- **Discord sizes:** the video bitrate is the limit minus the audio, divided by the length, with a 6% margin. The picture is only made smaller as far as needed to keep at least 0.06 bits per pixel, so short clips stay full size. Frame rate is capped at 60, and the kept tracks are mixed into one AAC track. A file that still comes out over the limit is redone smaller. Decoding (scaled by the decoder) and H.264 encoding run on the GPU. AAC uses Windows' own encoder, loaded only while exporting.
-- **Export without blur at Original quality** copies the packets as they are. The video starts at the keyframe at or before your start (Clipper records one every 2 s); the end is exact.
-- **Exact camera turns at high frame rates:** the exact turn drawing used to run only at 100 fps and below. Clips with recorded mouse data now get it at any frame rate, for turns of at least 6 px per frame (smaller ones are already drawn well by the motion vectors). Pairs where the mouse says the camera barely moved skip the camera fit, to save CPU. The fields are still only overridden where the picture can't tell, so the high-fps behaviour stays as before apart from the drawing. Test: a 240 fps flick with mouse data had 96 of 239 frame pairs drawn exactly from the turn; without mouse data, none, as before.
-- **Pixel debug view** (checkbox): blended clips are tinted by how each pixel was drawn, with brightness kept so the picture stays readable:
-  - grey: normal motion
-  - green: camera turn drawn exactly
-  - yellow: low-confidence fallback along the smoothed motion
-  - orange: still mix (nothing matched, a sudden change)
-  - red: two motions (edges of moving things, covered/uncovered background)
-  - blue: dragged object locked to the mouse
-  - magenta: HUD pixels kept from the real frames
+The liquid glass settings are one folder under the themes, shut until you open it. They're shared by every theme
+until you press **Save to theme**: from then on that theme keeps its own (Use shared glass undoes it). Custom themes
+always keep their own.
 
-  When you see an artifact, the colour there tells which part of the blending made it. Output: `... (blur, pixel debug).mkv`.
-- **Sharp detail (part of Auto blur):** warps sample brightness with a Catmull-Rom (bicubic) filter instead of bilinear, so 1 px lines, wires and edges lose about a third less contrast between pixels. Colour stays bilinear. The 60 fps flick test went 35.5 → 35.7 dB overall, HUD surroundings 29.7 → 29.9 dB.
-- **AV1 output** (checkbox): blended clips are encoded with NVENC AV1 on RTX 40-series and newer GPUs: same CQ quality, noticeably smaller files, Matroska `V_AV1` with a proper `av1C`. Other GPUs automatically fall back to HEVC, and the summary says so. AV1 is encoded without B-frames, one shown frame per block.
-- **Auto-blend new clips in** (checkbox + folder, by default your save folder): every new video file that appears there is added and blended automatically. A file counts once its size has held still for 2 s and nothing is writing it. Files already in the folder when watching starts, and blended outputs (`(blur`, `(auto` in the name), are ignored.
-- **Explorer menu** (button): adds "Frame blend with Clipper" to the right-click menu of .mkv, .mp4, .mov and .m4v files. On Windows 11 it's under *Show more options*. It's registered for your account only, so no admin rights are needed, and the same button removes it. Picking it starts Clipper (or hands the file to the running one) and blends the clip right away, using `Clipper.exe --blend <file>`.
+**AMOLED Dark** (true black) and **White** sit with the other themes.
 
-## AMD and Intel GPUs
-Clipper checks the PC's parts every time it opens and picks the right path by itself. The Recording page shows what it found and what does what.
+**Wallpaper** (the script's main setting): choose an image (PNG, JPG or GIF) in Themes > Liquid glass, or drop one
+anywhere on the window. It covers the window behind everything, blurred by *Wallpaper blur*, with the tint, dim and
+grain over it; with *Accent from the theme or wallpaper* on, the accent becomes the wallpaper's dominant vivid colour
+(the script's hue histogram). *Remove wallpaper* goes back to the theme's backdrop.
 
-| | NVIDIA | AMD / Intel |
-|---|---|---|
-| Recording (replay buffer, Record) | NVENC, as always | That GPU's own hardware HEVC encoder, through Windows Media Foundation. Zero-copy from the GPU like NVENC, so it's just as light while gaming |
-| Thumbnails, editor, preview | NVDEC | Windows' HEVC / H.264 decoder (GPU-accelerated through DXVA when it can) |
-| Trim / Discord exports | NVDEC → NVENC H.264 | Windows' decoder → CPU scaling → the GPU's H.264 encoder |
-| Blur / interpolation | CUDA on the GPU | **AMD:** the same GPU kernels on the Radeon through the HIP runtime in the AMD driver (RDNA1 / RX 5000 and newer, incl. Ryzen iGPUs from RDNA2 on). **Intel, or an older Radeon:** the same engine on the CPU, every thread. The GPU encodes the result either way |
+**The glass's frost** is made the way the script's GPU glass makes it: what's behind at full size, shrunk by
+sigma / 3, a 13-tap gaussian there, read back with bilinear filtering (sigma = Glass blur x 1.36). Menus and the colour
+picker are the script's floating glass: frosted all through, bent only at the rim.
 
-- **Same files:** clips are the same files either way (HEVC .mkv with the same audio tracks and cursor data), so they open and blur on any PC. A clip recorded on AMD works on NVIDIA and the other way round.
-- **AMD GPU blur:** the NVIDIA kernels and the AMD kernels are built from the same source (`kernels.cu`, `interp_core.h`), so a blur looks the same on either GPU.
-  - **How it's built:** `gen_hip.py` compiles them with clang for every Radeon generation HIP runs on Windows (gfx1010-1012, gfx1030-1036, gfx1100-1103, gfx1150/1151, gfx1200/1201) into one bundle embedded in the exe. The driver picks the right one, and nothing else needs installing.
-  - **When it loads:** the HIP runtime only loads when a blur starts, never while you're just clipping.
-  - **Frames:** they go up to the GPU after decoding and come back down before encoding.
-  - **Uploads:** HIP, unlike CUDA, may read a host buffer after the copy call returns, so every upload goes through a slot of Clipper's own that stays untouched until the GPU confirms the copy (`hipH2DWrap`). Without this, AMD blurs used half-rewritten sub-frame lists and came out blocky. Every AMD GPU buffer also starts at zero, like the CPU engine's (`calloc`). HIP can hand back memory an earlier blur used, and that left blocky patches at the edges of moving things.
-  - **Fallback:** if the Radeon or driver can't run them (pre-RDNA1, or a very old driver), the blur runs on the CPU, and its summary says why.
-- **Blur speed on the CPU (Intel, older Radeons):** the same math, so the same result, but much slower than on a GPU. A high-fps clip with interpolation can take many times its length.
-- **HEVC decoding, no Store extension needed:** Windows' own HEVC decoder is used where it's installed. Where it isn't (Windows' "HEVC Video Extensions" missing, or blocked like the free version on many PCs), Clipper decodes HEVC on the GPU's own video decoder through Direct3D 11 (DXVA), the way VLC and mpv do. The GPU's decoder is licensed through its driver.
-  - **Parser:** Clipper parses the HEVC headers and keeps track of the reference pictures itself (`src/hevc_parse.h`, `src/d3dva_hevc.h`).
-  - **Tested:** `test/hevc_parse_check.cpp` was run on x265 clips with B-frames, reference pyramids, open GOPs, scaling lists, multiple slices and picture-order wraparound. Every reference was found, display order matched the timestamps, recovery after jumps worked, and every slice's reference-set bit count matched ffmpeg's.
-  - **Limits:** 8-bit 4:2:0 only, which is what every Clipper clip is.
-- **Recording settings:** "constant quality" becomes a capped VBR at 70% of the bitrate on average, because the replay buffer is sized from the cap. CBR stays CBR, and the preset maps to the encoder's speed vs quality. No B-frames. If the encoder ignores the keyframe interval, Clipper asks for a keyframe every 2 s itself.
-- **Codec (Recording page):** HEVC (default) or H.264. H.264 is easier on the encoder: older AMD / Intel encoders (RX 5000 / 6000 laptops, say) keep up with high fps at big resolutions better, so fewer frames are lost. Files are bigger at the same look (raise the bitrate ~30%). On NVIDIA it's NVENC H.264 (High profile, level 6.2); elsewhere the GPU's H.264 encoder through Windows. Clips are `V_MPEG4/ISO/AVC` .mkv with the same audio tracks and cursor data, and everything (blur, editor, trims, exports, DaVinci) works the same. Blurred output is still HEVC / AV1.
-- **Frame pool:** the Windows-encoder path keeps 20 frames in its pool, against NVENC's 5-7. AMD's encoder keeps about 8 frames in flight, and with 8 every 8th frame was dropped. While waiting for the encoder, capture only waits until the next frame is due.
-- **Encoder busy:** if the encoder is busy (Discord's screen share, say), a frame is skipped rather than waited for, like with NVENC.
-- **Fallback on NVIDIA:** if NVENC can't start (a driver older than 522), Windows' encoder for the NVIDIA GPU is used instead.
-- **Other details:** AV1 output needs an NVIDIA RTX 40-series or newer. Elsewhere it's HEVC, and the summary says so. The default Blur config is written for your GPU (`hevc_amf` on AMD, `hevc_qsv` on Intel) so the Blur app works too.
-- **Untested:** this is written to Microsoft's Media Foundation documentation and AMD's HIP API but hasn't been run on AMD or Intel hardware yet. The status line and Recording page say exactly what was used and any error.
+**U-W-U's animations**, ported from its code with its timings:
+- **Opening the window:** a ripple opens it from the pointer, with rings riding its edge (1.35 s).
+- **Opening a page:** its cards, and a list's rows one by one, rise 22 px into place and fade in (420 ms each, 32 ms
+  apart; 70 ms on Recording). Turn this off with *Page intros*.
+- **Changing theme:** the diagonal wipe, with its glow, sheen and sparks.
+- **Switches:** they flip the moment you press, not when you let go. The knob springs over and stretches while held, a
+  ripple spreads across the track from where you pressed, and the knob glows.
+- **Buttons:** a press squishes the button and sends a ripple from the pointer; a glow fades out round it.
+- **Dropdowns and the right-click menu:** liquid glass like the buttons, frosted with the script's floating-glass
+  blur and tinted by the accent. They fade in sliding 8 px down, with a ripple from the pointer. Rows light up
+  under the pointer, and a picked row ripples before the menu fades and acts. Clicking away fades it out upwards.
+- **The page dock** (U-W-U's NavDock): each page has an icon and a label, Settings a gear after a divider. The pill
+  slides to the open page, its leading edge first (250 ms) and the trailing one after (60 ms later, 330 ms), thinning a
+  little while it's stretched; labels turn white exactly where it covers them. Hovering lifts and tints a label,
+  pressing shrinks it, letting go opens the page. Hold Ctrl for a moment to see each page's number.
+- **Recording's folders** unroll pictures of their rows, taken as the folder starts to move (as U-W-U does), so a
+  folder full of controls moves as smoothly as an empty one.
+- **A changed dropdown choice** crossfades. **A new status message** fades in.
 
-## Usage
-Run `Clipper.exe`. Settings save to `clipper.ini` next to the exe. Press **Apply & restart** after changing anything.
+## How the app stays smooth
+Ultimate Windows Utility is a PyQt6 app. Packaged as an exe, its look comes with costs:
+- Python draws every gradient and glass layer in `paintEvent` while holding the global interpreter lock.
+- Many timers keep the interface thread busy, the fastest firing every 8 ms.
+- Process scans with `psutil` sit in the same process.
+- PyInstaller unpacks itself at every start.
 
-| Setting | Notes |
+That's where its stutter comes from.
+
+**Clipper's app draws the same themes in compiled Go, the AuralMix way:**
+- **One thread owns the window.** It handles input, lays out, paints into its own bitmap and shows only the parts that
+  changed (`BitBlt`).
+- **Two passes per frame.** The first lays out and handles input (about 0.02 ms in tests). The second repaints only what
+  looks different. A still window doesn't repaint at all and sleeps until input or the engine wakes it. Each input event
+  gets its own layout pass, so a fast burst of clicks never drops one.
+- **Refresh-rate timing.** While anything moves, each frame waits for the display's next refresh (`DwmFlush`), so motion is
+  in step with your monitor at any rate. Only the recording light's slow pulse runs at about 60 frames a second.
+- **Caching.**
+  - The backdrop is drawn once per size and theme.
+  - Cards, shadows and glass are drawn once and copied after. Hovering a button copies its glass and adds the pointer's
+    light.
+  - New glass gets at most 6 ms of each frame and a quick stand-in until it's done, so resizing and theme changes never
+    stall.
+- **The engine never blocks the window.** Commands go into a queue that a separate thread writes to the engine. The engine
+  sends back only what changed, read on its own thread. Pictures come through shared memory, scaled on other cores.
+  - A click shows its result at once, even before the engine has answered.
+  - If the engine ever stops, it's restarted within a second and the window carries on.
+
+**Measured in an off-Windows test build:** 2-core container, 2560 x 1440 window, a stand-in font.
+- An idle frame lays out in about 0.02 ms and repaints nothing.
+- Hovering a button repaints in about 1-2 ms.
+- A full repaint with everything cached takes about 22 ms.
+
+## Files and folders
+| What | Where |
 |---|---|
-| Monitor | Recorded by the GPU it's plugged into (NVENC on NVIDIA, that GPU's own encoder on AMD / Intel) |
-| Resolution | `Native` or type any `WxH` (e.g. `1920x1080`). The aspect ratio is kept and black bars are added if needed |
-| FPS | 1–240. Above the monitor's refresh rate you just get duplicate frames |
-| Bitrate | Mbps. In Quality mode it's the cap, in CBR mode it's the exact rate |
-| Rate control | **Quality** (default): constant quality, only spends bits where the picture needs them, so files are much smaller. **CBR**: always the full bitrate |
-| Quality (CQ) | 1–51, lower = better and bigger. 24 is a good default; try 20–22 for near-lossless, 26–28 for smaller files |
-| Encoder preset | P1 is the fastest. Higher presets only load the encoder chip, not your game (AMD / Intel: the encoder's speed vs quality) |
-| Clip length | Seconds kept in the buffer |
-| Show mouse cursor | On by default. It's hidden automatically when a game hides it |
-| Clip hotkey | Any key or key combo. It is registered globally |
-| Save folder | Clips are named `Clip_YYYY-MM-DD_HH-MM-SS.mkv` |
-| Audio tracks | Add as many as you want: desktop audio (loopback of any output) or any mic or input |
+| Recording, blur and export settings (the engine's) | `%APPDATA%\Clipper\clipper.ini` |
+| Blur configs | `%APPDATA%\Clipper\blur-config.cfg`, `-2.cfg`, `-3.cfg` |
+| The app's settings (theme, glass, window, live view) | `%APPDATA%\Clipper\app.json` |
+| Logs | `%APPDATA%\Clipper\app.log`, `engine.log` |
+| The unpacked engine | `%LOCALAPPDATA%\Clipper\engine\ClipperEngine-<version>.exe` (older versions are removed) |
+| Track WAVs for Resolve | `%TEMP%\Clipper\Audio tracks` |
 
-Settings are stored in `%APPDATA%\Clipper\clipper.ini`, so new versions keep them. An old `clipper.ini` next to the exe is imported once.
+## Troubleshooting
+- **"The classic Clipper window is open":** the engine and the classic `Clipper.exe` window can't run at the same time,
+  because they share hotkeys and the capture. Close the classic window and the app takes over within 2 s.
+- **Fewer frames than you set:** make the high-refresh monitor the primary display, keep Discord's window off a 60 Hz
+  screen, and try Windows Graphics Capture.
+- **The engine keeps stopping:** details are in `%APPDATA%\Clipper\engine.log`.
+- **Dialogs** (folder pickers, Edit config, confirmations) are the engine's own Windows dialogs. They aren't themed.
 
-RAM use is the buffered data (actual bitrate × (clip length + 1 s): e.g. 40 Mbps average × 31 s ≈ 150 MB) plus roughly the NVIDIA driver baseline. Clipper hands every other page it isn't using back to Windows (shortly after start, after each save, and every 2 minutes).
+## Building from source
+**Engine** (`src/`, C++17):
+- Linux: `sh build.sh` with [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on the `PATH`. It builds `Clipper.exe` and
+  then the app.
+- Windows: `build.bat` from an "x64 Native Tools" prompt. The MSVC build isn't tested and can't embed the AMD kernels, so AMD
+  then blurs on the CPU.
 
-## Notes
-- **Frame timing:** every frame is stamped with the moment it was actually captured. If the encoder is briefly busy (e.g. Discord's screen share is also using NVENC), a frame is skipped rather than bunched up, so clips never speed up or slow down.
-- **High fps and Discord / multi-monitor:** screen capture (Clipper, and OBS Display Capture) can only get frames as fast as the Windows compositor makes them. Some setups make Windows pace the desktop at 60 Hz, especially while Discord is screen sharing, or when a 60 Hz monitor is your primary display. The title bar shows how many new frames per second Windows is actually delivering. Fixes: make your high-refresh monitor the **primary display**, keep Discord's window and stream preview off the 60 Hz screen (or minimized), and try toggling Discord's *"Use our advanced technology to capture your screen"* and hardware acceleration.
-- **External / removable / network save folders:** fully supported. If the folder is unavailable when you clip (drive unplugged, full, read-only, or a file over 4 GB on FAT32), the clip goes to `Videos\Clips` and the status line says so. Clips are never silently overwritten (`_2`, `_3`, ... are added).
-- **Audio format:** every track is saved as standard stereo at 48 kHz (or 44.1 kHz if that's what your device runs at), 16-bit, lossless (**FLAC**, or **PCM** if a player or editor ever has trouble with FLAC). Devices in other formats (mono mics, 5.1/7.1, 96 kHz, Bluetooth hands-free) are converted with a high-quality windowed-sinc resampler. Clipper also *measures* each device's real delivery rate, because some Bluetooth/USB drivers report the wrong one, which causes chipmunk or slowed audio. It corrects for it automatically. The track list shows the device format, any correction, and what's saved.
-- **Bluetooth headsets:** if you record a Bluetooth headset's *microphone*, Windows switches the headset into hands-free mode, which is mono and 8–16 kHz for everything, including your desktop audio. The track list flags this. This is a Bluetooth limitation (OBS and Discord do the same). For stereo desktop audio, use a different mic (USB, wired, or the headset's 2.4 GHz dongle) or don't record the Bluetooth mic.
-- **Default output / microphone tracks follow Windows:** switch speakers to a headset and the track switches too. Different sample rates and channel counts are converted automatically.
-- **Recovers by itself** after a GPU driver update or reset, or a display change.
-- Rotated (portrait) monitors and HDR desktops aren't specially handled yet.
-- Mouse buttons can't be used as the hotkey (only keyboard keys).
-- Media players play one audio track at a time (track 1 by default). Editors and `ffmpeg` see all tracks.
-- The clip start snaps to the nearest keyframe, so clips are within ±1 s of the length you set.
-- Hybrid-GPU laptops where the screen is wired to the iGPU aren't supported.
-- NVIDIA: driver 522 or newer (NVENC API 12.0). AMD / Intel: a current graphics driver (its hardware encoder is used through Windows).
+**GPU kernels:**
+- `python3 gen_ptx.py` regenerates `src/kernels_ptx.h`. It needs clang with the NVPTX backend; no CUDA toolkit.
+- `python3 gen_hip.py` regenerates `src/kernels.hipfb`. It needs clang 18+ with the AMDGPU target.
+- Run both after changing `kernels.cu` or `interp_core.h`. Both outputs are checked in.
 
-## Building
-- `python3 gen_hip.py` (clang 18+ with the AMDGPU target) rebuilds `src/kernels.hipfb`, the AMD kernels. Run it whenever `kernels.cu` or `interp_core.h` changes, like `gen_ptx.py`. `build.sh` embeds the bundle. An MSVC build (`build.bat`) can't embed it, so AMD then blurs on the CPU.
+**App** (`app/`, Go 1.24+, pure Go):
+```
+cp Clipper.exe app/engine/ClipperEngine.exe
+cd app && GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -H windowsgui" -o ../ClipperApp.exe .
+```
+- **Icon and manifest:** `app/rsrc_windows_amd64.syso`, made from `app/app.rc` with `windres`.
+- **Control ids:** `app/ids.go` has the engine's control ids, generated from `src/main.cpp`.
+- **Off Windows,** `go build` makes a tool that renders every page to PNG with sample data (`main_other.go`), for checking the
+  layout.
 
-- `src/kernels_ptx.h` holds the GPU kernels as PTX, generated from `src/kernels.cu` by `python3 gen_ptx.py` (needs clang with the NVPTX backend; no CUDA toolkit). It's checked in, so the normal builds don't need it.
-- Linux (llvm-mingw): `./build.sh`
-- Windows (Visual Studio): run `build.bat` from an "x64 Native Tools" prompt
+**Engine mode:** run `Clipper.exe --engine <token>`. It runs hidden and talks to the app through stdin/stdout and the shared
+memory `Local\ClipperEngine-<token>`; see `src/engine_ipc.h`. Started on its own, `Clipper.exe` is still the classic window.
 
-`src/nvEncodeAPI.h` is NVIDIA's MIT-licensed header from FFmpeg/nv-codec-headers (n12.0.16.1).
+## Licenses and credits
+- **Renderer and font reader:** `app/mdraw.go` and `app/mfont.go` come from AuralMix.
+- **Themes:** the theme data is from Ultimate Windows Utility.
+- **Liquid glass:** ported from the YouTube Zen Glass user script.
+- **NVENC header:** `src/nvEncodeAPI.h` and the `ffnvcodec` headers are NVIDIA's MIT-licensed headers from
+  FFmpeg/nv-codec-headers.
+- **Blur configs:** the format follows Blur by f0e.

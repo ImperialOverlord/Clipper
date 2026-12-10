@@ -1,0 +1,461 @@
+// Clipper's engine mode (Clipper.exe --engine <token>): everything Clipper does - recording, the replay buffer, hotkeys, the
+// queue, blending, exports, the editor and the library - runs exactly as in the classic window, but the window stays hidden
+// and a separate app draws the interface. That app talks to the engine through:
+//   stdin   one command per line, tab separated, UTF-8 (\t \n \\ escaped)
+//   stdout  one JSON object per line: only the parts of the state that changed
+//   shared memory "Local\ClipperEngine-<token>": the latest editor frames and the live blend output (seqlock slots)
+// The engine is the only source of truth: a command runs the same code a click in the classic window runs.
+#pragma once
+#include <string>
+#include <map>
+#include <set>
+
+#define WM_ENGINE_CMD (WM_APP + 60)
+static bool g_engine = false;
+static std::wstring g_engToken;
+static std::mutex g_engOutMtx;
+static std::map<int, std::wstring> g_tipText;                    // tooltip per control id (sent once)
+
+// ---- output
+static void engWrite(const std::string& s) {
+    std::lock_guard<std::mutex> l(g_engOutMtx);
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE); if (!h || h == INVALID_HANDLE_VALUE) return;
+    std::string line = s; line += '\n'; DWORD w = 0;
+    if (!WriteFile(h, line.data(), (DWORD)line.size(), &w, nullptr)) {   // the app is gone: so is the engine
+        if (g_wnd) PostMessageW(g_wnd, WM_CLOSE, 0, 0);
+    }
+}
+static void jEsc(std::string& o, const std::wstring& w) {
+    o += '"';
+    const std::string u = utf8(w);
+    for (unsigned char c : u) {
+        switch (c) {
+        case '"': o += "\\\""; break; case '\\': o += "\\\\"; break; case '\n': o += "\\n"; break; case '\r': break; case '\t': o += "\\t"; break;
+        default: if (c < 0x20) { char b[8]; snprintf(b, sizeof b, "\\u%04x", c); o += b; } else o += (char)c;
+        }
+    }
+    o += '"';
+}
+static std::string jS(const std::wstring& w) { std::string o; jEsc(o, w); return o; }
+static std::string jD(double v) { char b[40]; if (!std::isfinite(v)) return "0"; snprintf(b, sizeof b, "%.4f", v); std::string s = b; while (s.size() > 1 && s.back() == '0') s.pop_back(); if (!s.empty() && s.back() == '.') s.pop_back(); return s; }
+
+// ---- shared memory frames: slot 0 the clip, 1 the blur preview, 2 the live blend output
+#pragma pack(push, 1)
+struct EngSlot { volatile LONG seq; volatile LONG taken; int32_t w, h, pitch, fmt; int64_t t; uint32_t cap; uint8_t pad[28]; };   // 64 bytes, then NV12 pixels
+#pragma pack(pop)
+static const size_t kEngSlotBytes[3] = {4u << 20, 4u << 20, 24u << 20};   // 24 MB: up to 4096 x 4096 NV12
+static uint8_t* g_engShm = nullptr;
+static EngSlot* engSlot(int i) { if (!g_engShm) return nullptr; size_t o = 0; for (int k = 0; k < i; k++) o += kEngSlotBytes[k]; return (EngSlot*)(g_engShm + o); }
+static void engShmOpen() {
+    size_t total = 0; for (size_t b : kEngSlotBytes) total += b;
+    HANDLE m = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE, 0, (DWORD)total, (L"Local\\ClipperEngine-" + g_engToken).c_str());
+    if (!m) return;
+    g_engShm = (uint8_t*)MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, total);
+    if (!g_engShm) return;
+    for (int i = 0; i < 3; i++) {                                   // headers committed now; pixels only when a frame needs them
+        EngSlot* s = engSlot(i); VirtualAlloc(s, 4096, MEM_COMMIT, PAGE_READWRITE); s->cap = (uint32_t)(kEngSlotBytes[i] - sizeof(EngSlot)); s->taken = 0;
+    }
+}
+// NV12 (y rows of w bytes at pitch, then uv rows) into a slot; readers retry while seq is odd or changed under them
+static void engPublish(int i, const uint8_t* y, const uint8_t* uv, int pitch, int w, int h, int64_t t) {
+    EngSlot* s = engSlot(i); if (!s || w <= 0 || h <= 0) return;
+    const size_t need = (size_t)w * h * 3 / 2; if (need > s->cap) return;
+    uint8_t* px = (uint8_t*)(s + 1);
+    VirtualAlloc(s, sizeof(EngSlot) + need, MEM_COMMIT, PAGE_READWRITE);
+    InterlockedIncrement(&s->seq);                                  // odd: being written
+    for (int r = 0; r < h; r++) memcpy(px + (size_t)r * w, y + (size_t)r * pitch, (size_t)w);
+    uint8_t* puv = px + (size_t)w * h;
+    for (int r = 0; r < h / 2; r++) memcpy(puv + (size_t)r * w, uv + (size_t)r * pitch, (size_t)w);
+    s->w = w; s->h = h; s->pitch = w; s->fmt = 0; s->t = t;
+    MemoryBarrier();
+    InterlockedIncrement(&s->seq);                                  // even: complete
+}
+static void engPublishSmall(int i, const SmallFrame* f) {
+    EngSlot* s = engSlot(i); if (!s) return;
+    if (!f || f->w <= 0) { InterlockedIncrement(&s->seq); s->w = s->h = 0; MemoryBarrier(); InterlockedIncrement(&s->seq); return; }
+    engPublish(i, f->y.data(), f->uv.data(), f->w, f->w, f->h, 0);
+}
+
+// ---- state snapshots (sent when they change)
+static std::string g_engLast[6];
+static void engSection(int k, const char* name, const std::string& body) {
+    if (body == g_engLast[k]) return;
+    g_engLast[k] = body;
+    engWrite(std::string("{\"") + name + "\":" + body + "}");
+}
+static std::wstring winText(HWND h) { int n = GetWindowTextLengthW(h); std::wstring s((size_t)std::max(0, n), L'\0'); if (n > 0) GetWindowTextW(h, &s[0], n + 1); return s; }
+static bool styleVisible(HWND h) { for (HWND p = h; p && p != g_wnd; p = GetParent(p)) if (!(GetWindowLongW(p, GWL_STYLE) & WS_VISIBLE)) return false; return true; }
+static std::string engControls() {
+    std::string o = "[";
+    bool first = true;
+    for (HWND c = GetWindow(g_wnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) {
+        const int id = GetDlgCtrlID(c); if (id <= 0 || id == IDC_QUEUE || id == IDL_LIST || id == IDE_PANE0 || id == IDE_PANE1 || id == IDE_WAVE) continue;
+        wchar_t cls[40] = {}; GetClassNameW(c, cls, 40);
+        const LONG st = GetWindowLongW(c, GWL_STYLE);
+        std::string e = "{\"i\":" + std::to_string(id);
+        if (!_wcsicmp(cls, L"Button")) {
+            const int bt = st & BS_TYPEMASK;
+            if (bt == BS_GROUPBOX) continue;
+            const bool chk = bt == BS_CHECKBOX || bt == BS_AUTOCHECKBOX || bt == BS_RADIOBUTTON || bt == BS_AUTORADIOBUTTON || bt == BS_3STATE || bt == BS_AUTO3STATE || (st & BS_PUSHLIKE);
+            e += ",\"c\":\"" + std::string(chk ? "k" : "b") + "\",\"t\":" + jS(winText(c));
+            if (chk) e += ",\"k\":" + std::to_string((int)SendMessageW(c, BM_GETCHECK, 0, 0));
+        } else if (!_wcsicmp(cls, L"Edit")) {
+            e += ",\"c\":\"e\",\"t\":" + jS(winText(c)) + ",\"n\":" + std::to_string((st & ES_NUMBER) ? 1 : 0);
+        } else if (!_wcsicmp(cls, L"ComboBox")) {
+            const int n = (int)SendMessageW(c, CB_GETCOUNT, 0, 0), sel = (int)SendMessageW(c, CB_GETCURSEL, 0, 0);
+            e += ",\"c\":\"c\",\"s\":" + std::to_string(sel) + ",\"o\":[";
+            for (int k = 0; k < n; k++) { int L = (int)SendMessageW(c, CB_GETLBTEXTLEN, k, 0); std::wstring t((size_t)std::max(0, L), L'\0'); if (L > 0) SendMessageW(c, CB_GETLBTEXT, k, (LPARAM)&t[0]); if (k) e += ','; e += jS(t); }
+            e += "],\"ed\":" + std::to_string((st & 3) == CBS_DROPDOWN ? 1 : 0);
+            if ((st & 3) == CBS_DROPDOWN) e += ",\"t\":" + jS(winText(c));
+        } else if (!_wcsicmp(cls, L"ListBox")) {
+            const int n = (int)SendMessageW(c, LB_GETCOUNT, 0, 0), sel = (int)SendMessageW(c, LB_GETCURSEL, 0, 0);
+            e += ",\"c\":\"l\",\"s\":" + std::to_string(sel) + ",\"o\":[";
+            for (int k = 0; k < n; k++) { int L = (int)SendMessageW(c, LB_GETTEXTLEN, k, 0); std::wstring t((size_t)std::max(0, L), L'\0'); if (L > 0) SendMessageW(c, LB_GETTEXT, k, (LPARAM)&t[0]); if (k) e += ','; e += jS(t); }
+            e += "]";
+        } else if (!_wcsicmp(cls, L"Static")) {
+            e += ",\"c\":\"s\",\"t\":" + jS(winText(c));
+        } else if (!_wcsicmp(cls, TRACKBAR_CLASSW)) {
+            e += ",\"c\":\"r\",\"p\":" + std::to_string((int)SendMessageW(c, TBM_GETPOS, 0, 0)) + ",\"mx\":" + std::to_string((int)SendMessageW(c, TBM_GETRANGEMAX, 0, 0));
+        } else if (!_wcsicmp(cls, HOTKEY_CLASSW)) {
+            e += ",\"c\":\"h\",\"p\":" + std::to_string((int)SendMessageW(c, HKM_GETHOTKEY, 0, 0));
+        } else if (!_wcsicmp(cls, WC_LISTVIEWW) && id == IDE_TRKLIST) {
+            continue;                                                // tracks: in the editor section
+        } else continue;
+        e += ",\"e\":" + std::to_string(IsWindowEnabled(c) ? 1 : 0) + ",\"v\":" + std::to_string(styleVisible(c) ? 1 : 0) + "}";
+        if (!first) o += ','; first = false; o += e;
+    }
+    return o + "]";
+}
+static std::string engQueue() {
+    std::vector<int> sel = queueSelIds();
+    std::string o = "{\"sel\":[";
+    for (size_t i = 0; i < sel.size(); i++) { if (i) o += ','; o += std::to_string(sel[i]); }
+    o += "],\"items\":[";
+    std::lock_guard<std::mutex> l(g_qMtx);
+    bool first = true;
+    for (int id : g_lbIds) for (auto& q : g_queue) if (q.id == id) {
+        if (!first) o += ','; first = false;
+        o += "{\"id\":" + std::to_string(q.id) + ",\"p\":" + jS(q.path) + ",\"o\":" + jS(q.out) + ",\"s\":" + std::to_string(q.state) + ",\"g\":" + jD(q.prog) +
+             ",\"n\":" + jS(q.note) + ",\"a\":" + jD(q.tIn) + ",\"b\":" + jD(q.tOut) + ",\"bl\":" + std::to_string(q.blur ? 1 : 0) + ",\"f\":" + std::to_string(q.fps) + "}";
+    }
+    return o + "]}";
+}
+static std::wstring engPaneHint(int i) {                             // the same words the classic panes show
+    const int k = g_ed.play == 2 ? g_ed.pvFrame : edPvIndexAt(edPosT());
+    if (!g_ed.active) return i == 0 ? L"Drop a video anywhere on this window, or pick a clip in the list." : L"";
+    if (i == 0) return edThumbNear(g_ed.pos) ? L"" : L"Loading...";
+    if (k >= 0) return L"";
+    if (g_ed.rendering) return fmt(L"Rendering the preview... %d%%", g_ed.prevPct);
+    if (g_ed.pv && !g_ed.pv->blurred.empty()) return fmt(L"The preview covers %.2f - %.2f s. Press Preview blur (P) to render this spot.", g_ed.pv->t0, g_ed.pv->t0 + g_ed.pv->blurred.size() / g_ed.pv->outFps);
+    return L"Press Preview blur (P) to render 2.5 s of blur around this spot with your current settings.";
+}
+static int g_engWaveSent = -1;
+static std::string engEditor() {
+    std::string o = "{\"a\":" + std::to_string(g_ed.active ? 1 : 0);
+    if (g_ed.active) {
+        o += ",\"id\":" + std::to_string(g_ed.itemId) + ",\"p\":" + jS(g_ed.path) + ",\"d\":" + jD(g_ed.dur) + ",\"r\":" + jD(g_ed.R) + ",\"fps\":" + std::to_string(g_ed.fps) +
+             ",\"pos\":" + std::to_string(g_ed.pos) + ",\"n\":" + std::to_string((int)g_ed.thumbs.size()) + ",\"in\":" + jD(g_ed.tIn) + ",\"out\":" + jD(g_ed.tOut) +
+             ",\"pl\":" + std::to_string(g_ed.play) + ",\"q\":" + std::to_string(g_ed.quarter ? 1 : 0) + ",\"rn\":" + std::to_string(g_ed.rendering ? 1 : 0) + ",\"pp\":" + std::to_string(g_ed.prevPct) +
+             ",\"ld\":" + std::to_string(g_ed.loading ? 1 : 0) + ",\"gd\":" + std::to_string(g_ed.gopsDone) + ",\"gt\":" + std::to_string(g_ed.gopsTotal) + ",\"wl\":" + std::to_string(g_ed.waveLoading ? 1 : 0) +
+             ",\"ts\":" + std::to_string(g_trkSel);
+        if (g_ed.pv && !g_ed.pv->blurred.empty()) o += ",\"pv0\":" + jD(g_ed.pv->t0) + ",\"pv1\":" + jD(g_ed.pv->t0 + g_ed.pv->blurred.size() / g_ed.pv->outFps);
+        o += ",\"tr\":[";
+        for (size_t i = 0; i < g_ed.tracks.size(); i++) {
+            const EdTrack& t = g_ed.tracks[i]; if (i) o += ',';
+            o += "{\"n\":" + std::to_string(t.num) + ",\"nm\":" + jS(t.name) + ",\"m\":" + std::to_string(edMuted(t.num) ? 1 : 0) + ",\"mo\":" + std::to_string(edMono(t.num) ? 1 : 0) + ",\"dc\":" + std::to_string(t.decodable ? 1 : 0) + "}";
+        }
+        o += "]";
+    }
+    o += ",\"msg\":" + jS(g_ed.msg) + ",\"h0\":" + jS(engPaneHint(0)) + ",\"h1\":" + jS(engPaneHint(1)) + "}";
+    return o;
+}
+static std::string engLibrary() {
+    std::string o = "{\"a\":" + std::to_string(g_lib.active ? 1 : 0) + ",\"gen\":" + std::to_string(g_lib.gen) + ",\"items\":[";
+    HWND lv = H(IDL_LIST); const int n = lv ? ListView_GetItemCount(lv) : 0;
+    for (int r = 0; r < n; r++) {                                   // in the list's order (search applied)
+        LVITEMW li{}; li.mask = LVIF_PARAM | LVIF_STATE; li.stateMask = LVIS_SELECTED; li.iItem = r;
+        if (!ListView_GetItem(lv, &li) || li.lParam < 0 || li.lParam >= (LPARAM)g_lib.all.size()) continue;
+        const LibItem& it = g_lib.all[(size_t)li.lParam];
+        ULARGE_INTEGER u; u.LowPart = it.mt.dwLowDateTime; u.HighPart = it.mt.dwHighDateTime;
+        const int64_t unix = (int64_t)(u.QuadPart / 10000000ULL) - 11644473600LL;
+        if (r) o += ',';
+        o += "{\"x\":" + std::to_string((int)li.lParam) + ",\"p\":" + jS(it.path) + ",\"z\":" + std::to_string(it.size) + ",\"m\":" + std::to_string(unix) +
+             ",\"d\":" + jD(it.dur) + ",\"f\":" + jD(it.fps) + ",\"s\":" + std::to_string((li.state & LVIS_SELECTED) ? 1 : 0) + "}";
+    }
+    return o + "]}";
+}
+static std::string engMisc() {
+    return "{\"rec\":" + std::to_string(recOn() ? 1 : 0) + ",\"clip\":" + std::to_string(g_set.clipping ? 1 : 0) + ",\"page\":" + std::to_string(g_page) +
+           ",\"status\":" + jS(winText(H(IDC_STATUS))) + ",\"live\":" + std::to_string(g_liveTap.intervalMs.load()) + "}";
+}
+static void engTips() {
+    std::string o = "{";
+    bool first = true;
+    for (auto& kv : g_tipText) { if (!first) o += ','; first = false; o += "\"" + std::to_string(kv.first) + "\":" + jS(kv.second); }
+    engWrite("{\"tips\":" + o + "}}");
+}
+static void engWave() {                                               // the waveform: once per clip, when it has loaded
+    if (!g_ed.active || g_ed.waveLoading) return;
+    const int key = g_ed.gen * 64 + (int)g_ed.tracks.size();
+    if (key == g_engWaveSent) return;
+    g_engWaveSent = key;
+    std::string o = "{\"wave\":{\"id\":" + std::to_string(g_ed.itemId) + ",\"per\":" + std::to_string(kEnvPerSec) + ",\"tr\":[";
+    for (size_t i = 0; i < g_ed.tracks.size(); i++) {
+        if (i) o += ','; o += "[";
+        const auto& env = g_ed.tracks[i].env;
+        for (size_t k = 0; k < env.size(); k++) { if (k) o += ','; char b[12]; snprintf(b, sizeof b, "%.3g", env[k]); o += b; }
+        o += "]";
+    }
+    engWrite(o + "]}}");
+}
+static void engSharpTick();
+static void engTick() {                                              // on the engine's UI thread, every 33 ms
+    if (!g_engine) return;
+    engSection(0, "ctl", engControls());
+    engSection(1, "q", engQueue());
+    engSection(2, "ed", engEditor());
+    if (g_page == 1 || g_lib.active) engSection(3, "lib", engLibrary());
+    engSection(4, "misc", engMisc());
+    engWave();
+    engSharpTick();
+}
+// ---- the clip in the app's view, always at full sharpness (up to 1920 px wide; the editor's 416 px pictures are
+// for the classic window only): wherever the playhead goes, the frame there is decoded on a thread of its own - a
+// step forward carries on from the last frame, a jump shows its keyframe at once and then the exact frame - and the
+// last 16 are kept, so going back and forth is instant. Playing, that thread is the player: it decodes ahead and
+// puts each frame up when it's due, at the clip's own frame rate (late ones dropped, never the decoder waiting on
+// the screen). The clip's file is let go as soon as it's closed.
+#define WM_ED_SHARP (WM_APP + 62)
+static void engEdPublish();
+struct EdSharp { int gen = 0, pos = 0; SmallFrame f; bool prov = false; };
+static struct {
+    std::mutex m; std::condition_variable cv; bool started = false, job = false;
+    int gen = -1, pos = -1, mode = 0; double t = 0, jobT = -1, speed = 1; std::wstring path; std::atomic<bool> cancel{false};
+} g_sharp;
+static std::deque<EdSharp> g_sharpCache;                              // newest last (UI thread)
+static EdSharp g_sharpLast;                                           // what's showing (any position)
+static int g_sharpAskGen = -1, g_sharpAskPos = -1; static bool g_sharpOpen = false; static std::atomic<bool> g_sharpPlaying{false};
+static void engSharpWorker() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    std::unique_ptr<ClipScanner> sc; std::wstring open;
+    for (;;) {
+        int gen, pos, mode; double t, speed; std::wstring path;
+        { std::unique_lock<std::mutex> l(g_sharp.m);
+          if (!g_sharp.cv.wait_for(l, std::chrono::seconds(4), [] { return g_sharp.job; })) { l.unlock(); sc.reset(); open.clear(); continue; }   // idle: let the file go
+          g_sharp.job = false; g_sharp.cancel = false;
+          gen = g_sharp.gen; pos = g_sharp.pos; t = g_sharp.t; path = g_sharp.path; mode = g_sharp.mode; speed = g_sharp.speed; g_sharp.jobT = t; }
+        if (path.empty()) { sc.reset(); open.clear(); continue; }       // the clip was closed: its file is free
+        if (!sc || open != path) { sc.reset(new ClipScanner()); open = path; if (!sc->open(path)) { sc.reset(); open.clear(); continue; } sc->cancel = &g_sharp.cancel; }
+        if (mode == 1) {                                                // play
+            bool ok = false;
+            try { ok = sc->playAt(t, speed, 1920, &g_sharp.cancel, [](long long, SmallFrame& f) { engPublishSmall(0, &f); }); } catch (...) { ok = false; }
+            g_sharpPlaying = false;
+            if (!ok && !g_sharp.cancel) { sc.reset(); open.clear(); }
+            continue;
+        }
+        sc->sharpProv = [gen, pos](SmallFrame&& f) {                    // a jump: its keyframe, at once
+            EdSharp* r = new EdSharp(); r->gen = gen; r->pos = pos; r->f = std::move(f); r->prov = true;
+            if (!PostMessageW(g_wnd, WM_ED_SHARP, 0, (LPARAM)r)) delete r;
+        };
+        EdSharp* r = new EdSharp(); r->gen = gen; r->pos = pos;
+        bool ok = false;
+        try { ok = sc->sharpAt(t, 1920, r->f); } catch (...) { ok = false; }
+        sc->sharpProv = nullptr;
+        if (!ok || r->f.w <= 0 || !PostMessageW(g_wnd, WM_ED_SHARP, 0, (LPARAM)r)) delete r;
+        if (!ok && !g_sharp.cancel) { sc.reset(); open.clear(); }      // a fresh decoder next time
+    }
+}
+static const SmallFrame* engSharpFor(int pos) {                       // a kept sharp frame for pos
+    for (auto it = g_sharpCache.rbegin(); it != g_sharpCache.rend(); ++it) if (it->gen == g_ed.gen && it->pos == pos) return &it->f;
+    return nullptr;
+}
+static void engSharpAsk(const std::wstring& path, int gen, int pos, double t, int mode = 0, double speed = 1) {
+    { std::lock_guard<std::mutex> l(g_sharp.m);
+      if (mode == 1 || g_sharp.mode == 1 || (g_sharp.jobT >= 0 && (t < g_sharp.jobT || t > g_sharp.jobT + 1.0))) g_sharp.cancel = true;   // a jump (or play / stop): drop what's under way
+      g_sharp.gen = gen; g_sharp.pos = pos; g_sharp.t = t; g_sharp.path = path; g_sharp.mode = mode; g_sharp.speed = speed; g_sharp.job = true;
+      if (!g_sharp.started) { g_sharp.started = true; std::thread(engSharpWorker).detach(); } }
+    g_sharp.cv.notify_one();
+}
+static void engSharpTick() {
+    if (!g_ed.active) {
+        if (g_sharpOpen) { g_sharpOpen = false; g_sharpCache.clear(); g_sharpLast = EdSharp(); g_sharpAskGen = g_sharpAskPos = -1; g_sharpPlaying = false; engSharpAsk(L"", -1, -1, 0); }
+        return;
+    }
+    if (g_ed.dur <= 0 || g_ed.play == 2) return;
+    if (!g_sharpCache.empty() && g_sharpCache.back().gen != g_ed.gen) { g_sharpCache.clear(); }
+    if (g_sharpLast.gen != g_ed.gen && g_sharpLast.f.w > 0) { g_sharpLast = EdSharp(); engPublishSmall(0, nullptr); }   // another clip: nothing of the last one
+    g_sharpOpen = true;
+    if (g_ed.play == 1) {                                               // playing: the player has it
+        if (!g_sharpPlaying) { g_sharpPlaying = true; g_sharpAskGen = -1; engSharpAsk(g_ed.path, g_ed.gen, g_ed.pos, edPosT(), 1, g_ed.quarter ? 0.25 : 1.0); }
+        return;
+    }
+    if (g_sharpPlaying) { g_sharpPlaying = false; g_sharpAskGen = -1; { std::lock_guard<std::mutex> l(g_sharp.m); g_sharp.cancel = true; } }
+    if (g_sharpAskGen == g_ed.gen && g_sharpAskPos == g_ed.pos) return;
+    g_sharpAskGen = g_ed.gen; g_sharpAskPos = g_ed.pos;
+    if (const SmallFrame* f = engSharpFor(g_ed.pos)) { (void)f; engEdPublish(); return; }   // already kept
+    engSharpAsk(g_ed.path, g_ed.gen, g_ed.pos, edPosT());
+}
+static void engOnSharp(EdSharp* r) {
+    if (r->gen == g_ed.gen && g_ed.active && !g_sharpPlaying) {
+        if (!r->prov) { g_sharpCache.push_back(*r); while (g_sharpCache.size() > 16) g_sharpCache.pop_front(); }
+        if (!r->prov || r->pos == g_ed.pos) { g_sharpLast = std::move(*r); engEdPublish(); }
+    }
+    delete r;
+}
+// the editor's two pictures (called whenever the classic window would repaint its panes)
+static void engEdPublish() {
+    if (!g_engine) return;
+    const int k = g_ed.play == 2 ? g_ed.pvFrame : edPvIndexAt(edPosT());
+    const SmallFrame* f0 = nullptr; const SmallFrame* f1 = nullptr;
+    if (g_ed.active) {
+        if (g_ed.play == 2 && k >= 0) f0 = &g_ed.pv->orig[(size_t)k];
+        else if (g_sharpPlaying) f0 = nullptr;                           // the player puts its own frames up
+        else if (const SmallFrame* sf = engSharpFor(g_ed.pos)) f0 = sf;
+        else if (g_sharpLast.gen == g_ed.gen && g_sharpLast.f.w > 0) f0 = &g_sharpLast.f;   // the nearest sharp one until the exact one is in
+        else f0 = nullptr;
+        if (k >= 0) f1 = &g_ed.pv->blurred[(size_t)k];
+    }
+    if (!(g_sharpPlaying && g_ed.play != 2)) engPublishSmall(0, f0);
+    engPublishSmall(1, f1);
+}
+// a library thumbnail, as NV12 in a line of its own (base64)
+static void engLibThumb(int index, const SmallFrame& f) {
+    if (!g_engine || f.w <= 0) return;
+    static const char* b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::vector<uint8_t> raw(f.y); raw.insert(raw.end(), f.uv.begin(), f.uv.end());
+    std::string o = "{\"thumb\":{\"x\":" + std::to_string(index) + ",\"w\":" + std::to_string(f.w) + ",\"h\":" + std::to_string(f.h) + ",\"d\":\"";
+    o.reserve(o.size() + raw.size() * 4 / 3 + 8);
+    size_t i = 0;
+    for (; i + 2 < raw.size(); i += 3) { uint32_t v = (raw[i] << 16) | (raw[i + 1] << 8) | raw[i + 2]; o += b64[v >> 18]; o += b64[(v >> 12) & 63]; o += b64[(v >> 6) & 63]; o += b64[v & 63]; }
+    if (i < raw.size()) { uint32_t v = raw[i] << 16; if (i + 1 < raw.size()) v |= raw[i + 1] << 8; o += b64[v >> 18]; o += b64[(v >> 12) & 63]; o += i + 1 < raw.size() ? b64[(v >> 6) & 63] : '='; o += '='; }
+    engWrite(o + "\"}}");
+}
+
+// ---- input
+static std::vector<std::wstring> engSplit(const std::string& line) {
+    std::vector<std::wstring> out; std::string cur;
+    for (size_t i = 0; i < line.size(); i++) {
+        char c = line[i];
+        if (c == '\\' && i + 1 < line.size()) { char n = line[++i]; cur += n == 't' ? '\t' : n == 'n' ? '\n' : n; continue; }
+        if (c == '\t') { out.push_back(utf8to16(cur)); cur.clear(); continue; }
+        if (c != '\r') cur += c;
+    }
+    out.push_back(utf8to16(cur));
+    return out;
+}
+static void engReader() {
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    std::string buf; char tmp[8192]; DWORD n = 0;
+    while (h && h != INVALID_HANDLE_VALUE && ReadFile(h, tmp, sizeof tmp, &n, nullptr) && n > 0) {
+        buf.append(tmp, n);
+        size_t p;
+        while ((p = buf.find('\n')) != std::string::npos) { PostMessageW(g_wnd, WM_ENGINE_CMD, 0, (LPARAM)new std::string(buf.substr(0, p))); buf.erase(0, p + 1); }
+    }
+    PostMessageW(g_wnd, WM_CLOSE, 0, 0);                            // the app closed its end: quit (recordings are saved first)
+}
+static void engNotify(int id, int code) { SendMessageW(g_wnd, WM_COMMAND, MAKEWPARAM(id, code), (LPARAM)H(id)); }
+static void engSet(int id, const std::wstring& v) {
+    HWND c = H(id); if (!c) return;
+    wchar_t cls[40] = {}; GetClassNameW(c, cls, 40);
+    if (!_wcsicmp(cls, L"Button")) { SendMessageW(c, BM_SETCHECK, _wtoi(v.c_str()) ? BST_CHECKED : BST_UNCHECKED, 0); engNotify(id, BN_CLICKED); }
+    else if (!_wcsicmp(cls, L"Edit")) { SetWindowTextW(c, v.c_str()); engNotify(id, EN_CHANGE); engNotify(id, EN_KILLFOCUS); }
+    else if (!_wcsicmp(cls, L"ComboBox")) {
+        const LONG st = GetWindowLongW(c, GWL_STYLE);
+        if ((st & 3) == CBS_DROPDOWN && !v.empty() && v[0] == L'=') { SetWindowTextW(c, v.c_str() + 1); engNotify(id, CBN_EDITCHANGE); engNotify(id, CBN_KILLFOCUS); }
+        else { SendMessageW(c, CB_SETCURSEL, _wtoi(v.c_str()), 0); engNotify(id, CBN_SELCHANGE); engNotify(id, CBN_CLOSEUP); }
+    }
+    else if (!_wcsicmp(cls, L"ListBox")) { SendMessageW(c, LB_SETCURSEL, _wtoi(v.c_str()), 0); engNotify(id, LBN_SELCHANGE); }
+    else if (!_wcsicmp(cls, TRACKBAR_CLASSW)) { SendMessageW(c, TBM_SETPOS, TRUE, _wtoi(v.c_str())); SendMessageW(g_wnd, WM_HSCROLL, MAKEWPARAM(TB_ENDTRACK, 0), (LPARAM)c); }
+    else if (!_wcsicmp(cls, HOTKEY_CLASSW)) { SendMessageW(c, HKM_SETHOTKEY, (WPARAM)_wtoi(v.c_str()), 0); engNotify(id, EN_CHANGE); }
+}
+static void engCommand(const std::string& line) {
+    std::vector<std::wstring> a = engSplit(line);
+    if (a.empty()) return;
+    const std::wstring& op = a[0];
+    auto I = [&](size_t k) { return k < a.size() ? _wtoi(a[k].c_str()) : 0; };
+    auto D = [&](size_t k) { return k < a.size() ? _wtof(a[k].c_str()) : 0.0; };
+    if (op == L"click") { const int id = I(1); HWND c = H(id); if (c && IsWindowEnabled(c)) engNotify(id, BN_CLICKED); }
+    else if (op == L"set" && a.size() >= 3) {
+        engSet(I(1), a[2]);
+        if (I(1) == IDC_RES) {                                      // kept in Clipper.ini at once (used from the next start)
+            wchar_t rb[64]; GetWindowTextW(H(IDC_RES), rb, 64); int w = 0, h = 0;
+            if (swscanf(rb, L"%dx%d", &w, &h) == 2 && w >= 128 && h >= 128 && w <= 8192 && h <= 8192) { g_set.outW = w & ~1; g_set.outH = h & ~1; } else { g_set.outW = g_set.outH = 0; }
+            saveSettings(g_set);
+        }
+    }
+    else if (op == L"page") { setPage(I(1)); }
+    else if (op == L"qsel") {
+        std::set<int> want; for (size_t k = 1; k < a.size(); k++) if (!a[k].empty()) want.insert(_wtoi(a[k].c_str()));
+        HWND lb = H(IDC_QUEUE); SendMessageW(lb, LB_SETSEL, FALSE, -1);
+        for (size_t r = 0; r < g_lbIds.size(); r++) if (want.count(g_lbIds[r])) SendMessageW(lb, LB_SETSEL, TRUE, (LPARAM)r);
+        if (want.empty()) g_openItemId = 0;
+        engNotify(IDC_QUEUE, LBN_SELCHANGE);
+    }
+    else if (op == L"qact") {                                       // open | out | show | copy  (the clip list's right-click menu)
+        std::wstring orig, out; const int id = I(1);
+        { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.id == id) { orig = q.path; if (q.state == Q_DONE) out = q.out; } }
+        if (a.size() > 2 && a[2] == L"open") openInPlayer(orig);
+        else if (a.size() > 2 && a[2] == L"out") openInPlayer(out);
+        else if (a.size() > 2 && a[2] == L"show") queueShow();
+        else if (a.size() > 2 && a[2] == L"copy") queueCopy();
+    }
+    else if (op == L"seek") { if (g_ed.active) { edStop(); edSetPos((int)std::lround(D(1) * g_ed.R), false); } }
+    else if (op == L"step") { if (g_ed.active) { edStop(); edSetPos(g_ed.pos + I(1), false); } }
+    else if (op == L"play") { if (g_ed.active) edPlay(); }
+    else if (op == L"stop") edStop();
+    else if (op == L"preview") { if (g_ed.active) edPreview(); }
+    else if (op == L"queue") { if (g_ed.active) edQueue(); }
+    else if (op == L"trk") edToggleTrack(I(1), I(2) != 0);
+    else if (op == L"mono") {
+        if (g_ed.active && I(1) >= 0 && I(1) < (int)g_ed.tracks.size()) { g_trkSel = I(1); SendMessageW(H(IDE_TRKMONO), BM_SETCHECK, I(2) ? BST_CHECKED : BST_UNCHECKED, 0); edToggleMono(); }
+    }
+    else if (op == L"lsel") {
+        std::set<int> want; for (size_t k = 1; k < a.size(); k++) if (!a[k].empty()) want.insert(_wtoi(a[k].c_str()));
+        HWND lv = H(IDL_LIST); const int n = ListView_GetItemCount(lv);
+        for (int r = 0; r < n; r++) { LVITEMW li{}; li.mask = LVIF_PARAM; li.iItem = r; ListView_GetItem(lv, &li); ListView_SetItemState(lv, r, want.count((int)li.lParam) ? LVIS_SELECTED : 0, LVIS_SELECTED); }
+    }
+    else if (op == L"add") { std::vector<std::wstring> p(a.begin() + 1, a.end()); p.erase(std::remove(p.begin(), p.end(), L""), p.end()); if (!p.empty()) addPaths(p, false, false); }
+    else if (op == L"focus") SendMessageW(g_wnd, WM_ACTIVATEAPP, I(1) ? TRUE : FALSE, 0);
+    else if (op == L"live") g_liveTap.intervalMs = I(1);
+    else if (op == L"tips") engTips();
+    else if (op == L"trkmove") {                                    // recording tracks: drag to a new place
+        const int i = I(1), j = I(2), n = (int)g_trackSpecs.size();
+        if (i >= 0 && i < n && j >= 0 && j < n && i != j) {
+            g_trackMono.resize(n, 0);
+            auto sp = g_trackSpecs[i]; auto mo = g_trackMono[i];
+            g_trackSpecs.erase(g_trackSpecs.begin() + i); g_trackMono.erase(g_trackMono.begin() + i);
+            g_trackSpecs.insert(g_trackSpecs.begin() + j, sp); g_trackMono.insert(g_trackMono.begin() + j, mo);
+            refreshTracks(); SendMessageW(H(IDC_TRACKS), LB_SETCURSEL, j, 0);
+            status(fmt(L"Track %d is now track %d - press Apply & restart.", i + 1, j + 1));
+        }
+    }
+    else if (op == L"trkadd") { SendMessageW(H(IDC_DEVS), CB_SETCURSEL, I(1), 0); engNotify(IDC_ADD, BN_CLICKED); }
+    else if (op == L"trkdel") { SendMessageW(H(IDC_TRACKS), LB_SETCURSEL, I(1), 0); engNotify(IDC_REM, BN_CLICKED); }
+    else if (op == L"trkmono") {
+        SendMessageW(H(IDC_TRACKS), LB_SETCURSEL, I(1), 0);
+        SendMessageW(H(IDC_TRKMONO), BM_SETCHECK, I(2) ? BST_CHECKED : BST_UNCHECKED, 0); engNotify(IDC_TRKMONO, BN_CLICKED);
+    }
+    else if (op == L"quit") DestroyWindow(g_wnd);
+}
+// a crash leaves its code, address and module offset in engine.log (stderr), so it can be found
+static LONG WINAPI engCrash(EXCEPTION_POINTERS* x) {
+    char b[400]; HMODULE m = nullptr; void* at = x->ExceptionRecord->ExceptionAddress; wchar_t mn[MAX_PATH] = L"?";
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)at, &m);
+    if (m) GetModuleFileNameW(m, mn, MAX_PATH);
+    const wchar_t* base = wcsrchr(mn, L'\\'); base = base ? base + 1 : mn;
+    int n = snprintf(b, sizeof b, "ENGINE CRASH: code 0x%08lX at %ls+0x%llX (info %llX %llX)\n", (unsigned long)x->ExceptionRecord->ExceptionCode, base,
+                     (unsigned long long)((uint8_t*)at - (uint8_t*)m), (unsigned long long)(x->ExceptionRecord->NumberParameters > 0 ? x->ExceptionRecord->ExceptionInformation[0] : 0),
+                     (unsigned long long)(x->ExceptionRecord->NumberParameters > 1 ? x->ExceptionRecord->ExceptionInformation[1] : 0));
+    DWORD w = 0; WriteFile(GetStdHandle(STD_ERROR_HANDLE), b, (DWORD)std::max(0, n), &w, nullptr);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static void engStart() {
+    SetUnhandledExceptionFilter(engCrash);
+    engShmOpen();
+    g_liveTap.wanted = []() { EngSlot* s = engSlot(2); return s && s->taken == s->seq; };   // the app took the last one
+    g_liveTap.publish = [](const uint8_t* y, int pitch, int w, int h, int64_t k) { engPublish(2, y, y + (size_t)pitch * h, pitch, w, h, k); };
+    SetTimer(g_wnd, 61, 33, nullptr);
+    std::thread(engReader).detach();
+    engWrite("{\"hello\":1}");
+    engTips();
+}

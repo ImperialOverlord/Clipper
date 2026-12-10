@@ -1526,6 +1526,42 @@ static inline bool mfDecodeRun(MkvReader& rd, gmf::MfVideoDecoder& d, const std:
     return true;
 }
 
+// ---- live view of a blend's output (the app's Live page). The blend calls tap() for every output frame; a frame is copied only
+// when one is due (the chosen interval) and the viewer has taken the last one, so a blend never waits for the viewer. GPU frames
+// go to pinned memory with an async copy on the blend's own stream (no stall); the next tap hands the finished copy over.
+struct LiveTap {
+    std::atomic<int> intervalMs{-1};                                   // -1 off, 0 every newest frame (at most ~60 a second), else ms
+    std::function<bool()> wanted;                                      // the viewer has taken the last frame
+    std::function<void(const uint8_t*, int, int, int, int64_t)> publish;   // (NV12, pitch, w, h, output index)
+    int64_t lastMs = 0;
+    bool due() {
+        const int iv = intervalMs.load(); if (iv < 0 || !publish) return false;
+        const int64_t now = (int64_t)GetTickCount64(); if (now - lastMs < (iv == 0 ? 16 : iv)) return false;
+        if (wanted && !wanted()) return false;
+        lastMs = now; return true;
+    }
+};
+static LiveTap g_liveTap;
+typedef CUresult (CUDAAPI* PFN_cuMemHostAlloc_t)(void**, size_t, unsigned int);
+typedef CUresult (CUDAAPI* PFN_cuMemFreeHost_t)(void*);
+struct LiveGpuCopy {                                                    // one in-flight GPU -> pinned copy
+    void* host = nullptr; size_t cap = 0; CUevent ev = nullptr; bool busy = false; int pitch = 0, w = 0, h = 0; int64_t k = 0;
+    PFN_cuMemHostAlloc_t hostAlloc = nullptr; PFN_cuMemFreeHost_t freeHost = nullptr;
+    void release(CudaFunctions* cu) { if (host && freeHost) freeHost(host); host = nullptr; cap = 0; if (ev && cu) cu->cuEventDestroy(ev); ev = nullptr; busy = false; }
+    // the last copy, if finished, to the viewer; then maybe start the next one
+    void step(CudaFunctions* cu, uint64_t dev, int P, int W, int H, int64_t k2) {
+        if (busy && cu->cuEventQuery(ev) == CUDA_SUCCESS) { busy = false; if (g_liveTap.publish) g_liveTap.publish((const uint8_t*)host, pitch, w, h, k); }
+        if (busy || !g_liveTap.due()) return;
+        if (!hostAlloc) { HMODULE m = GetModuleHandleW(L"nvcuda.dll"); if (m) { hostAlloc = (PFN_cuMemHostAlloc_t)GetProcAddress(m, "cuMemHostAlloc"); freeHost = (PFN_cuMemFreeHost_t)GetProcAddress(m, "cuMemFreeHost"); } }
+        const size_t need = (size_t)P * H * 3 / 2;
+        if (need > cap) { if (host && freeHost) freeHost(host); host = nullptr; cap = 0; if (!hostAlloc || hostAlloc(&host, need, 0) != CUDA_SUCCESS) { host = nullptr; return; } cap = need; }
+        if (!ev && cu->cuEventCreate(&ev, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS) { ev = nullptr; return; }
+        CUDA_MEMCPY2D m{}; m.srcMemoryType = CU_MEMORYTYPE_DEVICE; m.srcDevice = (CUdeviceptr)dev; m.srcPitch = P;
+        m.dstMemoryType = CU_MEMORYTYPE_HOST; m.dstHost = host; m.dstPitch = P; m.WidthInBytes = W; m.Height = H + H / 2;
+        if (cu->cuMemcpy2DAsync(&m, 0) != CUDA_SUCCESS || cu->cuEventRecord(ev, 0) != CUDA_SUCCESS) return;
+        busy = true; pitch = P; w = W; h = H; k = k2;
+    }
+};
 struct BlendRun {
     // inputs
     MkvReader rd; const MkvTrackInfo* vt = nullptr; double srcFps = 0; int W = 0, H = 0, P = 0; int64_t firstT = INT64_MIN;
@@ -1560,6 +1596,7 @@ struct BlendRun {
     MonoBlock* monoFor(uint64_t tn) { auto it = monos.find(tn); return it == monos.end() ? nullptr : it->second.get(); }
     PreviewSink* prev = nullptr; int prevS = 1; std::vector<uint8_t> prevHost; std::map<int64_t, SmallFrame> prevOrig;
     bool av1 = false;                                                  // the encoder makes AV1 (else HEVC)
+    LiveGpuCopy live;                                                  // the Live page's copy of the output
     void rangeStart(int64_t firstAcc) {                                // the first fed frame is known: which outputs are kept
         if (!rTrim) { k0 = 0; kEnd = INT64_MAX; aShift = 0; aEnd = INT64_MAX; return; }
         k0 = std::max<int64_t>(0, (int64_t)std::ceil((double)(rA - firstAcc) * outFps / 1000.0 - 1e-9));
@@ -1591,6 +1628,7 @@ struct BlendRun {
             nv.nvEncDestroyEncoder(enc);
         }
         if (cu) for (int i = 0; i < NP; i++) { if (slotEv[i]) cu->cuEventDestroy(slotEv[i]); if (outBufs[i]) cu->cuMemFree((CUdeviceptr)outBufs[i]); }
+        if (cu) { if (live.busy && live.ev) cu->cuEventSynchronize(live.ev); live.release(cu); }
         cb.reset();
         if (ctx && cu) cu->cuCtxDestroy(ctx);
         if (cv) cuvid_free_functions(&cv);
@@ -1668,6 +1706,7 @@ struct BlendRun {
                 nv12Small(y, y + (size_t)P * H, P, W, H, prevS, prev->blurred[(size_t)k]); nAssigned++; nOut = std::max(nOut, k + 1);
                 return true;
             }
+            if (g_liveTap.due()) g_liveTap.publish(y, P, W, H, k);       // in memory already: straight to the viewer
             { ScopedTime tw{times.enc}; if (!me->encode(y, y + (size_t)P * H, P, k, hpk)) { err = me->err; return false; } }
             nAssigned++; nOut = std::max(nOut, k + 1);
             return writeHostPkts();
@@ -1680,6 +1719,7 @@ struct BlendRun {
         }
         int sl = (int)(nAssigned % npool);
         if (outBufs[sl] != buf) { err = L"internal: output slot mismatch"; return false; }
+        if (g_liveTap.intervalMs.load() >= 0) live.step(cu, buf, P, W, H, k);   // Live page: async copy, never waits
         if (!slotEv[sl] && cu->cuEventCreate(&slotEv[sl], CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS) { err = L"GPU error."; return false; }
         if (cu->cuEventRecord(slotEv[sl], 0) != CUDA_SUCCESS) { err = L"GPU error."; return false; }
         if (!submitPending()) return false;                                // previous frame: its blending has had a whole frame to finish
@@ -2352,6 +2392,7 @@ struct ClipScanner {
     // focused scan (scanFocused): picture slots at rate R, filled once each
     bool focused = false; double R = 30; std::vector<char> filled; std::vector<std::pair<int, SmallFrame>> pend;
     ~ClipScanner() {
+        if (spr && cv) cv->cuvidDestroyVideoParser(spr);
         if (parser && cv) cv->cuvidDestroyVideoParser(parser);
         if (dec && cv) cv->cuvidDestroyDecoder(dec);
         if (ctx && cu) cu->cuCtxDestroy(ctx);
@@ -2408,12 +2449,20 @@ struct ClipScanner {
         return 1;
     }
     // focused scan: the decoder's output is already small (tw x th), copied straight into the slot round(t * R) if still empty
+    // the sharp picture / the player: only the pictures wanted are copied off the GPU (seeking decodes the rest and
+    // drops them as they come out); the player gets each one handed over, in time
+    long long sharpWant = -1; bool sharpProvDone = true; std::function<void(SmallFrame&&)> sharpProv;
+    std::function<bool(long long, SmallFrame&)> playCb; SmallFrame playBuf;
     int focusedFrame(CUVIDPARSERDISPINFO* di, double t) {
         long long idx = std::llround(t * R); if (idx < 0 || idx >= (long long)filled.size() || filled[(size_t)idx]) return 1;
+        const bool prov = !playCb && sharpWant >= 0 && !sharpProvDone && sharpProv && idx != sharpWant;
+        if (playCb) { if (idx < sharpWant) return 1; }
+        else if (sharpWant >= 0 && std::llabs(idx - sharpWant) > 1 && !prov) return 1;
         CUVIDPROCPARAMS vp{}; vp.progressive_frame = di->progressive_frame; vp.top_field_first = di->top_field_first;
         unsigned long long dptr = 0; unsigned int pitch = 0;
         if (cv->cuvidMapVideoFrame(dec, di->picture_index, &dptr, &pitch, &vp) != CUDA_SUCCESS) { failed = true; err = L"NVDEC map failed."; return 0; }
-        SmallFrame f; f.w = tw; f.h = th; f.y.resize((size_t)tw * th); f.uv.resize((size_t)tw * th / 2);
+        SmallFrame local; SmallFrame& f = playCb ? playBuf : local;
+        if (f.w != tw || f.h != th) { f.w = tw; f.h = th; f.y.resize((size_t)tw * th); f.uv.resize((size_t)tw * th / 2); }
         CUDA_MEMCPY2D m{}; m.srcMemoryType = CU_MEMORYTYPE_DEVICE; m.srcDevice = (CUdeviceptr)dptr; m.srcPitch = pitch;
         m.dstMemoryType = CU_MEMORYTYPE_HOST; m.dstHost = f.y.data(); m.dstPitch = tw; m.WidthInBytes = tw; m.Height = th;
         bool ok = cu->cuMemcpy2D(&m) == CUDA_SUCCESS;
@@ -2421,7 +2470,9 @@ struct ClipScanner {
         ok = ok && cu->cuMemcpy2D(&m) == CUDA_SUCCESS;
         cv->cuvidUnmapVideoFrame(dec, dptr);
         if (!ok) { failed = true; err = L"GPU copy failed."; return 0; }
-        filled[(size_t)idx] = 1; pend.push_back({(int)idx, std::move(f)});
+        if (playCb) { if (!playCb(idx, f)) { failed = true; err = L"stopped"; return 0; } return 1; }
+        if (prov) { sharpProvDone = true; sharpProv(std::move(local)); return 1; }
+        filled[(size_t)idx] = 1; pend.push_back({(int)idx, std::move(local)});
         return 1;
     }
     bool feed(CUvideoparser ps_, size_t i, bool first, const std::vector<uint8_t>& ps, int lenSize, std::vector<uint8_t>& pk, std::vector<uint8_t>& ab) {
@@ -2480,6 +2531,157 @@ struct ClipScanner {
             batch(std::move(pend), n - left, n); pend.clear();
         }
         return true;
+    }
+    // sharpAt: the one picture shown at t (s), at most maxW wide. Its decoder carries on between calls: a later
+    // picture in the same keyframe interval continues from where the last call stopped (scrubbing forward and
+    // playing cost a few pictures each), anything else starts again from the keyframe before it.
+    bool sharpInit = false, sharpMf = false; int sharpW = 0;
+    CUvideoparser spr = nullptr; size_t sG = (size_t)-1, sFed = 0;
+    void sharpReset() {
+        if (spr && cv) { cv->cuvidDestroyVideoParser(spr); } spr = nullptr; sG = (size_t)-1; sFed = 0;
+        if (sharpMf) { mdec.discard(); mdec.stopped = false; }
+    }
+    bool sharpAt(double t, int maxW, SmallFrame& out) {
+        if (!sharpSetup(maxW)) return false;
+        return sharpDecode(t, out);
+    }
+    bool sharpSetup(int maxW) {
+        if (!sharpInit || sharpW != maxW) {
+            sharpReset();
+            if (sharpInit && !sharpMf && dec) { cv->cuvidDestroyDecoder(dec); dec = nullptr; }
+            sharpInit = true; sharpW = maxW; focused = true; R = fps;
+            tw = std::min(W, maxW) & ~1; th = (int)std::llround((double)H * tw / W) & ~1; if (tw < 16 || th < 16) { tw = W & ~1; th = H & ~1; }
+            sharpMf = !cudaUsable();
+            if (sharpMf) { if (!mdec.init(!isAvc, W, H, fps)) { err = mdec.err; return false; } }
+            else if (!cu) {
+                if (cuda_load_functions(&cu, nullptr) < 0 || cuvid_load_functions(&cv, nullptr) < 0) { err = L"NVIDIA driver components not found."; return false; }
+                CUdevice d0 = 0;
+                if (cu->cuInit(0) != CUDA_SUCCESS || cu->cuDeviceGet(&d0, 0) != CUDA_SUCCESS || cu->cuCtxCreate(&ctx, 0x04, d0) != CUDA_SUCCESS) { err = L"No CUDA device."; return false; }
+                CUcontext c0; cu->cuCtxPopCurrent(&c0);
+            }
+        }
+        return true;
+    }
+    bool sharpDecode(double t, SmallFrame& out) {
+        filled.assign((size_t)std::ceil(dur * R) + 2, 0); pend.clear(); failed = false;
+        const long long want = std::llround(t * R);
+        sharpWant = want; playCb = nullptr;
+        struct WantOff { long long& w; ~WantOff() { w = -1; } } wantOff{sharpWant};
+        size_t ti = 0; double bd = 1e18;                                  // the block shown at t, and its keyframe
+        for (size_t i = 0; i < vids.size(); i++) { double d = std::fabs((vids[i]->t - t0) / 1000.0 - t); if (d < bd) { bd = d; ti = i; } }
+        size_t g = 0; for (size_t i = 0; i <= ti; i++) if (vids[i]->key) g = i;
+        const bool carryOn = g == sG && ti >= sFed && (sharpMf || spr);   // forward in the same interval
+        sharpProvDone = carryOn || ti - g < 6 || !sharpProv;              // a long way from its keyframe: that shows first
+        const size_t from = carryOn ? sFed : g, e = std::min(vids.size(), ti + 24);
+        if (!carryOn) sharpReset();
+        sG = g;
+        std::vector<uint8_t> ps, pk, ab; int lenSize = 4; blendParamSets(*vt, isAvc, ps, lenSize);
+        bool got = false;
+        auto pick = [&]() { for (auto& p : pend) if (p.first == want || (!got && std::llabs(p.first - want) <= 1)) { out = std::move(p.second); got = true; if (p.first == want) return true; } return false; };
+        if (sharpMf) {
+            auto onFrame = [&](const uint8_t* y, const uint8_t* uv, int pitch, int64_t tms) {
+                long long idx = std::llround((tms - t0) / 1000.0 * R);
+                if (!sharpProvDone && idx != want) {
+                    sharpProvDone = true; SmallFrame f; f.w = tw; f.h = th; f.y.resize((size_t)tw * th); f.uv.resize((size_t)tw * th / 2);
+                    gmf::nv12Scale(y, uv, pitch, W, H, f.y.data(), f.uv.data(), tw, tw, th); sharpProv(std::move(f)); return true;
+                }
+                if (std::llabs(idx - want) > 1) return true;
+                SmallFrame f; f.w = tw; f.h = th; f.y.resize((size_t)tw * th); f.uv.resize((size_t)tw * th / 2);
+                gmf::nv12Scale(y, uv, pitch, W, H, f.y.data(), f.uv.data(), tw, tw, th);
+                pend.push_back({(int)idx, std::move(f)});
+                return idx < want;
+            };
+            mdec.stopped = false;
+            size_t i = from;
+            bool ok = true;
+            for (; i < e && ok && !got; i++) { ok = mfDecodeRun(rd, mdec, vids, i, i + 1, ps, lenSize, onFrame, cancel, err); pick(); if (mdec.stopped) { i++; break; } }
+            sFed = i;
+            if (!ok) sharpReset();
+            if (!got) pick();
+            return got;
+        }
+        cu->cuCtxPushCurrent(ctx);
+        if (!spr) {
+            CUVIDPARSERPARAMS pp{}; pp.CodecType = isAvc ? cudaVideoCodec_H264 : cudaVideoCodec_HEVC; pp.ulMaxNumDecodeSurfaces = 1; pp.ulMaxDisplayDelay = 0;
+            pp.pUserData = this; pp.pfnSequenceCallback = onSeq; pp.pfnDecodePicture = onDecode; pp.pfnDisplayPicture = onDisplay;
+            if (cv->cuvidCreateVideoParser(&spr, &pp) != CUDA_SUCCESS) { spr = nullptr; err = L"NVDEC parser failed."; CUcontext c0; cu->cuCtxPopCurrent(&c0); return false; }
+        }
+        bool ok = true; size_t i = from;
+        for (; i < e && ok; i++) {
+            if (cancel && *cancel) { ok = false; break; }
+            ok = feed(spr, i, i == g, ps, lenSize, pk, ab);
+            if (pick()) { i++; break; }
+        }
+        sFed = i;
+        if (!ok) sharpReset();
+        else if (!got) {                                                   // still held back by the decoder: let it out
+            CUVIDSOURCEDATAPACKET eos{}; eos.flags = CUVID_PKT_ENDOFSTREAM; cv->cuvidParseVideoData(spr, &eos);
+            pick(); sharpReset();
+        }
+        CUcontext c0; cu->cuCtxPopCurrent(&c0);
+        return got;
+    }
+    // playAt: plays from t at speed, handing each picture to show(idx, picture) when it's due (late ones are
+    // dropped, the decoder never waits for the screen); show returns false to stop
+    bool playAt(double t, double speed, int maxW, std::atomic<bool>* stop, const std::function<void(long long, SmallFrame&)>& show) {
+        if (!sharpSetup(maxW)) return false;
+        sharpReset();
+        filled.assign((size_t)std::ceil(dur * R) + 2, 0); pend.clear(); failed = false;
+        const long long want = std::llround(t * R);
+        size_t ti = 0; double bd = 1e18;
+        for (size_t i = 0; i < vids.size(); i++) { double d = std::fabs((vids[i]->t - t0) / 1000.0 - t); if (d < bd) { bd = d; ti = i; } }
+        size_t g = 0; for (size_t i = 0; i <= ti; i++) if (vids[i]->key) g = i;
+        LARGE_INTEGER qf, q0; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
+        HANDLE tmr = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, 0x1F0003);
+        if (!tmr) tmr = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+        bool started = false; LARGE_INTEGER base = q0;
+        auto cb = [&](long long idx, SmallFrame& f) -> bool {
+            if (stop && *stop) return false;
+            if (idx < want) return true;
+            LARGE_INTEGER now; QueryPerformanceCounter(&now);
+            if (!started) { started = true; base = now; }                  // the clock starts at the first picture shown
+            const double due = (double)(idx - want) / (R * speed);
+            double el = (double)(now.QuadPart - base.QuadPart) / qf.QuadPart;
+            if (el > due + 2.0 / (R * speed)) return true;                  // late: dropped
+            while (el < due) {
+                const double left = due - el;
+                if (left > 0.0015 && tmr) { LARGE_INTEGER d; d.QuadPart = -(LONGLONG)((left - 0.0008) * 1e7); SetWaitableTimer(tmr, &d, 0, nullptr, nullptr, FALSE); WaitForSingleObject(tmr, 50); }
+                else SwitchToThread();
+                if (stop && *stop) return false;
+                QueryPerformanceCounter(&now); el = (double)(now.QuadPart - base.QuadPart) / qf.QuadPart;
+            }
+            show(idx, f);
+            return true;
+        };
+        std::vector<uint8_t> ps, pk, ab; int lenSize = 4; blendParamSets(*vt, isAvc, ps, lenSize);
+        bool ok = true;
+        if (sharpMf) {
+            auto onFrame = [&](const uint8_t* y, const uint8_t* uv, int pitch, int64_t tms) {
+                long long idx = std::llround((tms - t0) / 1000.0 * R);
+                if (idx < want) return true;
+                if (playBuf.w != tw || playBuf.h != th) { playBuf.w = tw; playBuf.h = th; playBuf.y.resize((size_t)tw * th); playBuf.uv.resize((size_t)tw * th / 2); }
+                gmf::nv12Scale(y, uv, pitch, W, H, playBuf.y.data(), playBuf.uv.data(), tw, tw, th);
+                return cb(idx, playBuf);
+            };
+            mdec.discard(); mdec.stopped = false;
+            ok = mfDecodeRun(rd, mdec, vids, g, vids.size(), ps, lenSize, onFrame, stop, err);
+            sharpReset();
+        } else {
+            cu->cuCtxPushCurrent(ctx);
+            sharpWant = want; playCb = cb;
+            CUVIDPARSERPARAMS pp{}; pp.CodecType = isAvc ? cudaVideoCodec_H264 : cudaVideoCodec_HEVC; pp.ulMaxNumDecodeSurfaces = 1; pp.ulMaxDisplayDelay = 1;
+            pp.pUserData = this; pp.pfnSequenceCallback = onSeq; pp.pfnDecodePicture = onDecode; pp.pfnDisplayPicture = onDisplay;
+            CUvideoparser pr = nullptr;
+            if (cv->cuvidCreateVideoParser(&pr, &pp) == CUDA_SUCCESS) {
+                for (size_t i = g; i < vids.size() && ok; i++) { if (stop && *stop) break; ok = feed(pr, i, i == g, ps, lenSize, pk, ab); }
+                if (ok && !(stop && *stop)) { CUVIDSOURCEDATAPACKET eos{}; eos.flags = CUVID_PKT_ENDOFSTREAM; cv->cuvidParseVideoData(pr, &eos); }
+                cv->cuvidDestroyVideoParser(pr);
+            } else ok = false;
+            playCb = nullptr; sharpWant = -1; failed = false;
+            CUcontext c0; cu->cuCtxPopCurrent(&c0);
+        }
+        if (tmr) CloseHandle(tmr);
+        return ok;
     }
     // rate: pictures per second of clip; maxW: their width at most
     bool scan(double rate_, int maxW, std::function<void(double)> progress) {

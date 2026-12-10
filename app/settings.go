@@ -1,0 +1,91 @@
+package main
+
+// The app's own settings (how it looks and behaves). Everything Clipper records and exports with stays in the
+// engine's clipper.ini, exactly as before.
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+)
+
+type Settings struct {
+	Theme        string                   `json:"theme"`
+	Glass        GlassSettings            `json:"glass"`
+	LiveMs       int                      `json:"liveMs"`          // live view: -1 off, 0 every newest frame, else every N ms
+	NumericProg  bool                     `json:"numericProgress"` // percentages (as the classic window) instead of the smooth bar
+	ShowPreview  bool                     `json:"showPreview"`     // the blur preview's second view stays open
+	WinX         int                      `json:"winX"`
+	WinY         int                      `json:"winY"`
+	WinW         int                      `json:"winW"`
+	WinH         int                      `json:"winH"`
+	Maximized    bool                     `json:"maximized"`
+	Page         int                      `json:"page"`
+	Custom       []CustomTheme            `json:"customThemes"`
+	BuiltinGlass *GlassSettings           `json:"builtinGlass,omitempty"` // (older versions)
+	SharedGlass  *GlassSettings           `json:"sharedGlass,omitempty"`  // every theme's glass, while one with its own is showing
+	ThemeGlass   map[string]GlassSettings `json:"themeGlass,omitempty"`   // built-in themes given their own glass (Save to theme)
+}
+
+func defaultSettings() Settings {
+	return Settings{Theme: "liquid_blue", Glass: defaultGlass(), LiveMs: 1000, WinW: 0, WinH: 0, Page: pageClips}
+}
+
+func settingsPath() string {
+	d := os.Getenv("APPDATA")
+	if d == "" {
+		d, _ = os.UserConfigDir()
+	}
+	return filepath.Join(d, "Clipper", "app.json")
+}
+
+func loadSettings() Settings {
+	s := defaultSettings()
+	if b, err := os.ReadFile(settingsPath()); err == nil {
+		json.Unmarshal(b, &s)
+	}
+	if s.SharedGlass == nil && s.BuiltinGlass != nil {
+		s.SharedGlass = s.BuiltinGlass
+	}
+	s.BuiltinGlass = nil
+	ok := themes[s.Theme] != nil
+	for _, c := range s.Custom {
+		ok = ok || s.Theme == "c:"+c.ID
+	}
+	if !ok {
+		s.Theme = "liquid_blue"
+	}
+	return s
+}
+
+// saveSettings writes in the background: a slider dragged at full frame rate never waits on the disk
+var saveCh = make(chan Settings, 1)
+
+func init() {
+	go func() {
+		for s := range saveCh {
+			b, _ := json.MarshalIndent(s, "", "  ")
+			p := settingsPath()
+			os.MkdirAll(filepath.Dir(p), 0o755)
+			tmp := p + ".tmp"
+			if os.WriteFile(tmp, b, 0o644) == nil {
+				os.Rename(tmp, p)
+			}
+		}
+	}()
+}
+
+func saveSettings(s Settings) {
+	select {
+	case saveCh <- s:
+	default: // a save is pending: replace it with the newest
+		select {
+		case <-saveCh:
+		default:
+		}
+		select {
+		case saveCh <- s:
+		default:
+		}
+	}
+}

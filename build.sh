@@ -6,3 +6,11 @@ x86_64-w64-mingw32-windres clipper.rc -O coff -o clipper.res
 x86_64-w64-mingw32-clang++ -std=c++17 -O2 -s -static -municode -mwindows -Wall -Wno-unused-variable \
   main.cpp clipper.res -o ../Clipper.exe \
   -ld3d11 -ldxgi -lole32 -luuid -lcomctl32 -lshell32 -luser32 -lgdi32 -lavrt -lwinmm -lcomdlg32 -ladvapi32 -lmfuuid -lwmcodecdspuuid -lruntimeobject
+
+# The app (Go 1.24+, pure Go): Clipper.exe is carried inside it as its engine
+if command -v go >/dev/null 2>&1; then
+  cd ..
+  mkdir -p app/engine && cp Clipper.exe app/engine/ClipperEngine.exe
+  (cd app && x86_64-w64-mingw32-windres app.rc -O coff -o rsrc_windows_amd64.syso && \
+   GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -H windowsgui" -o ../ClipperApp.exe .)
+fi

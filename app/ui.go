@@ -1,0 +1,2124 @@
+package main
+
+// The interface toolkit: immediate-mode widgets drawn by the software renderer, with two passes per frame.
+// The first pass only lays out, handles input and notes each widget's look (a hash); the second paints, and
+// only where something's look changed. So a still window costs nothing, a hover repaints one button, and a
+// burst of clicks is handled one click per pass with none dropped.
+
+import (
+	"fmt"
+	"hash/fnv"
+	"math"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	pageClips = iota
+	pageLive
+	pageLibrary
+	pageRecording
+	pageThemes
+	pageSettings
+	numPages
+)
+
+type rect struct{ x, y, w, h float64 }
+
+func (r rect) has(x, y float64) bool { return x >= r.x && y >= r.y && x < r.x+r.w && y < r.y+r.h }
+func (r rect) inter(o rect) bool {
+	return r.x < o.x+o.w && o.x < r.x+r.w && r.y < o.y+o.h && o.y < r.y+r.h
+}
+func (r rect) union(o rect) rect {
+	if r.w <= 0 || r.h <= 0 {
+		return o
+	}
+	if o.w <= 0 || o.h <= 0 {
+		return r
+	}
+	x0, y0 := math.Min(r.x, o.x), math.Min(r.y, o.y)
+	x1, y1 := math.Max(r.x+r.w, o.x+o.w), math.Max(r.y+r.h, o.y+o.h)
+	return rect{x0, y0, x1 - x0, y1 - y0}
+}
+func (r rect) inset(d float64) rect { return rect{r.x + d, r.y + d, r.w - 2*d, r.h - 2*d} }
+func (r rect) cy() float64          { return r.y + r.h/2 }
+func (r rect) cx() float64          { return r.x + r.w/2 }
+
+type evKind int
+
+const (
+	evMove evKind = iota
+	evDown
+	evUp
+	evWheel
+	evKey
+	evChar
+	evDbl
+	evLeave
+)
+
+type event struct {
+	k    evKind
+	x, y float64
+	btn  int
+	d    float64
+	vk   uintptr
+	mods uintptr // 1 ctrl, 2 shift, 4 alt
+	r    rune
+}
+
+type hit struct {
+	id     string
+	r      rect
+	hand   bool
+	scroll string
+	tip    string
+}
+
+type item struct {
+	id    string
+	r     rect
+	h     uint64
+	glass bool
+	m     float64 // glass: how far around it it reads what's behind (bend + frost)
+}
+
+type scroller struct {
+	pos, target, max float64
+	v                float64
+	drag             bool
+	grabY, grabPos   float64
+}
+
+// popup: U-W-U's GlassMenu (dropdown lists and the right-click menu)
+type popup struct {
+	id       string
+	r        rect // the dropdown button (zero for a right-click menu)
+	at       mPt  // a right-click menu: where
+	opts     []string
+	sel      int // the ticked choice (-1: none)
+	pick     func(i int)
+	speed    float64 // 2.2 for dropdowns (GlassDropdown), 1 for menus
+	t0       float64
+	closing  bool
+	ct0, cop float64
+	fire     int // the chosen item: the menu waits, fades, then acts
+	ft0      float64
+	hov      map[int]float64
+	intro    clickFx
+	click    clickFx
+	clickRow int
+	started  bool
+	scroll   float64
+	box      rect // the body, as last drawn
+	layer    []byte
+}
+
+type textEdit struct {
+	id      string
+	text    []rune
+	caret   int
+	numeric bool
+	commit  func(string)
+	blink   float64
+}
+
+type UI struct {
+	s            float64
+	W, H         int
+	fontR, fontB *ttFont
+	set          Settings
+	gv           glassVars
+	accent       mCol
+	eng          *Engine
+	// input
+	mx, my     float64
+	down       bool
+	events     []event
+	ev         *event
+	hot, act   string
+	clicked    string
+	rclicked   string
+	dbl        string
+	hotScroll  string
+	focusKey   *event
+	hits       []hit
+	prevHits   []hit
+	cursorHand bool
+	// paint tracking
+	items     []item
+	prevItems map[string]item
+	full      bool
+	staticGen uint64
+	rec       bool
+	changed   bool
+	busy      bool
+	// state
+	anim                     map[string]float64
+	animF                    map[string]uint64 // the frame each eased value last moved in (several layout passes per frame move it once)
+	frameNo                  uint64
+	ambient                  bool // only slow ambient motion (the recording light): a lower frame rate is plenty
+	resizing                 bool // the window is being resized: glass in its quick form until it stops
+	frameStart               time.Time
+	glassSpent               time.Duration // time spent on new glass this frame
+	redo                     []rect        // repaint these next frame (glass that got its quick form)
+	twCache                  map[twKey]float64
+	fitCache                 map[fitKey]string
+	scroll                   map[string]*scroller
+	pop                      *popup
+	edit                     *textEdit
+	capture                  string // a hotkey box waiting for keys
+	captureFn                func(code int)
+	tipID                    string
+	tipStart                 time.Time
+	tipText                  string
+	tipAt                    [2]float64
+	toast                    string
+	toastT                   float64
+	t, dt                    float64
+	page                     int
+	pageT                    float64
+	bg                       []byte
+	bgW, bgH                 int
+	bgKey                    string
+	lastInput                time.Time
+	ui                       *appUI // the pages
+	onTheme                  func()
+	placeholder              string   // the next text box's hint when empty
+	back                     *mCanvas // the UI paints here; the window gets what changed (or a transition's mix)
+	win                      *mCanvas
+	tweens                   map[string]*tween
+	ripples                  map[string][]ripple
+	pfx                      *pageIntro
+	intro                    *introFx
+	fxs                      map[string]*clickFx
+	strs                     map[string]string
+	pieceRec                 bool
+	pieces                   []piece
+	noPiece                  int
+	hclip                    *rect   // hits are kept inside this (a scroll area's view)
+	cardRefH                 float64 // > 0: the next card is drawn stretched from one this tall
+	noBudget                 int     // glass is always drawn in full (pictures taken once)
+	opaque                   []rect  // parts of the window something opaque covers whole (the video views)
+	revealing                int     // drawing rows that are unrolling (their glass is never rendered then)
+	picker                   *colorPicker
+	winMin, winMax, winClose func() // (Windows) the title bar's buttons
+	isMax                    func() bool
+	ctrlHeld                 func() bool // (Windows) Ctrl is down and the window is in front
+	grab                     bool        // drawGlass hands its piece back instead of drawing it
+	grabbed                  *glassPiece
+	gsq                      rect    // a squished button: its full box (the glass is cached at that size)
+	glassDY                  float64 // inside a scroll area: its offset (glass is cached by where it sits in the content)
+	wipe                     *wipeFx
+	fxEnd                    bool
+	paintClip                [4]int          // the region being repainted
+	warm                     map[string]bool // pages whose cards and glass are already drawn for this size and theme
+	scratch                  *mCanvas
+	warming                  bool
+	warmAgain                bool
+}
+
+func newUI(e *Engine, set Settings) *UI {
+	u := &UI{s: 1, eng: e, set: set, anim: map[string]float64{}, animF: map[string]uint64{}, scroll: map[string]*scroller{}, prevItems: map[string]item{}, full: true,
+		twCache: map[twKey]float64{}, fitCache: map[fitKey]string{}, tweens: map[string]*tween{}, ripples: map[string][]ripple{}, fxs: map[string]*clickFx{}, strs: map[string]string{}}
+	u.page = set.Page
+	if u.page < 0 || u.page >= numPages {
+		u.page = pageClips
+	}
+	u.pageT = 1
+	u.applyTheme()
+	u.ui = newAppUI(u)
+	return u
+}
+
+func (u *UI) applyTheme() {
+	T = themes[u.baseKey(u.set.Theme)]
+	if T == nil {
+		T = themes["liquid_blue"]
+	}
+	u.accent = T.brand
+	if wi := loadWall(u.set.Glass.Wallpaper); wi != nil && u.set.Glass.AccentAuto { // "From wallpaper"
+		setAccent(true, wi.accent)
+	} else {
+		setAccent(!u.set.Glass.AccentAuto, hx(u.set.Glass.AccentCustom))
+	}
+	if accCustom {
+		u.accent = accRaw // highlights and marks: the accent's colour (white: the text colour, nothing tinted)
+		if accK < .15 {
+			u.accent = T.text
+		}
+	}
+	u.gv = u.set.Glass.vars(T.brand)
+	if accCustom {
+		u.gv = u.set.Glass.vars(hx(hexOf(accCol.R*accK+255*(1-accK), accCol.G*accK+255*(1-accK), accCol.B*accK+255*(1-accK))))
+	}
+	u.staticGen++
+	u.full = true
+	u.bgKey = ""
+	if u.onTheme != nil {
+		u.onTheme()
+	}
+}
+
+func (u *UI) save() {
+	u.stashGlass() // (the glass being edited belongs to this theme, or to every theme)
+	s := u.set
+	s.Custom = append([]CustomTheme(nil), u.set.Custom...)
+	s.ThemeGlass = map[string]GlassSettings{}
+	for k, v := range u.set.ThemeGlass {
+		s.ThemeGlass[k] = v
+	}
+	saveSettings(s)
+}
+
+// ---- the frame
+// frame: input -> layout -> repaint what changed. Returns the parts of the window to show (nil: nothing changed).
+func (u *UI) frame(c *mCanvas, dt float64) []rect {
+	u.dt = dt
+	u.t += dt
+	u.busy = false
+	u.ambient = false
+	u.frameNo++
+	u.frameStart = time.Now()
+	u.glassSpent = 0
+	win := c
+	u.win = win
+	if u.W != c.W || u.H != c.H || u.back == nil {
+		u.W, u.H = c.W, c.H
+		u.full = true
+		u.staticGen++
+		var buf []byte // reuse the old buffer when it's big enough (no clearing: every pixel is repainted)
+		if u.back != nil && cap(u.back.Pix) >= c.W*c.H*4 {
+			buf = u.back.Pix[:c.W*c.H*4]
+		} else {
+			buf = make([]byte, c.W*c.H*4)
+		}
+		u.back = newCanvas(c.W, c.H, buf)
+		u.pfx, u.wipe = nil, nil // a resize ends a transition at once
+	}
+	c = u.back
+	u.ensureBG()
+	// one pass per input event, so a fast burst of clicks never loses one
+	evs := u.events
+	u.events = nil
+	n := 0
+	for i := range evs {
+		e := evs[i]
+		if e.k == evMove && i+1 < len(evs) && evs[i+1].k == evMove {
+			continue // only the last of a run of moves matters
+		}
+		u.handle(e)
+		u.layout(c)
+		n++
+	}
+	if n == 0 {
+		u.layout(c)
+	}
+	if u.changed { // a click changed what's shown: lay out again so the paint matches
+		u.changed = false
+		u.layout(c)
+	}
+	dirty := u.paint(c)
+	if !u.busy && len(dirty) == 0 && u.pfx == nil && u.wipe == nil && u.intro == nil && time.Since(u.lastInput) > 700*time.Millisecond {
+		u.warmUp()
+	}
+	all := []rect{{0, 0, float64(u.W), float64(u.H)}}
+	if u.wipe != nil {
+		u.composeWipe(win)
+		u.busy = true
+		return all
+	}
+	if u.pfx != nil {
+		u.composePage(win)
+		u.busy = true
+		if u.intro != nil {
+			u.intro = nil
+		}
+		return all
+	}
+	if u.intro != nil {
+		if u.composeIntro(win) {
+			u.busy = true
+			return all
+		}
+		copy(win.Pix, c.Pix)
+		return all
+	}
+	if u.fxEnd {
+		u.fxEnd = false
+		copy(win.Pix, c.Pix)
+		return all
+	}
+	for _, d := range dirty {
+		x0, y0 := int(d.x), int(d.y)
+		x1, y1 := min(int(d.x+d.w), u.W), min(int(d.y+d.h), u.H)
+		for y := y0; y < y1; y++ {
+			o := (y*u.W + x0) * 4
+			copy(win.Pix[o:o+(x1-x0)*4], c.Pix[o:o+(x1-x0)*4])
+		}
+	}
+	return dirty
+}
+
+func (u *UI) layout(c *mCanvas) {
+	u.rec = true
+	c.NoDraw = true
+	c.resetClip()
+	u.items = u.items[:0]
+	u.opaque = u.opaque[:0]
+	u.hits = u.hits[:0]
+	u.cursorHand = false
+	u.ui.draw(c)
+	u.drawOverlays(c)
+	c.NoDraw = false
+	u.rec = false
+	u.prevHits = append(u.prevHits[:0], u.hits...)
+	u.clicked, u.rclicked, u.dbl = "", "", ""
+	u.ev = nil
+	// tooltips: after a still moment over something that has one
+	if h := u.hitAt(u.mx, u.my); h != nil && h.tip != "" && !u.down && (u.pop == nil || u.pop.closing) {
+		if u.tipID != h.id {
+			u.tipID, u.tipStart, u.tipText = h.id, time.Now(), h.tip
+		}
+	} else {
+		u.tipID = ""
+	}
+	u.cursorHand = func() bool { h := u.hitAt(u.mx, u.my); return h != nil && h.hand }()
+}
+
+func (u *UI) paint(c *mCanvas) []rect {
+	dirty := u.redo
+	u.redo = nil
+	seen := make(map[string]bool, len(u.items))
+	if !u.full {
+		for _, it := range u.items {
+			seen[it.id] = true
+			if p, ok := u.prevItems[it.id]; !ok {
+				dirty = append(dirty, it.r)
+			} else if p.h != it.h || p.r != it.r {
+				dirty = append(dirty, it.r, p.r)
+				if debugDirty {
+					println("dirty:", it.id)
+				}
+			}
+		}
+		for id, p := range u.prevItems {
+			if !seen[id] {
+				dirty = append(dirty, p.r)
+			}
+		}
+	}
+	clear(u.prevItems)
+	for _, it := range u.items {
+		u.prevItems[it.id] = it
+	}
+	win := rect{0, 0, float64(u.W), float64(u.H)}
+	if u.full {
+		dirty = []rect{win}
+		u.full = false
+	}
+	if len(dirty) == 0 {
+		return nil
+	}
+	// glass reads what's behind it: any glass a change touches is repainted whole, with room for its frost
+	for i := range dirty {
+		for k := 0; k < 2; k++ {
+			for _, it := range u.items {
+				if it.glass && it.r.inter(dirty[i]) {
+					m := it.m
+					dirty[i] = dirty[i].union(rect{it.r.x - m, it.r.y - m, it.r.w + 2*m, it.r.h + 2*m})
+				}
+			}
+		}
+	}
+	// overlapping pieces merge; many pieces (or most of their box) become one box
+	rects := dirty
+	for pass := 0; pass < 3; pass++ {
+		var mg []rect
+		for _, r := range rects {
+			done := false
+			for j := range mg {
+				if mg[j].inter(r) {
+					mg[j] = mg[j].union(r)
+					done = true
+					break
+				}
+			}
+			if !done {
+				mg = append(mg, r)
+			}
+		}
+		rects = mg
+	}
+	var box rect
+	area := 0.0
+	for _, r := range rects {
+		box = box.union(r)
+		area += r.w * r.h
+	}
+	if len(rects) > 6 || area > box.w*box.h*.6 {
+		rects = []rect{box}
+	}
+	var shown []rect
+	for _, r := range rects {
+		r = clipRect(rect{math.Floor(r.x - 2), math.Floor(r.y - 2), math.Ceil(r.w + 4), math.Ceil(r.h + 4)}, win)
+		if r.w <= 0 || r.h <= 0 {
+			continue
+		}
+		u.restoreBG(c, r)
+		c.setClip(r.x, r.y, r.x+r.w, r.y+r.h)
+		u.paintClip = c.clip
+		u.ui.draw(c)
+		u.drawOverlays(c)
+		c.resetClip()
+		shown = append(shown, r)
+	}
+	return shown
+}
+
+func clipRect(r, b rect) rect {
+	x0, y0 := math.Max(r.x, b.x), math.Max(r.y, b.y)
+	x1, y1 := math.Min(r.x+r.w, b.x+b.w), math.Min(r.y+r.h, b.y+b.h)
+	return rect{x0, y0, math.Max(0, x1-x0), math.Max(0, y1-y0)}
+}
+
+// the backdrop, cached per size and theme
+func (u *UI) ensureBG() {
+	g := u.set.Glass
+	grain := g.Grain
+	if u.resizing { // the grain comes back when the resize ends
+		grain = 0
+	}
+	key := T.key + "|" + itoa(u.W) + "x" + itoa(u.H) + "|" + ftoa(grain) + ftoa(g.Dim) + g.Tint + ftoa(g.TintAmt) + "|" + g.Wallpaper + ftoa(g.Blur)
+	if key == u.bgKey && u.bg != nil {
+		return
+	}
+	tint := hx(g.Tint)
+	wblur := g.Blur * u.s
+	if u.resizing {
+		wblur = 0
+	}
+	u.bg = paintBackdrop(u.W, u.H, grain, g.Dim, tint, g.TintAmt, u.bg, loadWall(g.Wallpaper), wblur)
+	u.bgW, u.bgH, u.bgKey = u.W, u.H, key
+	u.full = true
+	u.staticGen++
+}
+
+func (u *UI) restoreBG(c *mCanvas, r rect) {
+	x0, y0 := int(r.x), int(r.y)
+	x1, y1 := min(int(r.x+r.w), u.W), min(int(r.y+r.h), u.H)
+	for y := y0; y < y1; y++ {
+		o := (y*u.W + x0) * 4
+		a, b := x0, x1
+		for _, op := range u.opaque { // what an opaque view covers anyway is left alone (a playing clip repaints only that)
+			if float64(y) >= op.y && float64(y)+1 <= op.y+op.h {
+				oa, ob := int(math.Ceil(op.x)), int(math.Floor(op.x+op.w))
+				if oa <= a && ob >= b {
+					a = b
+				} else if oa <= a && ob > a {
+					a = ob
+				} else if ob >= b && oa < b {
+					b = oa
+				}
+			}
+		}
+		if b > a {
+			copy(c.Pix[o+(a-x0)*4:o+(b-x0)*4], u.bg[(y*u.W+a)*4:(y*u.W+b)*4])
+		}
+	}
+}
+
+// ---- marks and hits
+var debugDirty bool
+
+type hasher struct{ h uint64 }
+
+func newH() *hasher { return &hasher{14695981039346656037} }
+func (h *hasher) f(v ...float64) *hasher {
+	for _, x := range v {
+		b := math.Float64bits(math.Round(x*256) / 256)
+		for i := 0; i < 8; i++ {
+			h.h ^= b & 255
+			h.h *= 1099511628211
+			b >>= 8
+		}
+	}
+	return h
+}
+func (h *hasher) s(v ...string) *hasher {
+	for _, x := range v {
+		f := fnv.New64a()
+		f.Write([]byte(x))
+		h.f(float64(f.Sum64() & 0xFFFFFFFFFFFF))
+	}
+	return h
+}
+func (h *hasher) b(v ...bool) *hasher {
+	for _, x := range v {
+		if x {
+			h.f(1)
+		} else {
+			h.f(0)
+		}
+	}
+	return h
+}
+
+// mark notes how a widget looks this frame (layout pass only)
+func (u *UI) mark(id string, r rect, h uint64) {
+	if u.rec {
+		u.items = append(u.items, item{id: id, r: r, h: h})
+	}
+}
+func (u *UI) markGlass(id string, r rect, h uint64) {
+	if u.rec {
+		band := math.Max(1.5*u.s, math.Min(44*u.s, math.Min(r.w, r.h)*.46))
+		m := band*1.15*u.gv.lensK + 1.5*u.gv.blur*u.s + 8*u.s
+		u.items = append(u.items, item{id: id, r: r, h: h, glass: true, m: m})
+	}
+}
+func (u *UI) addHit(id string, r rect, hand bool, tip string) {
+	if u.hclip != nil {
+		x0, y0 := math.Max(r.x, u.hclip.x), math.Max(r.y, u.hclip.y)
+		x1, y1 := math.Min(r.x+r.w, u.hclip.x+u.hclip.w), math.Min(r.y+r.h, u.hclip.y+u.hclip.h)
+		if x1 <= x0 || y1 <= y0 {
+			return
+		}
+		r = rect{x0, y0, x1 - x0, y1 - y0}
+	}
+	if u.rec {
+		u.hits = append(u.hits, hit{id: id, r: r, hand: hand, tip: tip})
+	}
+}
+func (u *UI) hitAt(x, y float64) *hit {
+	for i := len(u.prevHits) - 1; i >= 0; i-- {
+		if u.prevHits[i].r.has(x, y) {
+			return &u.prevHits[i]
+		}
+	}
+	return nil
+}
+
+// ---- input
+func (u *UI) handle(e event) {
+	u.ev = &e
+	u.lastInput = time.Now()
+	switch e.k {
+	case evMove:
+		u.mx, u.my = e.x, e.y
+		if h := u.hitAt(e.x, e.y); h != nil {
+			u.hot = h.id
+		} else {
+			u.hot = ""
+		}
+	case evLeave:
+		u.hot = ""
+		u.mx, u.my = -1e4, -1e4
+	case evDown, evDbl:
+		u.mx, u.my = e.x, e.y
+		h := u.hitAt(e.x, e.y)
+		id := ""
+		if h != nil {
+			id = h.id
+		}
+		if u.pickerInput(e, id) {
+			return
+		}
+		if p := u.pop; p != nil && !p.closing && p.fire < 0 && !strings.HasPrefix(id, "pop:") {
+			u.closePopup()
+			u.changed = true
+			if id == p.id {
+				return
+			}
+		}
+		if u.edit != nil && id != u.edit.id {
+			u.commitEdit()
+		}
+		if u.capture != "" && id != u.capture {
+			u.capture = ""
+		}
+		if e.btn == 2 {
+			u.rclicked = id
+			return
+		}
+		u.down = true
+		u.act = id
+		u.hot = id
+		if e.k == evDbl {
+			u.dbl = id
+		}
+	case evUp:
+		u.mx, u.my = e.x, e.y
+		h := u.hitAt(e.x, e.y)
+		if e.btn == 0 {
+			if h != nil && h.id == u.act && u.act != "" {
+				u.clicked = u.act
+			}
+			u.down = false
+			for _, sc := range u.scroll {
+				sc.drag = false
+			}
+			u.act = ""
+		}
+	case evWheel:
+		for i := len(u.prevHits) - 1; i >= 0; i-- {
+			hh := u.prevHits[i]
+			if hh.r.has(e.x, e.y) && strings.HasPrefix(hh.id, "scroll:") {
+				if sc := u.scroll[hh.id[7:]]; sc != nil {
+					sc.target = clampF(sc.target-e.d*120*u.s, 0, sc.max)
+					u.busy = true
+				}
+				break
+			}
+		}
+		if u.pop != nil && u.pop.box.has(e.x, e.y) {
+			u.pop.scroll -= e.d * 3
+		}
+	case evKey:
+		if u.capture != "" {
+			u.captureKey(e)
+			return
+		}
+		if u.edit != nil {
+			u.editKey(e)
+			return
+		}
+		if u.pickerKey(e) {
+			return
+		}
+		if e.vk == 0x1B && u.pop != nil {
+			u.closePopup()
+			return
+		}
+		u.ui.key(e)
+	case evChar:
+		if u.edit != nil {
+			u.editChar(e.r)
+		}
+	}
+}
+
+func (u *UI) pressed(id string) bool { return u.down && u.act == id }
+func (u *UI) hovered(id string) bool { return u.hot == id && (!u.down || u.act == id) }
+
+// ease: a value that eases towards target at the display's own rate (Motion scales the time)
+func (u *UI) ease(key string, target, rate float64) float64 {
+	v, ok := u.anim[key]
+	if !ok {
+		u.anim[key] = target
+		return target
+	}
+	if !u.rec || u.animF[key] == u.frameNo {
+		return v
+	}
+	u.animF[key] = u.frameNo
+	k := speedOf(u.set.Glass.Motion)
+	if k <= 0.001 {
+		v = target
+	} else {
+		v = target + (v-target)*math.Exp(-rate/k*u.dt)
+	}
+	if math.Abs(v-target) < 0.002 {
+		v = target
+	} else {
+		u.busy = true
+	}
+	u.anim[key] = v
+	return v
+}
+
+func (u *UI) say(s string) { u.toast, u.toastT = s, 3.5 }
+
+// ---- text
+func (u *UI) font(bold bool) *ttFont {
+	if bold && u.fontB != nil {
+		return u.fontB
+	}
+	return u.fontR
+}
+
+type twKey struct {
+	s    string
+	px   float64
+	bold bool
+}
+type fitKey struct {
+	s     string
+	px, w float64
+	bold  bool
+}
+
+// tw: text width, remembered (layout measures the same labels every frame)
+func (u *UI) tw(text string, px float64, bold bool) float64 {
+	k := twKey{text, px * u.s, bold}
+	if v, ok := u.twCache[k]; ok {
+		return v
+	}
+	v := u.font(bold).measure(px*u.s, text)
+	if len(u.twCache) > 20000 {
+		clear(u.twCache)
+	}
+	u.twCache[k] = v
+	return v
+}
+
+// fit: text shortened with an ellipsis to fit w, remembered
+func (u *UI) fit(text string, px, w float64, bold bool) string {
+	k := fitKey{text, px * u.s, math.Round(w), bold}
+	if v, ok := u.fitCache[k]; ok {
+		return v
+	}
+	v := fitText(u.font(bold), px*u.s, text, w)
+	if len(u.fitCache) > 8000 {
+		clear(u.fitCache)
+	}
+	u.fitCache[k] = v
+	return v
+}
+
+// textAt draws text with its vertical middle at cy
+func (u *UI) textAt(c *mCanvas, x, cy float64, text string, px float64, col mCol, bold bool) float64 {
+	if c.NoDraw {
+		return u.tw(text, px, bold)
+	}
+	return c.text(u.font(bold), px*u.s, x, cy+px*u.s*.36, text, col)
+}
+func (u *UI) textC(c *mCanvas, r rect, text string, px float64, col mCol, bold bool) {
+	w := u.tw(text, px, bold)
+	u.textAt(c, r.x+(r.w-w)/2, r.cy(), text, px, col, bold)
+}
+func (u *UI) textFit(c *mCanvas, x, cy, w float64, text string, px float64, col mCol, bold bool) {
+	if c.NoDraw {
+		return
+	}
+	u.textAt(c, x, cy, u.fit(text, px, w, bold), px, col, bold)
+}
+
+// wrap: lines of text that fit width w
+func (u *UI) wrap(text string, px, w float64, bold bool) []string {
+	var out []string
+	for _, para := range strings.Split(text, "\n") {
+		words := strings.Fields(para)
+		line := ""
+		for _, wd := range words {
+			t := wd
+			if line != "" {
+				t = line + " " + wd
+			}
+			if line != "" && u.tw(t, px, bold) > w {
+				out = append(out, line)
+				line = wd
+			} else {
+				line = t
+			}
+		}
+		out = append(out, line)
+	}
+	return out
+}
+func (u *UI) para(c *mCanvas, id string, x, y, w float64, text string, px float64, col mCol) float64 {
+	lines := u.wrap(text, px, w, false)
+	lh := px * u.s * 1.42
+	u.mark(id, rect{x, y, w, lh * float64(len(lines))}, newH().s(text).f(col.R, col.G, col.B, col.A, w).h)
+	if !c.NoDraw {
+		for i, l := range lines {
+			u.textAt(c, x, y+lh*(float64(i)+.5), l, px, col, false)
+		}
+	}
+	return lh * float64(len(lines))
+}
+
+// ---- widgets
+const (
+	stGlass = iota
+	stPrimary
+	stDanger
+	stQuiet
+	stOn    // a glass button that's switched on (toggled modes)
+	stFloat // floating glass (menus, the colour picker)
+)
+
+// btn: a liquid glass button. Returns true when clicked.
+func (u *UI) btn(c *mCanvas, id string, r rect, label string, style int, enabled bool, tip string) bool {
+	hv := u.ease(id+"#h", b2f(enabled && u.hovered(id)), 18)
+	pr := u.ease(id+"#p", b2f(enabled && u.pressed(id)), 30)
+	en := u.ease(id+"#e", b2f(enabled), 10)
+	// U-W-U's GlassButton: a press squishes it (110 ms in, 520 ms OutBack 2.6 back) and sends a ripple from the
+	// pointer; it glows for a moment after
+	fx := u.fxOf(id, 950)
+	if enabled && u.pressedNow(id) {
+		fx.trigger(u.mx, u.my, u.t)
+	}
+	sq := 0.0
+	if enabled && u.pressed(id) {
+		sq = u.tween(id+"#sq", 1, 110, curveCubic)
+	} else {
+		sq = u.tween(id+"#sq", 0, 520, curveBack26)
+	}
+	live := fx.live(u)
+	glow := fx.glow(u)
+	full := r
+	if math.Abs(sq) > .001 {
+		cx, cy := r.x+r.w/2, r.y+r.h/2
+		r.w, r.h = r.w*(1-.035*sq), r.h*(1-.07*sq)
+		r.x, r.y = cx-r.w/2, cy-r.h/2
+	}
+	lx, ly := u.mx-r.x, u.my-r.y
+	if hv < 0.02 {
+		lx, ly = 0, 0
+	}
+	h := newH().s(label).f(float64(style), hv, pr, en, r.w, r.h, sq, glow)
+	if hv > 0.02 {
+		h.f(math.Round(lx/2), math.Round(ly/2))
+	}
+	fx.hash(u, h)
+	gm := 9 * u.s
+	u.markGlass(id, rect{full.x - gm, full.y - gm, full.w + 2*gm, full.h + 2*gm}, h.h)
+	u.addHit(id, full, enabled, tip)
+	if !c.NoDraw {
+		u.gsq = full // the glass is cached at its full size and drawn squished
+		rad := r.h / 2 // the script's buttons are capsules (border-radius: 999px)
+		var tint mCol
+		tcol := textC()
+		ta := .55
+		switch style {
+		case stPrimary, stOn:
+			// the script's accent-filled glass (FILL_A: Subscribe, a picked chip)
+			if !T.dark {
+				ta = .86 // on a light backdrop .55 washes out and white text loses its contrast
+			}
+			plain := withA(accentAt(.5), u.gv.fill) // the accent at the glass fill (white: clear glass)
+			if !T.dark {
+				plain = withA(c8(255, 255, 255, 255), .34+u.gv.fill)
+			}
+			tint = withA(accentAt(.5), ta) // the script's filled glass: the accent itself (white: frosted white, dark text)
+			if style == stPrimary {
+				tint = plain // its accent (the theme's gradient) is laid over the glass below
+			}
+			tcol = onAcc(ta)
+			if !T.dark && style == stOn && !accCustom {
+				tcol = T.text
+			}
+			if style == stPrimary {
+				tcol = mixC(textC(), tcol, en)
+			}
+		case stDanger:
+			tint = withA(T.danger, .5)
+			if !T.dark {
+				tcol = c8(255, 255, 255, 255)
+			}
+		default: // every other button is the script's plain glass button: the accent at the glass fill (white: clear)
+			tint = withA(accentAt(.5), u.gv.fill)
+			if !T.dark {
+				tint = withA(c8(255, 255, 255, 255), .34+u.gv.fill)
+			}
+		}
+		old := c.Alpha
+		c.Alpha = old * (.45 + .55*en)
+		u.drawGlass(c, r.x, r.y, r.w, r.h, rad, tint, style, hv, pr, lx, ly)
+		u.gsq = rect{}
+		if glow > 0 { // brighter for a moment after the press
+			c.fill([][]mPt{roundRect(r.x, r.y, r.w, r.h, rad)}, solid(withA(mCol{tint.R, tint.G, tint.B, 1}, math.Min(.35, 70./255*glow))))
+		}
+		if style == stPrimary && en > .01 { // the accent (the theme's gradient) under the label; a disabled one is plain glass
+			c.fill([][]mPt{roundRect(r.x, r.y, r.w, r.h, rad)}, linear(mPt{r.x, r.y}, mPt{r.x + r.w, r.y}, accA(0, ta*en), accA(1, ta*en)))
+			c.fill([][]mPt{roundRect(r.x, r.y, r.w, r.h, rad)}, linear(mPt{r.x, r.y}, mPt{r.x, r.y + r.h}, withA(c8(255, 255, 255, 255), .16*u.gv.hl), withA(c8(255, 255, 255, 255), 0)))
+			if T.prism { // white neon rim
+				c.outline(roundRect(r.x+.5, r.y+.5, r.w-1, r.h-1, rad), true, 1.2*u.s, false, solid(withA(c8(255, 255, 255, 255), .7+.3*hv)))
+			}
+		}
+		px := 13.0
+		if r.h < 28*u.s {
+			px = 12
+		}
+		if label == "+" || label == "×" { // drawn as strokes: crisp at any size
+			cx, cy, k := r.x+r.w/2, r.y+r.h/2+pr*u.s, math.Min(r.w, r.h)*.2
+			lw := math.Max(1.6*u.s, math.Min(r.w, r.h)*.07)
+			if label == "+" {
+				c.stroke([]mPt{{cx - k, cy}, {cx + k, cy}}, false, lw, solid(tcol))
+				c.stroke([]mPt{{cx, cy - k}, {cx, cy + k}}, false, lw, solid(tcol))
+			} else {
+				k *= .8
+				c.stroke([]mPt{{cx - k, cy - k}, {cx + k, cy + k}}, false, lw, solid(tcol))
+				c.stroke([]mPt{{cx - k, cy + k}, {cx + k, cy - k}}, false, lw, solid(tcol))
+			}
+		} else {
+			lbl := u.fit(label, px, r.w-16*u.s, true)
+			if tcol.R+tcol.G+tcol.B > 600 && (style == stPrimary || style == stOn || style == stDanger) { // light text on colour: a soft shadow keeps it crisp
+				u.textC(c, rect{r.x, r.y + pr*u.s + 1*u.s, r.w, r.h}, lbl, px, withA(c8(0, 0, 0, 255), .28), true)
+			}
+			u.textC(c, rect{r.x, r.y + pr*u.s, r.w, r.h}, lbl, px, tcol, true)
+		}
+		if live {
+			fx.paint(u, c, [][]mPt{roundRect(r.x, r.y, r.w, r.h, rad)}, r, tc(160, 192, 255, 255))
+		}
+		if glow > .01 { // the glow round it (U-W-U's paint_outer_glow)
+			for _, g := range [][3]float64{{6, .05, 5}, {3, .11, 3}, {0, .85, 1.5}, {1, .30, 1.5}} {
+				i := g[0] * u.s
+				c.outline(roundRect(r.x-i, r.y-i, r.w+2*i, r.h+2*i, rad+i), true, g[2]*u.s, false, solid(tc(170, 200, 255, 255*g[1]*glow)))
+			}
+		}
+		c.Alpha = old
+	}
+	return enabled && u.clicked == id
+}
+
+func b2f(b bool) float64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// toggle: U-W-U's ToggleSwitch with its label - the knob springs over with an overshoot (OutBack 1.2, 320 ms),
+// stretches while pressed (120 ms in, 460 ms OutBack 2.2 back), a click sends a ripple across the glass track and
+// a soft glow round the knob. Returns true when flipped.
+func (u *UI) toggle(c *mCanvas, id string, r rect, label string, on, enabled bool, tip string) bool {
+	s := u.s
+	fx := u.fxOf(id, 950)
+	// U-W-U flips its switches on the press, not the release: they always answer at once
+	flip := enabled && u.pressedNow(id)
+	if flip {
+		fx.trigger(u.mx, u.my, u.t)
+		on = !on
+		u.anim[id+"#want"], u.anim[id+"#wt"] = b2f(on)+1, u.t // shown at once, until the engine agrees (or 1.5 s)
+		u.anim[id+"#pt"] = u.t
+	}
+	if w := u.anim[id+"#want"]; w != 0 {
+		if b2f(on) == w-1 && !flip || u.t-u.anim[id+"#wt"] > 1.5 {
+			if !u.warming {
+				delete(u.anim, id+"#want")
+			}
+		} else {
+			on = w == 2
+		}
+	}
+	pos := u.tween(id+"#k", b2f(on), 320, curveBack12)
+	// the knob's stretch: a pulse on the press (120 ms out, 460 ms OutBack back), so the knob is already all the
+	// way over while the button is still held
+	pr := 0.0
+	if pt, ok := u.anim[id+"#pt"]; ok && u.t-pt < .12*speedOf(u.set.Glass.Motion) {
+		pr = u.tween(id+"#p", 1, 120, curveCubic)
+	} else {
+		pr = u.tween(id+"#p", 0, 460, curveBack22)
+	}
+	en := u.ease(id+"#e", b2f(enabled), 10)
+	live := fx.live(u)
+	TW, TH := 44*s, 27*s
+	track := rect{r.x + 3*s, r.cy() - TH/2, TW, TH}
+	d := TH - 6*s
+	glowM := d * 1.7
+	h := newH().s(label).f(pos, pr, en, r.w, b2f(on))
+	fx.hash(u, h)
+	u.mark(id, rect{r.x - glowM, r.y - glowM, r.w + 2*glowM, r.h + 2*glowM}, h.h)
+	u.addHit(id, r, enabled, tip)
+	if c.NoDraw {
+		return flip
+	}
+	old := c.Alpha
+	c.Alpha = old * (.5 + .5*en)
+	tcl := clampF(pos, 0, 1)
+	onC := withA(accentAt(.5), math.Max(.85, T.switchOn.A)) // the script's switch: an accent track (white: a white track)
+	col := mixC(ink(38), onC, tcl)
+	u.paintGlass(c, track.x, track.y, track.w, track.h, TH/2, col, .22, .10)
+	if live { // the ripple, inside the rounded track only
+		fx.paint(u, c, [][]mPt{roundRect(track.x, track.y, track.w, track.h, TH/2)}, track, mixC(accentAt(.5), c8(255, 255, 255, 255), .45))
+	}
+	kw := d + 8*s*pr
+	kx := track.x + 3*s + pos*(TW-kw-6*s)
+	knob := rect{kx, track.y + 3*s, kw, d}
+	c.fill([][]mPt{roundRect(knob.x, knob.y+1.6*s, knob.w, knob.h, d/2)}, solid(withA(c8(0, 0, 0, 255), 55./255)))
+	c.fill([][]mPt{roundRect(knob.x, knob.y, knob.w, knob.h, d/2)}, linear(mPt{knob.x, knob.y}, mPt{knob.x, knob.y + knob.h}, c8(255, 255, 255, 255), tc(226, 231, 246, 255)))
+	c.outline(roundRect(knob.x+.5, knob.y+.5, knob.w-1, knob.h-1, d/2), true, 1, false, solid(withA(c8(255, 255, 255, 255), 140./255)))
+	// the knob's glow (U-W-U's outer layer: over everything round it, never over the knob)
+	if g := fx.glow(u); g > .01 {
+		cx, cy := knob.x+knob.w/2, knob.y+knob.h/2
+		gc := tc(170, 240, 210, 120*g)
+		hb, hk, kr := knob.w/2, knob.h/2, d/2
+		c.fill([][]mPt{circlePoly(cx, cy, glowM)}, fnPaint(func(x, y float64) mCol {
+			if sdBox(x-cx, y-cy, hb, hk, kr) < 0 {
+				return mCol{}
+			}
+			return withA(gc, gc.A*(1-math.Min(1, math.Hypot(x-cx, y-cy)/glowM)))
+		}))
+	}
+	tcol := textC()
+	if !enabled {
+		tcol = withA(T.text, 110./255)
+	}
+	if label != "" {
+		u.textFit(c, r.x+TW+16*s, r.cy(), r.w-TW-16*s, label, 13, tcol, false)
+	}
+	c.Alpha = old
+	return flip
+}
+
+// pressedNow: this pass carries the left press (or a double click's second press) on id
+func (u *UI) pressedNow(id string) bool {
+	return u.rec && u.ev != nil && (u.ev.k == evDown || u.ev.k == evDbl) && u.ev.btn == 0 && u.act == id && id != ""
+}
+
+// dropdown: a glass button showing the choice; opens a glass list
+func (u *UI) dropdown(c *mCanvas, id string, r rect, opts []string, sel int, enabled bool, tip string, pick func(i int)) {
+	label := ""
+	if sel >= 0 && sel < len(opts) {
+		label = opts[sel]
+	}
+	hv := u.ease(id+"#h", b2f(enabled && u.hovered(id)), 18)
+	open := u.popOpen(id)
+	// the label crossfades when the choice changes (GlassDropdown: 260 ms)
+	if cur := u.strs[id+"#cur"]; cur != label {
+		if cur != "" && u.rec {
+			u.strs[id+"#old"] = cur
+			u.anim[id+"#tx0"] = u.t
+		}
+		u.strs[id+"#cur"] = label
+	}
+	tx := 1.0
+	if u.strs[id+"#old"] != "" {
+		tx = easeOutCubic((u.t - u.anim[id+"#tx0"]) / math.Max(1e-6, .26*speedOf(u.set.Glass.Motion)))
+		if tx < 1 {
+			u.busy = true
+		} else {
+			delete(u.strs, id+"#old")
+		}
+	}
+	oldLabel := u.strs[id+"#old"]
+	u.markGlass(id, r, newH().s(label, oldLabel).f(hv, r.w, b2f(enabled), b2f(open), tx).h)
+	u.addHit(id, r, enabled, tip)
+	if enabled && u.clicked == id {
+		if open {
+			u.closePopup()
+		} else if !(u.pop != nil && u.pop.id == id) {
+			u.openPopup(&popup{id: id, r: r, opts: opts, sel: sel, pick: pick, speed: 2.2})
+			u.pop.scroll = math.Max(0, float64(sel)-4) // start with the choice in view
+		}
+		u.changed = true
+	}
+	if !c.NoDraw {
+		old := c.Alpha
+		if !enabled {
+			c.Alpha = old * .45
+		}
+		rad := math.Min(r.h/2, 12*u.s)
+		tint := withA(c8(255, 255, 255, 255), u.gv.fill+.02)
+		if !T.dark {
+			tint.A += .3
+		}
+		u.drawGlass(c, r.x, r.y, r.w, r.h, rad, tint, 0, hv, 0, u.mx-r.x, u.my-r.y)
+		if tx < .999 && oldLabel != "" {
+			u.textFit(c, r.x+12*u.s, r.cy(), r.w-36*u.s, oldLabel, 13, withA(textC(), textC().A*(1-tx)), false)
+		}
+		u.textFit(c, r.x+12*u.s, r.cy(), r.w-36*u.s, label, 13, withA(textC(), textC().A*tx), false)
+		ax, ay := r.x+r.w-18*u.s, r.cy()
+		a := 4 * u.s
+		c.stroke([]mPt{{ax - a, ay - a/2}, {ax, ay + a/2}, {ax + a, ay - a/2}}, false, 1.6*u.s, solid(muted()))
+		c.Alpha = old
+	}
+}
+
+// floatTint: the script's floating glass (menus, the colour picker): the accent's glass colour at its share of the
+// light times the float strength (none for a white accent), on light themes a milky body so dark text reads
+func (u *UI) floatTint() mCol {
+	if !T.dark {
+		return withA(c8(255, 255, 255, 255), .34+u.gv.fill)
+	}
+	return withA(c8(255, 255, 255, 255), .03) // POP_BG's body is the accent glass alone (laid in drawGlass)
+}
+
+// openPopup: shows a menu (it fades in 8 px down over 220 ms, and a ripple spreads from the pointer)
+func (u *UI) openPopup(p *popup) {
+	p.t0, p.fire, p.hov, p.clickRow = u.t, -1, map[int]float64{}, -1
+	if p.speed <= 0 {
+		p.speed = 1
+	}
+	p.intro.dur, p.click.dur = 1.1, .95/p.speed
+	u.pop = p
+	u.busy = true
+}
+
+func (u *UI) popOpen(id string) bool {
+	return u.pop != nil && u.pop.id == id && !u.pop.closing && u.pop.fire < 0
+}
+
+// closePopup: the menu fades out and lifts 8 px from wherever its entrance had got to (U-W-U's _close_reversed)
+func (u *UI) closePopup() {
+	p := u.pop
+	if p == nil || p.closing || p.fire >= 0 {
+		return
+	}
+	p.cop = u.popOpacity(p)
+	p.closing, p.ct0 = true, u.t
+	u.busy = true
+}
+
+func (u *UI) popOpacity(p *popup) float64 {
+	k := math.Max(speedOf(u.set.Glass.Motion), 1e-6)
+	return easeOutCubic((u.t - p.t0) / (.22 * k))
+}
+
+// drawPopup: the menu, drawn above everything
+func (u *UI) drawPopup(c *mCanvas) {
+	p := u.pop
+	if p == nil {
+		return
+	}
+	s := u.s
+	k := math.Max(speedOf(u.set.Glass.Motion), 1e-6)
+	if speedOf(u.set.Glass.Motion) <= .001 {
+		k = 1e-6
+	}
+	// where it stands: opening, closing, or waiting to act on a pick
+	op := u.popOpacity(p)
+	dy := -8 * s * (1 - op)
+	if p.closing {
+		dur := math.Max(.07, .22*math.Max(p.cop, .25)) * k
+		v := easeOutCubic((u.t - p.ct0) / dur)
+		op, dy = p.cop*(1-v), -8*s*p.cop*v
+		if v >= 1 {
+			if u.rec {
+				u.pop = nil
+				u.changed = true
+			}
+			return
+		}
+	}
+	if p.fire >= 0 {
+		wait, fade := .26/p.speed*k, .15/p.speed*k
+		el := u.t - p.ft0
+		if el > wait {
+			v := easeOutCubic((el - wait) / fade)
+			op = 1 - v
+			if v >= 1 {
+				if u.rec {
+					f, i := p.pick, p.fire
+					u.pop = nil
+					u.changed = true
+					if f != nil {
+						f(i)
+					}
+				}
+				return
+			}
+		}
+		dy = 0
+	}
+	u.busy = true
+	rowH := 32 * s
+	n := len(p.opts)
+	vis := min(n, 10)
+	check := p.sel >= 0
+	pad := 14 * s
+	if check {
+		pad += 22 * s
+	}
+	w := math.Max(p.r.w, 160*s)
+	for _, o := range p.opts {
+		w = math.Max(w, u.tw(o, 13, false)+pad+24*s)
+	}
+	w = math.Min(w, float64(u.W)-16*s)
+	h := float64(vis)*rowH + 12*s
+	var x, y float64
+	if p.r.w > 0 {
+		x = math.Min(p.r.x, float64(u.W)-w-8*s)
+		y = p.r.y + p.r.h + 2*s
+		if y+h > float64(u.H)-8*s {
+			y = p.r.y - h - 2*s
+		}
+	} else {
+		x = math.Min(p.at.X, float64(u.W)-w-8*s)
+		y = math.Min(p.at.Y, float64(u.H)-h-8*s)
+	}
+	x, y = math.Max(8*s, x), math.Max(8*s, y)
+	box := rect{x, y, w, h}
+	p.box = box
+	if !p.started { // the entrance ripple, from the pointer (kept inside the menu)
+		p.started = true
+		p.intro.trigger(clampF(u.mx, x, x+w), clampF(u.my, y, y+h), u.t)
+	}
+	p.scroll = clampF(p.scroll, 0, float64(n-vis))
+	start := int(p.scroll)
+	interactive := !p.closing && p.fire < 0
+	// hover: each row eases toward the pointer (exp, 18/s)
+	if u.rec && u.animF["pop#hov"] != u.frameNo {
+		u.animF["pop#hov"] = u.frameNo
+		a := 1 - math.Exp(-math.Min(.05, u.dt)*18)
+		for i := start; i < min(n, start+vis); i++ {
+			tg := b2f(interactive && u.hot == "pop:"+itoa(i))
+			v := p.hov[i] + (tg-p.hov[i])*a
+			if math.Abs(tg-v) < .004 {
+				v = tg
+			}
+			p.hov[i] = v
+		}
+	}
+	m := 10 * s
+	hh := newH().f(op, dy, p.scroll, float64(n), w)
+	for i := start; i < min(n, start+vis); i++ {
+		hh.f(math.Round(p.hov[i] * 100))
+	}
+	p.intro.hash(u, hh)
+	p.click.hash(u, hh)
+	u.markGlass("pop", rect{x - m, y - m - 8*s, w + 2*m, h + 2*m + 16*s}, hh.h)
+	u.addHit("pop:box", box, false, "")
+	rowR := func(i int) rect { return rect{x + 6*s, y + 6*s + float64(i-start)*rowH, w - 12*s, rowH} }
+	if interactive {
+		for i := start; i < min(n, start+vis); i++ {
+			id := "pop:" + itoa(i)
+			rr := rowR(i)
+			u.addHit(id, rr, true, "")
+			if u.pressedNow(id) {
+				p.clickRow = i
+				p.click.trigger(u.mx, u.my, u.t)
+			}
+			if u.clicked == id {
+				p.fire, p.ft0 = i, u.t
+			}
+		}
+	}
+	p.intro.live(u)
+	p.click.live(u)
+	if c.NoDraw || op <= .003 {
+		return
+	}
+	// the menu in a layer of its own, then laid over the window at its opacity
+	LW, LH := int(math.Ceil(w+2*m)), int(math.Ceil(h+2*m))
+	if cap(p.layer) < LW*LH*4 {
+		p.layer = make([]byte, LW*LH*4)
+	}
+	p.layer = p.layer[:LW*LH*4]
+	clear(p.layer)
+	ox, oy := math.Floor(x-m), math.Floor(y-m)
+	lc := &mCanvas{W: LW, H: LH, Pix: p.layer, Alpha: 1, base: [4]int{0, 0, LW, LH}, OX: int(ox), OY: int(oy)}
+	lc.clip = [4]int{int(ox), int(oy), int(ox) + LW, int(oy) + LH}
+	lc.base = lc.clip
+	body := roundRect(x, y, w, h, 16*s)
+	for _, g := range [][2]float64{{8, .025}, {6, .035}, {4, .05}, {2, .07}} {
+		gr := g[0] * s
+		lc.fill([][]mPt{roundRect(x-gr, y-gr+6*s, w+2*gr, h+2*gr, 16*s+gr)}, solid(withA(T.shadow, clampF(g[1]*T.shadowK, 0, 1))))
+	}
+	// the body: the same liquid glass as the buttons, over what's really behind it, in the accent's tint
+	if gp := u.glassPieceFor(c, x, y, w, h, 16*s, u.floatTint()); gp != nil {
+		u.blitPiece(lc, gp)
+	} else {
+		u.paintGlass(lc, x, y, w, h, 16*s, tc(34, 40, 68, 240), .26, .08)
+	}
+	lc.fill([][]mPt{body}, linear(mPt{x, y}, mPt{x, y + h*.44}, withA(c8(255, 255, 255, 255), .10*u.gv.hl), withA(c8(255, 255, 255, 255), 0)))
+	for i := start; i < min(n, start+vis); i++ {
+		if a := p.hov[i]; a > .004 {
+			rr := rowR(i)
+			lc.fill([][]mPt{roundRect(rr.x+4*s, rr.y, rr.w-8*s, rr.h, 10*s)}, solid(ink(34*a)))
+		}
+	}
+	if len(p.intro.rs) > 0 {
+		p.intro.paint(u, lc, [][]mPt{body}, box, tc(150, 200, 255, 255))
+	}
+	if len(p.click.rs) > 0 && p.clickRow >= start {
+		rr := rowR(p.clickRow)
+		cr := rect{rr.x + 4*s, rr.y, rr.w - 8*s, rr.h}
+		p.click.paint(u, lc, [][]mPt{roundRect(cr.x, cr.y, cr.w, cr.h, 10*s)}, cr, tc(160, 192, 255, 255))
+	}
+	for i := start; i < min(n, start+vis); i++ {
+		rr := rowR(i)
+		tx := rr.x + 14*s
+		if check {
+			if i == p.sel { // GlassDropdown's tick
+				cx, cy := rr.x+18*s, rr.cy()
+				lc.stroke([]mPt{{cx - 4.5*s, cy}, {cx - 1.2*s, cy + 3.5*s}, {cx + 5*s, cy - 4*s}}, false, 1.8*s, solid(textC()))
+			}
+			tx += 22 * s
+		}
+		u.textFit(lc, tx, rr.cy(), rr.x+rr.w-tx-10*s, p.opts[i], 13, textC(), false)
+	}
+	q := glassPiece{int(ox), int(oy + math.Round(dy)), LW, LH, p.layer}
+	old := c.Alpha
+	c.Alpha = old * op
+	u.blitPiece(c, &q)
+	c.Alpha = old
+}
+
+// slider: a track with a glass knob; onChange while dragging
+func (u *UI) slider(c *mCanvas, id string, r rect, v, lo, hi float64, enabled bool, tip string, onChange func(float64)) {
+	if enabled && u.pressed(id) && u.rec && u.ev != nil && (u.ev.k == evMove || u.ev.k == evDown) {
+		nv := lo + clampF((u.mx-r.x-8*u.s)/(r.w-16*u.s), 0, 1)*(hi-lo)
+		if nv != v {
+			v = nv
+			onChange(nv)
+		}
+	}
+	k := clampF((v-lo)/(hi-lo), 0, 1)
+	hv := u.ease(id+"#h", b2f(enabled && (u.hovered(id) || u.pressed(id))), 18)
+	u.mark(id, r, newH().f(k, hv, r.w, b2f(enabled)).h)
+	u.addHit(id, r, enabled, tip)
+	if !c.NoDraw {
+		old := c.Alpha
+		if !enabled {
+			c.Alpha = old * .45
+		}
+		th := 6 * u.s
+		x0, x1 := r.x+8*u.s, r.x+r.w-8*u.s
+		c.fill([][]mPt{roundRect(x0, r.cy()-th/2, x1-x0, th, th/2)}, solid(ink(26)))
+		kx := x0 + (x1-x0)*k
+		c.fill([][]mPt{roundRect(x0, r.cy()-th/2, math.Max(th, kx-x0), th, th/2)}, solid(ink(60*(1-accK))))
+		c.fill([][]mPt{roundRect(x0, r.cy()-th/2, math.Max(th, kx-x0), th, th/2)}, linear(mPt{x0, 0}, mPt{x1, 0}, accA(0, 1), accA(1, 1)))
+		kr := (8 + 2*hv) * u.s
+		c.fill([][]mPt{circlePoly(kx, r.cy()+1.2*u.s, kr)}, solid(withA(c8(0, 0, 0, 255), .22)))
+		c.fill([][]mPt{circlePoly(kx, r.cy(), kr)}, solid(withA(c8(255, 255, 255, 255), .97)))
+		c.outline(circlePoly(kx, r.cy(), kr), true, 1, false, solid(withA(u.accent, .5)))
+		c.Alpha = old
+	}
+}
+
+// textBox: an input; commits on Enter or when focus leaves
+func (u *UI) textBox(c *mCanvas, id string, r rect, val string, numeric, enabled bool, tip string, commit func(string)) {
+	ph := u.placeholder
+	editing := u.edit != nil && u.edit.id == id
+	if enabled && u.clicked == id && !editing {
+		u.edit = &textEdit{id: id, text: []rune(val), caret: utf8.RuneCountInString(val), numeric: numeric, commit: commit}
+		editing = true
+		u.changed = true
+	}
+	shown := val
+	caret := -1
+	if editing {
+		shown = string(u.edit.text)
+		u.edit.blink += u.dt
+		if math.Mod(u.edit.blink, 1.06) < .6 {
+			caret = u.edit.caret
+		}
+		u.busy = true
+	}
+	hv := u.ease(id+"#h", b2f(enabled && u.hovered(id)), 18)
+	f := u.ease(id+"#f", b2f(editing), 16)
+	u.mark(id, r, newH().s(shown).f(hv, f, float64(caret), r.w, b2f(enabled)).h)
+	u.addHit(id, r, enabled, tip)
+	if !c.NoDraw {
+		old := c.Alpha
+		if !enabled {
+			c.Alpha = old * .45
+		}
+		rad := 10 * u.s
+		c.fill([][]mPt{roundRect(r.x, r.y, r.w, r.h, rad)}, solid(surface(14+8*hv)))
+		c.outline(roundRect(r.x+.5, r.y+.5, r.w-1, r.h-1, rad), true, 1, false, solid(mixC(ink(30), withA(u.accent, .9), f)))
+		tx := r.x + 10*u.s
+		disp := u.fit(shown, 13, r.w-20*u.s, false)
+		if shown == "" && ph != "" && !editing {
+			u.textAt(c, tx, r.cy(), ph, 13, faint(), false)
+		}
+		u.textAt(c, tx, r.cy(), disp, 13, textC(), false)
+		if caret >= 0 {
+			pre := string([]rune(shown)[:min(caret, utf8.RuneCountInString(shown))])
+			cx := tx + u.tw(pre, 13, false)
+			if cx < r.x+r.w-6*u.s {
+				c.fill([][]mPt{{{cx, r.cy() - 8*u.s}, {cx + 1.4*u.s, r.cy() - 8*u.s}, {cx + 1.4*u.s, r.cy() + 8*u.s}, {cx, r.cy() + 8*u.s}}}, solid(u.accent))
+			}
+		}
+		c.Alpha = old
+	}
+}
+
+func (u *UI) commitEdit() {
+	if u.edit == nil {
+		return
+	}
+	e := u.edit
+	u.edit = nil
+	u.changed = true
+	if e.commit != nil {
+		e.commit(string(e.text))
+	}
+}
+
+func (u *UI) editKey(e event) {
+	t := u.edit
+	switch e.vk {
+	case 0x0D:
+		u.commitEdit()
+	case 0x1B:
+		u.edit = nil
+	case 0x08:
+		if t.caret > 0 {
+			t.text = append(t.text[:t.caret-1], t.text[t.caret:]...)
+			t.caret--
+		}
+	case 0x2E:
+		if t.caret < len(t.text) {
+			t.text = append(t.text[:t.caret], t.text[t.caret+1:]...)
+		}
+	case 0x25:
+		t.caret = max(0, t.caret-1)
+	case 0x27:
+		t.caret = min(len(t.text), t.caret+1)
+	case 0x24:
+		t.caret = 0
+	case 0x23:
+		t.caret = len(t.text)
+	case 0x41: // Ctrl+A: select all = clear on next type (simple: caret to end)
+		if e.mods&1 != 0 {
+			t.caret = len(t.text)
+		}
+	case 0x56: // Ctrl+V
+		if e.mods&1 != 0 {
+			if s := clipboardText(); s != "" {
+				r := []rune(strings.ReplaceAll(s, "\r\n", " "))
+				t.text = append(t.text[:t.caret], append(r, t.text[t.caret:]...)...)
+				t.caret += len(r)
+			}
+		}
+	}
+	t.blink = 0
+}
+
+func (u *UI) editChar(r rune) {
+	t := u.edit
+	if r < 32 || r == 127 {
+		return
+	}
+	if t.numeric && !(r >= '0' && r <= '9' || r == '.' || r == '-') {
+		return
+	}
+	t.text = append(t.text[:t.caret], append([]rune{r}, t.text[t.caret:]...)...)
+	t.caret++
+	t.blink = 0
+}
+
+// hotkeyBox: click, then press the keys (the classic window's hotkey control format: vk | modifiers << 8)
+func (u *UI) hotkeyBox(c *mCanvas, id string, r rect, code int, enabled bool, tip string, set func(code int)) {
+	waiting := u.capture == id
+	if enabled && u.clicked == id {
+		u.capture, u.captureFn = id, set
+		waiting = true
+		u.changed = true
+	}
+	label := hotkeyName(code)
+	if waiting {
+		label = "Press the keys..."
+		u.busy = true
+	}
+	hv := u.ease(id+"#h", b2f(enabled && u.hovered(id)), 18)
+	pulse := 0.0
+	if waiting {
+		pulse = .5 + .5*math.Sin(u.t*5)
+	}
+	u.mark(id, r, newH().s(label).f(hv, pulse, r.w).h)
+	u.addHit(id, r, enabled, tip)
+	if !c.NoDraw {
+		rad := 10 * u.s
+		c.fill([][]mPt{roundRect(r.x, r.y, r.w, r.h, rad)}, solid(surface(14+8*hv)))
+		c.outline(roundRect(r.x+.5, r.y+.5, r.w-1, r.h-1, rad), true, 1, false, solid(mixC(ink(30), u.accent, pulse)))
+		u.textFit(c, r.x+10*u.s, r.cy(), r.w-20*u.s, label, 13, textC(), waiting)
+	}
+}
+
+func (u *UI) captureKey(e event) {
+	vk := int(e.vk)
+	switch vk {
+	case 0x10, 0x11, 0x12, 0x5B, 0x5C: // a modifier alone: keep waiting
+		return
+	case 0x1B:
+		u.capture = ""
+		return
+	}
+	mods := 0
+	if e.mods&2 != 0 {
+		mods |= 1 // HOTKEYF_SHIFT
+	}
+	if e.mods&1 != 0 {
+		mods |= 2 // HOTKEYF_CONTROL
+	}
+	if e.mods&4 != 0 {
+		mods |= 4 // HOTKEYF_ALT
+	}
+	if vk == 0x08 || vk == 0x2E { // Backspace / Delete: none
+		vk, mods = 0, 0
+	}
+	f := u.captureFn
+	u.capture = ""
+	u.changed = true
+	if f != nil {
+		f(vk | mods<<8)
+	}
+}
+
+func hotkeyName(code int) string {
+	vk, m := code&0xFF, code>>8
+	if vk == 0 {
+		return "None"
+	}
+	s := ""
+	if m&2 != 0 {
+		s += "Ctrl+"
+	}
+	if m&4 != 0 {
+		s += "Alt+"
+	}
+	if m&1 != 0 {
+		s += "Shift+"
+	}
+	return s + vkName(vk)
+}
+
+func vkName(vk int) string {
+	switch {
+	case vk >= 0x30 && vk <= 0x39, vk >= 0x41 && vk <= 0x5A:
+		return string(rune(vk))
+	case vk >= 0x70 && vk <= 0x87:
+		return "F" + itoa(vk-0x6F)
+	case vk >= 0x60 && vk <= 0x69:
+		return "Num " + itoa(vk-0x60)
+	}
+	names := map[int]string{0x20: "Space", 0x09: "Tab", 0x0D: "Enter", 0x2D: "Insert", 0x24: "Home", 0x23: "End", 0x21: "Page Up", 0x22: "Page Down",
+		0x25: "Left", 0x26: "Up", 0x27: "Right", 0x28: "Down", 0x13: "Pause", 0x91: "Scroll Lock", 0x2C: "Print Screen", 0xC0: "`", 0xBD: "-", 0xBB: "=",
+		0xDB: "[", 0xDD: "]", 0xDC: "\\", 0xBA: ";", 0xDE: "'", 0xBC: ",", 0xBE: ".", 0xBF: "/", 0x6A: "Num *", 0x6B: "Num +", 0x6D: "Num -", 0x6E: "Num .", 0x6F: "Num /"}
+	if n, ok := names[vk]; ok {
+		return n
+	}
+	return "Key " + itoa(vk)
+}
+
+// scrollArea: a clipped region that scrolls smoothly; draw gets the canvas and the scroll offset and returns the content height
+func (u *UI) scrollArea(c *mCanvas, id string, r rect, draw func(c *mCanvas, oy float64) float64) {
+	sc := u.scroll[id]
+	if sc == nil {
+		sc = &scroller{}
+		u.scroll[id] = sc
+	}
+	if u.rec && u.animF["sc:"+id] != u.frameNo { // critically damped: follows the wheel at the display's rate, never overshoots
+		u.animF["sc:"+id] = u.frameNo
+		k := speedOf(u.set.Glass.Motion)
+		if sc.drag {
+			sc.pos = sc.target
+		} else if k <= 0.001 {
+			sc.pos = sc.target
+		} else {
+			w := 22.0 / k
+			a := w*w*(sc.target-sc.pos) - 2*w*sc.v
+			sc.v += a * u.dt
+			sc.pos += sc.v * u.dt
+			if math.Abs(sc.target-sc.pos) < .3 && math.Abs(sc.v) < 5 {
+				sc.pos, sc.v = sc.target, 0
+			} else {
+				u.busy = true
+			}
+		}
+	}
+	u.addHit("scroll:"+id, r, false, "")
+	oc := c.clip
+	c.setClip(math.Max(r.x, float64(oc[0])), math.Max(r.y, float64(oc[1])), math.Min(r.x+r.w, float64(oc[2])), math.Min(r.y+r.h, float64(oc[3])))
+	if c.clip[2] > c.clip[0] && c.clip[3] > c.clip[1] || c.NoDraw {
+		oh, ogd := u.hclip, u.glassDY
+		hc := r
+		if oh != nil {
+			x0, y0 := math.Max(r.x, oh.x), math.Max(r.y, oh.y)
+			hc = rect{x0, y0, math.Max(0, math.Min(r.x+r.w, oh.x+oh.w)-x0), math.Max(0, math.Min(r.y+r.h, oh.y+oh.h)-y0)}
+		}
+		u.hclip = &hc
+		u.glassDY = ogd + math.Round(sc.pos)
+		ch := draw(c, -math.Round(sc.pos))
+		u.hclip, u.glassDY = oh, ogd
+		if u.rec {
+			sc.max = math.Max(0, ch-r.h)
+			sc.target = clampF(sc.target, 0, sc.max)
+		}
+	}
+	c.clip = oc
+	// the bar
+	if sc.max > 0 {
+		bh := math.Max(30*u.s, r.h*r.h/(r.h+sc.max))
+		by := r.y + (r.h-bh)*sc.pos/sc.max
+		br := rect{r.x + r.w + 5*u.s, by, 4 * u.s, bh} // in the margin beside the content, never over it
+		bid := id + "#bar"
+		hv := u.ease(bid+"#h", b2f(u.hovered(bid) || sc.drag), 16)
+		u.mark(bid, rect{br.x - 4*u.s, r.y, 12 * u.s, r.h}, newH().f(by, bh, hv).h)
+		u.addHit(bid, rect{br.x - 6*u.s, r.y, 14 * u.s, r.h}, true, "")
+		if u.rec && u.ev != nil {
+			if u.ev.k == evDown && u.act == bid {
+				sc.drag, sc.grabY, sc.grabPos = true, u.my, sc.pos
+			}
+			if sc.drag && u.ev.k == evMove {
+				sc.target = clampF(sc.grabPos+(u.my-sc.grabY)*sc.max/math.Max(1, r.h-bh), 0, sc.max)
+			}
+		}
+		if !c.NoDraw {
+			c.fill([][]mPt{roundRect(br.x-hv*2*u.s, br.y, br.w+hv*2*u.s, br.h, 3*u.s)}, solid(ink(40+40*hv)))
+		}
+	}
+}
+
+func (u *UI) scrollTo(id string, y float64) {
+	if sc := u.scroll[id]; sc != nil {
+		sc.target = clampF(y, 0, sc.max)
+	}
+}
+
+// overlays: the popup list, tooltips, the toast
+func (u *UI) drawOverlays(c *mCanvas) {
+	u.drawPopup(c)
+	u.drawPicker(c)
+	// tooltip after 600 ms still
+	if u.tipID != "" && time.Since(u.tipStart) > 600*time.Millisecond && u.tipText != "" {
+		lines := u.wrap(u.tipText, 12, 320*u.s, false)
+		w := 0.0
+		for _, l := range lines {
+			w = math.Max(w, u.tw(l, 12, false))
+		}
+		w += 24 * u.s
+		lh := 12 * u.s * 1.45
+		h := lh*float64(len(lines)) + 16*u.s
+		x := math.Min(u.mx+14*u.s, float64(u.W)-w-6*u.s)
+		y := u.my + 22*u.s
+		if y+h > float64(u.H)-6*u.s {
+			y = u.my - h - 10*u.s
+		}
+		o := u.ease("tip#o", 1, 20)
+		u.mark("tip", rect{x - 20*u.s, y - 20*u.s, w + 40*u.s, h + 40*u.s}, newH().s(u.tipText).f(math.Round(x), math.Round(y), o).h)
+		if !c.NoDraw {
+			old := c.Alpha
+			c.Alpha = old * o
+			u.menuBody(c, x, y, w, h, 10*u.s)
+			for i, l := range lines {
+				u.textAt(c, x+12*u.s, y+8*u.s+lh*(float64(i)+.5), l, 12, textC(), false)
+			}
+			c.Alpha = old
+		}
+	} else {
+		u.anim["tip#o"] = 0
+		if u.tipID != "" {
+			u.busy = true // the timer runs
+		}
+	}
+	if u.toastT > 0 && u.toast != "" {
+		if u.rec {
+			u.toastT -= u.dt
+			u.busy = true
+		}
+		o := clampF(u.toastT/0.4, 0, 1) * u.ease("toast#in", 1, 14)
+		w := math.Min(u.tw(u.toast, 13, false)+40*u.s, float64(u.W)-40*u.s)
+		h := 40 * u.s
+		x := (float64(u.W) - w) / 2
+		y := float64(u.H) - h - 22*u.s + (1-o)*12*u.s
+		u.mark("toast", rect{x - 30*u.s, y - 30*u.s, w + 60*u.s, h + 60*u.s}, newH().s(u.toast).f(o, y).h)
+		if !c.NoDraw {
+			old := c.Alpha
+			c.Alpha = old * o
+			u.menuBody(c, x, y, w, h, h/2)
+			u.textFit(c, x+20*u.s, y+h/2, w-40*u.s, u.toast, 13, textC(), false)
+			c.Alpha = old
+		}
+	} else {
+		u.anim["toast#in"] = 0
+	}
+}
+
+// small formatting helpers
+func itoa(v int) string {
+	if v == 0 {
+		return "0"
+	}
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	var b [20]byte
+	i := len(b)
+	for v > 0 {
+		i--
+		b[i] = byte('0' + v%10)
+		v /= 10
+	}
+	if neg {
+		i--
+		b[i] = '-'
+	}
+	return string(b[i:])
+}
+
+func ftoa(v float64) string {
+	return strings.TrimRight(strings.TrimRight(fmtF(v, 3), "0"), ".")
+}
+
+func fmtF(v float64, prec int) string {
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	p := math.Pow(10, float64(prec))
+	n := int64(math.Round(v * p))
+	ip, fp := n/int64(p), n%int64(p)
+	s := itoa(int(ip))
+	if prec > 0 {
+		f := itoa(int(fp))
+		for len(f) < prec {
+			f = "0" + f
+		}
+		s += "." + f
+	}
+	if neg && n != 0 {
+		s = "-" + s
+	}
+	return s
+}
+
+// ---- tweens: a value that runs from where it is to a new target along a curve, by the frame clock (so every
+// pass of a frame sees the same value), the length scaled by Animation speed
+type tween struct {
+	from, to, t0, dur float64
+	curve             int
+}
+
+const (
+	curveCubic = iota
+	curveBack12
+	curveBack22
+	curveIO
+	curveBack26
+	curveIOCubic // U-W-U's row ease (4p^3, then 1 - (2 - 2p)^3 / 2)
+)
+
+type ripple struct{ x, y, t0 float64 }
+
+func easeCurve(c int, t float64) float64 {
+	t = clampF(t, 0, 1)
+	switch c {
+	case curveBack12, curveBack22:
+		k := 1.2
+		if c == curveBack22 {
+			k = 2.2
+		}
+		q := t - 1
+		return 1 + (k+1)*q*q*q + k*q*q
+	case curveIO:
+		return .5 - .5*math.Cos(math.Pi*t)
+	case curveBack26:
+		q := t - 1
+		return 1 + 3.6*q*q*q + 2.6*q*q
+	case curveIOCubic:
+		if t < .5 {
+			return 4 * t * t * t
+		}
+		return 1 - math.Pow(-2*t+2, 3)/2
+	}
+	return 1 - math.Pow(1-t, 3)
+}
+
+func (u *UI) tween(key string, target, ms float64, curve int) float64 {
+	tw := u.tweens[key]
+	if tw == nil {
+		tw = &tween{from: target, to: target, t0: -1e9, dur: 0}
+		u.tweens[key] = tw
+	}
+	cur := tw.from + (tw.to-tw.from)*easeCurve(tw.curve, (u.t-tw.t0)/math.Max(tw.dur, 1e-6))
+	if tw.dur <= 0 || u.t-tw.t0 >= tw.dur {
+		cur = tw.to
+	}
+	if u.warming { // an idle pre-draw of another page never moves anything (it made the tab pill wander)
+		return cur
+	}
+	if target != tw.to {
+		k := speedOf(u.set.Glass.Motion)
+		tw.from, tw.to, tw.t0, tw.dur, tw.curve = cur, target, u.t, ms/1000*k, curve
+		if tw.dur <= 0 {
+			return target
+		}
+		u.busy = true
+		return cur
+	}
+	if u.t-tw.t0 < tw.dur {
+		u.busy = true
+	}
+	return cur
+}
+
+// menuBody: menus, tooltips and toasts - liquid glass over the theme's own menu colour, so text always reads
+func (u *UI) menuBody(c *mCanvas, x, y, w, h, r float64) {
+	u.drawGlass(c, x, y, w, h, r, withA(T.dialog, .84), 0, 0, 0, 0, 0)
+}
+
+// paintGlass: U-W-U's paint_glass (glass themes) / _paint_flat (flat themes) for a small part, without a shadow
+func (u *UI) paintGlass(c *mCanvas, x, y, w, h, r float64, fill mCol, top, bottom float64) {
+	path := [][]mPt{roundRect(x, y, w, h, r)}
+	if !T.glass {
+		fb := fill
+		fb.A *= .93
+		c.fill(path, linear(mPt{x, y}, mPt{x, y + h}, fill, fb))
+		if T.sheenK > 0 && top > 0 {
+			c.fill(path, linear(mPt{x, y}, mPt{x, y + math.Min(h, 28*u.s)}, sheen(math.Min(1, top*.3)*255), withA(c8(255, 255, 255, 255), 0)))
+		}
+		if T.line.A > 0 {
+			c.outline(roundRect(x+.5, y+.5, w-1, h-1, r), true, 1, false, solid(T.line))
+		}
+		return
+	}
+	ft, fb := fill, fill
+	ft.A = math.Min(1, fill.A*1.3)
+	fb.A = fill.A * .78
+	c.fill(path, linear(mPt{x, y}, mPt{x, y + h}, ft, fb))
+	if T.sheenK > 0 && top > 0 {
+		c.fill(path, linear(mPt{x, y}, mPt{x, y + h*.62}, sheen(math.Min(1, top*.3)*255), withA(c8(255, 255, 255, 255), 0)))
+	}
+	c.outline(roundRect(x+.5, y+.5, w-1, h-1, math.Max(0, r-.5)), true, 1, false,
+		linear(mPt{x, y}, mPt{x + w, y + h}, withA(c8(255, 255, 255, 255), math.Min(1, top*1.8)), withA(c8(255, 255, 255, 255), math.Min(1, (bottom+.12)*1.3))))
+}
+
+// parallelRows: rows [y0, y1) split over the CPU's cores (for whole-window mixes)
+func parallelRows(y0, y1 int, f func(a, b int)) {
+	n := max(1, min(8, runtime.NumCPU()))
+	if y1-y0 < 64 || n == 1 {
+		f(y0, y1)
+		return
+	}
+	var wg sync.WaitGroup
+	var bad atomic.Value
+	for i := 0; i < n; i++ {
+		a, b := y0+(y1-y0)*i/n, y0+(y1-y0)*(i+1)/n
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { // handed to the caller's goroutine, where the frame's own recover catches it
+				if r := recover(); r != nil {
+					bad.Store(fmt.Sprint(r))
+				}
+			}()
+			f(a, b)
+		}()
+	}
+	wg.Wait()
+	if r := bad.Load(); r != nil {
+		panic(r)
+	}
+}
+
+// ---- U-W-U's theme switch: a clean diagonal edge sweeps from the old theme to the new one, lit in the new theme's
+// accent - a soft glow and a faint sheen trail it, a fine bright line rides on it, a light shadow falls just ahead of
+// it, and sparks peel off it and fade (760 ms; TILT 0.30, GLOW 190, SHEEN 540, SHADE 120, 30 sparks)
+type wipeFx struct {
+	old             []byte
+	t0              float64
+	nx, ny, s0, s1  float64
+	dlo, dhi        float64
+	acc, acc2, core mCol
+	dark            bool
+	sparks          [][6]float64
+}
+
+func (u *UI) startWipe(newKey string) {
+	oldIdx, newIdx := 0, 0
+	keys := append([]string(nil), themeOrder...)
+	for _, c := range u.set.Custom {
+		keys = append(keys, "c:"+c.ID)
+	}
+	for i, k := range keys {
+		if k == u.set.Theme {
+			oldIdx = i
+		}
+		if k == newKey {
+			newIdx = i
+		}
+	}
+	if speedOf(u.set.Glass.Motion) > .001 && u.win != nil && len(u.win.Pix) == u.W*u.H*4 {
+		t := themes[u.baseKey(newKey)]
+		w := &wipeFx{old: append([]byte(nil), u.win.Pix...), t0: u.t, acc: t.brand, acc2: t.lavender, dark: t.dark}
+		w.core = c8(255, 255, 255, 255)
+		if !t.dark {
+			w.core = mixC(t.brand, c8(0, 0, 0, 255), .13)
+		}
+		tilt := 0.30
+		w.nx, w.ny = math.Cos(tilt), math.Sin(tilt)
+		if newIdx < oldIdx {
+			w.nx, w.ny = -w.nx, -w.ny
+		}
+		dx, dy := -w.ny, w.nx
+		lo, hi, dlo, dhi := math.Inf(1), math.Inf(-1), math.Inf(1), math.Inf(-1)
+		for _, p := range [][2]float64{{0, 0}, {float64(u.W), 0}, {0, float64(u.H)}, {float64(u.W), float64(u.H)}} {
+			sp := p[0]*w.nx + p[1]*w.ny
+			v := p[0]*dx + p[1]*dy
+			lo, hi, dlo, dhi = math.Min(lo, sp), math.Max(hi, sp), math.Min(dlo, v), math.Max(dhi, v)
+		}
+		sc := u.s
+		w.s0, w.s1, w.dlo, w.dhi = lo-24*sc, hi+(540+40)*sc, dlo, dhi
+		seed := uint32(u.frameNo*2654435761 + 12345)
+		rnd := func(a, b float64) float64 {
+			seed ^= seed << 13
+			seed ^= seed >> 17
+			seed ^= seed << 5
+			return a + (b-a)*float64(seed%10000)/10000
+		}
+		for i := 0; i < 30; i++ {
+			w.sparks = append(w.sparks, [6]float64{rnd(.06, .78), rnd(dlo, dhi), rnd(.26, .52), rnd(16, 70) * sc, rnd(.9, 2) * sc, rnd(0, 1)})
+		}
+		u.wipe = w
+	}
+	u.set.Theme = newKey
+	u.save()
+	u.applyTheme()
+	u.changed = true
+}
+
+func smoothStep(a, b, x float64) float64 {
+	t := clampF((x-a)/math.Max(b-a, 1e-9), 0, 1)
+	return t * t * (3 - 2*t)
+}
+
+func (u *UI) composeWipe(win *mCanvas) {
+	w := u.wipe
+	dur := .76 * speedOf(u.set.Glass.Motion)
+	t := (u.t - w.t0) / dur
+	if t >= 1 {
+		u.wipe = nil
+		copy(win.Pix, u.back.Pix)
+		return
+	}
+	sc := u.s
+	s := w.s0 + (w.s1-w.s0)*easeCurve(curveIO, t)
+	env := smoothStep(0, .06, t) * (1 - smoothStep(.88, 1, t))
+	kk := 1.0
+	if !w.dark {
+		kk = .6
+	}
+	W, H := u.W, u.H
+	const shade, glow, sheenW = 120.0, 190.0, 540.0
+	// per pixel: which picture, then the light (screen-blended on dark themes, as U-W-U does)
+	parallelRows(0, H, func(ya, yb int) {
+		for y := ya; y < yb; y++ {
+			o := y * W * 4
+			row, oldR, newR := win.Pix[o:o+W*4], w.old[o:o+W*4], u.back.Pix[o:o+W*4]
+			xe := (s - float64(y)*w.ny) / w.nx // where the edge crosses this row
+			xi := clampI(int(math.Floor(xe)), 0, W)
+			if w.nx > 0 {
+				copy(row[:xi*4], newR[:xi*4])
+				copy(row[xi*4:], oldR[xi*4:])
+			} else {
+				copy(row[:xi*4], oldR[:xi*4])
+				copy(row[xi*4:], newR[xi*4:])
+			}
+			if env <= .002 {
+				continue
+			}
+			// the band of light around the edge on this row
+			xa := (s - sheenW*sc - float64(y)*w.ny) / w.nx
+			xb := (s + shade*sc - float64(y)*w.ny) / w.nx
+			if xa > xb {
+				xa, xb = xb, xa
+			}
+			for x := max(0, int(xa)); x < min(W, int(xb)+2); x++ {
+				d := (float64(x)+.5)*w.nx + (float64(y)+.5)*w.ny - s // + ahead (old), - behind (new)
+				i := x * 4
+				b, g, r := float64(row[i]), float64(row[i+1]), float64(row[i+2])
+				over := func(col mCol, a float64) {
+					if a <= 0 {
+						return
+					}
+					b, g, r = b+(col.B-b)*a, g+(col.G-g)*a, r+(col.R-r)*a
+				}
+				light := func(col mCol, a float64) {
+					if a <= 0 {
+						return
+					}
+					if w.dark { // screen
+						b, g, r = b+a*col.B*(1-b/255), g+a*col.G*(1-g/255), r+a*col.R*(1-r/255)
+					} else {
+						over(col, a)
+					}
+				}
+				if d >= 0 && d < shade*sc {
+					over(c8(0, 0, 0, 255), 64./255*env*(1-d/(shade*sc)))
+				}
+				if d < -glow*.3*sc && d > -sheenW*sc { // sheen: 0 ... 20 at .78 ... 0
+					q := (d + sheenW*sc) / ((sheenW - glow*.3) * sc)
+					a := 0.0
+					if q < .78 {
+						a = q / .78
+					} else {
+						a = 1 - (q-.78)/.22
+					}
+					light(c8(255, 255, 255, 255), 20./255*env*kk*a)
+				}
+				if d < 0 && d > -glow*sc { // accent glow: 0 ... 52 at .62 ... 128 at the edge
+					q := (d + glow*sc) / (glow * sc)
+					a := 0.0
+					if q < .62 {
+						a = 52 * q / .62
+					} else {
+						a = 52 + (128-52)*(q-.62)/.38
+					}
+					light(w.acc, a/255*env*kk)
+				}
+				ad := math.Abs(d)
+				if ad < 3*sc+1 { // the edge: a soft accent line with a fine bright core
+					over(w.acc, 120./255*env*clampF(3*sc+.5-ad, 0, 1))
+					over(w.core, 235./255*env*clampF(.75*sc+.5-ad, 0, 1))
+				}
+				row[i], row[i+1], row[i+2] = byte(clampF(b, 0, 255)), byte(clampF(g, 0, 255)), byte(clampF(r, 0, 255))
+			}
+		}
+	})
+	// sparks: born on the edge, drifting back into the new theme as they fade
+	if env > .002 {
+		dx, dy := -w.ny, w.nx
+		for _, sp := range w.sparks {
+			tb, v, life, drift, size, hue := sp[0], sp[1], sp[2], sp[3], sp[4], sp[5]
+			age := (t - tb) * dur / life
+			if age <= 0 || age >= 1 {
+				continue
+			}
+			sb := w.s0 + (w.s1-w.s0)*easeCurve(curveIO, tb) - drift*age
+			x, y := w.nx*sb+dx*v, w.ny*sb+dy*v
+			if x < -24 || y < -24 || x > float64(W)+24 || y > float64(H)+24 {
+				continue
+			}
+			al := math.Sin(math.Pi*age) * env
+			r := size * (1.35 - .45*age)
+			col := w.acc
+			if hue >= .62 {
+				col = w.acc2
+			}
+			win.fill([][]mPt{circlePoly(x, y, r*4.5)}, radial(mPt{x, y}, r*4.5, withA(col, 120./255*al), withA(col, 0)))
+			win.fill([][]mPt{circlePoly(x, y, r)}, solid(withA(w.core, 235./255*al)))
+		}
+	}
+}
+
+// warmUp: while nothing happens, draw the other pages once off screen, so their cards and glass are ready the
+// first time they open (U-W-U warms its hidden pages the same way). New glass keeps its time budget per pass.
+func (u *UI) warmUp() {
+	key := T.key + "|" + itoa(u.W) + "x" + itoa(u.H) + "|" + ftoa(u.s) + "|" + itoa(int(u.staticGen))
+	if u.warm == nil || u.warm["key"] != true || u.warm[key] != true {
+		if u.warm == nil || !u.warm[key] {
+			u.warm = map[string]bool{"key": true, key: true}
+		}
+	}
+	for p := 0; p < numPages; p++ {
+		pk := key + "|p" + itoa(p)
+		if p == u.page || u.warm[pk] {
+			continue
+		}
+		if u.scratch == nil || u.scratch.W != u.W || u.scratch.H != u.H {
+			u.scratch = newCanvas(u.W, u.H, make([]byte, u.W*u.H*4))
+		}
+		copy(u.scratch.Pix, u.bg)
+		cur, redo := u.page, u.redo
+		u.page = p
+		u.redo = nil
+		u.paintClip = [4]int{0, 0, u.W, u.H}
+		u.scratch.resetClip()
+		u.warming = true
+		u.warmAgain = false
+		func() {
+			defer func() { recover() }()
+			u.ui.draw(u.scratch)
+		}()
+		u.warming = false
+		done := len(u.redo) == 0 && !u.warmAgain // nothing was left for later: this page is ready
+		u.page, u.redo = cur, redo
+		if done {
+			u.warm[pk] = true
+		} else {
+			u.busy = false
+		}
+		return // one page (or part of one) per idle frame
+	}
+}

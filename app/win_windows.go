@@ -1,0 +1,690 @@
+//go:build windows
+
+package main
+
+// The window: an ordinary resizable Windows window that the app paints itself (the AuralMix way). One thread
+// owns it: it pumps messages, runs a frame and shows only what changed, then waits for the display's next
+// refresh (DwmFlush) while anything moves, or sleeps until input or the engine wakes it.
+
+import (
+	"log"
+	"math"
+	"os"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+var (
+	user32   = syscall.NewLazyDLL("user32.dll")
+	gdi32    = syscall.NewLazyDLL("gdi32.dll")
+	kernel32 = syscall.NewLazyDLL("kernel32.dll")
+	shell32  = syscall.NewLazyDLL("shell32.dll")
+	dwmapi   = syscall.NewLazyDLL("dwmapi.dll")
+
+	pRegisterClassExW    = user32.NewProc("RegisterClassExW")
+	pCreateWindowExW     = user32.NewProc("CreateWindowExW")
+	pDefWindowProcW      = user32.NewProc("DefWindowProcW")
+	pPeekMessageW        = user32.NewProc("PeekMessageW")
+	pGetMessageW         = user32.NewProc("GetMessageW")
+	pTranslateMessage    = user32.NewProc("TranslateMessage")
+	pDispatchMessageW    = user32.NewProc("DispatchMessageW")
+	pPostMessageW        = user32.NewProc("PostMessageW")
+	pPostQuitMessage     = user32.NewProc("PostQuitMessage")
+	pShowWindow          = user32.NewProc("ShowWindow")
+	pSetForegroundWindow = user32.NewProc("SetForegroundWindow")
+	pGetClientRect       = user32.NewProc("GetClientRect")
+	pGetDC               = user32.NewProc("GetDC")
+	pReleaseDC           = user32.NewProc("ReleaseDC")
+	pValidateRect        = user32.NewProc("ValidateRect")
+	pLoadCursorW         = user32.NewProc("LoadCursorW")
+	pSetCursor           = user32.NewProc("SetCursor")
+	pLoadIconW           = user32.NewProc("LoadIconW")
+	pSetCapture          = user32.NewProc("SetCapture")
+	pReleaseCapture      = user32.NewProc("ReleaseCapture")
+	pGetKeyState         = user32.NewProc("GetKeyState")
+	pScreenToClient      = user32.NewProc("ScreenToClient")
+	pGetCursorPos        = user32.NewProc("GetCursorPos")
+	pGetKeyState2        = user32.NewProc("GetKeyState")
+	pGetForeground2      = user32.NewProc("GetForegroundWindow")
+	pGetOpenFileNameW    = syscall.NewLazyDLL("comdlg32.dll").NewProc("GetOpenFileNameW")
+	pGetDpiForWindow     = user32.NewProc("GetDpiForWindow")
+	pSetWindowPos        = user32.NewProc("SetWindowPos")
+	pGetSystemMetrics    = user32.NewProc("GetSystemMetrics")
+	pIsIconic            = user32.NewProc("IsIconic")
+	pIsZoomed            = user32.NewProc("IsZoomed")
+	pTrackMouseEvent     = user32.NewProc("TrackMouseEvent")
+	pMsgWaitForMultiple  = user32.NewProc("MsgWaitForMultipleObjectsEx")
+	pFindWindowW         = user32.NewProc("FindWindowW")
+	pMessageBoxW         = user32.NewProc("MessageBoxW")
+	pSetThreadDpiCtx     = user32.NewProc("SetThreadDpiAwarenessContext")
+	pGetWindowRect       = user32.NewProc("GetWindowRect")
+	pOpenClipboard       = user32.NewProc("OpenClipboard")
+	pCloseClipboard      = user32.NewProc("CloseClipboard")
+	pGetClipboardData    = user32.NewProc("GetClipboardData")
+	pAllowSetFg          = user32.NewProc("AllowSetForegroundWindow")
+	pGetWindowPlacement  = user32.NewProc("GetWindowPlacement")
+	pBitBlt              = gdi32.NewProc("BitBlt")
+	pCreateCompatibleDC  = gdi32.NewProc("CreateCompatibleDC")
+	pCreateDIBSection    = gdi32.NewProc("CreateDIBSection")
+	pSelectObject        = gdi32.NewProc("SelectObject")
+	pDeleteObject        = gdi32.NewProc("DeleteObject")
+	pDeleteDC            = gdi32.NewProc("DeleteDC")
+	pGetModuleHandleW    = kernel32.NewProc("GetModuleHandleW")
+	pCreateMutexW        = kernel32.NewProc("CreateMutexW")
+	pGlobalLock          = kernel32.NewProc("GlobalLock")
+	pGlobalUnlock        = kernel32.NewProc("GlobalUnlock")
+	pDragAcceptFiles     = shell32.NewProc("DragAcceptFiles")
+	pDragQueryFileW      = shell32.NewProc("DragQueryFileW")
+	pDragFinish          = shell32.NewProc("DragFinish")
+	pDwmFlush            = dwmapi.NewProc("DwmFlush")
+	pDwmSetAttr          = dwmapi.NewProc("DwmSetWindowAttribute")
+	pDwmExtendFrame      = dwmapi.NewProc("DwmExtendFrameIntoClientArea")
+	pGetSysMetricsDpi    = user32.NewProc("GetSystemMetricsForDpi")
+)
+
+const wmWake = 0x8000 + 1
+
+type wndClassEx struct {
+	cbSize     uint32
+	style      uint32
+	wndProc    uintptr
+	clsExtra   int32
+	wndExtra   int32
+	instance   uintptr
+	icon       uintptr
+	cursor     uintptr
+	background uintptr
+	menuName   *uint16
+	className  *uint16
+	iconSm     uintptr
+}
+
+type msgT struct {
+	hwnd    uintptr
+	message uint32
+	wParam  uintptr
+	lParam  uintptr
+	time    uint32
+	pt      [2]int32
+	private uint32
+}
+
+func u16(s string) *uint16 { p, _ := syscall.UTF16PtrFromString(s); return p }
+
+type win struct {
+	inFrame            bool // a frame is being drawn: anything that would start another (a resize) waits for it
+	hwnd               uintptr
+	ui                 *UI
+	dc, bmp, old       uintptr
+	bits               []byte
+	bw, bh             int
+	cv                 *mCanvas
+	last               time.Time
+	tracking           bool
+	arrow, hand, cross uintptr
+}
+
+var theWin *win
+
+func newDIB(width, height int) (dc, bmp, old uintptr, bits []byte) {
+	var bi [44]byte
+	*(*uint32)(unsafe.Pointer(&bi[0])) = 40
+	*(*int32)(unsafe.Pointer(&bi[4])) = int32(width)
+	*(*int32)(unsafe.Pointer(&bi[8])) = -int32(height)
+	*(*uint16)(unsafe.Pointer(&bi[12])) = 1
+	*(*uint16)(unsafe.Pointer(&bi[14])) = 32
+	dc, _, _ = pCreateCompatibleDC.Call(0)
+	var p uintptr
+	bmp, _, _ = pCreateDIBSection.Call(dc, uintptr(unsafe.Pointer(&bi[0])), 0, uintptr(unsafe.Pointer(&p)), 0, 0)
+	if bmp == 0 || p == 0 {
+		pDeleteDC.Call(dc)
+		return 0, 0, 0, nil
+	}
+	old, _, _ = pSelectObject.Call(dc, bmp)
+	return dc, bmp, old, unsafe.Slice((*byte)(unsafe.Pointer(p)), width*height*4)
+}
+
+func loadFonts(u *UI) {
+	dir := filepath.Join(os.Getenv("WINDIR"), "Fonts")
+	if os.Getenv("WINDIR") == "" {
+		dir = `C:\Windows\Fonts`
+	}
+	j := func(n ...string) []string {
+		for i := range n {
+			n[i] = filepath.Join(dir, n[i])
+		}
+		return n
+	}
+	u.fontR = loadFont(j("segoeui.ttf", "arial.ttf")...)
+	u.fontB = loadFont(j("seguisb.ttf", "segoeuib.ttf", "arialbd.ttf", "segoeui.ttf")...)
+	if u.fontB == nil {
+		u.fontB = u.fontR
+	}
+	sym := loadFont(j("seguisym.ttf")...)
+	for _, f := range []*ttFont{u.fontR, u.fontB} {
+		if f != nil {
+			f.Fallback = sym
+		}
+	}
+}
+
+func (w *win) applyDWM() {
+	dark := uint32(0)
+	if T.dwmDark {
+		dark = 1
+	}
+	pDwmSetAttr.Call(w.hwnd, 20, uintptr(unsafe.Pointer(&dark)), 4)
+	cap, bor, txt := T.dwmCaption, T.dwmBorder, T.dwmText
+	pDwmSetAttr.Call(w.hwnd, 35, uintptr(unsafe.Pointer(&cap)), 4)
+	pDwmSetAttr.Call(w.hwnd, 34, uintptr(unsafe.Pointer(&bor)), 4)
+	pDwmSetAttr.Call(w.hwnd, 36, uintptr(unsafe.Pointer(&txt)), 4)
+}
+
+func runWindow(u *UI, e *Engine) {
+	runtime.LockOSThread()
+	pSetThreadDpiCtx.Call(^uintptr(3)) // per-monitor v2
+	inst, _, _ := pGetModuleHandleW.Call(0)
+	cb := syscall.NewCallback(wndProc)
+	arrow, _, _ := pLoadCursorW.Call(0, 32512)
+	hand, _, _ := pLoadCursorW.Call(0, 32649)
+	cross, _, _ := pLoadCursorW.Call(0, 32515)
+	icon, _, _ := pLoadIconW.Call(inst, 1)
+	wc := wndClassEx{style: 0x0008 /* CS_DBLCLKS */, wndProc: cb, instance: inst, cursor: 0, icon: icon, iconSm: icon, className: u16("ClipperApp")}
+	wc.cbSize = uint32(unsafe.Sizeof(wc))
+	pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	const style = 0x00CF0000 // WS_OVERLAPPEDWINDOW: resizable, maximize box
+	h, _, err := pCreateWindowExW.Call(0x10 /* WS_EX_ACCEPTFILES */, uintptr(unsafe.Pointer(u16("ClipperApp"))), uintptr(unsafe.Pointer(u16("Clipper"))),
+		style, 0x80000000, 0x80000000, 1400, 900, 0, 0, inst, 0)
+	if h == 0 {
+		log.Println("window:", err)
+		return
+	}
+	w := &win{hwnd: h, ui: u, last: time.Now(), arrow: arrow, hand: hand, cross: cross}
+	theWin = w
+	loadFonts(u)
+	u.onTheme = w.applyDWM
+	w.applyDWM()
+	// the app draws its own title bar (the header): the system's caption goes, the frame's shadow and the
+	// resizing edges stay, and Windows' own animations (snap, minimize) still work
+	{
+		m := [4]int32{0, 0, 1, 0}
+		pDwmExtendFrame.Call(h, uintptr(unsafe.Pointer(&m)))
+		pSetWindowPos.Call(h, 0, 0, 0, 0, 0, 0x0001|0x0002|0x0004|0x0010|0x0020) // SWP_FRAMECHANGED
+	}
+	// posted, not called: the buttons are pressed in the middle of drawing a frame, and ShowWindow would resize
+	// the window (and its buffers) right then, inside that frame
+	u.winMin = func() { pPostMessageW.Call(h, 0x0112, 0xF020, 0) } // WM_SYSCOMMAND SC_MINIMIZE
+	u.winMax = func() {
+		if z, _, _ := pIsZoomed.Call(h); z != 0 {
+			pPostMessageW.Call(h, 0x0112, 0xF120, 0) // SC_RESTORE
+		} else {
+			pPostMessageW.Call(h, 0x0112, 0xF030, 0) // SC_MAXIMIZE
+		}
+	}
+	u.winClose = func() { pPostMessageW.Call(h, 0x0010, 0, 0) }
+	u.isMax = func() bool { z, _, _ := pIsZoomed.Call(h); return z != 0 }
+	pDragAcceptFiles.Call(h, 1)
+	e.wake = func() { pPostMessageW.Call(h, wmWake, 0, 0) }
+	// size: the last one, else a comfortable one for this screen
+	dpi, _, _ := pGetDpiForWindow.Call(h)
+	if dpi == 0 {
+		dpi = 96
+	}
+	sc := float64(dpi) / 96
+	sw, _, _ := pGetSystemMetrics.Call(0)
+	sh, _, _ := pGetSystemMetrics.Call(1)
+	ww, hh := u.set.WinW, u.set.WinH
+	x, y := u.set.WinX, u.set.WinY
+	if ww < 400 || hh < 300 || x+ww < 50 || y < -10 || x > int(sw)-50 || y > int(sh)-50 {
+		ww, hh = min(int(1480*sc), int(sw)-40), min(int(940*sc), int(sh)-80)
+		x, y = (int(sw)-ww)/2, (int(sh)-hh)/2
+	}
+	pSetWindowPos.Call(h, 0, uintptr(x), uintptr(y), uintptr(ww), uintptr(hh), 0x0004|0x0010)
+	if u.set.Maximized {
+		pShowWindow.Call(h, 3)
+	} else {
+		pShowWindow.Call(h, 1)
+	}
+	pSetForegroundWindow.Call(h)
+	u.ctrlHeld = func() bool {
+		k, _, _ := pGetKeyState2.Call(0x11)
+		f, _, _ := pGetForeground2.Call()
+		return k&0x8000 != 0 && f == h
+	}
+	{ // U-W-U's entrance: a ripple opens the window from the pointer
+		var pt [2]int32
+		pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+		pScreenToClient.Call(h, uintptr(unsafe.Pointer(&pt)))
+		u.startIntro(float64(pt[0]), float64(pt[1]))
+	}
+	var msg msgT
+	for {
+		for {
+			r, _, _ := pPeekMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0, 1)
+			if r == 0 {
+				break
+			}
+			if msg.message == 0x0012 { // WM_QUIT
+				return
+			}
+			pTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+			pDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
+		}
+		if ic, _, _ := pIsIconic.Call(h); ic != 0 {
+			pMsgWaitForMultiple.Call(0, 0, 500, 0x04FF, 0x0004)
+			continue
+		}
+		w.frame()
+		// while anything moves, the next frame waits for the display's refresh; when still, sleep until something happens
+		if u.busy || time.Since(u.lastInput) < 600*time.Millisecond {
+			if r, _, _ := pDwmFlush.Call(); r != 0 {
+				time.Sleep(4 * time.Millisecond)
+			}
+		} else if u.ambient { // only the recording light breathes: ~60 frames a second, still on the refresh
+			pMsgWaitForMultiple.Call(0, 0, 12, 0x04FF, 0x0004)
+			pDwmFlush.Call()
+		} else {
+			pMsgWaitForMultiple.Call(0, 0, 250, 0x04FF, 0x0004) // QS_ALLINPUT, MWMO_INPUTAVAILABLE
+		}
+	}
+}
+
+func (w *win) frame() {
+	if w.inFrame {
+		w.ui.full = true
+		pPostMessageW.Call(w.hwnd, wmWake, 0, 0)
+		return
+	}
+	w.inFrame = true
+	defer func() {
+		w.inFrame = false // a failed frame is skipped, never the end of the window
+		if r := recover(); r != nil {
+			log.Printf("frame: %v\n%s", r, debug.Stack())
+			w.ui.full = true
+		}
+	}()
+	var r [4]int32
+	pGetClientRect.Call(w.hwnd, uintptr(unsafe.Pointer(&r)))
+	cw, ch := int(r[2]), int(r[3])
+	if cw < 50 || ch < 50 {
+		return
+	}
+	if cw != w.bw || ch != w.bh || w.bits == nil {
+		if w.bmp != 0 {
+			pSelectObject.Call(w.dc, w.old)
+			pDeleteObject.Call(w.bmp)
+			pDeleteDC.Call(w.dc)
+		}
+		w.dc, w.bmp, w.old, w.bits = newDIB(cw, ch)
+		if w.bits == nil {
+			return
+		}
+		w.bw, w.bh = cw, ch
+		w.cv = newCanvas(cw, ch, w.bits)
+	}
+	dpi, _, _ := pGetDpiForWindow.Call(w.hwnd)
+	if dpi == 0 {
+		dpi = 96
+	}
+	if s := float64(dpi) / 96; s != w.ui.s {
+		w.ui.s = s
+		w.ui.full = true
+		w.ui.staticGen++
+	}
+	now := time.Now()
+	dt := math.Min(.05, now.Sub(w.last).Seconds())
+	w.last = now
+	dirty := w.ui.frame(w.cv, dt)
+	if len(dirty) > 0 {
+		dc, _, _ := pGetDC.Call(w.hwnd)
+		if dc != 0 {
+			for _, d := range dirty {
+				pBitBlt.Call(dc, uintptr(int(d.x)), uintptr(int(d.y)), uintptr(int(d.w)), uintptr(int(d.h)), w.dc, uintptr(int(d.x)), uintptr(int(d.y)), 0x00CC0020)
+			}
+			pReleaseDC.Call(w.hwnd, dc)
+		}
+	}
+}
+
+func mods() uintptr {
+	var m uintptr
+	k := func(vk uintptr) bool { r, _, _ := pGetKeyState.Call(vk); return r&0x8000 != 0 }
+	if k(0x11) {
+		m |= 1
+	}
+	if k(0x10) {
+		m |= 2
+	}
+	if k(0x12) {
+		m |= 4
+	}
+	return m
+}
+
+func (w *win) saveRect() {
+	z, _, _ := pIsZoomed.Call(w.hwnd)
+	ic, _, _ := pIsIconic.Call(w.hwnd)
+	if ic != 0 {
+		return
+	}
+	w.ui.set.Maximized = z != 0
+	if z == 0 {
+		var r [4]int32
+		pGetWindowRect.Call(w.hwnd, uintptr(unsafe.Pointer(&r)))
+		w.ui.set.WinX, w.ui.set.WinY, w.ui.set.WinW, w.ui.set.WinH = int(r[0]), int(r[1]), int(r[2]-r[0]), int(r[3]-r[1])
+	}
+	w.ui.save()
+}
+
+func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("input: %v\n%s", r, debug.Stack())
+		}
+	}()
+	w := theWin
+	if w == nil || w.hwnd != hwnd {
+		r, _, _ := pDefWindowProcW.Call(hwnd, msg, wp, lp)
+		return r
+	}
+	u := w.ui
+	xy := func() (float64, float64) { return float64(int16(lp & 0xFFFF)), float64(int16(lp >> 16 & 0xFFFF)) }
+	push := func(e event) { u.events = append(u.events, e) }
+	switch msg {
+	case wmWake:
+		return 0
+	case 0x0010: // WM_CLOSE: Clipper closes (the engine saves anything in flight first)
+		w.saveRect()
+		u.eng.quit.Store(true)
+		u.eng.Send("quit")
+		pShowWindow.Call(hwnd, 0)
+		go func() { // give the engine its time to save, then go
+			for i := 0; i < 1200 && u.eng.running(); i++ {
+				time.Sleep(50 * time.Millisecond)
+			}
+			os.Exit(0)
+		}()
+		return 0
+	case 0x0002: // WM_DESTROY
+		pPostQuitMessage.Call(0)
+		return 0
+	case 0x0014: // WM_ERASEBKGND
+		return 1
+	case 0x000F: // WM_PAINT: show the frame we have
+		if w.bits != nil {
+			dc, _, _ := pGetDC.Call(hwnd)
+			pBitBlt.Call(dc, 0, 0, uintptr(w.bw), uintptr(w.bh), w.dc, 0, 0, 0x00CC0020)
+			pReleaseDC.Call(hwnd, dc)
+		}
+		pValidateRect.Call(hwnd, 0)
+		return 0
+	case 0x0024: // WM_GETMINMAXINFO
+		dpi, _, _ := pGetDpiForWindow.Call(hwnd)
+		if dpi == 0 {
+			dpi = 96
+		}
+		mi := (*[10]int32)(unsafe.Pointer(lp))
+		mi[6], mi[7] = int32(900*dpi/96), int32(600*dpi/96)
+		return 0
+	case 0x02E0: // WM_DPICHANGED
+		r := (*[4]int32)(unsafe.Pointer(lp))
+		pSetWindowPos.Call(hwnd, 0, uintptr(r[0]), uintptr(r[1]), uintptr(r[2]-r[0]), uintptr(r[3]-r[1]), 0x0004|0x0010)
+		return 0
+	case 0x0005: // WM_SIZE: repaint at once, so resizing (and Windows' own resize loop) stays live
+		if wp != 1 {
+			w.frame()
+		}
+	case 0x0231: // WM_ENTERSIZEMOVE
+		u.resizing = true
+	case 0x0232: // WM_EXITSIZEMOVE
+		u.resizing = false
+		u.full = true
+		w.saveRect()
+	case 0x0006: // WM_ACTIVATE
+		if wp&0xFFFF != 0 {
+			u.eng.Send("focus", "1")
+		} else {
+			u.eng.Send("focus", "0")
+		}
+	case 0x0083: // WM_NCCALCSIZE: the whole window is ours (maximized, the part off the screen's edge is left out)
+		if wp != 0 {
+			if z, _, _ := pIsZoomed.Call(hwnd); z != 0 {
+				dpi, _, _ := pGetDpiForWindow.Call(hwnd)
+				fx, _, _ := pGetSysMetricsDpi.Call(32, dpi) // SM_CXFRAME
+				fy, _, _ := pGetSysMetricsDpi.Call(33, dpi)
+				pb, _, _ := pGetSysMetricsDpi.Call(92, dpi) // SM_CXPADDEDBORDER
+				rc := (*[4]int32)(unsafe.Pointer(lp))
+				rc[0] += int32(fx + pb)
+				rc[1] += int32(fy + pb)
+				rc[2] -= int32(fx + pb)
+				rc[3] -= int32(fy + pb)
+			}
+			return 0
+		}
+	case 0x0084: // WM_NCHITTEST: the edges resize, the header's empty parts move the window
+		pt := [2]int32{int32(int16(lp & 0xFFFF)), int32(int16(lp >> 16 & 0xFFFF))}
+		pScreenToClient.Call(hwnd, uintptr(unsafe.Pointer(&pt)))
+		var rc [4]int32
+		pGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
+		x, y := pt[0], pt[1]
+		if z, _, _ := pIsZoomed.Call(hwnd); z == 0 {
+			b := int32(6 * u.s)
+			l, r, t, bt := x < b, x >= rc[2]-b, y < b, y >= rc[3]-b
+			switch {
+			case t && l:
+				return 13
+			case t && r:
+				return 14
+			case bt && l:
+				return 16
+			case bt && r:
+				return 17
+			case l:
+				return 10
+			case r:
+				return 11
+			case t:
+				return 12
+			case bt:
+				return 15
+			}
+		}
+		if float64(y) < 60*u.s {
+			if h := u.hitAt(float64(x), float64(y)); h == nil || h.id == "" {
+				return 2 // HTCAPTION: drag, double-click to maximize, Win+arrows, snap
+			}
+		}
+		return 1
+	case 0x0020: // WM_SETCURSOR
+		if lp&0xFFFF == 1 { // HTCLIENT
+			if u.picker != nil && u.picker.dropping {
+				pSetCursor.Call(w.cross)
+			} else if u.cursorHand {
+				pSetCursor.Call(w.hand)
+			} else {
+				pSetCursor.Call(w.arrow)
+			}
+			return 1
+		}
+	case 0x0200: // WM_MOUSEMOVE
+		if !w.tracking {
+			tme := struct {
+				size, flags uint32
+				hwnd        uintptr
+				hover       uint32
+				_           uint32
+			}{flags: 2, hwnd: hwnd} // TME_LEAVE
+			tme.size = uint32(unsafe.Sizeof(tme))
+			pTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tme)))
+			w.tracking = true
+		}
+		x, y := xy()
+		push(event{k: evMove, x: x, y: y, mods: mods()})
+		return 0
+	case 0x02A3: // WM_MOUSELEAVE
+		w.tracking = false
+		push(event{k: evLeave})
+		return 0
+	case 0x0201, 0x0203: // left down / double
+		pSetCapture.Call(hwnd)
+		x, y := xy()
+		k := evDown
+		if msg == 0x0203 {
+			k = evDbl
+		}
+		push(event{k: k, x: x, y: y, mods: mods()})
+		return 0
+	case 0x0202:
+		pReleaseCapture.Call()
+		x, y := xy()
+		push(event{k: evUp, x: x, y: y, mods: mods()})
+		return 0
+	case 0x0204: // right down
+		x, y := xy()
+		push(event{k: evDown, x: x, y: y, btn: 2, mods: mods()})
+		return 0
+	case 0x020A: // wheel (screen coordinates)
+		pt := [2]int32{int32(int16(lp & 0xFFFF)), int32(int16(lp >> 16 & 0xFFFF))}
+		pScreenToClient.Call(hwnd, uintptr(unsafe.Pointer(&pt)))
+		push(event{k: evWheel, x: float64(pt[0]), y: float64(pt[1]), d: float64(int16(wp>>16&0xFFFF)) / 120})
+		return 0
+	case 0x0102: // WM_CHAR
+		push(event{k: evChar, r: rune(wp)})
+		return 0
+	case 0x0100, 0x0104: // key down
+		if wp == 0x73 && mods()&4 != 0 { // Alt+F4: let Windows close it
+			break
+		}
+		push(event{k: evKey, vk: wp, mods: mods()})
+		if msg == 0x0104 && wp != 0x12 {
+			return 0
+		}
+		return 0
+	case 0x0233: // WM_DROPFILES
+		n, _, _ := pDragQueryFileW.Call(wp, 0xFFFFFFFF, 0, 0)
+		paths := []string{"add"}
+		for i := uintptr(0); i < n; i++ {
+			var buf [1024]uint16
+			l, _, _ := pDragQueryFileW.Call(wp, i, uintptr(unsafe.Pointer(&buf[0])), 1024)
+			paths = append(paths, syscall.UTF16ToString(buf[:l]))
+		}
+		pDragFinish.Call(wp)
+		if len(paths) == 2 && isImagePath(paths[1]) { // an image: the wallpaper (the script's drop zone)
+			u.ui.useWallpaper(paths[1])
+			return 0
+		}
+		u.eng.Send(paths...)
+		u.say("Adding " + itoa(int(n)) + " file(s)...")
+		return 0
+	}
+	r, _, _ := pDefWindowProcW.Call(hwnd, msg, wp, lp)
+	return r
+}
+
+func clipboardText() string {
+	if r, _, _ := pOpenClipboard.Call(0); r == 0 {
+		return ""
+	}
+	defer pCloseClipboard.Call()
+	h, _, _ := pGetClipboardData.Call(13) // CF_UNICODETEXT
+	if h == 0 {
+		return ""
+	}
+	p, _, _ := pGlobalLock.Call(h)
+	if p == 0 {
+		return ""
+	}
+	defer pGlobalUnlock.Call(h)
+	return syscall.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(p)), 1<<16))
+}
+
+func bringToFront() {
+	if theWin != nil {
+		pShowWindow.Call(theWin.hwnd, 9) // SW_RESTORE
+		pSetForegroundWindow.Call(theWin.hwnd)
+	}
+}
+
+func msgBox(text string) {
+	pMessageBoxW.Call(0, uintptr(unsafe.Pointer(u16(text))), uintptr(unsafe.Pointer(u16("Clipper"))), 0x30)
+}
+
+// pickImageFile: Windows' own file picker (the Vista one, as Explorer's), showing pictures, starting in Pictures
+func pickImageFile() string {
+	ole := syscall.NewLazyDLL("ole32.dll")
+	coInit, coCreate, coFree := ole.NewProc("CoInitializeEx"), ole.NewProc("CoCreateInstance"), ole.NewProc("CoTaskMemFree")
+	coInit.Call(0, 2) // apartment-threaded (already set up: fine)
+	type guid struct {
+		a    uint32
+		b, c uint16
+		d    [8]byte
+	}
+	clsid := guid{0xDC1C5A9C, 0xE88A, 0x4DDE, [8]byte{0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7}}
+	iid := guid{0xD57C7288, 0xD4AD, 0x4768, [8]byte{0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60}}
+	var dlg uintptr
+	if hr, _, _ := coCreate.Call(uintptr(unsafe.Pointer(&clsid)), 0, 1 /* CLSCTX_INPROC_SERVER */, uintptr(unsafe.Pointer(&iid)), uintptr(unsafe.Pointer(&dlg))); hr != 0 || dlg == 0 {
+		return ""
+	}
+	call := func(obj uintptr, idx int, args ...uintptr) uintptr {
+		vt := *(*uintptr)(unsafe.Pointer(obj))
+		fn := *(*uintptr)(unsafe.Pointer(vt + uintptr(idx)*unsafe.Sizeof(uintptr(0))))
+		r, _, _ := syscall.SyscallN(fn, append([]uintptr{obj}, args...)...)
+		return r
+	}
+	defer call(dlg, 2) // Release
+	n1, _ := syscall.UTF16PtrFromString("Pictures (PNG, JPG, GIF)")
+	p1, _ := syscall.UTF16PtrFromString("*.png;*.jpg;*.jpeg;*.jfif;*.gif")
+	n2, _ := syscall.UTF16PtrFromString("All files")
+	p2, _ := syscall.UTF16PtrFromString("*.*")
+	spec := [2][2]*uint16{{n1, p1}, {n2, p2}}
+	call(dlg, 4, 2, uintptr(unsafe.Pointer(&spec[0]))) // SetFileTypes
+	call(dlg, 5, 1)                                    // SetFileTypeIndex (1-based)
+	t, _ := syscall.UTF16PtrFromString("Choose a wallpaper")
+	call(dlg, 17, uintptr(unsafe.Pointer(t))) // SetTitle
+	var owner uintptr
+	if theWin != nil {
+		owner = theWin.hwnd
+	}
+	if hr := call(dlg, 3, owner); hr != 0 { // Show (cancelled or failed)
+		return ""
+	}
+	var item uintptr
+	if hr := call(dlg, 20, uintptr(unsafe.Pointer(&item))); hr != 0 || item == 0 { // GetResult
+		return ""
+	}
+	defer call(item, 2)
+	var ps *uint16
+	if hr := call(item, 5, 0x80058000 /* SIGDN_FILESYSPATH */, uintptr(unsafe.Pointer(&ps))); hr != 0 || ps == nil { // GetDisplayName
+		return ""
+	}
+	defer coFree.Call(uintptr(unsafe.Pointer(ps)))
+	path := windowsUTF16(ps)
+	if !isImagePath(path) {
+		return ""
+	}
+	return path
+}
+
+func windowsUTF16(p *uint16) string {
+	var u []uint16
+	for ptr := unsafe.Pointer(p); ; ptr = unsafe.Add(ptr, 2) {
+		c := *(*uint16)(ptr)
+		if c == 0 {
+			break
+		}
+		u = append(u, c)
+	}
+	return syscall.UTF16ToString(u)
+}
+
+func utf16From(s string) []uint16 {
+	r := make([]uint16, 0, len(s))
+	for _, c := range s {
+		r = append(r, uint16(c))
+	}
+	return r
+}
