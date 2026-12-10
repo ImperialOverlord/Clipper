@@ -74,9 +74,15 @@ static inline void mixTracks(const std::vector<std::vector<float>>& tr, const st
 struct Mp4Trk {
     bool video = true; uint32_t timescale = 1000; int w = 0, h = 0, rate = 48000, ch = 2; std::vector<uint8_t> cfg;   // video: avcC, audio: AudioSpecificConfig
     std::vector<uint32_t> sizes, durs, sync; std::vector<uint64_t> offs; uint64_t total = 0; uint32_t avgBitrate = 0;
+    char fcc[5] = "";           // sample entry: video "avc1" (default) / "hvc1" / "av01", audio "mp4a" (default) / "pcm " (16-bit PCM: .mkv / .webm only)
+    std::vector<int32_t> ctts;  // composition offsets (B-frames), empty: none
+    int64_t delay = 0;          // the first frame's composition offset (edit list), track timescale
 };
+// output containers
+enum { FMT_MP4 = 0, FMT_MOV = 1, FMT_MKV = 2, FMT_WEBM = 3 };
+static inline const wchar_t* fmtExt(int f) { return f == FMT_MOV ? L".mov" : f == FMT_MKV ? L".mkv" : f == FMT_WEBM ? L".webm" : L".mp4"; }
 struct Mp4Writer {
-    FILE* data = nullptr; std::wstring dataPath; uint64_t pos = 0; Mp4Trk v, a; bool hasAudio = false;
+    FILE* data = nullptr; std::wstring dataPath; uint64_t pos = 0; Mp4Trk v, a; bool hasAudio = false; int fmt = FMT_MP4;
     ~Mp4Writer() { if (data) { fclose(data); data = nullptr; } }
     bool open(const std::wstring& tmp) {
         dataPath = tmp;
@@ -115,7 +121,7 @@ struct Mp4Writer {
         if (t.video) {
             entry.zero(6); entry.u16(1); entry.u16(0); entry.u16(0); entry.zero(12); entry.u16((uint32_t)t.w); entry.u16((uint32_t)t.h);
             entry.u32(0x00480000); entry.u32(0x00480000); entry.u32(0); entry.u16(1); entry.zero(32); entry.u16(0x0018); entry.u16(0xFFFF);
-            BB avcC; avcC.raw(t.cfg); entry.box("avcC", avcC);
+            BB cc; cc.raw(t.cfg); entry.box(!strcmp(t.fcc, "hvc1") ? "hvcC" : !strcmp(t.fcc, "av01") ? "av1C" : "avcC", cc);
         } else {
             entry.zero(6); entry.u16(1); entry.zero(8); entry.u16((uint32_t)t.ch); entry.u16(16); entry.u16(0); entry.u16(0); entry.u32((uint32_t)t.rate << 16);
             BB esds; const uint32_t asc = (uint32_t)t.cfg.size();
@@ -125,7 +131,7 @@ struct Mp4Writer {
             esds.u8(6); esds.u8(1); esds.u8(2);                                           // SLConfig
             entry.full("esds", 0, esds);
         }
-        BB stsd; stsd.u32(1); stsd.box(t.video ? "avc1" : "mp4a", entry);
+        BB stsd; stsd.u32(1); stsd.box(t.video ? (t.fcc[0] ? t.fcc : "avc1") : "mp4a", entry);
         BB stts; { std::vector<std::pair<uint32_t, uint32_t>> runs; for (auto d : t.durs) { if (!runs.empty() && runs.back().second == d) runs.back().first++; else runs.push_back({1, d}); }
                    stts.u32((uint32_t)runs.size()); for (auto& r : runs) { stts.u32(r.first); stts.u32(r.second); } }
         BB stsc; stsc.u32(1); stsc.u32(1); stsc.u32(1); stsc.u32(1);
@@ -133,24 +139,81 @@ struct Mp4Writer {
         BB co64; co64.u32((uint32_t)t.offs.size()); for (auto o : t.offs) co64.u64(chunkBase + o);
         BB stbl; stbl.full("stsd", 0, stsd); stbl.full("stts", 0, stts);
         if (t.video && !t.sync.empty() && t.sync.size() < t.sizes.size()) { BB stss; stss.u32((uint32_t)t.sync.size()); for (auto s : t.sync) stss.u32(s); stbl.full("stss", 0, stss); }
+        bool anyC = false; for (auto c : t.ctts) if (c) { anyC = true; break; }
+        if (anyC) { std::vector<std::pair<uint32_t, int32_t>> runs; for (auto c : t.ctts) { if (!runs.empty() && runs.back().second == c) runs.back().first++; else runs.push_back({1, c}); }
+                    BB ct; ct.u32((uint32_t)runs.size()); for (auto& r : runs) { ct.u32(r.first); ct.u32((uint32_t)r.second); } stbl.full("ctts", 0, ct); }
         stbl.full("stsc", 0, stsc); stbl.full("stsz", 0, stsz); stbl.full("co64", 0, co64);
         BB minf; if (t.video) minf.full("vmhd", 1, xmhd); else minf.full("smhd", 0, xmhd); minf.box("dinf", dinf); minf.box("stbl", stbl);
         BB mdia; mdia.full("mdhd", 0, mdhd); mdia.full("hdlr", 0, hdlr); mdia.box("minf", minf);
-        BB tr; tr.full("tkhd", 3, tkhd); tr.box("mdia", mdia); return tr;
+        BB tr; tr.full("tkhd", 3, tkhd);
+        if (t.delay > 0) { BB el, ed; el.u32(1); el.u32((uint32_t)movDur); el.u32((uint32_t)t.delay); el.u32(0x00010000); ed.full("elst", 0, el); tr.box("edts", ed); }   // skip the B-frame delay
+        tr.box("mdia", mdia); return tr;
     }
     BB moov(uint64_t chunkBase) {
         uint64_t md = std::max<uint64_t>(trkDur(v) * 1000 / std::max<uint32_t>(1, v.timescale), hasAudio ? trkDur(a) * 1000 / std::max<uint32_t>(1, a.timescale) : 0);
         BB mvhd; mvhd.u32(0); mvhd.u32(0); mvhd.u32(1000); mvhd.u32((uint32_t)md); mvhd.u32(0x00010000); mvhd.u16(0x0100); mvhd.zero(10); matrix(mvhd); mvhd.zero(24); mvhd.u32(hasAudio ? 3 : 2);
         BB m; m.full("mvhd", 0, mvhd); m.box("trak", trak(v, 1, chunkBase)); if (hasAudio) m.box("trak", trak(a, 2, chunkBase)); return m;
     }
+    // the same samples as Matroska / WebM: video track 1, audio track 2 (AAC or 16-bit PCM)
+    bool finishMkv(const std::wstring& outPath, std::string& err) {
+#ifdef _WIN32
+        FILE* o = _wfopen(outPath.c_str(), L"wb");
+#else
+        FILE* o = fopen(std::string(outPath.begin(), outPath.end()).c_str(), "wb");
+#endif
+        if (!o) { err = "can't create the output file"; return false; }
+        setvbuf(o, nullptr, _IOFBF, 1 << 20);
+        EB tracks;
+        { EB te, vi; te.u(0xD7, 1); te.u(0x73C5, 0xB1A0ull); te.u(0x83, 1);
+          te.s(0x86, !strcmp(v.fcc, "hvc1") ? "V_MPEGH/ISO/HEVC" : !strcmp(v.fcc, "av01") ? "V_AV1" : "V_MPEG4/ISO/AVC"); te.bin(0x63A2, v.cfg);
+          te.u(0x9C, 0); te.u(0x88, 1); te.s(0x22B59C, "und"); vi.u(0xB0, (uint64_t)v.w); vi.u(0xBA, (uint64_t)v.h); te.el(0xE0, vi); tracks.el(0xAE, te); }
+        const bool pcm = !strcmp(a.fcc, "pcm ");
+        if (hasAudio) { EB te, au; te.u(0xD7, 2); te.u(0x73C5, 0xA0D12ull); te.u(0x83, 2); te.s(0x86, pcm ? "A_PCM/INT/LIT" : "A_AAC"); if (!pcm) te.bin(0x63A2, a.cfg);
+          te.u(0x9C, 0); te.u(0x88, 1); te.s(0x22B59C, "und"); au.f(0xB5, (double)a.rate); au.u(0x9F, (uint64_t)a.ch); if (pcm) au.u(0x6264, 16); te.el(0xE1, au); tracks.el(0xAE, te); }
+        MkvStreamWriter w; bool ok = w.begin(o, tracks, fmt == FMT_WEBM ? "webm" : "matroska");
+        std::vector<uint8_t> buf; size_t vi2 = 0, ai = 0, si = 0; uint64_t vd = 0, ad = 0; double endMs = 0;
+        const size_t na = hasAudio ? a.sizes.size() : 0;
+        auto rdAt = [&](uint64_t off, uint32_t n) { buf.resize(n); MKV_FSEEK(data, (int64_t)off, SEEK_SET); return n == 0 || fread(buf.data(), 1, n, data) == n; };
+        while (ok && (vi2 < v.sizes.size() || ai < na)) {
+            const bool takeV = ai >= na || (vi2 < v.sizes.size() && v.offs[vi2] < a.offs[ai]);
+            if (takeV) {
+                const int64_t pts = (int64_t)vd + (vi2 < v.ctts.size() ? v.ctts[vi2] : 0) - v.delay;
+                const int64_t ms = (int64_t)std::llround(pts * 1000.0 / std::max<uint32_t>(1, v.timescale));
+                while (si < v.sync.size() && v.sync[si] < vi2 + 1) si++;
+                const bool key = vi2 == 0 || (si < v.sync.size() && v.sync[si] == vi2 + 1);
+                ok = rdAt(v.offs[vi2], v.sizes[vi2]) && w.block(1, std::max<int64_t>(0, ms), key, key, buf.data(), buf.size());
+                endMs = std::max(endMs, (pts + (double)v.durs[vi2]) * 1000.0 / std::max<uint32_t>(1, v.timescale));
+                vd += v.durs[vi2]; vi2++;
+            } else {
+                const int64_t ms = (int64_t)std::llround(ad * 1000.0 / std::max<uint32_t>(1, a.timescale));
+                ok = rdAt(a.offs[ai], a.sizes[ai]) && w.block(2, ms, true, false, buf.data(), buf.size());
+                ad += a.durs[ai]; ai++;
+            }
+        }
+        ok = ok && w.finish(endMs);
+        ok = fclose(o) == 0 && ok;
+        fclose(data); data = nullptr;
+#ifdef _WIN32
+        DeleteFileW(dataPath.c_str());
+#else
+        remove(std::string(dataPath.begin(), dataPath.end()).c_str());
+#endif
+        if (!ok) err = "write failed (disk full?)";
+        return ok;
+    }
     bool finish(const std::wstring& outPath, std::string& err) {
         if (!data) { err = "no data"; return false; }
         fflush(data);
-        BB ftyp; ftyp.fcc("isom"); ftyp.u32(512); ftyp.fcc("isom"); ftyp.fcc("iso2"); ftyp.fcc("avc1"); ftyp.fcc("mp41");
+        if (fmt == FMT_MKV || fmt == FMT_WEBM) return finishMkv(outPath, err);
+        BB ftyp;
+        if (fmt == FMT_MOV) { ftyp.fcc("qt  "); ftyp.u32(0x200); ftyp.fcc("qt  "); }
+        else { ftyp.fcc("isom"); ftyp.u32(512); ftyp.fcc("isom"); ftyp.fcc("iso2"); ftyp.fcc(v.fcc[0] ? v.fcc : "avc1"); ftyp.fcc("mp41"); }
         BB head; head.box("ftyp", ftyp);
         BB mv0 = moov(0); size_t moovSize = mv0.b.size() + 8;
-        uint64_t chunkBase = head.b.size() + moovSize + 16;                     // mdat with a 64-bit size: 16-byte header
+        const uint32_t kFree = 4096;                                             // room for a comment later (mp4_add_comment)
+        uint64_t chunkBase = head.b.size() + moovSize + kFree + 16;              // mdat with a 64-bit size: 16-byte header
         BB mv = moov(chunkBase); head.box("moov", mv);
+        head.u32(kFree); head.fcc("free"); head.zero(kFree - 8);
         head.u32(1); head.fcc("mdat"); head.u64(pos + 16);
 #ifdef _WIN32
         FILE* o = _wfopen(outPath.c_str(), L"wb");
@@ -183,6 +246,38 @@ static inline std::vector<uint8_t> mp4_avcc(const uint8_t* p, size_t n) {
     return o;
 }
 
+// a comment in an MP4 / MOV that Mp4Writer made (Explorer: Details > Comments): moov/udta/meta/ilst/(c)cmt, written into the
+// free box Mp4Writer leaves after moov, so nothing else in the file moves
+static inline bool mp4_add_comment_fp(FILE* f, std::string u) {
+    if (u.size() > 3500) u.resize(3500);
+    auto rd32 = [&](int64_t at, uint32_t& sz, uint32_t& ty) { uint8_t b[8]; MKV_FSEEK(f, at, SEEK_SET); if (fread(b, 1, 8, f) != 8) return false;
+        sz = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3]; ty = ((uint32_t)b[4] << 24) | ((uint32_t)b[5] << 16) | ((uint32_t)b[6] << 8) | b[7]; return true; };
+    auto F = [](const char* c) { return ((uint32_t)(uint8_t)c[0] << 24) | ((uint32_t)(uint8_t)c[1] << 16) | ((uint32_t)(uint8_t)c[2] << 8) | (uint8_t)c[3]; };
+    bool ok = false; uint32_t s0, t0, s1, t1, s2, t2;
+    if (rd32(0, s0, t0) && t0 == F("ftyp") && rd32(s0, s1, t1) && t1 == F("moov") && rd32((int64_t)s0 + s1, s2, t2) && t2 == F("free")) {
+        Mp4Writer::BB data, cmt, ilst, hdlr, meta, udta;
+        data.u32(1); data.u32(0); for (char c : u) data.u8((uint8_t)c);
+        cmt.box("data", data); ilst.box("\xA9" "cmt", cmt);
+        hdlr.u32(0); hdlr.fcc("mdir"); hdlr.fcc("appl"); hdlr.u32(0); hdlr.u32(0); hdlr.u8(0);
+        meta.full("hdlr", 0, hdlr); meta.box("ilst", ilst); udta.full("meta", 0, meta);
+        Mp4Writer::BB box; box.box("udta", udta);
+        if (box.b.size() + 8 <= s2) {
+            Mp4Writer::BB rest; rest.u32(s2 - (uint32_t)box.b.size()); rest.fcc("free");
+            MKV_FSEEK(f, (int64_t)s0 + s1, SEEK_SET); ok = fwrite(box.b.data(), 1, box.b.size(), f) == box.b.size() && fwrite(rest.b.data(), 1, 8, f) == 8;
+            Mp4Writer::BB ms; ms.u32(s1 + (uint32_t)box.b.size());
+            MKV_FSEEK(f, s0, SEEK_SET); ok = fwrite(ms.b.data(), 1, 4, f) == 4 && ok;
+        }
+    }
+    return ok;
+}
+#ifdef _WIN32
+static inline bool mp4_add_comment(const wchar_t* path, const std::wstring& text) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), nullptr, 0, nullptr, nullptr);
+    std::string u((size_t)std::max(0, n), '\0'); if (n > 0) WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), &u[0], n, nullptr, nullptr);
+    FILE* f = _wfopen(path, L"r+b"); if (!f) return false;
+    bool ok = mp4_add_comment_fp(f, u); return fclose(f) == 0 && ok;
+}
+#endif
 // ------------------------------------------------------------------ lossless trim (no re-encode): copies the packets of [tIn, tOut]
 // into a new .mkv - instant. Video can only start on a keyframe: it starts at the keyframe at or before tIn (Clipper records one
 // every 2 s); the end is exact to the frame. keep[n]: keep audio track number n (absent / true = keep).
@@ -324,12 +419,17 @@ struct Transcoder {
     std::wstring err; std::string info; std::atomic<bool>* cancel = nullptr;
     // inputs
     double tIn = -1, tOut = -1, maxMB = 10; std::vector<uint64_t> mute, mono; int maxFps = 60; double bitScale = 1.0;
+    int fmt = FMT_MP4;          // container
+    int codec = 0;              // 0 H.264, 1 HEVC, 2 AV1
+    bool to4k = false;          // scale up to fit 3840x2160 (YouTube gives 4K uploads a much higher bitrate)
+    bool quality = false;       // no size limit: every frame kept at the clip's own fps, about the clip's own bitrate
+    int64_t curT = 0, prevT = INT64_MIN;
     // state
-    MkvReader rd; const MkvTrackInfo* vt = nullptr; bool isAvc = false; int W = 0, H = 0, ow = 0, oh = 0; double srcFps = 0;
+    MkvReader rd; const MkvTrackInfo* vt = nullptr; bool isAvc = false, isAv1 = false; int W = 0, H = 0, ow = 0, oh = 0; double srcFps = 0;
     CudaFunctions* cu = nullptr; CuvidFunctions* cv = nullptr; CUcontext ctx = nullptr; CUvideoparser parser = nullptr; CUvideodecoder dec = nullptr; int surfH = 0;
     HMODULE nvdll = nullptr; NV_ENCODE_API_FUNCTION_LIST nv{}; void* enc = nullptr; CUdeviceptr inBuf = 0; size_t inPitch = 0; NV_ENC_REGISTERED_PTR reg = nullptr; NV_ENC_OUTPUT_PTR bsb = nullptr;
     int64_t tA = 0, tB = INT64_MAX, t0 = 0; double outFps = 60; int64_t nOut = 0; bool failed = false; std::vector<uint8_t> tmp;
-    Mp4Writer mp4; std::vector<std::vector<uint8_t>> aac; size_t aacPos = 0; int aRate = 48000; uint32_t vDur = 100;
+    Mp4Writer mp4; std::vector<std::vector<uint8_t>> aac; size_t aacPos = 0; int aRate = 48000; uint32_t vDur = 100; std::map<int64_t, int64_t> frameTimes;
     std::function<void(double)> progress;
     ~Transcoder() {
         if (parser && cv) cv->cuvidDestroyVideoParser(parser);
@@ -354,7 +454,8 @@ struct Transcoder {
     }
     static int CUDAAPI onDecode(void* u, CUVIDPICPARAMS* p) { Transcoder* s = (Transcoder*)u; return s->dec && s->cv->cuvidDecodePicture(s->dec, p) == CUDA_SUCCESS ? 1 : 0; }
     bool writeAudioUpTo(double sec) {                                   // AAC frames interleaved by time
-        while (aacPos < aac.size() && (double)aacPos * 1024.0 / aRate <= sec) { auto& f = aac[aacPos++]; if (!mp4.add(mp4.a, f.data(), f.size(), 1024, true)) return false; }
+        const bool pcm = !strcmp(mp4.a.fcc, "pcm ");
+        while (aacPos < aac.size() && (double)aacPos * 1024.0 / aRate <= sec) { auto& f = aac[aacPos++]; if (!mp4.add(mp4.a, f.data(), f.size(), pcm ? (uint32_t)(f.size() / 4) : 1024, true)) return false; }
         return true;
     }
     bool encodeFrame(CUdeviceptr src, unsigned pitch) {
@@ -375,11 +476,19 @@ struct Transcoder {
     bool collect() {
         NV_ENC_LOCK_BITSTREAM lb{}; lb.version = NV_ENC_LOCK_BITSTREAM_VER; lb.outputBitstream = bsb;
         if (nv.nvEncLockBitstream(enc, &lb) != NV_ENC_SUCCESS) return false;
-        mkv_annexb_to_len((const uint8_t*)lb.bitstreamBufferPtr, lb.bitstreamSizeInBytes, tmp);
+        if (codec == 2) av1_strip_td((const uint8_t*)lb.bitstreamBufferPtr, lb.bitstreamSizeInBytes, tmp);
+        else mkv_annexb_to_len((const uint8_t*)lb.bitstreamBufferPtr, lb.bitstreamSizeInBytes, tmp);
         bool key = lb.pictureType == NV_ENC_PIC_TYPE_IDR || mp4.v.sizes.empty();
         nv.nvEncUnlockBitstream(enc, bsb);
+        return addVideo(tmp, key);
+    }
+    bool addVideo(const std::vector<uint8_t>& d, bool key) {            // one encoded frame -> the file (audio interleaved up to it)
         double tv = (double)mp4.v.sizes.size() / outFps;
-        return writeAudioUpTo(tv) && mp4.add(mp4.v, tmp.data(), tmp.size(), vDur, key);
+        if (quality) {                                                  // the frame's own time: durations follow the clip exactly
+            if (!mp4.v.durs.empty() && prevT != INT64_MIN) mp4.v.durs.back() = (uint32_t)std::max<int64_t>(1, curT - prevT);
+            prevT = curT; tv = std::max<int64_t>(0, curT - tA) / 1000.0;
+        }
+        return writeAudioUpTo(tv) && mp4.add(mp4.v, d.data(), d.size(), vDur, key);
     }
     static int CUDAAPI onDisplay(void* u, CUVIDPARSERDISPINFO* di) {
         Transcoder* s = (Transcoder*)u; if (!di || !s->dec || s->failed) return 1;
@@ -387,6 +496,16 @@ struct Transcoder {
         if (t >= s->tB) return 1;
         // output frame n shows the source frame on screen at tA + n / outFps (each frame stays until the next one)
         const double frameEnd = t + 1000.0 / s->srcFps, next = s->tA + s->nOut * 1000.0 / s->outFps;
+        if (s->quality) {                                               // every frame once
+            if (frameEnd <= s->tA + 1e-6) return 1;
+            CUVIDPROCPARAMS vp{}; vp.progressive_frame = di->progressive_frame; vp.top_field_first = di->top_field_first;
+            unsigned long long dptr = 0; unsigned int pitch = 0;
+            if (s->cv->cuvidMapVideoFrame(s->dec, di->picture_index, &dptr, &pitch, &vp) != CUDA_SUCCESS) { s->failed = true; s->err = L"NVDEC map failed."; return 0; }
+            s->curT = t; bool ok = s->encodeFrame((CUdeviceptr)dptr, pitch);
+            s->cv->cuvidUnmapVideoFrame(s->dec, dptr);
+            if (!ok) { s->failed = true; if (s->err.empty()) s->err = L"NVENC encode failed."; return 0; }
+            return 1;
+        }
         if (frameEnd <= next + 1e-6) return 1;                          // gone before the next output moment
         CUVIDPROCPARAMS vp{}; vp.progressive_frame = di->progressive_frame; vp.top_field_first = di->top_field_first;
         unsigned long long dptr = 0; unsigned int pitch = 0;
@@ -400,6 +519,16 @@ struct Transcoder {
     // the audio for the MP4: the kept tracks mixed -> AAC, or one AAC track copied as it is
     void prepAudio(int aKbps, const std::vector<float>& mixed, int mixRate, const MkvTrackInfo* aacCopy) {
         aac.clear(); aacPos = 0; mp4.hasAudio = false;
+        if (fmt == FMT_WEBM) {                                          // WebM: 16-bit PCM (Windows has no Opus / Vorbis encoder)
+            if (!mixed.empty()) {
+                const size_t n = mixed.size() / 2;
+                for (size_t i = 0; i < n; i += 1024) { size_t k = std::min<size_t>(1024, n - i); std::vector<uint8_t> f(k * 4);
+                    for (size_t j = 0; j < k * 2; j++) { int16_t v = (int16_t)std::lround(std::max(-1.f, std::min(1.f, mixed[i * 2 + j])) * 32767.f); f[j * 2] = (uint8_t)v; f[j * 2 + 1] = (uint8_t)(v >> 8); }
+                    aac.push_back(std::move(f)); }
+                aRate = mixRate; mp4.a = Mp4Trk(); mp4.a.video = false; strcpy(mp4.a.fcc, "pcm "); mp4.a.timescale = (uint32_t)aRate; mp4.a.rate = aRate; mp4.a.ch = 2; mp4.hasAudio = true;
+            } else if (aacCopy) info += ", audio left out (its AAC can't go in a WebM)";
+            return;
+        }
         if (!mixed.empty()) {                                           // mixed PCM -> AAC
             MfAac enc2; std::wstring e2;
             if (enc2.init(mixRate, 2, aKbps, e2)) {
@@ -420,8 +549,11 @@ struct Transcoder {
         gmf::MemFrameEncoder me;
         // CBR at the budget: Windows' encoders in peak-constrained VBR treat the mean as a ceiling and undershoot badly on easy
         // content (a desktop clip came out at 265 KB of a 10 MB budget, blocky), and there's no second pass like NVENC's
-        if (!me.init(false, ow, oh, ifps, 1, vBits * 0.92 / 1e6, vBits * 0.92 / 1e6, 0, 6, 2 * ifps)) { err = me.err; return false; }
+        if (codec == 2) { err = L"AV1 needs an NVIDIA RTX 40-series or newer here (WebM / AV1 file types)."; return false; }
+        if (!me.init(codec == 1, ow, oh, ifps, 1, vBits * 0.92 / 1e6, vBits * 0.92 / 1e6, 0, 6, 2 * ifps)) { err = me.err; return false; }
         mp4.v = Mp4Trk(); mp4.v.video = true; mp4.v.w = ow; mp4.v.h = oh; mp4.v.timescale = (uint32_t)(ifps * 100); vDur = 100;   // avcC: from the first keyframe
+        if (codec == 1) strcpy(mp4.v.fcc, "hvc1");
+        if (quality) { mp4.v.timescale = 1000; vDur = (uint32_t)std::max(1L, std::lround(1000.0 / outFps)); }
         prepAudio(aKbps, mixed, mixRate, aacCopy);
         std::wstring tmpData = out + L".mdat.part";
         if (!mp4.open(tmpData)) { err = L"Couldn't create a temporary file next to the output."; return false; }
@@ -436,11 +568,12 @@ struct Transcoder {
             for (auto& p : pk) {
                 if (p.idx <= lastIdx) { err = L"The GPU's encoder reordered frames (MP4 needs them in order)."; return false; }
                 lastIdx = p.idx;
-                if (mp4.v.cfg.empty() && p.key) { std::vector<uint8_t> src = me.enc.seqHeader; src.insert(src.end(), p.data.begin(), p.data.end()); mp4.v.cfg = mp4_avcc(src.data(), src.size()); }
+                if (mp4.v.cfg.empty() && p.key) { std::vector<uint8_t> src = me.enc.seqHeader; src.insert(src.end(), p.data.begin(), p.data.end()); mp4.v.cfg = codec == 1 ? mkv_build_hvcc(src.data(), src.size()) : mp4_avcc(src.data(), src.size()); }
                 if (mp4.v.cfg.empty()) { err = L"The GPU's encoder gave no SPS/PPS."; return false; }
                 mkv_annexb_to_len(p.data.data(), p.data.size(), tmp);
                 const bool key = p.key || mp4.v.sizes.empty();
-                if (!writeAudioUpTo((double)mp4.v.sizes.size() / outFps) || !mp4.add(mp4.v, tmp.data(), tmp.size(), vDur, key)) { err = L"Write failed (disk full?)."; return false; }
+                if (quality) { auto q = frameTimes.find(p.idx); if (q != frameTimes.end()) { curT = q->second; frameTimes.erase(q); } }
+                if (!addVideo(tmp, key)) { err = L"Write failed (disk full?)."; return false; }
             }
             pk.clear(); return true;
         };
@@ -448,9 +581,15 @@ struct Transcoder {
             if (t >= tB || failed) return !failed;
             // output frame n shows the source frame on screen at tA + n / outFps (each frame stays until the next one)
             const double frameEnd = t + 1000.0 / srcFps;
-            if (frameEnd <= tA + nOut * 1000.0 / outFps + 1e-6) return true;
+            if (quality ? frameEnd <= tA + 1e-6 : frameEnd <= tA + nOut * 1000.0 / outFps + 1e-6) return true;
             const uint8_t *fy = y, *fuv = uv; int fp = pitch;
             if (ow != W || oh != H) { gmf::nv12Scale(y, uv, pitch, W, H, small.data(), small.data() + (size_t)ow * oh, ow, ow, oh); fy = small.data(); fuv = small.data() + (size_t)ow * oh; fp = ow; }
+            if (quality) {                                              // every frame once
+                frameTimes[nOut] = t;
+                if (!me.encode(fy, fuv, fp, nOut, pk)) { err = me.err; failed = true; return false; }
+                nOut++; if (!put()) { failed = true; return false; }
+                return true;
+            }
             while (tA + nOut * 1000.0 / outFps < frameEnd - 1e-6 && tA + nOut * 1000.0 / outFps < tB) {
                 if (!me.encode(fy, fuv, fp, nOut, pk)) { err = me.err; failed = true; return false; }
                 nOut++;
@@ -465,7 +604,7 @@ struct Transcoder {
         if (!put()) return false;
         if (!nOut) { err = L"No frames in that range."; return false; }
         if (!writeAudioUpTo((double)mp4.v.sizes.size() / outFps)) { err = L"Write failed (disk full?)."; return false; }
-        std::string e8; if (!mp4.finish(out, e8)) { err = std::wstring(e8.begin(), e8.end()); return false; }
+        mp4.fmt = fmt; std::string e8; if (!mp4.finish(out, e8)) { err = std::wstring(e8.begin(), e8.end()); return false; }
         return true;
     }
     // the export, once: video bitrate (bits/s) given
@@ -479,20 +618,43 @@ struct Transcoder {
         if (!create || create(&nv) != NV_ENC_SUCCESS) { err = L"NVENC load failed."; return false; }
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS op{}; op.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER; op.deviceType = NV_ENC_DEVICE_TYPE_CUDA; op.device = ctx; op.apiVersion = NVENCAPI_VERSION;
         if (nv.nvEncOpenEncodeSessionEx(&op, &enc) != NV_ENC_SUCCESS) { enc = nullptr; err = L"NVENC session failed."; return false; }
+        const GUID cg = codec == 2 ? NV_ENC_CODEC_AV1_GUID : codec == 1 ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
+        if (codec == 2) {                                               // AV1: RTX 40-series and newer
+            uint32_t n = 0, got = 0; nv.nvEncGetEncodeGUIDCount(enc, &n); std::vector<GUID> gs(n ? n : 1); bool has = false;
+            if (n && nv.nvEncGetEncodeGUIDs(enc, gs.data(), n, &got) == NV_ENC_SUCCESS) for (uint32_t i = 0; i < got; i++) if (!memcmp(&gs[i], &NV_ENC_CODEC_AV1_GUID, sizeof(GUID))) has = true;
+            if (!has) { err = L"This GPU can't encode AV1 (RTX 40-series or newer needed for WebM / AV1 file types)."; return false; }
+        }
         NV_ENC_PRESET_CONFIG pc{}; pc.version = NV_ENC_PRESET_CONFIG_VER; pc.presetCfg.version = NV_ENC_CONFIG_VER;
-        if (nv.nvEncGetEncodePresetConfigEx(enc, NV_ENC_CODEC_H264_GUID, NV_ENC_PRESET_P6_GUID, NV_ENC_TUNING_INFO_HIGH_QUALITY, &pc) != NV_ENC_SUCCESS) { err = L"H.264 encode unsupported."; return false; }
-        NV_ENC_CONFIG cfg = pc.presetCfg; cfg.version = NV_ENC_CONFIG_VER; cfg.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
-        const int ifps = (int)std::lround(outFps);
+        const GUID pg = quality ? NV_ENC_PRESET_P3_GUID : NV_ENC_PRESET_P6_GUID;   // full quality has bitrate to spare: the fast preset
+        if (nv.nvEncGetEncodePresetConfigEx(enc, cg, pg, NV_ENC_TUNING_INFO_HIGH_QUALITY, &pc) != NV_ENC_SUCCESS) { err = codec == 2 ? L"AV1 encode unsupported." : codec == 1 ? L"HEVC encode unsupported." : L"H.264 encode unsupported."; return false; }
+        NV_ENC_CONFIG cfg = pc.presetCfg; cfg.version = NV_ENC_CONFIG_VER;
+        cfg.profileGUID = codec == 2 ? NV_ENC_AV1_PROFILE_MAIN_GUID : codec == 1 ? NV_ENC_HEVC_PROFILE_MAIN_GUID : NV_ENC_H264_PROFILE_HIGH_GUID;
+        const int ifps = std::max(1, (int)std::lround(outFps));
         cfg.gopLength = 2 * ifps; cfg.frameIntervalP = 1;
-        cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR; cfg.rcParams.averageBitRate = (uint32_t)(vBits * 0.92); cfg.rcParams.maxBitRate = (uint32_t)vBits;
-        cfg.rcParams.vbvBufferSize = (uint32_t)vBits; cfg.rcParams.vbvInitialDelay = (uint32_t)vBits; cfg.rcParams.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION; cfg.rcParams.enableLookahead = 0;
+        cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
+        if (quality) { cfg.rcParams.averageBitRate = (uint32_t)std::min(vBits, 4e9); cfg.rcParams.maxBitRate = (uint32_t)std::min(vBits * 2, 4e9); }
+        else { cfg.rcParams.averageBitRate = (uint32_t)(vBits * 0.92); cfg.rcParams.maxBitRate = (uint32_t)vBits; }
+        cfg.rcParams.vbvBufferSize = cfg.rcParams.maxBitRate; cfg.rcParams.vbvInitialDelay = cfg.rcParams.maxBitRate; cfg.rcParams.multiPass = quality ? NV_ENC_MULTI_PASS_DISABLED : NV_ENC_TWO_PASS_QUARTER_RESOLUTION; cfg.rcParams.enableLookahead = 0;
+        if (codec == 2) {
+            auto& a = cfg.encodeCodecConfig.av1Config;
+            a.level = NV_ENC_LEVEL_AV1_AUTOSELECT; a.tier = NV_ENC_TIER_AV1_0; a.idrPeriod = cfg.gopLength; a.repeatSeqHdr = 1; a.outputAnnexBFormat = 0;
+            a.chromaFormatIDC = 1; a.inputPixelBitDepthMinus8 = 0; a.pixelBitDepthMinus8 = 0; a.colorRange = 0; a.chromaSamplePosition = 0;
+            a.colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709; a.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709; a.matrixCoefficients = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+        } else if (codec == 1) {
+            auto& h = cfg.encodeCodecConfig.hevcConfig;
+            h.idrPeriod = cfg.gopLength; h.repeatSPSPPS = 1; h.chromaFormatIDC = 1; h.pixelBitDepthMinus8 = 0; h.level = NV_ENC_LEVEL_AUTOSELECT; h.tier = NV_ENC_TIER_HEVC_HIGH;
+            auto& vui = h.hevcVUIParameters;
+            vui.videoSignalTypePresentFlag = 1; vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED; vui.colourDescriptionPresentFlag = 1;
+            vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709; vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709; vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+        } else {
         auto& h = cfg.encodeCodecConfig.h264Config;
         h.idrPeriod = cfg.gopLength; h.repeatSPSPPS = 1; h.chromaFormatIDC = 1; h.level = NV_ENC_LEVEL_AUTOSELECT;
         h.h264VUIParameters.videoSignalTypePresentFlag = 1; h.h264VUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED; h.h264VUIParameters.colourDescriptionPresentFlag = 1;
         h.h264VUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709; h.h264VUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709; h.h264VUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
-        NV_ENC_INITIALIZE_PARAMS ip{}; ip.version = NV_ENC_INITIALIZE_PARAMS_VER; ip.encodeGUID = NV_ENC_CODEC_H264_GUID; ip.presetGUID = NV_ENC_PRESET_P6_GUID; ip.tuningInfo = NV_ENC_TUNING_INFO_HIGH_QUALITY;
+        }
+        NV_ENC_INITIALIZE_PARAMS ip{}; ip.version = NV_ENC_INITIALIZE_PARAMS_VER; ip.encodeGUID = cg; ip.presetGUID = pg; ip.tuningInfo = NV_ENC_TUNING_INFO_HIGH_QUALITY;
         ip.encodeWidth = ow; ip.encodeHeight = oh; ip.darWidth = ow; ip.darHeight = oh; ip.maxEncodeWidth = ow; ip.maxEncodeHeight = oh; ip.frameRateNum = ifps; ip.frameRateDen = 1; ip.enablePTD = 1; ip.encodeConfig = &cfg;
-        if (nv.nvEncInitializeEncoder(enc, &ip) != NV_ENC_SUCCESS) { err = L"NVENC H.264 init failed."; return false; }
+        if (nv.nvEncInitializeEncoder(enc, &ip) != NV_ENC_SUCCESS) { err = codec == 2 ? L"NVENC AV1 init failed." : codec == 1 ? L"NVENC HEVC init failed." : L"NVENC H.264 init failed."; return false; }
         if (cu->cuMemAllocPitch(&inBuf, &inPitch, (size_t)ow, (size_t)oh * 3 / 2, 16) != CUDA_SUCCESS) { err = L"Out of GPU memory."; return false; }
         NV_ENC_REGISTER_RESOURCE rr{}; rr.version = NV_ENC_REGISTER_RESOURCE_VER; rr.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR; rr.width = ow; rr.height = oh; rr.pitch = (uint32_t)inPitch;
         rr.resourceToRegister = (void*)(uintptr_t)inBuf; rr.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12; rr.bufferUsage = NV_ENC_INPUT_IMAGE;
@@ -501,19 +663,22 @@ struct Transcoder {
         NV_ENC_CREATE_BITSTREAM_BUFFER cbb{}; cbb.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
         if (nv.nvEncCreateBitstreamBuffer(enc, &cbb) != NV_ENC_SUCCESS) { err = L"NVENC bitstream buffer failed."; return false; }
         bsb = cbb.bitstreamBuffer;
-        uint8_t sbuf[1024]; uint32_t ssz = 0; NV_ENC_SEQUENCE_PARAM_PAYLOAD sp{}; sp.version = NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER; sp.inBufferSize = sizeof sbuf; sp.spsppsBuffer = sbuf; sp.outSPSPPSPayloadSize = &ssz;
+        uint8_t sbuf[2048]; uint32_t ssz = 0; NV_ENC_SEQUENCE_PARAM_PAYLOAD sp{}; sp.version = NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER; sp.inBufferSize = sizeof sbuf; sp.spsppsBuffer = sbuf; sp.outSPSPPSPayloadSize = &ssz;
         if (nv.nvEncGetSequenceParams(enc, &sp) != NV_ENC_SUCCESS) { err = L"NVENC sequence params failed."; return false; }
         // MP4 tracks
-        mp4.v = Mp4Trk(); mp4.v.video = true; mp4.v.w = ow; mp4.v.h = oh; mp4.v.timescale = (uint32_t)(ifps * 100); vDur = 100; mp4.v.cfg = mp4_avcc(sbuf, ssz);
-        if (mp4.v.cfg.empty()) { err = L"NVENC gave no SPS/PPS."; return false; }
+        mp4.v = Mp4Trk(); mp4.v.video = true; mp4.v.w = ow; mp4.v.h = oh; mp4.v.timescale = (uint32_t)(ifps * 100); vDur = 100;
+        mp4.v.cfg = codec == 2 ? av1_build_av1c(sbuf, ssz) : codec == 1 ? mkv_build_hvcc(sbuf, ssz) : mp4_avcc(sbuf, ssz);
+        if (codec) strcpy(mp4.v.fcc, codec == 2 ? "av01" : "hvc1");
+        if (quality) { mp4.v.timescale = 1000; vDur = (uint32_t)std::max(1L, std::lround(1000.0 / outFps)); }
+        if (mp4.v.cfg.empty()) { err = L"NVENC gave no sequence header."; return false; }
         prepAudio(aKbps, mixed, mixRate, aacCopy);
         // decode + encode
         std::wstring tmpData = out + L".mdat.part";
         if (!mp4.open(tmpData)) { err = L"Couldn't create a temporary file next to the output."; return false; }
         std::vector<const MkvBlockRef*> vids; for (auto& b : rd.blocks) if (b.track == vt->num) vids.push_back(&b);
         size_t s0 = 0; for (size_t i = 0; i < vids.size(); i++) { if (vids[i]->key && vids[i]->t <= tA) s0 = i; if (vids[i]->t > tA && vids[i]->key) break; }
-        std::vector<uint8_t> ps; int lenSize = 4; blendParamSets(*vt, isAvc, ps, lenSize);
-        CUVIDPARSERPARAMS pp{}; pp.CodecType = isAvc ? cudaVideoCodec_H264 : cudaVideoCodec_HEVC; pp.ulMaxNumDecodeSurfaces = 1; pp.ulMaxDisplayDelay = 2;
+        std::vector<uint8_t> ps; int lenSize = 4; if (!isAv1) blendParamSets(*vt, isAvc, ps, lenSize);
+        CUVIDPARSERPARAMS pp{}; pp.CodecType = isAv1 ? cudaVideoCodec_AV1 : isAvc ? cudaVideoCodec_H264 : cudaVideoCodec_HEVC; pp.ulMaxNumDecodeSurfaces = 1; pp.ulMaxDisplayDelay = 2;
         pp.pUserData = this; pp.pfnSequenceCallback = onSeq; pp.pfnDecodePicture = onDecode; pp.pfnDisplayPicture = onDisplay;
         if (cv->cuvidCreateVideoParser(&parser, &pp) != CUDA_SUCCESS) { err = L"NVDEC parser failed."; return false; }
         std::vector<uint8_t> pk, ab; nOut = 0; failed = false;
@@ -522,7 +687,8 @@ struct Transcoder {
             if (vids[i]->t > tB + 1000) break;
             if (!rd.read(*vids[i], pk)) { err = L"Read error."; return false; }
             ab.clear(); if (i == s0) ab = ps;
-            for (size_t q = 0; q + lenSize <= pk.size();) { size_t l = 0; for (int bb = 0; bb < lenSize; bb++) l = (l << 8) | pk[q + bb]; q += lenSize; if (q + l > pk.size()) break;
+            if (isAv1) { if (i == s0 && vt->priv.size() > 4) ab.assign(vt->priv.begin() + 4, vt->priv.end()); ab.insert(ab.end(), pk.begin(), pk.end()); }   // AV1: the OBUs as they are (sequence header first)
+            else for (size_t q = 0; q + lenSize <= pk.size();) { size_t l = 0; for (int bb = 0; bb < lenSize; bb++) l = (l << 8) | pk[q + bb]; q += lenSize; if (q + l > pk.size()) break;
                 ab.insert(ab.end(), {0, 0, 0, 1}); ab.insert(ab.end(), pk.begin() + q, pk.begin() + q + l); q += l; }
             CUVIDSOURCEDATAPACKET sp2{}; sp2.flags = CUVID_PKT_TIMESTAMP; sp2.payload = ab.data(); sp2.payload_size = (unsigned long)ab.size(); sp2.timestamp = (CUvideotimestamp)vids[i]->t * 10000;
             if (cv->cuvidParseVideoData(parser, &sp2) != CUDA_SUCCESS || failed) { if (err.empty()) err = L"Decode error."; return false; }
@@ -532,7 +698,53 @@ struct Transcoder {
         if (failed) return false;
         if (!nOut) { err = L"No frames in that range."; return false; }
         if (!writeAudioUpTo((double)mp4.v.sizes.size() / outFps)) { err = L"Write failed (disk full?)."; return false; }
-        std::string e8; if (!mp4.finish(out, e8)) { err = std::wstring(e8.begin(), e8.end()); return false; }
+        mp4.fmt = fmt; std::string e8; if (!mp4.finish(out, e8)) { err = std::wstring(e8.begin(), e8.end()); return false; }
+        return true;
+    }
+    // in -> out in another container, the video copied as it is (no re-encode). Audio: the tracks mixed into one AAC track
+    // (MP4 / MOV) or 16-bit PCM (WebM); an AAC track is copied. B-frames: composition offsets + an edit list.
+    bool remux(const std::wstring& in, const std::wstring& out) {
+        if (!rd.open(in.c_str())) { err = L"Couldn't read the clip."; return false; }
+        for (auto& t : rd.tracks) if (t.type == 1) { vt = &t; break; }
+        if (!vt) { err = L"No video in this file."; return false; }
+        const char* fc = vt->codec == "V_MPEG4/ISO/AVC" ? "avc1" : vt->codec == "V_MPEGH/ISO/HEVC" ? "hvc1" : vt->codec == "V_AV1" ? "av01" : nullptr;
+        if (!fc || vt->priv.empty()) { err = L"This video codec can't be copied into that file type."; return false; }
+        if (fmt == FMT_WEBM && strcmp(fc, "av01")) { err = L"WebM needs AV1 video."; return false; }
+        std::vector<const MkvBlockRef*> vids; for (auto& b : rd.blocks) if (b.track == vt->num) vids.push_back(&b);
+        if (vids.size() < 2) { err = L"Clip has no frames."; return false; }
+        std::vector<int64_t> pts; for (auto* b : vids) pts.push_back(b->t);
+        std::vector<int64_t> srt = pts; std::sort(srt.begin(), srt.end());
+        const int64_t t0v = srt.front(); int64_t delay = 0; for (size_t i = 0; i < pts.size(); i++) delay = std::max(delay, srt[i] - pts[i]);
+        const double fdur = vt->defDur ? vt->defDur / 1e6 : (double)(srt.back() - t0v) / (srt.size() - 1);
+        tA = t0v; tB = srt.back() + (int64_t)std::llround(fdur);
+        // audio: everything in the file (mute / mono were applied before this), mixed
+        std::vector<std::vector<float>> tr; std::vector<int> rates; const MkvTrackInfo* aacCopy = nullptr; int skipped = 0;
+        for (auto& t : rd.tracks) {
+            if (t.type != 2) continue;
+            if (audioDecodable(t)) { std::vector<float> a; int r = 48000; if (decodeTrackStereo(rd, t, tA, tB, a, r)) { tr.push_back(std::move(a)); rates.push_back(r); } }
+            else if (t.codec == "A_AAC" && !aacCopy) aacCopy = &t; else skipped++;
+        }
+        std::vector<float> mixed; int mixRate = 48000;
+        if (!tr.empty()) { mixRate = rates[0] == 44100 ? 44100 : 48000; mixTracks(tr, rates, mixRate, mixed); aacCopy = nullptr; }
+        prepAudio(192, mixed, mixRate, aacCopy);
+        mp4.v = Mp4Trk(); mp4.v.video = true; mp4.v.w = (int)vt->w; mp4.v.h = (int)vt->h; mp4.v.timescale = 1000; strcpy(mp4.v.fcc, fc); mp4.v.cfg = vt->priv; mp4.v.delay = delay;
+        if (!mp4.open(out + L".mdat.part")) { err = L"Couldn't create a temporary file next to the output."; return false; }
+        std::vector<uint8_t> pk;
+        for (size_t i = 0; i < vids.size(); i++) {
+            if (cancel && *cancel) { err = L"cancelled"; return false; }
+            if (!rd.read(*vids[i], pk)) { err = L"Read error."; return false; }
+            const int64_t dts = srt[i] - delay;
+            const uint32_t d = i + 1 < srt.size() ? (uint32_t)(srt[i + 1] - srt[i]) : (uint32_t)std::max(1LL, std::llround(fdur));
+            mp4.v.ctts.push_back((int32_t)(pts[i] - dts));
+            if (!writeAudioUpTo(std::max<int64_t>(0, dts - t0v) / 1000.0) || !mp4.add(mp4.v, pk.data(), pk.size(), d, vids[i]->key)) { err = L"Write failed (disk full?)."; return false; }
+            if (progress && (i & 63) == 0) progress((double)i / vids.size());
+        }
+        if (!writeAudioUpTo(1e18)) { err = L"Write failed (disk full?)."; return false; }
+        mp4.fmt = fmt; std::string e8; if (!mp4.finish(out, e8)) { err = std::wstring(e8.begin(), e8.end()); return false; }
+        const char* fn = fmt == FMT_MOV ? "MOV" : fmt == FMT_MKV ? "MKV" : fmt == FMT_WEBM ? "WebM" : "MP4";
+        char ib[200]; snprintf(ib, sizeof ib, "%s, video copied as it is (%s %ux%u)%s", fn, !strcmp(fc, "av01") ? "AV1" : !strcmp(fc, "hvc1") ? "HEVC" : "H.264", (unsigned)vt->w, (unsigned)vt->h,
+                               !mp4.hasAudio ? ", no audio" : !strcmp(mp4.a.fcc, "pcm ") ? ", PCM audio" : tr.size() > 1 ? (", AAC 192 kbps (" + std::to_string(tr.size()) + " tracks mixed)").c_str() : ", AAC audio");
+        info = ib + info; if (skipped) info += ", " + std::to_string(skipped) + " audio track(s) in other formats left out";
         return true;
     }
     void resetEncoder() {
@@ -545,16 +757,17 @@ struct Transcoder {
     // in -> out (.mp4) under maxMB (0: no size limit - quality-capped bitrate)
     bool run(const std::wstring& in, const std::wstring& out) {
         if (!rd.open(in.c_str())) { err = L"Couldn't read the clip."; return false; }
-        for (auto& t : rd.tracks) if (t.type == 1 && (t.codec == "V_MPEGH/ISO/HEVC" || t.codec == "V_MPEG4/ISO/AVC")) { vt = &t; break; }
-        if (!vt) { err = L"Only H.264 / HEVC video can be exported."; return false; }
-        isAvc = vt->codec == "V_MPEG4/ISO/AVC"; W = (int)vt->w; H = (int)vt->h;
+        for (auto& t : rd.tracks) if (t.type == 1 && (t.codec == "V_MPEGH/ISO/HEVC" || t.codec == "V_MPEG4/ISO/AVC" || t.codec == "V_AV1")) { vt = &t; break; }
+        if (!vt) { err = L"Only H.264 / HEVC / AV1 video can be exported."; return false; }
+        isAvc = vt->codec == "V_MPEG4/ISO/AVC"; isAv1 = vt->codec == "V_AV1";
+        if (isAv1 && !cudaUsable()) { err = L"Re-encoding AV1 needs an NVIDIA GPU here."; return false; } W = (int)vt->w; H = (int)vt->h;
         int64_t tEnd = INT64_MIN; t0 = INT64_MAX; size_t nv2 = 0;
         for (auto& b : rd.blocks) if (b.track == vt->num) { t0 = std::min(t0, b.t); tEnd = std::max(tEnd, b.t); nv2++; }
         if (nv2 < 2) { err = L"Clip has no frames."; return false; }
         srcFps = vt->defDur ? 1e9 / (double)vt->defDur : (nv2 - 1) * 1000.0 / std::max<int64_t>(1, tEnd - t0);
         tA = t0 + (tIn > 0 ? std::llround(tIn * 1000) : 0); tB = tOut > 0 ? std::min<int64_t>(t0 + std::llround(tOut * 1000), tEnd + (int64_t)(1000 / srcFps) + 1) : tEnd + (int64_t)(1000 / srcFps) + 1;
         const double dur = (tB - tA) / 1000.0; if (dur <= 0.02) { err = L"The range is empty."; return false; }
-        outFps = std::min<double>(maxFps, std::round(srcFps)); if (outFps < 1) outFps = 30;
+        outFps = quality ? srcFps : std::min<double>(maxFps, std::round(srcFps)); if (outFps < 1) outFps = 30;
         // audio: the kept tracks, mixed into one
         auto muted = [&](uint64_t n) { for (auto m : mute) if (m == n) return true; return false; };
         std::vector<std::vector<float>> tr; std::vector<int> rates; const MkvTrackInfo* aacCopy = nullptr; int keptN = 0, skipped = 0;
@@ -568,29 +781,48 @@ struct Transcoder {
         }
         std::vector<float> mixed; int mixRate = 48000;
         if (!tr.empty()) { mixRate = rates[0] == 44100 ? 44100 : 48000; mixTracks(tr, rates, mixRate, mixed); aacCopy = nullptr; }
-        const int aKbps = tr.empty() && !aacCopy ? 0 : (maxMB > 0 && maxMB <= 10 ? 96 : maxMB > 0 && maxMB <= 50 ? 128 : 192);
+        int aKbps = tr.empty() && !aacCopy ? 0 : (maxMB > 0 && maxMB <= 10 ? 96 : maxMB > 0 && maxMB <= 50 ? 128 : 192);
+        if (fmt == FMT_WEBM) aKbps = tr.empty() ? 0 : mixRate * 32 / 1000;   // 16-bit stereo PCM
         // video budget and size: bits/s from the limit (5% margin, container ~1%), then the largest size that still gets
         // enough bits per pixel to look clean (0.06 for H.264 on gameplay; blurred motion compresses better than that)
         double vBits;
         if (maxMB > 0) vBits = (maxMB * 1e6 * 8.0 * 0.94 - aKbps * 1000.0 * dur) / dur;
-        else vBits = 1e12;
+        else if (quality) {                                             // about the clip's own bitrate (+20% for the second encode)
+            uint64_t bytes = 0; for (auto& b : rd.blocks) if (b.track == vt->num && b.t >= tA && b.t < tB) bytes += b.size;
+            vBits = std::max(2e6, bytes * 8.0 / dur * 1.2);
+        } else vBits = 1e12;
         vBits *= bitScale;
-        const double scales[] = {1.0, 5.0 / 6.0, 0.75, 2.0 / 3.0, 0.5, 1.0 / 3.0, 0.25};
-        double sc = 0.25;
-        for (double s2 : scales) { double px = (W * s2) * (H * s2) * outFps; if (vBits / px >= 0.06 || s2 == 0.25) { sc = s2; break; } }
-        ow = std::max(16, (int)std::lround(W * sc)) & ~1; oh = std::max(16, (int)std::lround(H * sc)) & ~1;
-        vBits = std::min(vBits, (double)ow * oh * outFps * 0.25);       // more than ~0.25 bit per pixel looks no better
+        double k4 = 0;                                                  // 4K: the picture scaled up to fit 3840x2160, framing unchanged
+        if (to4k) { k4 = std::min(3840.0 / W, 2160.0 / H); if (k4 <= 1.0) { k4 = 0; info += ", already 4K or bigger - not scaled"; } }
+        if (k4 > 0) { ow = (int)std::lround(W * k4) & ~1; oh = (int)std::lround(H * k4) & ~1; }
+        else if (quality) { ow = W & ~1; oh = H & ~1; }
+        else {
+            const double scales[] = {1.0, 5.0 / 6.0, 0.75, 2.0 / 3.0, 0.5, 1.0 / 3.0, 0.25};
+            double sc = 0.25;
+            for (double s2 : scales) { double px = (W * s2) * (H * s2) * outFps; if (vBits / px >= 0.06 || s2 == 0.25) { sc = s2; break; } }
+            ow = std::max(16, (int)std::lround(W * sc)) & ~1; oh = std::max(16, (int)std::lround(H * sc)) & ~1;
+        }
+        if (!quality) vBits = std::min(vBits, (double)ow * oh * outFps * 0.25);   // more than ~0.25 bit per pixel looks no better
         vBits = std::max(vBits, 150000.0);
         if (!cudaUsable()) { if (!runOnceMf(out, vBits, aKbps, mixed, mixRate, aacCopy)) return false; }   // AMD / Intel
         else {
         if (cuda_load_functions(&cu, nullptr) < 0 || cuvid_load_functions(&cv, nullptr) < 0) { err = L"NVIDIA driver components not found."; return false; }
         CUdevice dev = 0;
         if (cu->cuInit(0) != CUDA_SUCCESS || cu->cuDeviceGet(&dev, 0) != CUDA_SUCCESS || cu->cuCtxCreate(&ctx, 0x04, dev) != CUDA_SUCCESS) { err = L"No CUDA device."; return false; }
-        if (!runOnce(in, out, vBits, aKbps, mixed, mixRate, aacCopy)) return false;
+        if (!runOnce(in, out, vBits, aKbps, mixed, mixRate, aacCopy)) {
+            if (err == L"cancelled" || codec == 2 || isAv1 || (ow <= W && oh <= H)) return false;
+            // the GPU decoder wouldn't scale up: Windows' decoder + CPU scaling instead
+            std::wstring e1 = err; err.clear(); resetEncoder(); prevT = INT64_MIN; frameTimes.clear();
+            if (!runOnceMf(out, vBits, aKbps, mixed, mixRate, aacCopy)) { err = e1 + L" / " + err; return false; }
+            info += ", scaled on the CPU (slow: the GPU decoder wouldn't scale up)";
+        }
         }
         char ib[300];
-        snprintf(ib, sizeof ib, "H.264 %dx%d %.0f fps, %.1f Mbps video%s, %.2f s", ow, oh, outFps, vBits / 1e6,
-                 mp4.hasAudio ? (", AAC " + std::to_string(aKbps) + " kbps" + (tr.size() > 1 ? " (" + std::to_string(tr.size()) + " tracks mixed)" : std::string())).c_str() : ", no audio", dur);
+        const char* cn = codec == 2 ? "AV1" : codec == 1 ? "HEVC" : "H.264";
+        const char* fn = fmt == FMT_MOV ? "MOV" : fmt == FMT_MKV ? "MKV" : fmt == FMT_WEBM ? "WebM" : "MP4";
+        const std::string an = !strcmp(mp4.a.fcc, "pcm ") ? ", PCM audio" : ", AAC " + std::to_string(aKbps) + " kbps";
+        snprintf(ib, sizeof ib, "%s %s %dx%d %.0f fps, %.1f Mbps video%s, %.2f s", fn, cn, ow, oh, outFps, vBits / 1e6,
+                 mp4.hasAudio ? (an + (tr.size() > 1 ? " (" + std::to_string(tr.size()) + " tracks mixed)" : std::string())).c_str() : ", no audio", dur);
         info = ib + info; if (skipped) info += ", " + std::to_string(skipped) + " audio track(s) in other formats left out";
         if (keptN == 0) info += ", all audio muted";
         return true;
@@ -598,10 +830,11 @@ struct Transcoder {
 };
 // the whole size-targeted export: retries with a lower bitrate if the result came out over the limit
 static inline bool exportForSize(const std::wstring& in, const std::wstring& out, double tIn, double tOut, const std::vector<uint64_t>& mute, const std::vector<uint64_t>& mono, double maxMB,
-                                 std::atomic<bool>* cancel, std::function<void(double)> progress, std::wstring& err, std::string& info) {
+                                 std::atomic<bool>* cancel, std::function<void(double)> progress, std::wstring& err, std::string& info, int fmt = FMT_MP4, int codec = 0, bool to4k = false) {
     double scale = 1.0;
     for (int attempt = 0; attempt < 3; attempt++) {
         Transcoder t; t.tIn = tIn; t.tOut = tOut; t.mute = mute; t.mono = mono; t.maxMB = maxMB; t.cancel = cancel; t.progress = progress; t.bitScale = scale;
+        t.fmt = fmt; t.codec = codec; t.to4k = to4k;
         if (!t.run(in, out)) { err = t.err; DeleteFileW(out.c_str()); return false; }
         WIN32_FILE_ATTRIBUTE_DATA fa{}; uint64_t size = GetFileAttributesExW(out.c_str(), GetFileExInfoStandard, &fa) ? ((uint64_t)fa.nFileSizeHigh << 32) | fa.nFileSizeLow : 0;
         char sb[64]; snprintf(sb, sizeof sb, ", %.1f MB", size / 1e6);
@@ -611,6 +844,27 @@ static inline bool exportForSize(const std::wstring& in, const std::wstring& out
         info += " (over the limit - trying again smaller)";
     }
     err = L"Couldn't get it under the size limit - trim it shorter."; DeleteFileW(out.c_str()); return false;
+}
+// re-encoded at full quality (no size limit): every frame at the clip's fps, about the clip's bitrate - for 4K, or a file type
+// whose codec the clip doesn't have (WebM / AV1)
+static inline bool exportQuality(const std::wstring& in, const std::wstring& out, double tIn, double tOut, const std::vector<uint64_t>& mute, const std::vector<uint64_t>& mono,
+                                 int fmt, int codec, bool to4k, std::atomic<bool>* cancel, std::function<void(double)> progress, std::wstring& err, std::string& info) {
+    Transcoder t; t.tIn = tIn; t.tOut = tOut; t.mute = mute; t.mono = mono; t.maxMB = 0; t.quality = true; t.cancel = cancel; t.progress = progress;
+    t.fmt = fmt; t.codec = codec; t.to4k = to4k;
+    if (!t.run(in, out)) { err = t.err; DeleteFileW(out.c_str()); return false; }
+    info = t.info; return true;
+}
+// another container, nothing re-encoded but the audio (MP4 / MOV: AAC, WebM: PCM)
+static inline bool remuxFile(const std::wstring& in, const std::wstring& out, int fmt, std::atomic<bool>* cancel, std::function<void(double)> progress, std::wstring& err, std::string& info) {
+    Transcoder t; t.fmt = fmt; t.cancel = cancel; t.progress = progress;
+    if (!t.remux(in, out)) { err = t.err; DeleteFileW(out.c_str()); return false; }
+    info = t.info; return true;
+}
+// the video codec a file has: 0 H.264, 1 HEVC, 2 AV1, -1 other / unreadable
+static inline int fileVideoCodec(const std::wstring& path) {
+    MkvReader r; if (!r.open(path.c_str())) return -1;
+    for (auto& t : r.tracks) if (t.type == 1) return t.codec == "V_MPEG4/ISO/AVC" ? 0 : t.codec == "V_MPEGH/ISO/HEVC" ? 1 : t.codec == "V_AV1" ? 2 : -1;
+    return -1;
 }
 
 // ------------------------------------------------------------------ one picture of a clip (library thumbnails): the keyframe nearest

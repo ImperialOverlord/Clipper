@@ -109,6 +109,8 @@ struct Settings {
     bool watchOn = false; std::wstring watchDir;   // auto-blend new video files that appear in this folder
     int outPreset = 0;       // output size for list blends (kSizePresets: original quality / Discord limits)
     bool copyDone = false;   // editor exports: copy the result to the clipboard when done
+    bool export4k = false;   // exports scaled up to 4K (YouTube gives 4K uploads a higher bitrate)
+    bool ftypeOn = false; int ftype = 0;   // exports as this file type (kFileTypes)
     bool trackWavs = false;  // save each audio track as a device-named WAV next to new clips and exports (for Resolve)
     int rc = 0, cq = 24;   // rc: 0 = constant quality (VBR, bitrate is the cap), 1 = CBR
     bool clipping = true;  // off: no capture at all (nothing recorded, no GPU encoder / RAM buffer) - only frame blending
@@ -129,7 +131,7 @@ static void loadSettings(Settings& s) {
     s.audioPcm = I(L"audio_pcm", 0) != 0;
     s.deleteOriginals = I(L"delete_originals", 0) != 0;
     s.blurCfg = std::min(3, std::max(1, I(L"blur_config", 1)));
-    s.fpsMode = I(L"fps_mode", 0) != 0; s.autoBlur = I(L"auto_blur", 0) != 0; s.autoConfig = I(L"auto_config", 0) != 0; s.pathDebug = I(L"path_debug", 0) != 0; s.av1 = I(L"av1_output", 0) != 0; s.h264 = I(L"rec_h264", 0) != 0; s.watchOn = I(L"watch_on", 0) != 0; s.outPreset = I(L"out_preset", 0); s.copyDone = I(L"copy_when_done", 0) != 0; s.trackWavs = I(L"track_wavs", 0) != 0; s.resolveKey = (WORD)I(L"resolve_key", 0); s.recordKey = (WORD)I(L"record_key", 0);
+    s.fpsMode = I(L"fps_mode", 0) != 0; s.autoBlur = I(L"auto_blur", 0) != 0; s.autoConfig = I(L"auto_config", 0) != 0; s.pathDebug = I(L"path_debug", 0) != 0; s.av1 = I(L"av1_output", 0) != 0; s.h264 = I(L"rec_h264", 0) != 0; s.watchOn = I(L"watch_on", 0) != 0; s.outPreset = I(L"out_preset", 0); s.copyDone = I(L"copy_when_done", 0) != 0; s.export4k = I(L"export_4k", 0) != 0; s.ftypeOn = I(L"file_type_on", 0) != 0; s.ftype = std::max(0, std::min(4, I(L"file_type", 0))); s.trackWavs = I(L"track_wavs", 0) != 0; s.resolveKey = (WORD)I(L"resolve_key", 0); s.recordKey = (WORD)I(L"record_key", 0);
     s.clipping = I(L"clipping", 1) != 0;
     s.capMethod = I(L"capture_method", 0) == 1 ? 1 : 0;
     PWSTR vid = nullptr; std::wstring def;
@@ -149,7 +151,7 @@ static void saveSettings(const Settings& s) {
     W(L"clip_seconds", fmt(L"%d", s.clipSec)); W(L"hotkey", fmt(L"%d", s.hotkey)); W(L"save_dir", s.dir);
     W(L"show_cursor", s.cursor ? L"1" : L"0"); W(L"rate_control", fmt(L"%d", s.rc)); W(L"cq", fmt(L"%d", s.cq)); W(L"buffer_temp_file", s.diskBuf ? L"1" : L"0"); W(L"audio_pcm", s.audioPcm ? L"1" : L"0"); W(L"delete_originals", s.deleteOriginals ? L"1" : L"0");
     W(L"blur_config", fmt(L"%d", s.blurCfg));
-    W(L"fps_mode", s.fpsMode ? L"1" : L"0"); W(L"auto_blur", s.autoBlur ? L"1" : L"0"); W(L"auto_config", s.autoConfig ? L"1" : L"0"); W(L"path_debug", s.pathDebug ? L"1" : L"0"); W(L"av1_output", s.av1 ? L"1" : L"0"); W(L"rec_h264", s.h264 ? L"1" : L"0"); W(L"watch_on", s.watchOn ? L"1" : L"0"); W(L"out_preset", fmt(L"%d", s.outPreset)); W(L"copy_when_done", s.copyDone ? L"1" : L"0"); W(L"track_wavs", s.trackWavs ? L"1" : L"0"); W(L"resolve_key", fmt(L"%d", s.resolveKey)); W(L"record_key", fmt(L"%d", s.recordKey)); W(L"watch_dir", s.watchDir); W(L"capture_method", s.capMethod ? L"1" : L"0");
+    W(L"fps_mode", s.fpsMode ? L"1" : L"0"); W(L"auto_blur", s.autoBlur ? L"1" : L"0"); W(L"auto_config", s.autoConfig ? L"1" : L"0"); W(L"path_debug", s.pathDebug ? L"1" : L"0"); W(L"av1_output", s.av1 ? L"1" : L"0"); W(L"rec_h264", s.h264 ? L"1" : L"0"); W(L"watch_on", s.watchOn ? L"1" : L"0"); W(L"out_preset", fmt(L"%d", s.outPreset)); W(L"copy_when_done", s.copyDone ? L"1" : L"0"); W(L"export_4k", s.export4k ? L"1" : L"0"); W(L"file_type_on", s.ftypeOn ? L"1" : L"0"); W(L"file_type", fmt(L"%d", s.ftype)); W(L"track_wavs", s.trackWavs ? L"1" : L"0"); W(L"resolve_key", fmt(L"%d", s.resolveKey)); W(L"record_key", fmt(L"%d", s.recordKey)); W(L"watch_dir", s.watchDir); W(L"capture_method", s.capMethod ? L"1" : L"0");
     W(L"clipping", s.clipping ? L"1" : L"0");
     W(L"track_count", fmt(L"%d", (int)s.tracks.size()));
     for (size_t i = 0; i < s.tracks.size(); i++) { W(fmt(L"track%d", (int)i).c_str(), s.tracks[i]); if (i < s.trackMono.size() && s.trackMono[i]) W(fmt(L"track%d_mono", (int)i).c_str(), L"1"); }
@@ -1494,7 +1496,7 @@ enum { IDC_MON = 100, IDC_RES, IDC_FPS, IDC_BR, IDC_PRESET, IDC_LEN, IDC_HK, IDC
        IDC_TAB_LIB, IDC_COPYRES, IDC_OUTPRESET, IDC_TAB_REC, IDC_RECSTATE, IDC_CLIPSLBL, IDC_TRKMONO, IDC_TRKWAV, IDC_RESOLVE, IDC_RESKEY, IDC_RECKEY, IDC_RECORD, IDC_HWINFO, IDC_CODEC, IDC_CAPMETHOD };
 enum { IDL_TITLE = 700, IDL_SEARCH, IDL_REFRESH, IDL_LIST, IDL_OPEN, IDL_ADD, IDL_COPY, IDL_SHOW, IDL_DELETE, IDL_WAVS, IDL_RESOLVE, IDL_CLEARWAVS, IDL_INFO };
 enum { IDE_PANE0 = 500, IDE_PANE1, IDE_SLIDER, IDE_TIME, IDE_PREV, IDE_NEXT, IDE_PLAY, IDE_IN, IDE_OUT, IDE_CLEAR, IDE_PREVIEW, IDE_QUARTER,
-       IDE_BLUR, IDE_TRIMONLY, IDE_WAVE, IDE_TRKLBL, IDE_TRKLIST, IDE_TRKMONO, IDE_COPY, IDE_QUEUE, IDE_LAST };
+       IDE_BLUR, IDE_TRIMONLY, IDE_WAVE, IDE_TRKLBL, IDE_TRKLIST, IDE_TRKMONO, IDE_COPY, IDE_QUEUE, IDE_K4, IDE_FTON, IDE_FTYPE, IDE_LAST };
 #define WM_CLIPDONE (WM_APP + 1)
 static HFONT g_font;
 static double g_dpi = 1.0;
@@ -1647,6 +1649,9 @@ static void fillControls() {
     SetWindowTextW(H(IDC_WATCHDIR), g_set.watchDir.c_str());
     SendMessageW(H(IDC_DELORIG), BM_SETCHECK, g_set.deleteOriginals ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(H(IDE_COPY), BM_SETCHECK, g_set.copyDone ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(H(IDE_K4), BM_SETCHECK, g_set.export4k ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(H(IDE_FTON), BM_SETCHECK, g_set.ftypeOn ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(H(IDE_FTYPE), CB_SETCURSEL, std::max(0, std::min(4, g_set.ftype)), 0); EnableWindow(H(IDE_FTYPE), g_set.ftypeOn);
     SendMessageW(H(IDC_AFMT), CB_SETCURSEL, g_set.audioPcm ? 1 : 0, 0);
     SendMessageW(H(IDC_DISK), BM_SETCHECK, g_set.diskBuf ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(H(IDC_CURSOR), BM_SETCHECK, g_set.cursor ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -2192,7 +2197,11 @@ static std::vector<int> queueSelIds() {                     // ids of every high
     for (int k = 0; k < n; k++) if (ix[(size_t)k] >= 0 && ix[(size_t)k] < (int)g_lbIds.size()) v.push_back(g_lbIds[(size_t)ix[(size_t)k]]);
     return v;
 }
-struct BlendOpts { int cfgN = 1; bool fps = false, autoBlur = false, autoConfig = false, pathDebug = false, av1 = false, delOrig = false, copy = false; int preset = 0; };
+struct BlendOpts { int cfgN = 1; bool fps = false, autoBlur = false, autoConfig = false, pathDebug = false, av1 = false, delOrig = false, copy = false; int preset = 0; bool k4 = false; int ftype = -1; };
+// the Export > File type list: container, and whether the video has to be AV1
+struct FileType { const wchar_t* name; int fmt; bool av1; };
+static const FileType kFileTypes[] = { {L"MP4", FMT_MP4, false}, {L"MOV", FMT_MOV, false}, {L"MKV", FMT_MKV, false}, {L"WebM (AV1)", FMT_WEBM, true}, {L"AV1 (.mp4)", FMT_MP4, true} };
+static const int kNumFileTypes = 5;
 static std::mutex g_qMtx;                                   // guards g_queue and g_opts (UI thread + blend worker + preview)
 static std::vector<QItem> g_queue; static int g_qNextId = 1; static BlendOpts g_opts; static std::wstring g_lastResult;   // the newest finished output
 static std::atomic<bool> g_qAddedWhileRunning{false};
@@ -2206,7 +2215,7 @@ static void openEditor(int itemId);
 static void syncOpts() {
     std::lock_guard<std::mutex> l(g_qMtx);
     g_opts.cfgN = g_set.blurCfg; g_opts.fps = g_set.fpsMode; g_opts.autoBlur = g_set.autoBlur; g_opts.autoConfig = g_set.autoConfig;
-    g_opts.pathDebug = g_set.pathDebug; g_opts.av1 = g_set.av1; g_opts.delOrig = g_set.deleteOriginals; g_opts.preset = std::max(0, std::min(kNumSizePresets - 1, g_set.outPreset)); g_opts.copy = g_set.copyDone;
+    g_opts.pathDebug = g_set.pathDebug; g_opts.av1 = g_set.av1; g_opts.delOrig = g_set.deleteOriginals; g_opts.preset = std::max(0, std::min(kNumSizePresets - 1, g_set.outPreset)); g_opts.copy = g_set.copyDone; g_opts.k4 = g_set.export4k; g_opts.ftype = g_set.ftypeOn ? std::max(0, std::min(kNumFileTypes - 1, g_set.ftype)) : -1;
 }
 static std::wstring baseName(const std::wstring& p) { size_t i = p.find_last_of(L"\\/"); return i == std::wstring::npos ? p : p.substr(i + 1); }
 static int queueCount(int state) { std::lock_guard<std::mutex> l(g_qMtx); int n = 0; for (auto& q : g_queue) n += q.state == state; return n; }
@@ -2226,6 +2235,7 @@ static std::wstring trimText(double a, double b) {
     if (a < 0 && b < 0) return L"";
     return L"  [trim " + fmt(L"%.2f", a < 0 ? 0.0 : a) + L" - " + (b < 0 ? std::wstring(L"end") : fmt(L"%.2f", b)) + L" s]";
 }
+static void updateOpenButton();
 static void refreshQueue() {
     HWND lb = H(IDC_QUEUE); if (!lb) return;
     std::vector<std::wstring> lines;
@@ -2261,6 +2271,86 @@ static void refreshQueue() {
     SetWindowTextW(H(IDC_CLIPSLBL), lines.empty() ? L"Clips" : fmt(L"Clips  (%d)", (int)lines.size()).c_str());
     updateBlendButton();
     EnableWindow(H(IDC_QCLEAR), queueCount(Q_DONE) + queueCount(Q_FAIL) + queueCount(Q_CANCEL) > 0);
+    updateOpenButton();
+}
+// ---- the clip list's file actions: Copy, Show in folder, Open (right-click)
+// the files behind the highlighted clips: a done clip's export (while it's there), else the clip itself; both: the clip too
+static std::vector<std::wstring> selFiles(bool both = false, int onlyId = 0) {
+    std::vector<std::wstring> v; const std::vector<int> ids = onlyId ? std::vector<int>{onlyId} : queueSelIds();
+    auto there = [](const std::wstring& f) { return !f.empty() && GetFileAttributesW(f.c_str()) != INVALID_FILE_ATTRIBUTES; };
+    std::lock_guard<std::mutex> l(g_qMtx);
+    for (int id : ids) for (auto& q : g_queue) if (q.id == id) {
+        const bool outOk = q.state == Q_DONE && there(q.out);
+        if (outOk) v.push_back(q.out);
+        if ((!outOk || both) && there(q.path)) v.push_back(q.path);
+    }
+    return v;
+}
+static void updateOpenButton() { SetWindowTextW(H(IDC_OPEN), queueSelIds().empty() ? L"Open folder" : L"Show in folder"); }
+// Explorer at the files' folder with them selected (Windows' own "Show in folder")
+static bool showInFolder(const std::vector<std::wstring>& files) {
+    if (files.empty()) return false;
+    const std::wstring dir = files[0].substr(0, files[0].find_last_of(L"\\/"));
+    PIDLIST_ABSOLUTE pf = ILCreateFromPathW(dir.c_str()); if (!pf) return false;
+    std::vector<PIDLIST_ABSOLUTE> kids;
+    for (auto& f : files) if (!_wcsicmp(f.substr(0, f.find_last_of(L"\\/")).c_str(), dir.c_str())) { PIDLIST_ABSOLUTE k = ILCreateFromPathW(f.c_str()); if (k) kids.push_back(k); }
+    const HRESULT hr = SHOpenFolderAndSelectItems(pf, (UINT)kids.size(), (LPCITEMIDLIST*)kids.data(), 0);
+    for (auto k : kids) ILFree(k); ILFree(pf);
+    return SUCCEEDED(hr);
+}
+static void queueCopy() {
+    std::vector<std::wstring> f = selFiles();
+    if (f.empty()) { std::lock_guard<std::mutex> l(g_qMtx); if (!g_lastResult.empty()) f.push_back(g_lastResult); }
+    if (f.empty()) { status(L"Nothing to copy: select a clip in the list."); return; }
+    status(copyFilesToClipboard(g_wnd, f) ? (f.size() == 1 ? L"Copied to the clipboard: " + baseName(f[0]) : fmt(L"Copied %d files to the clipboard", (int)f.size())) + L" - paste it into Discord, a chat or a folder (Ctrl+V)."
+                                          : L"Couldn't copy " + baseName(f[0]) + L" (moved or deleted?).");
+}
+static void queueShow() {
+    const std::vector<std::wstring> f = selFiles(true);
+    if (f.empty()) { status(L"That clip isn't there any more (moved or deleted?)."); return; }
+    if (!showInFolder(f)) ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + f[0] + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+}
+static void openInPlayer(const std::wstring& f) {
+    if (f.empty() || GetFileAttributesW(f.c_str()) == INVALID_FILE_ATTRIBUTES) { status(L"That file isn't there any more (moved or deleted?)."); return; }
+    if ((INT_PTR)ShellExecuteW(g_wnd, L"open", f.c_str(), nullptr, nullptr, SW_SHOWNORMAL) <= 32) ShellExecuteW(g_wnd, L"openas", f.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+// clicking empty space under the clips deselects them; right-click: Open file / Show in folder / Copy
+static LRESULT CALLBACK QueueListProc(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN) {
+        const LRESULT r = SendMessageW(h, LB_ITEMFROMPOINT, 0, lp); const int n = (int)SendMessageW(h, LB_GETCOUNT, 0, 0);
+        if (HIWORD(r) || (int)LOWORD(r) >= n) {                         // below the last clip
+            SetFocus(h);
+            if (m == WM_LBUTTONDOWN && SendMessageW(h, LB_GETSELCOUNT, 0, 0) > 0) { SendMessageW(h, LB_SETSEL, FALSE, -1); g_openItemId = 0; updateOpenButton(); }
+            return 0;
+        }
+        if (m == WM_RBUTTONDOWN) {                                      // right-click a clip that isn't highlighted: it alone
+            const int i = LOWORD(r); SetFocus(h);
+            if (SendMessageW(h, LB_GETSEL, i, 0) <= 0) { SendMessageW(h, LB_SETSEL, FALSE, -1); SendMessageW(h, LB_SETSEL, TRUE, i); SendMessageW(GetParent(h), WM_COMMAND, MAKEWPARAM(IDC_QUEUE, LBN_SELCHANGE), (LPARAM)h); }
+            SendMessageW(h, LB_SETCARETINDEX, i, FALSE);
+            return 0;
+        }
+    }
+    if (m == WM_CONTEXTMENU) {
+        const int i = (int)SendMessageW(h, LB_GETCARETINDEX, 0, 0);
+        if (i < 0 || i >= (int)g_lbIds.size() || SendMessageW(h, LB_GETSEL, i, 0) <= 0) return 0;
+        POINT pt{(short)LOWORD(lp), (short)HIWORD(lp)};
+        if (lp == -1) { RECT rc{}; SendMessageW(h, LB_GETITEMRECT, i, (LPARAM)&rc); pt = {rc.left + 24, rc.bottom}; ClientToScreen(h, &pt); }
+        const int id = g_lbIds[(size_t)i]; std::wstring orig, out;
+        { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.id == id) { orig = q.path; if (q.state == Q_DONE) out = q.out; } }
+        const bool hasOut = !out.empty() && GetFileAttributesW(out.c_str()) != INVALID_FILE_ATTRIBUTES;
+        HMENU mn = CreatePopupMenu();
+        AppendMenuW(mn, MF_STRING, 1, L"Open file");
+        if (hasOut) AppendMenuW(mn, MF_STRING, 2, (L"Open export (" + baseName(out) + L")").c_str());
+        AppendMenuW(mn, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(mn, MF_STRING, 3, L"Show in folder");
+        AppendMenuW(mn, MF_STRING, 4, L"Copy file");
+        SetMenuDefaultItem(mn, 1, FALSE);
+        const int cmd = (int)TrackPopupMenu(mn, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, nullptr);
+        DestroyMenu(mn);
+        if (cmd == 1) openInPlayer(orig); else if (cmd == 2) openInPlayer(out); else if (cmd == 3) queueShow(); else if (cmd == 4) queueCopy();
+        return 0;
+    }
+    return DefSubclassProc(h, m, wp, lp);
 }
 // one entry of the clip list: a coloured state bar, the name, and a grey line with what's happening (and a progress bar)
 static void drawQueueItem(const DRAWITEMSTRUCT* di) {
@@ -2589,56 +2679,85 @@ static void blendWorker() {
         const int preset = std::max(0, std::min(kNumSizePresets - 1, it.preset >= 0 ? it.preset : o.preset));
         const SizePreset& sp = kSizePresets[preset];
         std::wstring err, out; std::string info; const int waitingAfter = queueCount(Q_WAIT);
+        const int ft = o.ftype; const bool k4 = o.k4;                   // Export: file type (-1: the usual), 4K
+        const int cont = ft >= 0 ? kFileTypes[ft].fmt : -1; const bool needAv1 = ft >= 0 && kFileTypes[ft].av1;
+        bool mixedOut = sp.mb > 0;                                      // the audio ends up as one mixed track
+        auto stemOf = [](const std::wstring& p2) { size_t sl = p2.find_last_of(L"\\/"), dot = p2.find_last_of(L'.'); return dot != std::wstring::npos && (sl == std::wstring::npos || dot > sl) ? p2.substr(0, dot) : p2; };
         auto setProg = [&](double p) { { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.id == it.id) q.prog = p; } postQueueRefresh(false); };
         if (it.blur) {
             BlendCfg c;
-            std::wstring extra = it.mute.empty() ? L"" : L"muted"; if (sp.mb > 0) extra += (extra.empty() ? L"" : L", ") + std::wstring(sp.tag);
+            std::wstring extra = it.mute.empty() ? L"" : L"muted"; if (sp.mb > 0) extra += (extra.empty() ? L"" : L", ") + std::wstring(sp.tag); if (k4) extra += (extra.empty() ? L"" : L", ") + std::wstring(L"4K");
             if (!makeBlendCfg(o, trimmed, c, err, extra.c_str())) { setItem(it.id, Q_FAIL, err); failed++; fails += L"  [" + name + L": " + err + L"]"; postQueueRefresh(true); continue; }
             c.tIn = it.tIn; c.tOut = it.tOut; c.mute = it.mute; c.mono = it.mono;
+            if (needAv1) c.av1 = true;                                  // WebM / AV1 file type: blend straight to AV1
             const std::wstring cl = blendLabel(o);
             postStatus(fmt(L"%s: %s (%d fps)...", cl.c_str(), name.c_str(), it.fps));
-            const double share = sp.mb > 0 ? 0.8 : 1.0;                 // a size preset: blending is ~80% of the work, the H.264 export the rest
+            const bool conv = sp.mb > 0 || k4 || (cont >= 0 && cont != FMT_MKV);   // a second step after the blend
+            const double share = conv ? 0.8 : 1.0;                      // blending is ~80% of the work, the export the rest
             out = blendClip(it.path, c, g_blendCancel, [&](double p, double speed) {
                 setProg(speed < 0 ? 0 : p * share);
                 if (speed < 0) { postStatus(fmt(L"%s  -  analyzing the clip %d%%  -  %s (%d fps)  -  %d more waiting", cl.c_str(), (int)(p * 100), name.c_str(), it.fps, waitingAfter)); return; }
                 std::wstring spd = speed > 0 ? fmt(L"  -  %.2fx real time", speed) : L"";
                 postStatus(fmt(L"%s  -  %d%%%s  -  %s (%d fps -> %d)  -  %d more waiting", cl.c_str(), (int)(p * 100), spd.c_str(), name.c_str(), it.fps, c.blur.outFps, waitingAfter));
             }, err, &info);
-            if (!out.empty() && sp.mb > 0) {                            // blurred "... discord).mkv" -> MP4 under the size limit, then the .mkv goes
-                std::wstring mp4 = out.substr(0, out.size() - 4) + L".mp4";
-                postStatus(fmt(L"Exporting %s for %s...", name.c_str(), sp.name));
-                std::wstring e2; std::string i2;
-                if (exportForSize(out, mp4, -1, -1, {}, {}, sp.mb, &g_blendCancel, [&](double p) { setProg(share + (1 - share) * p); }, e2, i2)) { DeleteFileW(out.c_str()); out = mp4; info += "; exported: " + i2; }
-                else { err = e2 == L"cancelled" ? e2 : L"blurred, but the " + std::wstring(sp.tag) + L" export failed: " + e2 + L" (the blurred .mkv is kept)"; if (e2 == L"cancelled") DeleteFileW(out.c_str()); out.clear(); }
+            if (!out.empty() && conv) {                                 // blurred .mkv -> the size limit / 4K / file type, then the .mkv goes
+                const int fmtD = cont >= 0 ? cont : sp.mb > 0 ? FMT_MP4 : FMT_MKV;
+                const std::wstring dst = stemOf(out) + fmtExt(fmtD), part = dst + L".part";
+                std::wstring e2; std::string i2; auto pr = [&](double p) { setProg(share + (1 - share) * p); }; bool ok2;
+                if (sp.mb > 0) {
+                    postStatus(fmt(L"Exporting %s for %s...", name.c_str(), sp.name));
+                    ok2 = exportForSize(out, part, -1, -1, {}, {}, sp.mb, &g_blendCancel, pr, e2, i2, fmtD, needAv1 ? 2 : 0, k4);
+                } else if (k4 || (needAv1 && fileVideoCodec(out) != 2)) {
+                    postStatus(fmt(L"Exporting %s%s...", name.c_str(), k4 ? L" in 4K" : L" as AV1")); const int sc = fileVideoCodec(out);
+                    ok2 = exportQuality(out, part, -1, -1, {}, {}, fmtD, needAv1 ? 2 : sc >= 0 ? sc : 1, k4, &g_blendCancel, pr, e2, i2); mixedOut = true;
+                } else {
+                    postStatus(fmt(L"Saving %s as %s...", name.c_str(), kFileTypes[ft].name));
+                    ok2 = remuxFile(out, part, fmtD, &g_blendCancel, pr, e2, i2); mixedOut = true;
+                }
+                if (ok2) { DeleteFileW(out.c_str()); if (MoveFileExW(part.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { out = dst; info += "; exported: " + i2; }
+                           else { DeleteFileW(part.c_str()); err = L"Couldn't rename the output file."; out.clear(); } }
+                else { err = e2 == L"cancelled" ? e2 : L"blurred, but the export after it failed: " + e2 + L" (the blurred .mkv is kept)"; if (e2 == L"cancelled") DeleteFileW(out.c_str()); out.clear(); }
             }
         } else {                                                        // no blur: a lossless trim, or an H.264 export to a size
-            std::vector<std::wstring> parts; if (trimmed) parts.push_back(L"trimmed"); if (!it.mute.empty()) parts.push_back(L"muted"); if (!it.mono.empty()) parts.push_back(L"mono"); if (sp.mb > 0) parts.push_back(sp.tag);
+            std::vector<std::wstring> parts; if (trimmed) parts.push_back(L"trimmed"); if (!it.mute.empty()) parts.push_back(L"muted"); if (!it.mono.empty()) parts.push_back(L"mono"); if (sp.mb > 0) parts.push_back(sp.tag); if (k4) parts.push_back(L"4K");
+            const bool edits = trimmed || !it.mute.empty() || !it.mono.empty();
             std::wstring tag; for (size_t i = 0; i < parts.size(); i++) tag += (i ? L", " : L"") + parts[i];
-            std::wstring base = it.path; { size_t sl = base.find_last_of(L"\\/"), dot = base.find_last_of(L'.'); if (dot != std::wstring::npos && (sl == std::wstring::npos || dot > sl)) base = base.substr(0, dot); }
-            if (parts.empty()) err = L"nothing to do (no trim, no muted or mono tracks, original quality)";
+            const std::wstring base = stemOf(it.path);
+            const int srcCodec = fileVideoCodec(it.path);
+            const int fmtD = cont >= 0 ? cont : sp.mb > 0 ? FMT_MP4 : FMT_MKV;
+            const bool reenc = sp.mb > 0 || k4 || (needAv1 && srcCodec != 2);
+            const std::wstring o2 = base + (tag.empty() ? L"" : L" (" + tag + L")") + fmtExt(fmtD), part = o2 + L".part";
+            auto finishPart = [&](bool okp) { if (okp) { if (MoveFileExW(part.c_str(), o2.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) out = o2; else { DeleteFileW(part.c_str()); err = L"Couldn't rename the output file."; } } else DeleteFileW(part.c_str()); };
+            if ((parts.empty() && cont < 0) || (!_wcsicmp(o2.c_str(), it.path.c_str()) && !reenc)) err = L"nothing to do (no trim, no muted or mono tracks, original quality, same file type)";
             else if (sp.mb > 0) {
-                const std::wstring o2 = base + L" (" + tag + L").mp4", part = o2 + L".part";
                 postStatus(fmt(L"Exporting %s for %s...", name.c_str(), sp.name));
-                if (exportForSize(it.path, part, it.tIn, it.tOut, it.mute, it.mono, sp.mb, &g_blendCancel, setProg, err, info)) {
-                    if (MoveFileExW(part.c_str(), o2.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) out = o2; else { DeleteFileW(part.c_str()); err = L"Couldn't rename the output file."; }
-                }
-            } else {
-                const std::wstring o2 = base + L" (" + tag + L").mkv", part = o2 + L".part";
+                finishPart(exportForSize(it.path, part, it.tIn, it.tOut, it.mute, it.mono, sp.mb, &g_blendCancel, setProg, err, info, fmtD, needAv1 ? 2 : 0, k4));
+            } else if (reenc) {                                         // 4K, or AV1 that the clip doesn't have: re-encoded at the clip's quality
+                postStatus(fmt(L"Exporting %s%s...", name.c_str(), k4 ? L" in 4K" : L" as AV1")); mixedOut = true;
+                finishPart(exportQuality(it.path, part, it.tIn, it.tOut, it.mute, it.mono, fmtD, needAv1 ? 2 : srcCodec >= 0 ? srcCodec : 1, k4, &g_blendCancel, setProg, err, info));
+            } else if (fmtD == FMT_MKV) {
                 postStatus(fmt(L"Trimming %s (no re-encode)...", name.c_str()));
-                if (losslessTrim(it.path, part, it.tIn, it.tOut, it.mute, it.mono, err, info, &g_blendCancel, setProg)) {
-                    if (MoveFileExW(part.c_str(), o2.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) out = o2; else { DeleteFileW(part.c_str()); err = L"Couldn't rename the output file."; }
-                } else DeleteFileW(part.c_str());
+                finishPart(losslessTrim(it.path, part, it.tIn, it.tOut, it.mute, it.mono, err, info, &g_blendCancel, setProg));
+            } else {                                                    // another container, video copied (trimmed first if needed)
+                postStatus(fmt(L"Saving %s as %s...", name.c_str(), kFileTypes[ft].name)); mixedOut = true;
+                std::wstring src = it.path, tmpTrim; bool okp = true; std::string i1;
+                if (edits) { tmpTrim = o2 + L".trim.part"; okp = losslessTrim(it.path, tmpTrim, it.tIn, it.tOut, it.mute, it.mono, err, i1, &g_blendCancel, [&](double p) { setProg(p * 0.5); }); src = tmpTrim; }
+                if (okp) { okp = remuxFile(src, part, fmtD, &g_blendCancel, [&](double p) { setProg(edits ? 0.5 + p * 0.5 : p); }, err, info); if (okp && !i1.empty()) info += "; " + i1; }
+                if (!tmpTrim.empty()) DeleteFileW(tmpTrim.c_str());
+                finishPart(okp);
             }
         }
         std::wstring winfo(info.begin(), info.end());
         if (!out.empty()) {
             ok++; lastInfo = winfo; lastName = name;
-            if (out.size() > 4 && !_wcsicmp(out.c_str() + out.size() - 4, L".mkv"))   // the message, kept in the file (Explorer: Comments)
-                mkv_add_comment(out.c_str(), L"Frame blend done: " + name + L": " + winfo);
+            {   const std::wstring cm = L"Frame blend done: " + name + L": " + winfo;   // the message, kept in the file (Explorer: Comments)
+                const std::wstring ext = out.size() > 5 ? out.substr(out.find_last_of(L'.')) : L"";
+                if (!_wcsicmp(ext.c_str(), L".mkv") || !_wcsicmp(ext.c_str(), L".webm")) mkv_add_comment(out.c_str(), cm);
+                else if (!_wcsicmp(ext.c_str(), L".mp4") || !_wcsicmp(ext.c_str(), L".mov")) mp4_add_comment(out.c_str(), cm); }
             stampLikeOriginal(out, it.path, it.tIn);                   // before the original can go to the Recycle Bin
             std::wstring note = winfo;
             if (it.delAfter || o.delOrig) {
-                if ((!trimmed && it.blur && it.mute.empty() && sp.mb <= 0 ? verifyBlendOutput(out, it.path) : verifyExport(out, it.path, it.tIn, it.tOut, it.mute, sp.mb > 0)) && recycleFile(it.path)) { deleted++; note += L"; original moved to the Recycle Bin"; }
+                if ((!trimmed && it.blur && it.mute.empty() && !mixedOut ? verifyBlendOutput(out, it.path) : verifyExport(out, it.path, it.tIn, it.tOut, it.mute, mixedOut)) && recycleFile(it.path)) { deleted++; note += L"; original moved to the Recycle Bin"; }
                 else note += L"; original kept (couldn't verify the new copy)";
             }
             setItem(it.id, Q_DONE, note, out);
@@ -3293,7 +3412,7 @@ static void edExport(bool blur) {
     const int preset = std::max(0, std::min(kNumSizePresets - 1, g_set.outPreset));
     const bool del = g_set.deleteOriginals, copy = g_set.copyDone;
     const bool trimmed = g_ed.tIn > 0 || g_ed.tOut > 0;
-    if (!blur && !trimmed && g_ed.mute.empty() && g_ed.mono.empty() && preset == 0) { g_ed.msg = L"Nothing to do: mark a start / end, untick or make mono an audio track, or pick a Discord size first."; edLabels(); return; }
+    if (!blur && !trimmed && g_ed.mute.empty() && g_ed.mono.empty() && preset == 0 && !g_set.export4k && !g_set.ftypeOn) { g_ed.msg = L"Nothing to do: mark a start / end, untick or make mono an audio track, pick a Discord size, 4K or a file type first."; edLabels(); return; }
     {   std::lock_guard<std::mutex> l(g_qMtx);
         for (auto& qi : g_queue) if (qi.id == g_ed.itemId) {
             if (qi.state == Q_RUN) return;
@@ -3303,9 +3422,11 @@ static void edExport(bool blur) {
     }
     syncOpts();
     startWorker(false); refreshQueue();
-    std::wstring m = blur ? L"Blurring" : (preset ? L"Exporting" : L"Trimming (no re-encode, takes a moment)");
+    std::wstring m = blur ? L"Blurring" : (preset || g_set.export4k || g_set.ftypeOn ? L"Exporting" : L"Trimming (no re-encode, takes a moment)");
     m += trimmed ? L" this part" : L" the clip";
     if (preset) m += L" for " + std::wstring(kSizePresets[preset].name);
+    if (g_set.export4k) m += L" in 4K";
+    if (g_set.ftypeOn) m += L" as " + std::wstring(kFileTypes[std::max(0, std::min(kNumFileTypes - 1, g_set.ftype))].name);
     m += L" - progress in the list on the left";
     if (del) m += L"; the original goes to the Recycle Bin once the result is checked";
     if (copy) m += L"; it's copied to the clipboard when done";
@@ -3400,6 +3521,13 @@ static bool edCommand(int id) {
     case IDE_TRKMONO: edToggleMono(); return true;
     case IDE_COPY: g_set.copyDone = SendMessageW(H(IDE_COPY), BM_GETCHECK, 0, 0) == BST_CHECKED; saveSettings(g_set); syncOpts();
         status(g_set.copyDone ? L"Each finished export is put on the clipboard: switch to Discord (or a chat or folder) and press Ctrl+V." : L"Finished exports aren't copied to the clipboard."); return true;
+    case IDE_K4: g_set.export4k = SendMessageW(H(IDE_K4), BM_GETCHECK, 0, 0) == BST_CHECKED; saveSettings(g_set); syncOpts();
+        status(g_set.export4k ? L"Exports are scaled up to 4K (3840x2160, the framing unchanged) at about the clip's own bitrate - looks the same, but YouTube gives 4K uploads its better encode and a much higher bitrate." : L"Exports keep the clip's size."); return true;
+    case IDE_FTON: g_set.ftypeOn = SendMessageW(H(IDE_FTON), BM_GETCHECK, 0, 0) == BST_CHECKED; saveSettings(g_set); syncOpts(); EnableWindow(H(IDE_FTYPE), g_set.ftypeOn);
+        status(g_set.ftypeOn ? L"Exports are saved as " + std::wstring(kFileTypes[std::max(0, std::min(kNumFileTypes - 1, g_set.ftype))].name) + L" (a Discord size keeps its size limit)." : L"Exports use the usual file type: .mkv, or .mp4 for a Discord size."); return true;
+    case IDE_FTYPE: { int i = (int)SendMessageW(H(IDE_FTYPE), CB_GETCURSEL, 0, 0);
+        if (i >= 0 && i < kNumFileTypes && i != g_set.ftype) { g_set.ftype = i; saveSettings(g_set); syncOpts(); if (g_set.ftypeOn) status(L"Exports are saved as " + std::wstring(kFileTypes[i].name) + L"."); }
+        return true; }
     }
     return false;
 }
@@ -3745,13 +3873,7 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             sendToResolve(paths);
             break;
         }
-        case IDC_COPYRES: {
-            QItem it; std::wstring pth; if (selectedItem(&it) && it.state == Q_DONE && !it.out.empty()) pth = it.out;
-            else { std::lock_guard<std::mutex> l(g_qMtx); pth = g_lastResult; }
-            if (pth.empty()) { status(L"Nothing finished yet: select a done clip in the list (or blend / export one first)."); break; }
-            status(copyFileToClipboard(hw, pth) ? L"Copied to the clipboard: " + baseName(pth) + L" - paste it into Discord, a chat or a folder (Ctrl+V)." : L"Couldn't copy " + baseName(pth) + L" (moved or deleted?).");
-            break;
-        }
+        case IDC_COPYRES: queueCopy(); break;
         case IDC_OUTPRESET:
             if (HIWORD(wp) == CBN_SELCHANGE) {
                 g_set.outPreset = std::max(0, (int)SendMessageW(H(IDC_OUTPRESET), CB_GETCURSEL, 0, 0)); saveSettings(g_set); syncOpts();
@@ -3803,8 +3925,9 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case IDC_QUEUE:
             if (HIWORD(wp) == LBN_SELCHANGE || HIWORD(wp) == LBN_DBLCLK) {        // picking a clip opens it in the editor
+                updateOpenButton();
                 QItem it; if (selectedItem(&it)) {
-                    if (!g_ed.active || g_ed.itemId != it.id) openEditor(it.id);
+                    if (!g_ed.active || g_ed.itemId != it.id) openEditor(it.id); else g_openItemId = it.id;
                     std::wstring m = it.path + fmt(L"  (%d fps)", it.fps) + trimText(it.tIn, it.tOut);
                     if (!it.note.empty()) m += L"\r\n" + it.note;
                     if (it.state == Q_DONE && !it.out.empty()) m += L"\r\nOutput: " + it.out;
@@ -3813,6 +3936,7 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
         case IDC_OPEN:
+            if (!queueSelIds().empty()) { queueShow(); break; }        // a clip highlighted: Show in folder
             if (!ensureDir(g_set.dir) || (INT_PTR)ShellExecuteW(nullptr, L"open", g_set.dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL) <= 32)
                 status(L"Save folder isn't available right now (drive unplugged?): " + g_set.dir);
             break;
@@ -3946,14 +4070,14 @@ static void buildUI() {
     // ---- the list
     boldCtl(ctl(L"STATIC", L"Clips", L, 12, 58, 268, 22, IDC_CLIPSLBL));
     HWND q = ctl(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | WS_TABSTOP | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_EXTENDEDSEL, 12, 82, 268, 384, IDC_QUEUE);
-    SendMessageW(q, LB_SETITEMHEIGHT, 0, S(40));
+    SendMessageW(q, LB_SETITEMHEIGHT, 0, S(40)); SetWindowSubclass(q, QueueListProc, 2, 0);
     tip(q, L"Clips you're working on: click one to open it in the editor on the right, set its trim, press Add to queue. Every saved clip, dropped files and clips from the library land here. The bar: light grey not queued, purple queued, blue working, green done, red failed.");
     tip(ctl(L"BUTTON", L"Add clips...", B, 12, 472, 88, 28, IDC_ADDFILES), L"Pick video files (.mkv, .mp4, .mov, .m4v; H.264 or HEVC). You can also drop files or folders anywhere on this window.");
     tip(ctl(L"BUTTON", L"Remove", B, 104, 472, 84, 28, IDC_QREMOVE), L"Takes the selected clip off the list (the file itself is untouched).");
     tip(ctl(L"BUTTON", L"Clear done", B, 192, 472, 88, 28, IDC_QCLEAR), L"Takes all done, failed and cancelled clips off the list (files untouched).");
     tip(boldCtl(ctl(L"BUTTON", L"", B, 12, 506, 268, 34, IDC_BLEND)), L"Blurs every queued clip (purple), one after another, each with its own trim and ticked tracks, using the Blur and Export settings on the right. Clips queued while it runs are done in the same run. While running: cancels (the clip in progress stops, the rest stay queued).");
-    tip(ctl(L"BUTTON", L"Copy output", B, 12, 546, 84, 28, IDC_COPYRES), L"Copies the selected clip's finished file (or the newest finished one) to the clipboard - paste it into Discord, a chat or a folder with Ctrl+V.");
-    tip(ctl(L"BUTTON", L"Open folder", B, 100, 546, 84, 28, IDC_OPEN), L"Opens the save folder in Explorer.");
+    tip(ctl(L"BUTTON", L"Copy file", B, 12, 546, 84, 28, IDC_COPYRES), L"Copies the highlighted clips to the clipboard - a done (green) clip's blurred / exported file, any other clip (a raw recording too) as it is. Nothing highlighted: the newest finished file. Paste into Discord, a chat or a folder with Ctrl+V.");
+    tip(ctl(L"BUTTON", L"Open folder", B, 100, 546, 84, 28, IDC_OPEN), L"Nothing highlighted: opens the save folder. A clip highlighted (Show in folder): opens its folder in Explorer with the file selected - for a done clip both the original and the export. Click the empty space under the clips to deselect. Right-click a clip: Open file (in your default player), Show in folder, Copy file.");
     tip(ctl(L"BUTTON", L"To DaVinci", B, 188, 546, 92, 28, IDC_RESOLVE), L"Sends the highlighted clips (Ctrl / Shift click for several; a done, green clip sends its blurred / exported file, not the original) to DaVinci Resolve, one after another in the order they were recorded, on a timeline at the clip's frame rate. Mic inputs are lined up with each other (a delayed, processed mic is moved back to match the earliest one). Shortcut: Recording page, To DaVinci key. It makes a WAV per audio track named after its device, and installs a small script in Resolve. Then in Resolve: put the playhead where you want it and choose Workspace > Scripts > Utility > Clipper Import - the clip lands there with every device on its own named audio track, lined up.");
     // ---- the editor
     const int X = 292, W = R - X, PW = (W - 8) / 2, PH = PW * 9 / 16;   // two 16:9 panes
@@ -4004,9 +4128,14 @@ static void buildUI() {
     HWND op = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, ex + 50, GY + 22, GW3 - 62, 200, IDC_OUTPRESET);
     for (int i = 0; i < kNumSizePresets; i++) SendMessageW(op, CB_ADDSTRING, 0, (LPARAM)kSizePresets[i].name);
     tip(op, L"Original quality: a full-quality .mkv (HEVC or AV1). Discord: an MP4 (H.264 + AAC, plays in Discord's player) that fits the upload limit - free 10 MB, Nitro Basic 50 MB, Nitro 500 MB. The bitrate comes from the length; the picture is only made smaller as much as needed to stay clean, fps capped at 60, the kept tracks mixed into one. Used for every export.");
-    tip(ctl(L"BUTTON", L"Copy to clipboard when done", C, ex + 12, GY + 54, GW3 - 24, 22, IDE_COPY), L"When an export finishes, the file is put on the clipboard - switch to Discord (or a chat or folder) and press Ctrl+V.");
-    tip(ctl(L"BUTTON", L"Delete original after export", C, ex + 12, GY + 78, GW3 - 24, 22, IDC_DELORIG), L"After an export is checked (it opens, has the full length and the kept audio), the original is moved to the Recycle Bin - never deleted for good. If Windows can't recycle it (too big for the Recycle Bin, or a drive without one) it asks before anything is deleted, and you can say no.");
-    tip(boldCtl(ctl(L"BUTTON", L"Add to queue (Q)", B, ex + 12, GH + GY - 76, GW3 - 24, 34, IDE_QUEUE)), L"Puts the open clip in the queue with its trim and ticked tracks, and opens the next clip that isn't queued yet. Go through your clips like that, then press Blend queue (bottom left) to blur them all in one go. On a queued clip it takes it back out.");
+    tip(ctl(L"BUTTON", L"File type:", C, ex + 12, GY + 50, 80, 22, IDE_FTON), L"Saves exports as the file type picked here instead of the usual .mkv (or .mp4 for a Discord size). With a Discord size the size limit still holds, only the file type changes. Works blurred or not.\r\nMP4 / MOV: the video copied as it is (no re-encode) and the tracks mixed into one AAC track. MKV: everything kept. WebM (AV1) and AV1 (.mp4): AV1 video - blurs are made in AV1 directly, other clips re-encoded at their own quality (needs an RTX 40-series or newer). WebM's audio is uncompressed PCM (Windows has no Opus encoder): plays in Chrome, Discord, VLC and YouTube.");
+    HWND ft = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, ex + 96, GY + 49, GW3 - 108, 200, IDE_FTYPE);
+    for (int i = 0; i < kNumFileTypes; i++) SendMessageW(ft, CB_ADDSTRING, 0, (LPARAM)kFileTypes[i].name);
+    tip(ft, L"The file type for exports (tick File type to use it).");
+    tip(ctl(L"BUTTON", L"Export at 4K", C, ex + 12, GY + 74, 104, 22, IDE_K4), L"For YouTube: scales the export up to 4K (fits 3840x2160, framing unchanged) at about the clip's own bitrate, so it looks the same as the 1080p one - but YouTube gives 4K uploads its better encode and a much higher bitrate. Re-encodes once. Works blurred or not, with any size and file type.");
+    tip(ctl(L"BUTTON", L"Copy when done", C, ex + 124, GY + 74, GW3 - 136, 22, IDE_COPY), L"When an export finishes, the file is put on the clipboard - switch to Discord (or a chat or folder) and press Ctrl+V.");
+    tip(ctl(L"BUTTON", L"Delete original after export", C, ex + 12, GY + 96, GW3 - 24, 22, IDC_DELORIG), L"After an export is checked (it opens, has the full length and the kept audio), the original is moved to the Recycle Bin - never deleted for good. If Windows can't recycle it (too big for the Recycle Bin, or a drive without one) it asks before anything is deleted, and you can say no.");
+    tip(boldCtl(ctl(L"BUTTON", L"Add to queue (Q)", B, ex + 12, GH + GY - 68, GW3 - 24, 28, IDE_QUEUE)), L"Puts the open clip in the queue with its trim and ticked tracks, and opens the next clip that isn't queued yet. Go through your clips like that, then press Blend queue (bottom left) to blur them all in one go. On a queued clip it takes it back out.");
     tip(ctl(L"BUTTON", L"Blur now", B, ex + 12, GH + GY - 38, 96, 28, IDE_BLUR), L"Blurs just the open clip (the trimmed part, if you set one) right away, without the rest of the queue. Output next to the original: \"... (blur, trimmed).mkv\", or \"... (blur, trimmed, discord).mp4\".");
     tip(ctl(L"BUTTON", L"Export without blur", B, ex + 112, GH + GY - 38, GW3 - 124, 28, IDE_TRIMONLY), L"Exports the open clip (or trimmed part) without blurring, with the ticked tracks. Original quality: copied without re-encoding - instant and lossless; the video starts at the keyframe at or before your start (Clipper records one every 2 s). A Discord size: re-encoded to an MP4 that fits, starting on the exact frame.");
 

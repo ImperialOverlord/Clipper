@@ -359,10 +359,10 @@ struct CursorData {
 struct MkvStreamWriter {
     FILE* fp = nullptr; int64_t base = 0, segData = 0, seekPos = 0, durPos = 0, infoPos = 0, tracksPos = 0, clT = -1, clSizePos = 0;
     std::vector<std::pair<int64_t, int64_t>> cues;
-    bool begin(FILE* f, const EB& tracksBody) {
+    bool begin(FILE* f, const EB& tracksBody, const char* docType = "matroska") {
         fp = f;
         EB hd, e;
-        e.u(0x4286, 1); e.u(0x42F7, 1); e.u(0x42F2, 4); e.u(0x42F3, 8); e.s(0x4282, "matroska"); e.u(0x4287, 4); e.u(0x4285, 2);
+        e.u(0x4286, 1); e.u(0x42F7, 1); e.u(0x42F2, 4); e.u(0x42F3, 8); e.s(0x4282, docType); e.u(0x4287, 4); e.u(0x4285, 2);
         hd.el(0x1A45DFA3, e);
         hd.id(0x18538067); size_t segSizeOff = hd.b.size();
         for (int i = 0; i < 8; i++) hd.b.push_back(i ? 0 : 1);

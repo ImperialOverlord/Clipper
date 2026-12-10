@@ -1,6 +1,6 @@
 # Clipper
 
-A minimal replay-buffer clipper for Windows 10/11 with an NVIDIA, AMD or Intel GPU (see *AMD and Intel GPUs* below). It is one exe with no runtime or installer.
+A minimal replay-buffer clipper for Windows 10/11 with an NVIDIA, AMD or Intel GPU (see *AMD and Intel GPUs* below). It is one ~470 KB exe with no runtime or installer.
 
 ## How it works (and why it's cheap)
 - **Capture:** DXGI Desktop Duplication. The frame never leaves the GPU.
@@ -172,8 +172,24 @@ out as specks; the gun, the HUD and anything else holding still keep their own h
 
 ### Comments in saved files
 
-Every clip, recording and blended .mkv carries the message Clipper showed for it (and how it was captured) inside the file: in
+Every clip, recording and export (.mkv, .webm, .mp4, .mov) carries the message Clipper showed for it (and how it was captured) inside the file: in
 Windows Explorer, right-click > Properties > Details > Comments, or add the Comments column.
+
+### Export options: file type and 4K
+
+- **File type** (tick it, pick one): MP4, MOV, MKV, WebM (AV1) or AV1 (.mp4). Works blurred or not, and with a Discord size
+  (the size limit stays, only the file type changes). MP4 / MOV copy the video as it is (HEVC / H.264 / AV1, no re-encode)
+  with the audio tracks mixed into one AAC track; MKV keeps everything. WebM and AV1 need AV1 video: a blur is made in AV1
+  directly, other clips are re-encoded at their own quality (RTX 40-series or newer). WebM's audio is 16-bit PCM, since
+  Windows has no Opus encoder: Chrome, Discord, VLC, mpv and YouTube play it.
+- **Export at 4K**: scales the export up to fit 3840x2160 (framing unchanged) at about the clip's own bitrate, every frame at
+  the clip's fps. It looks the same as the 1080p export, but YouTube gives 4K uploads its better codec and a much higher bitrate.
+
+### Clip list
+
+Copy file copies the highlighted clips (a done clip's export, any other clip as it is - raw recordings too). With a clip
+highlighted, Open folder becomes Show in folder (Explorer with the file selected); click the empty space under the clips to
+deselect. Right-click a clip: Open file (default player), Open export, Show in folder, Copy file.
 
 ### Light while you play
 Two minutes after Clipper loses the focus (or as soon as it's minimized), the open clip's pictures, preview and waveform, and the library's thumbnails, are freed. They load again when you come back. Only a preview that's still rendering is left to finish.

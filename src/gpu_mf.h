@@ -17,6 +17,7 @@
 #include <strmif.h>
 #include <codecapi.h>
 #include <deque>
+#include <thread>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -611,8 +612,9 @@ static inline void nv12Scale(const uint8_t* sy, const uint8_t* suv, int sp, int 
                     }
                 }
             }
-        } else {                                                       // bilinear
-            for (int y = 0; y < dh2; y++) {
+        } else {                                                       // bilinear, rows split over the CPU's cores (4K upscales)
+          auto rows = [&](int ya, int yb) {
+            for (int y = ya; y < yb; y++) {
                 const double syf = std::max(0.0, (y + 0.5) * fy - 0.5); const int y0 = std::min(sh2 - 1, (int)syf), y1 = std::min(sh2 - 1, y0 + 1); const double wy = syf - y0;
                 for (int x = 0; x < dw2; x++) {
                     const double sxf = std::max(0.0, (x + 0.5) * fx - 0.5); const int x0 = std::min(sw2 - 1, (int)sxf), x1 = std::min(sw2 - 1, x0 + 1); const double wx = sxf - x0;
@@ -622,6 +624,10 @@ static inline void nv12Scale(const uint8_t* sy, const uint8_t* suv, int sp, int 
                     }
                 }
             }
+          };
+          const int nt = std::max(1, std::min(16, (int)std::thread::hardware_concurrency()));
+          if (nt == 1 || (size_t)dw2 * dh2 < 500000) rows(0, dh2);
+          else { std::vector<std::thread> th; for (int k = 0; k < nt; k++) th.emplace_back(rows, dh2 * k / nt, dh2 * (k + 1) / nt); for (auto& t : th) t.join(); }
         }
     };
     plane(sy, sp, sw, sh, dy, dp, dw, dh, 1);
