@@ -28,6 +28,13 @@ type Settings struct {
 	BuiltinGlass *GlassSettings           `json:"builtinGlass,omitempty"` // (older versions)
 	SharedGlass  *GlassSettings           `json:"sharedGlass,omitempty"`  // every theme's glass, while one with its own is showing
 	ThemeGlass   map[string]GlassSettings `json:"themeGlass,omitempty"`   // built-in themes given their own glass (Save to theme)
+	CfgW         float64                  `json:"cfgW,omitempty"`         // the config window's size (its settings alone)
+	CfgH         float64                  `json:"cfgH,omitempty"`
+	CfgPW        float64                  `json:"cfgPW,omitempty"` // and with the preview beside them
+	CfgPH        float64                  `json:"cfgPH,omitempty"`
+	CfgX         float64                  `json:"cfgX,omitempty"` // where it sits (from the middle of the app)
+	CfgY         float64                  `json:"cfgY,omitempty"`
+	CfgPvLen     float64                  `json:"cfgPvLen,omitempty"` // the preview's length (3 or 5 s)
 }
 
 func defaultSettings() Settings {

@@ -181,7 +181,7 @@ func (a *appUI) tweakSection(c *mCanvas, id string, x, y, w float64, glyph, titl
 		count = itoa(on) + " of " + itoa(tot) + " on"
 	}
 	u.mark("secbox:"+id, rect{x, y, w, H}, newH().f(w, H, st.el).s(count).h)
-	u.addHit(hid, head, true, "")
+	u.addHit(hid, rect{x + 6*s, y + 2*s, w - 12*s, headH + 10*s}, true, "") // the whole top of the card opens it
 	if !c.NoDraw {
 		if st.anim {
 			u.cardRefH = fullH - 13*s

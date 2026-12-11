@@ -593,7 +593,7 @@ func (u *UI) drawGlass(c *mCanvas, x, y, w, h, r float64, tint mCol, style int, 
 			}
 		}
 	})
-	if !clamped {
+	if !clamped && style != stFloat { // (floating glass is never read back from the cache: keeping it only filled memory)
 		if len(glassCache) > 900 { // over the limit: half go (any half), never all at once
 			n := 0
 			for k := range glassCache {

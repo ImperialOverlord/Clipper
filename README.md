@@ -203,7 +203,16 @@ See [Themes and liquid glass](#themes-and-liquid-glass).
 ## Frame blending (motion blur)
 Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configured like Blur:
 - **Configs:** three Blur-format configs, `blur-config.cfg`, `blur-config-2.cfg` and `blur-config-3.cfg` in
-  `%APPDATA%\Clipper`. *Edit config* opens the one that's selected.
+  `%APPDATA%\Clipper`. *Edit config* opens the config window over the app:
+  - Every setting is a row. A row opens a wheel of every value it takes; it scrolls endlessly (it wraps round), a
+    mouse-wheel notch moves one value, a drag flings it and it settles on a value. Up / Down move the open wheel.
+  - Every change is written to the file at once (it stays in Blur's format, so Blur can read it, and edits made in
+    another editor show up in the window). *Open file* opens it in Notepad. The 1 / 2 / 3 switch picks the config.
+  - With a clip open, *Preview blur* widens the window: the settings on the left, a 3 or 5 second blurred preview
+    round the playhead on the right, which renders again by itself a moment after a setting changes. *Export
+    preview* blurs and exports just that part.
+  - Drag the title to move it, any edge or corner to resize it; the full-size button (or a double click on the title,
+    or F11) fills the app with it. Esc closes it.
 - **The steps for each clip:**
   1. Optional deduplication.
   2. Clipper's own motion-compensated interpolation up to the *interpolated fps*.
@@ -385,7 +394,7 @@ picker are floating glass: frosted all through, bent only at the rim.
 - **Fewer frames than you set:** make the high-refresh monitor the primary display, keep Discord's window off a 60 Hz
   screen, and try Windows Graphics Capture.
 - **The engine keeps stopping:** details are in `%APPDATA%\Clipper\engine.log`.
-- **Dialogs** (folder pickers, Edit config, confirmations) are the engine's own Windows dialogs. They aren't themed.
+- **Dialogs** (folder pickers, confirmations) are the engine's own Windows dialogs. They aren't themed.
 
 ## Building from source
 **Engine** (`src/`, C++17):

@@ -10,6 +10,7 @@ import (
 	"hash/fnv"
 	"math"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -149,6 +150,8 @@ type UI struct {
 	hits       []hit
 	prevHits   []hit
 	cursorHand bool
+	cfgComp    bool // the last frame was composed by the config window
+	cursorKind int  // a resize edge under the pointer: 1 left-right, 2 up-down, 3 and 4 the diagonals
 	// paint tracking
 	items     []item
 	prevItems map[string]item
@@ -367,6 +370,20 @@ func (u *UI) frame(c *mCanvas, dt float64) []rect {
 		copy(win.Pix, c.Pix)
 		return all
 	}
+	if u.ui.cfgComposing() { // the config window opening, closing or moving: composed over the page
+		u.ui.cfgCompose(win)
+		u.busy = true
+		u.cfgComp = true
+		return all
+	}
+	if u.cfgComp { // (and back to the normal repaint: the whole frame once)
+		u.cfgComp = false
+		if u.ui.cfg != nil {
+			u.ui.cfg.lastComposeOK = false // (the shown frame is the page again: the next compose starts whole)
+		}
+		copy(win.Pix, c.Pix)
+		return all
+	}
 	for _, d := range dirty {
 		x0, y0 := int(d.x), int(d.y)
 		x1, y1 := min(int(d.x+d.w), u.W), min(int(d.y+d.h), u.H)
@@ -382,6 +399,7 @@ func (u *UI) layout(c *mCanvas) {
 	u.rec = true
 	c.NoDraw = true
 	c.resetClip()
+	u.hclip, u.glassDY = nil, 0 // (a draw that stopped part way - a recovered panic - can't leave hits clipped)
 	u.items = u.items[:0]
 	u.opaque = u.opaque[:0]
 	u.hits = u.hits[:0]
@@ -402,6 +420,26 @@ func (u *UI) layout(c *mCanvas) {
 		u.tipID = ""
 	}
 	u.cursorHand = func() bool { h := u.hitAt(u.mx, u.my); return h != nil && h.hand }()
+	u.cursorKind = 0
+	rid := u.act
+	if !u.down {
+		if h := u.hitAt(u.mx, u.my); h != nil {
+			rid = h.id
+		}
+	}
+	if strings.HasPrefix(rid, "cfg:rs:") {
+		f, _ := strconv.Atoi(rid[7:])
+		switch f {
+		case 1, 2:
+			u.cursorKind = 1
+		case 4, 8:
+			u.cursorKind = 2
+		case 5, 10:
+			u.cursorKind = 3
+		case 6, 9:
+			u.cursorKind = 4
+		}
+	}
 }
 
 func (u *UI) paint(c *mCanvas) []rect {
@@ -642,6 +680,7 @@ func (u *UI) handle(e event) {
 		if u.pickerInput(e, id) {
 			return
 		}
+		u.ui.cfgDown(id)
 		if p := u.pop; p != nil && !p.closing && p.fire < 0 && !strings.HasPrefix(id, "pop:") {
 			u.closePopup()
 			u.changed = true
@@ -681,6 +720,9 @@ func (u *UI) handle(e event) {
 	case evWheel:
 		for i := len(u.prevHits) - 1; i >= 0; i-- {
 			hh := u.prevHits[i]
+			if hh.r.has(e.x, e.y) && u.ui.cfgWheelInput(hh.id, e.d) {
+				break
+			}
 			if hh.r.has(e.x, e.y) && strings.HasPrefix(hh.id, "scroll:") {
 				if sc := u.scroll[hh.id[7:]]; sc != nil {
 					sc.target = clampF(sc.target-e.d*120*u.s, 0, sc.max)
@@ -706,6 +748,9 @@ func (u *UI) handle(e event) {
 		}
 		if e.vk == 0x1B && u.pop != nil {
 			u.closePopup()
+			return
+		}
+		if u.ui.cfgKey(e) {
 			return
 		}
 		u.ui.key(e)
@@ -1677,6 +1722,7 @@ func (u *UI) scrollTo(id string, y float64) {
 
 // overlays: the popup list, tooltips, the toast
 func (u *UI) drawOverlays(c *mCanvas) {
+	u.ui.drawConfig(c)
 	u.drawPopup(c)
 	u.drawPicker(c)
 	// tooltip after 600 ms still
@@ -2127,10 +2173,12 @@ func (u *UI) warmUp() {
 		u.scratch.resetClip()
 		u.warming = true
 		u.warmAgain = false
+		oh, ogd := u.hclip, u.glassDY
 		func() {
 			defer func() { recover() }()
 			u.ui.draw(u.scratch)
 		}()
+		u.hclip, u.glassDY = oh, ogd
 		u.warming = false
 		done := len(u.redo) == 0 && !u.warmAgain // nothing was left for later: this page is ready
 		u.page, u.redo = cur, redo

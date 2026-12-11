@@ -300,6 +300,131 @@ func main() {
 		}
 		return
 	}
+	if os.Getenv("HITS") != "" { // what's under the folder heads
+		pix := make([]byte, w*h*4)
+		c := newCanvas(w, h, pix)
+		for _, pg := range []int{pageRecording, pageThemes, pageSettings} {
+			u.page = pg
+			for i := 0; i < 10; i++ {
+				u.frame(c, 0.016)
+			}
+			for _, hh := range u.prevHits {
+				if strings.HasPrefix(hh.id, "sec:") {
+					if pg == pageThemes && hh.id == "sec:glass" {
+						x, y := hh.r.x+hh.r.w*.5, hh.r.cy()
+						u.events = append(u.events, event{k: evMove, x: x, y: y}, event{k: evDown, x: x, y: y}, event{k: evUp, x: x, y: y})
+						u.frame(c, 0.016)
+						fmt.Println("glass folder open after a click in the middle:", u.ui.secs["glass"].open)
+						for k := 0; k < 4; k++ {
+							for i := 0; i < 80; i++ {
+								u.frame(c, 0.016)
+							}
+							var hr rect
+							for _, q := range u.prevHits {
+								if q.id == "sec:glass" {
+									hr = q.r
+								}
+							}
+							x, y := hr.x+hr.w*.5, hr.cy()
+							t := u.hitAt(x, y)
+							u.events = append(u.events, event{k: evMove, x: x, y: y}, event{k: evDown, x: x, y: y}, event{k: evUp, x: x, y: y})
+							u.frame(c, 0.016)
+							fmt.Println(" again:", u.ui.secs["glass"].open, "hit", t.id, hr)
+						}
+					}
+					for _, fx := range []float64{.1, .3, .5, .7, .9} {
+						x, y := hh.r.x+hh.r.w*fx, hh.r.cy()
+						if t := u.hitAt(x, y); t == nil || t.id != hh.id {
+							id := "<nil>"
+							if t != nil {
+								id = t.id
+							}
+							fmt.Println(pg, hh.id, fx, "covered by", id)
+						}
+					}
+				}
+			}
+		}
+		return
+	}
+	if os.Getenv("DDTEST") != "" { // dropdowns after the config window opened and shut
+		pix := make([]byte, w*h*4)
+		u.win = newCanvas(w, h, pix)
+		c := u.win
+		u.page = pageClips
+		run := func(n int) {
+			for i := 0; i < n; i++ {
+				u.frame(c, 0.016)
+			}
+		}
+		click := func(id string) {
+			for _, hh := range u.prevHits {
+				if hh.id == id {
+					x, y := hh.r.cx(), hh.r.cy()
+					u.events = append(u.events, event{k: evMove, x: x, y: y}, event{k: evDown, x: x, y: y}, event{k: evUp, x: x, y: y})
+					run(1)
+					return
+				}
+			}
+			fmt.Println("no hit", id)
+		}
+		run(20)
+		dd := "c" + itoa(IDC_OUTPRESET)
+		click(dd)
+		run(20)
+		fmt.Println("before: pop", u.pop != nil)
+		u.closePopup()
+		run(30)
+		mean := func() int {
+			t := 0
+			for i := 0; i < len(u.win.Pix); i += 4 {
+				t += int(u.win.Pix[i+1])
+			}
+			return t / (len(u.win.Pix) / 4)
+		}
+		fmt.Println("brightness before", mean())
+		u.ui.openConfig()
+		run(40)
+		u.ui.closeConfig()
+		run(40)
+		fmt.Println("config open", u.ui.cfg.open, "pop", u.pop != nil, "brightness after", mean())
+		u.ui.goPage(pageThemes)
+		run(60)
+		u.ui.goPage(pageClips)
+		run(60)
+		fmt.Println("after a page change and back", mean())
+		click(dd)
+		run(20)
+		fmt.Println("after: pop", u.pop != nil)
+		if u.pop != nil {
+			fmt.Println("pop box", u.pop.box, "closing", u.pop.closing)
+		}
+		savePNG("/tmp/shots/dd.png", u.win.Pix, w, h)
+		return
+	}
+	if os.Getenv("PROGTEST") != "" { // a run reported 4 times a second, in uneven steps: the bar per frame
+		u.rec = true
+		p := 0.0
+		last := 0.0
+		for f := 0; f < 60*8; f++ {
+			u.frameNo++
+			u.dt = 1.0 / 60
+			u.t += u.dt
+			if f%15 == 0 {
+				p = math.Min(1, p+0.025+0.02*math.Sin(float64(f)))
+			}
+			x, on := u.ui.smoothProg("t", p, p < 1)
+			if f%10 == 0 || x < last {
+				fmt.Printf("t %.2f rep %.3f bar %.4f d %.4f on %v\n", u.t, p, x, x-last, on)
+			}
+			last = x
+		}
+		return
+	}
+	if os.Getenv("CFG") != "" {
+		cfgShots(u, w, h)
+		return
+	}
 	if os.Getenv("SCROLL") != "" {
 		pix := make([]byte, w*h*4)
 		c := newCanvas(w, h, pix)
@@ -504,6 +629,12 @@ func sample(e *Engine) {
 	ctl(IDC_CLIP, "b", "Save clip now")
 	ctl(IDC_CFGSEL, "c", "", "s", 0, "o", []string{"Config 1: 180 fps, 50% shutter", "Config 2", "Config 3"})
 	ctl(IDC_AUTO, "k", "Auto blur (best quality, slow)", "k", 0)
+	ctl(IDC_DYNBLUR, "k", "Dynamic blur", "k", 1)
+	ctl(IDC_CAMAUTO, "c", "", "s", 2, "o", []string{"Off", "On", "Auto"})
+	ctl(IDC_DRAGLOCK, "k", "Drag lock", "k", 1)
+	ctl(IDC_EVENTIME, "k", "Even frame timing", "k", 1)
+	ctl(IDC_HUDSHARP, "k", "Sharp HUD", "k", 1)
+	ctl(IDC_LINLIGHT, "k", "Blend as light", "k", 0)
 	ctl(IDC_HQ, "k", "FPS game (camera turns)", "k", 1)
 	ctl(IDC_AV1, "k", "AV1 (smaller files)", "k", 0)
 	ctl(IDC_PATHDBG, "k", "Pixel debug view", "k", 0)
@@ -682,4 +813,210 @@ func reflTest(u *UI, w, h int) {
 	fmt.Println("pixels differing after interaction vs clean repaint:", diff)
 	savePNG("/tmp/shots/refl_a.png", a, w, h)
 	savePNG("/tmp/shots/refl_b.png", pix, w, h)
+}
+
+// CFG: the config window - opening, a wheel spun, the preview, full size, timings
+func cfgShots(u *UI, w, h int) {
+	if os.Getenv("PROFALL") != "" {
+		pf, _ := os.Create("/tmp/cfgall.prof")
+		pprof.StartCPUProfile(pf)
+		defer func() { pprof.StopCPUProfile(); pf.Close() }()
+	}
+	os.Setenv("APPDATA", "/tmp/cfgtest")
+	os.RemoveAll("/tmp/cfgtest")
+	pix := make([]byte, w*h*4)
+	c := newCanvas(w, h, pix)
+	u.page = pageClips
+	for i := 0; i < 20; i++ {
+		u.frame(c, 0.016)
+	}
+	a := u.ui
+	a.openConfig()
+	shot := func(name string) { savePNG("/tmp/shots/"+name+".png", u.win.Pix, w, h) }
+	timeF := func(n int) time.Duration {
+		var t time.Duration
+		for i := 0; i < n; i++ {
+			t0 := time.Now()
+			u.frame(c, 0.016)
+			t += time.Since(t0)
+		}
+		return t / time.Duration(n)
+	}
+	u.win = newCanvas(w, h, make([]byte, w*h*4))
+	frame := func() { u.frame(u.win, 0.016) }
+	tm := func(name string, n int, each func(i int)) {
+		var tt, mx time.Duration
+		for i := 0; i < n; i++ {
+			if each != nil {
+				each(i)
+			}
+			t0 := time.Now()
+			frame()
+			d := time.Since(t0)
+			tt += d
+			mx = max(mx, d)
+		}
+		fmt.Println(name, "avg", tt/time.Duration(n), "max", mx)
+	}
+	tm("open frames 1-6", 6, nil)
+	shot("cfg_opening")
+	tm("open frames 7-40", 34, nil)
+	shot("cfg_open")
+	{ // drag it by the title
+		b := a.cfg.box()
+		x0, y0 := b.x+b.w-130, b.y+20
+		u.events = append(u.events, event{k: evMove, x: x0, y: y0}, event{k: evDown, x: x0, y: y0})
+		frame()
+		fmt.Println("drag act", u.act, "grab", a.cfg.grabbing, "hit", func() string {
+			h := u.hitAt(x0, y0)
+			if h == nil {
+				return ""
+			}
+			return h.id
+		}())
+		var dragProf *os.File
+		if os.Getenv("PROFDRAG") != "" {
+			dragProf, _ = os.Create("/tmp/drag.prof")
+			pprof.StartCPUProfile(dragProf)
+		}
+		tm("drag frames", 40, func(i int) { u.events = append(u.events, event{k: evMove, x: x0 - float64(i%40)*9, y: y0 + float64(i%40)*3}) })
+		if dragProf != nil {
+			pprof.StopCPUProfile()
+			dragProf.Close()
+		}
+		shot("cfg_dragging")
+		u.events = append(u.events, event{k: evUp, x: x0 - 360, y: y0 + 120})
+		tm("after drag", 10, nil)
+		shot("cfg_dropped")
+		u.set.CfgX, u.set.CfgY = 0, 0
+		a.cfg.curOK = false
+		tm("recentre", 20, nil)
+	}
+	{
+		sum := func(px []byte) int {
+			t := 0
+			for y := 400; y < 800; y++ {
+				for x := 30; x < 340; x++ {
+					t += int(px[(y*w+x)*4+1])
+				}
+			}
+			return t / (400 * 310)
+		}
+		fmt.Println("back", sum(u.back.Pix), "win", sum(u.win.Pix), "c", sum(c.Pix))
+	}
+	box := a.cfg.cur
+	fmt.Println("box", box)
+	// open the blur amount row (click it)
+	click := func(x, y float64) {
+		u.events = append(u.events, event{k: evMove, x: x, y: y}, event{k: evDown, x: x, y: y}, event{k: evUp, x: x, y: y})
+		frame()
+	}
+	for _, hh := range u.prevHits {
+		if hh.id == "cfgr:blur amount" {
+			click(hh.r.cx(), hh.r.cy())
+		}
+	}
+	for i := 0; i < 40; i++ {
+		frame()
+	}
+	shot("cfg_row")
+	// spin it with the mouse wheel and time the frames
+	var wr rect
+	for _, hh := range u.prevHits {
+		if hh.id == "cfgw:blur amount" {
+			wr = hh.r
+		}
+	}
+	fmt.Println("wheel", wr)
+	var tt time.Duration
+	for i := 0; i < 30; i++ {
+		if i%3 == 0 {
+			u.events = append(u.events, event{k: evWheel, x: wr.cx(), y: wr.cy(), d: -1})
+		}
+		t0 := time.Now()
+		frame()
+		tt += time.Since(t0)
+		if i == 10 {
+			shot("cfg_spin")
+		}
+	}
+	fmt.Println("wheel spin frame avg", tt/30)
+	// a drag fling
+	u.events = append(u.events, event{k: evMove, x: wr.cx(), y: wr.cy()}, event{k: evDown, x: wr.cx(), y: wr.cy()})
+	frame()
+	for i := 1; i <= 6; i++ {
+		u.events = append(u.events, event{k: evMove, x: wr.cx(), y: wr.cy() - float64(i)*14})
+		frame()
+	}
+	u.events = append(u.events, event{k: evUp, x: wr.cx(), y: wr.cy() - 84})
+	tt = 0
+	for i := 0; i < 60; i++ {
+		t0 := time.Now()
+		frame()
+		tt += time.Since(t0)
+	}
+	fmt.Println("fling frame avg", tt/60, "value", a.cfg.wheels["blur amount"].idx)
+	b, _ := os.ReadFile(blurCfgPath(1))
+	fmt.Println(strings.SplitN(string(b), "\n", 5)[2])
+	shot("cfg_flung")
+	// list scroll
+	u.events = append(u.events, event{k: evWheel, x: box.x + 60, y: box.y + box.h - 120, d: -3})
+	tt = 0
+	for i := 0; i < 30; i++ {
+		t0 := time.Now()
+		frame()
+		tt += time.Since(t0)
+	}
+	fmt.Println("list scroll frame avg", tt/30)
+	shot("cfg_scrolled")
+	// the preview
+	for _, hh := range u.prevHits {
+		if hh.id == "cfg:pv" {
+			click(hh.r.cx(), hh.r.cy())
+		}
+	}
+	for i := 0; i < 12; i++ {
+		frame()
+	}
+	shot("cfg_expanding")
+	if os.Getenv("PROF") != "" {
+		pf, _ := os.Create("/tmp/cfgexp.prof")
+		pprof.StartCPUProfile(pf)
+		defer func() { pprof.StopCPUProfile(); pf.Close() }()
+	}
+	tt = 0
+	for i := 0; i < 60; i++ {
+		t0 := time.Now()
+		frame()
+		tt += time.Since(t0)
+	}
+	fmt.Println("expand frames avg", tt/60)
+	shot("cfg_preview")
+	a.cfg.full = true
+	if os.Getenv("PROF2") != "" {
+		pf, _ := os.Create("/tmp/cfgfs.prof")
+		pprof.StartCPUProfile(pf)
+		tm("fullscreen anim", 30, nil)
+		pprof.StopCPUProfile()
+		pf.Close()
+	} else {
+		tm("fullscreen anim", 30, nil)
+	}
+	tm("fullscreen settle", 30, nil)
+	shot("cfg_full")
+	a.cfg.full = false
+	tm("un-full anim", 30, nil)
+	u.set.Theme = os.Getenv("CFGTHEME")
+	if u.set.Theme == "" {
+		u.set.Theme = "amoled_dark"
+	}
+	u.applyTheme()
+	for i := 0; i < 30; i++ {
+		frame()
+	}
+	shot("cfg_full_amoled")
+	a.closeConfig()
+	tm("close frames", 14, nil)
+	shot("cfg_closed")
+	_ = timeF
 }

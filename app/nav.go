@@ -257,3 +257,135 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 var pageTips = []string{"Clips   (Ctrl+1)", "Live   (Ctrl+2)", "Library   (Ctrl+3)", "Recording   (Ctrl+4)", "Themes   (Ctrl+5)", "Settings   (Ctrl+6)"}
 
 var navRot float64 // the gear's turn (Settings, hovered)
+
+// slideSeg: a small row of choices with the page dock's pill (navDock): it slides to the picked one with the same
+// leading-edge-first stretch, the labels turn white only where it covers them, hover lifts and tints a label and a press
+// shrinks it. Used for the switch pages under Blur and the config picker in the config window. enabled gates the hits;
+// hash takes what the look depends on (u.mark outside the config window, the window's own hash inside it); glass: the
+// dock's glass body behind it (outside the config window, which is glass itself). Returns the picked index or -1.
+func (a *appUI) slideSeg(c *mCanvas, id string, r rect, opts []string, sel int, enabled, glass bool, hash func(...float64)) int {
+	u := a.u
+	s := u.s
+	if a.segs == nil {
+		a.segs = map[string]*navDock{}
+	}
+	d := a.segs[id]
+	if d == nil {
+		d = &navDock{}
+		a.segs[id] = d
+	}
+	n := len(opts)
+	pad := 3 * s
+	cw := (r.w - 2*pad) / float64(n)
+	slot := func(i int) rect { return rect{r.x + pad + float64(i)*cw, r.y + pad, cw, r.h - 2*pad} }
+	k := math.Max(speedOf(u.set.Glass.Motion), 1e-6)
+	if !d.ready || speedOf(u.set.Glass.Motion) <= .001 {
+		t := slot(sel)
+		d.page, d.l, d.r, d.anim, d.ready = sel, t.x, t.x+t.w, false, true
+	}
+	now := u.t
+	cur := func() (float64, float64) {
+		if !d.anim {
+			return d.l, d.r
+		}
+		el := (now - d.animT0) * 1000 / k
+		lead, trail := easeOutCubic(el/navLeadMs), easeOutCubic((el-navTrailDelayMs)/navTrailMs)
+		kl, kr := lead, trail
+		if d.right {
+			kl, kr = trail, lead
+		}
+		return d.l0 + (d.l1-d.l0)*kl, d.r0 + (d.r1-d.r0)*kr
+	}
+	if d.page != sel && !u.warming {
+		l, rr := cur()
+		t := slot(sel)
+		d.right = t.x+t.w/2 > (l+rr)/2
+		d.l0, d.r0, d.l1, d.r1, d.animT0, d.anim, d.page = l, rr, t.x, t.x+t.w, now, true, sel
+	}
+	if d.anim && (now-d.animT0)*1000/k >= navTrailDelayMs+navTrailMs && !u.warming {
+		d.anim, d.l, d.r = false, d.l1, d.r1
+	}
+	if d.anim {
+		u.busy = true
+	}
+	l, rr := cur()
+	if !d.anim {
+		t := slot(sel)
+		l, rr = t.x, t.x+t.w
+		d.l, d.r = l, rr
+	}
+	base := slot(sel)
+	stretch := math.Max(0, (rr-l)/math.Max(1, base.w)-1)
+	squash := math.Min(2.5*s, 1.6*stretch*s)
+	pill := rect{l, base.y + squash, math.Max(1, rr-l), base.h - 2*squash}
+	picked := -1
+	hov := make([]float64, n)
+	prs := make([]float64, n)
+	vals := []float64{l - r.x, rr - r.x, r.w, r.h} // (relative: the config window's layer is the same wherever it is)
+	for i := range opts {
+		cid := id + ":" + itoa(i)
+		u.addHitIf(enabled, cid, slot(i), true, "")
+		hov[i] = u.ease(cid+"#h", b2f(enabled && u.hovered(cid)), 16)
+		prs[i] = u.ease(cid+"#p", b2f(enabled && u.pressed(cid) && u.hovered(cid)), 32)
+		vals = append(vals, hov[i], prs[i])
+		if enabled && u.clicked == cid && i != sel {
+			picked = i
+			u.changed = true
+		}
+	}
+	hash(vals...)
+	if c.NoDraw {
+		return picked
+	}
+	if glass {
+		u.drawGlass(c, r.x, r.y, r.w, r.h, r.h/2, withA(c8(255, 255, 255, 255), u.gv.fill*.8), 0, 0, 0, 0, 0)
+	} else {
+		c.fill([][]mPt{roundRect(r.x, r.y, r.w, r.h, r.h/2)}, solid(ink(12)))
+	}
+	for i := range opts {
+		if h := hov[i]; h > .01 && i != sel {
+			sl := slot(i)
+			c.fill([][]mPt{roundRect(sl.x, sl.y, sl.w, sl.h, sl.h/2)}, solid(ink(16*h)))
+		}
+	}
+	pr := pill.h / 2
+	if accK < .999 {
+		c.fill([][]mPt{roundRect(pill.x, pill.y, pill.w, pill.h, pr)}, solid(ink(34*(1-accK))))
+	}
+	for _, g := range [][2]float64{{3, .05}, {1.4, .08}} {
+		gr := g[0] * s
+		c.fill([][]mPt{roundRect(pill.x-gr*.5, pill.y+gr*.6, pill.w+gr, pill.h+gr, pr+gr*.5)}, solid(withA(T.shadow, clampF(g[1]*T.shadowK*accK, 0, 1))))
+	}
+	c.fill([][]mPt{roundRect(pill.x, pill.y, pill.w, pill.h, pr)}, linear(mPt{pill.x, 0}, mPt{pill.x + pill.w, 0}, accA(0, .92), accA(1, .92)))
+	c.fill([][]mPt{roundRect(pill.x, pill.y, pill.w, pill.h, pr)}, linear(mPt{0, pill.y}, mPt{0, pill.y + pill.h*.62}, sheen(.36*.3*255), withA(c8(255, 255, 255, 255), 0)))
+	c.outline(roundRect(pill.x+.5, pill.y+.5, pill.w-1, pill.h-1, pr), true, 1, false, linear(mPt{pill.x, pill.y}, mPt{pill.x + pill.w, pill.y + pill.h}, withA(c8(255, 255, 255, 255), .36*1.8*T.sheenK+.1), withA(c8(255, 255, 255, 255), .2)))
+	if h := hov[sel]; h > .01 {
+		c.fill([][]mPt{roundRect(pill.x, pill.y, pill.w, pill.h, pr)}, solid(withA(c8(255, 255, 255, 255), 26./255*h)))
+	}
+	items := func(white bool) {
+		for i, o := range opts {
+			sl := slot(i)
+			var col mCol
+			if white {
+				col = onAcc(.92)
+			} else {
+				b := withA(T.text, clampF((178+62*hov[i])/255, 0, 1))
+				if i == sel {
+					b = T.text
+				}
+				col = mixC(b, withA(u.accent, b.A), .85*hov[i])
+			}
+			sc := 1 - .06*prs[i]
+			lift := -1 * hov[i] * s
+			u.textC(c, rect{sl.x, sl.y + lift, sl.w, sl.h}, o, 12.5*sc, col, true)
+		}
+	}
+	items(false)
+	oc := c.clip
+	c.setClip(math.Max(pill.x, float64(oc[0])), math.Max(pill.y, float64(oc[1])), math.Min(pill.x+pill.w, float64(oc[2])), math.Min(pill.y+pill.h, float64(oc[3])))
+	if c.clip[2] > c.clip[0] && c.clip[3] > c.clip[1] {
+		items(true)
+	}
+	c.clip = oc
+	return picked
+}

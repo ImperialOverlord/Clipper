@@ -44,6 +44,7 @@ var (
 	pSetCursor           = user32.NewProc("SetCursor")
 	pLoadIconW           = user32.NewProc("LoadIconW")
 	pSetCapture          = user32.NewProc("SetCapture")
+	pAllowSetFG          = user32.NewProc("AllowSetForegroundWindow")
 	pReleaseCapture      = user32.NewProc("ReleaseCapture")
 	pGetKeyState         = user32.NewProc("GetKeyState")
 	pScreenToClient      = user32.NewProc("ScreenToClient")
@@ -127,6 +128,7 @@ type win struct {
 	last               time.Time
 	tracking           bool
 	arrow, hand, cross uintptr
+	sizes              [5]uintptr // the resize cursors (UI.cursorKind)
 }
 
 var theWin *win
@@ -205,6 +207,11 @@ func runWindow(u *UI, e *Engine) {
 		return
 	}
 	w := &win{hwnd: h, ui: u, last: time.Now(), arrow: arrow, hand: hand, cross: cross}
+	for i, id := range []uintptr{0, 32644, 32645, 32642, 32643} { // IDC_SIZEWE, SIZENS, SIZENWSE, SIZENESW
+		if id != 0 {
+			w.sizes[i], _, _ = pLoadCursorW.Call(0, id)
+		}
+	}
 	theWin = w
 	loadFonts(u)
 	u.onTheme = w.applyDWM
@@ -550,6 +557,8 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		if lp&0xFFFF == 1 { // HTCLIENT
 			if u.picker != nil && u.picker.dropping {
 				pSetCursor.Call(w.cross)
+			} else if u.cursorKind > 0 && u.cursorKind < 5 {
+				pSetCursor.Call(w.sizes[u.cursorKind])
 			} else if u.cursorHand {
 				pSetCursor.Call(w.hand)
 			} else {
@@ -578,6 +587,7 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		return 0
 	case 0x0201, 0x0203: // left down / double
 		pSetCapture.Call(hwnd)
+		pAllowSetFG.Call(0xFFFFFFFF) // ASFW_ANY: what this click asks the engine for (Explorer, a question) may come to the front
 		x, y := xy()
 		k := evDown
 		if msg == 0x0203 {
@@ -603,6 +613,7 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		push(event{k: evChar, r: rune(wp)})
 		return 0
 	case 0x0100, 0x0104: // key down
+		pAllowSetFG.Call(0xFFFFFFFF)     // (a key that asks the engine for something, too)
 		if wp == 0x73 && mods()&4 != 0 { // Alt+F4: let Windows close it
 			break
 		}

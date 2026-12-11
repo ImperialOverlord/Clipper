@@ -14,6 +14,8 @@ import (
 )
 
 type appUI struct {
+	inspPage int // the switches under Blur: 0 general, 1 Clipper
+	segs     map[string]*navDock // slideSeg's pills
 	u        *UI
 	preview  bool    // the second view (blur preview) is open
 	seekT    float64 // the playhead while the user drags it (shown at once)
@@ -42,10 +44,16 @@ type appUI struct {
 	phPos, phT   float64
 	wallPrev     []float32
 	wallPrevKey  string
+	cfg          *cfgWin // the config window
+	progs        map[string]*progSm
 }
 
 func newAppUI(u *UI) *appUI {
-	return &appUI{u: u, lastLiveMs: -2, libSel: map[int]bool{}, drag: trackDrag{from: -1}, secs: map[string]*tsec{}}
+	a := &appUI{u: u, lastLiveMs: -2, libSel: map[int]bool{}, drag: trackDrag{from: -1}, secs: map[string]*tsec{}}
+	if v := os.Getenv("INSPPAGE"); v == "1" { // (harness: the second page of switches)
+		a.inspPage = 1
+	}
+	return a
 }
 
 func amp(s string) string { return strings.ReplaceAll(s, "&&", "&") }
@@ -422,7 +430,8 @@ func (a *appUI) clipRow(c *mCanvas, r rect, it QItem, sel bool, q QState) {
 	if sub == "" {
 		sub = map[int]string{0: "Waiting in the queue", 1: "Working...", 2: "Done", 3: "Failed", 4: "Cancelled", 5: ""}[it.St]
 	}
-	u.mark(id, r, newH().s(name, sub).f(hv, sk, float64(it.St), it.Prog, r.w).h)
+	px, bar := a.smoothProg(id, it.Prog, it.St == 1)
+	u.mark(id, r, newH().s(name, sub).f(hv, sk, float64(it.St), px, b2f(bar), r.w).h)
 	u.addHit(id, r, true, it.Path)
 	if u.clicked == id || u.dbl == id {
 		ids := []string{itoa(it.ID)}
@@ -455,11 +464,11 @@ func (a *appUI) clipRow(c *mCanvas, r rect, it QItem, sel bool, q QState) {
 	col := stateCols(it.St)
 	c.fill([][]mPt{roundRect(r.x+8*s, r.y+12*s, 4*s, r.h-24*s, 2*s)}, solid(col))
 	u.textFit(c, r.x+20*s, r.y+r.h*.36, r.w-28*s, name, 13, textC(), sk > .5)
-	if it.St == 1 && !u.set.NumericProg {
+	if bar && !u.set.NumericProg {
 		bw := r.w - 28*s
 		by := r.y + r.h*.72
 		c.fill([][]mPt{roundRect(r.x+20*s, by-2*s, bw, 4*s, 2*s)}, solid(ink(22)))
-		c.fill([][]mPt{roundRect(r.x+20*s, by-2*s, math.Max(4*s, bw*clampF(it.Prog, 0, 1)), 4*s, 2*s)}, linear(mPt{r.x, 0}, mPt{r.x + bw, 0}, accentAt(0), accentAt(1)))
+		c.fill([][]mPt{roundRect(r.x+20*s, by-2*s, math.Max(4*s, bw*px), 4*s, 2*s)}, linear(mPt{r.x, 0}, mPt{r.x + bw, 0}, accentAt(0), accentAt(1)))
 	} else {
 		u.textFit(c, r.x+20*s, r.y+r.h*.72, r.w-28*s, sub, 11.5, muted(), false)
 	}
@@ -488,7 +497,7 @@ func (a *appUI) editor(c *mCanvas, r rect, ed EdState, q QState) {
 	if ed.A == 0 {
 		a.preview = false
 	}
-	if a.preview || u.set.ShowPreview && ed.A == 1 {
+	if (a.preview || u.set.ShowPreview && ed.A == 1) && !a.cfgPreview() { // (the config window's preview has the blurred picture then)
 		// side by side when wide, stacked when tall
 		if vr.w/vr.h > 1.9 {
 			w := (vr.w - 12*s) / 2
@@ -614,10 +623,12 @@ func fmtTime(t float64) string {
 
 // the timeline: the clip's waveform per track (dim when left out), the trim, the preview's range and the playhead.
 // Click or drag anywhere on it to move the playhead.
-func (a *appUI) timeline(c *mCanvas, r rect, ed EdState) {
+func (a *appUI) timeline(c *mCanvas, r rect, ed EdState) { a.timelineAt(c, r, ed, "timeline") }
+
+// timelineAt: the timeline with its own id (the config window has one too: no card under it there, it's on its glass)
+func (a *appUI) timelineAt(c *mCanvas, r rect, ed EdState, id string) {
 	u := a.u
 	s := u.s
-	id := "timeline"
 	wv := u.eng.st.Wave()
 	dur := math.Max(ed.Dur, 0.001)
 	inner := rect{r.x + 14*s, r.y + 26*s, r.w - 28*s, r.h - 38*s}
@@ -667,7 +678,11 @@ func (a *appUI) timeline(c *mCanvas, r rect, ed EdState) {
 	if c.NoDraw {
 		return
 	}
-	u.card(c, r.x, r.y, r.w, r.h, 18*s, 11, false)
+	if id == "timeline" {
+		u.card(c, r.x, r.y, r.w, r.h, 18*s, 11, false)
+	} else {
+		c.fill([][]mPt{roundRect(r.x, r.y, r.w, r.h, 16*s)}, solid(withA(c8(0, 0, 0, 255), .28)))
+	}
 	label := fmtTime(pos) + " / " + fmtTime(ed.Dur)
 	if !active {
 		label = "No clip open"
@@ -800,12 +815,30 @@ func (a *appUI) inspector(c *mCanvas, r rect, ed EdState) {
 		y += a.section(c, "blur", x, y, w, "Blur")
 		a.cCombo(c, IDC_CFGSEL, rect{x, y, w, 34 * s})
 		y += 42 * s
-		a.cBtn(c, IDC_BLURCFG, rect{x, y, w, 32 * s}, stGlass, "Edit config")
+		if u.btn(c, "editcfg", rect{x, y, w, 32 * s}, "Edit config", stGlass, true, "Every setting of the selected Blur config, saved as you change it (with a blur preview when a clip is open)") {
+			a.openConfig()
+		}
 		y += 42 * s
-		for _, id := range []int{IDC_AUTOCFG, IDC_AUTO, IDC_HQ, IDC_AV1, IDC_PATHDBG} {
+		// two pages of switches: the general ones, and Clipper's own (they used to be config keys)
+		if i := a.slideSeg(c, "inspPage", rect{x, y, w, 34 * s}, []string{"General", "Clipper"}, a.inspPage, true, true, func(v ...float64) { u.mark("inspPage", rect{x, y, w, 34 * s}, newH().f(v...).h) }); i >= 0 {
+			a.inspPage = i
+		}
+		y += 38 * s
+		ids := []int{IDC_AUTOCFG, IDC_AUTO, IDC_DYNBLUR, IDC_HQ, IDC_AV1, IDC_PATHDBG}
+		if a.inspPage == 1 {
+			ids = []int{IDC_CAMAUTO, IDC_DRAGLOCK, IDC_EVENTIME, IDC_HUDSHARP, IDC_LINLIGHT}
+		}
+		y0 := y
+		for _, id := range ids {
+			if id == IDC_CAMAUTO { // three ways: a dropdown
+				a.cCombo(c, id, a.field(c, "cam", x, y, w, "Camera model", w*.52))
+				y += 36 * s
+				continue
+			}
 			a.cToggle(c, id, rect{x, y, w, 32 * s}, "")
 			y += 36 * s
 		}
+		y = y0 + 6*36*s // both pages take the same room: nothing below jumps when switching
 		y += 8 * s
 		y += a.section(c, "audio", x, y, w, "Audio tracks")
 		if ed.A == 1 && len(ed.Tr) > 0 {
@@ -1031,6 +1064,81 @@ func (a *appUI) liveView(c *mCanvas, r rect, f *Frame, name, hint string) {
 		}
 	}
 	u.dropdown(c, "liverate", dr, opts, sel, true, "", nil)
+}
+
+// smoothProg: a progress bar's position that moves every frame. The engine reports progress a few times a second, in
+// steps; drawn as reported the bar jumps. This follows the measured rate (from the last second and a bit of reports),
+// eases onto the reported value, never runs backwards, and when the work ends runs on to the end with a spring
+// (bar stays true until it's there). key: whose bar it is.
+type progSm struct {
+	x, v  float64
+	smp   [][2]float64
+	frame uint64
+	on    bool
+}
+
+func (a *appUI) smoothProg(key string, p float64, run bool) (float64, bool) {
+	u := a.u
+	if a.progs == nil {
+		a.progs = map[string]*progSm{}
+	}
+	g := a.progs[key]
+	if g == nil {
+		if !run {
+			return 0, false
+		}
+		g = &progSm{}
+		a.progs[key] = g
+	}
+	p = clampF(p, 0, 1)
+	if !u.rec || g.frame == u.frameNo { // (moved once a frame, in the layout pass)
+		return g.x, g.on
+	}
+	g.frame = u.frameNo
+	dt := math.Min(.1, u.dt)
+	now := u.t
+	if run {
+		if !g.on { // a new run: from where it is
+			g.x, g.v, g.smp = p, 0, nil
+		}
+		g.on = true
+		if len(g.smp) == 0 || p > g.smp[len(g.smp)-1][1] {
+			g.smp = append(g.smp, [2]float64{now, p})
+		}
+		for len(g.smp) > 2 && g.smp[1][0] < now-1.5 {
+			g.smp = g.smp[1:]
+		}
+		t1, f1 := g.smp[len(g.smp)-1][0], g.smp[len(g.smp)-1][1]
+		t0, f0 := g.smp[0][0], g.smp[0][1]
+		rate := 0.0
+		if t1 > t0 {
+			rate = (f1 - f0) / (t1 - t0)
+		}
+		// expected now: the last report run on at the rate (no further than a second's worth), then eased onto
+		exp := math.Min(1, f1+rate*math.Min(now-t1, 1))
+		want := math.Max(0, rate+2.5*(exp-g.x))
+		g.v += (want - g.v) * (1 - math.Exp(-dt/.25))
+		g.x = math.Min(.995, g.x+math.Max(0, g.v)*dt)
+		u.busy = true
+		return g.x, true
+	}
+	if g.on && g.x < 1 { // done: on to the end
+		w := 14.0
+		steps := int(math.Ceil(dt / (1.0 / 480)))
+		for i := 0; i < steps; i++ {
+			h := dt / float64(steps)
+			acc := w*w*(1-g.x) - 2*w*g.v
+			g.v = math.Max(0, g.v+acc*h)
+			g.x = math.Min(1, g.x+g.v*h)
+		}
+		if g.x > .996 {
+			g.x = 1
+		}
+		u.busy = true
+		return g.x, true
+	}
+	delete(a.progs, key)
+	return 1, false
 }
 
 // scanBar: progress bar - it follows the real rate of progress, never jumps or runs backwards, and
