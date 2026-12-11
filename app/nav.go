@@ -1,6 +1,6 @@
 package main
 
-// U-W-U's NavDock: every page in one fixed place; a soft pill slides to the open page and stretches a little as it
+// the page dock: every page in one fixed place; a soft pill slides to the open page and stretches a little as it
 // travels (its leading edge goes first, 250 ms, the trailing one follows 60 ms later, 330 ms; both OutCubic, and the
 // pill thins a little while it's stretched); labels turn white exactly where the pill covers them. Hovering
 // lifts a label 1 px and tints it, pressing shrinks it; a page opens when the press is let go on it. Holding Ctrl
@@ -146,7 +146,7 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 	}
 	hh := newH().f(l, rr, dock.x, dock.w, hk)
 	u.markGlass("tabs", rect{dock.x + inL, dock.y + inT, dock.w - inL - inR, dock.h - inT - inB}, hh.h)
-	// hover, press and the click (on the release, as U-W-U's dock)
+	// hover, press and the click (on the release, as dock)
 	type st struct{ hov, press float64 }
 	sts := make([]st, n)
 	for i, name := range pageNames {

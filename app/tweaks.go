@@ -1,9 +1,9 @@
 package main
 
-// The Recording page as U-W-U's Tweaks page: folders (TweakSection) with a glyph, a title, a subtitle, an "x of y on"
+// The Recording page: folders with a glyph, a title, a subtitle, an "x of y on"
 // count and a chevron. Pressing a folder's head opens or closes it: its rows unroll one after another (26 ms apart,
 // 180 ms each, ease in-out cubic), each band growing down from a hairline and fading in; a press mid-way turns it
-// round from where it is. The page itself cascades in like U-W-U's (_TweaksIntro: 70 ms apart, 420 ms each).
+// round from where it is. The page itself cascades in like (: 70 ms apart, 420 ms each).
 
 import (
 	"math"
@@ -15,7 +15,7 @@ type tsec struct {
 	anim    bool
 	opening bool
 	f       uint64
-	// U-W-U unrolls pictures of the rows (grabbed as the folder starts to move), not the live rows: nothing in them
+	// Folders unroll pictures of the rows (grabbed as the folder starts to move), not the live rows: nothing in them
 	// is redrawn while it moves
 	snap         []byte
 	snapW, snapH int
@@ -39,7 +39,7 @@ const twStepMs, twRowMs = 26.0, 180.0
 func (a *appUI) sec(id string) *tsec {
 	t := a.secs[id]
 	if t == nil {
-		t = &tsec{open: false, el: 0} // folders start shut (U-W-U's Tweaks)
+		t = &tsec{open: false, el: 0} // folders start shut (Tweaks)
 		a.secs[id] = t
 	}
 	return t
@@ -58,7 +58,7 @@ func (a *appUI) tweakSection(c *mCanvas, id string, x, y, w float64, glyph, titl
 			st.el = 0
 		}
 	}
-	// the head opens / closes it on the press (U-W-U: head.mousePressEvent)
+	// the head opens / closes it on the press ()
 	headH := 58 * s
 	head := rect{x + 8*s, y + 6*s, w - 16*s, headH}
 	hid := "sec:" + id
@@ -471,7 +471,7 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 	}
 }
 
-// drawGlyph: small line icons standing in for U-W-U's Segoe glyphs (size: the icon's box)
+// drawGlyph: small line icons standing in for Segoe glyphs (size: the icon's box)
 func drawGlyph(c *mCanvas, name string, cx, cy, size float64, col mCol, s float64) {
 	if c.NoDraw {
 		return
@@ -583,7 +583,7 @@ func drawGlyph(c *mCanvas, name string, cx, cy, size float64, col mCol, s float6
 		}
 		c.outline(pts, true, lw, false, solid(col))
 		circ(0, 0, 2.8)
-	case "dropper": // the script's eyedropper (lucide pipette)
+	case "dropper": // the eyedropper (lucide pipette)
 		line(P(-9, 9), P(-8, 8), P(-5, 8), P(3, 0))
 		line(P(-8, 8), P(-8, 5), P(0, -3))
 		c.outline([]mPt{P(3, -4), P(6, -7), P(8.5, -7), P(9, -6.5), P(9, -4), P(6, -1), P(7, 0), P(5, 2), P(-2, -5), P(0, -7)}, true, lw, false, solid(col))

@@ -3,7 +3,7 @@
 package main
 
 // The engine process: Clipper's own C++ engine (GPU capture, NVENC, the blur, exports), carried inside this exe
-// and run hidden. Like AuralMix's worker it's supervised: if it ever stops unexpectedly it's started again within
+// and run hidden. It's supervised: if it ever stops unexpectedly it's started again within
 // a second and the window carries on. Pictures come through shared memory, read without locks (seqlock).
 
 import (

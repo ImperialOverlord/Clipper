@@ -1,6 +1,6 @@
 package main
 
-// A small software 2D renderer (from AuralMix): anti-aliased polygon
+// A small software 2D renderer : anti-aliased polygon
 // fills (signed-area accumulation), gradients, strokes and glyph masks, all
 // into a BGRA frame. Plain Go, so frames can be rendered and checked anywhere.
 
@@ -18,7 +18,7 @@ type mPaint struct {
 	fn     func(x, y float64) mCol
 }
 
-// fnPaint: any colour per pixel (U-W-U's many-stop gradients and its ripples, clipped to whatever shape is filled)
+// fnPaint: any colour per pixel (many-stop gradients and its ripples, clipped to whatever shape is filled)
 func fnPaint(f func(x, y float64) mCol) mPaint { return mPaint{kind: 3, fn: f} }
 
 func solid(c mCol) mPaint                   { return mPaint{c0: c} }

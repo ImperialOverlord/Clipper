@@ -2,7 +2,7 @@
 
 package main
 
-// The window: an ordinary resizable Windows window that the app paints itself (the AuralMix way). One thread
+// The window: an ordinary resizable Windows window that the app paints itself. One thread
 // owns it: it pumps messages, runs a frame and shows only what changed, then waits for the display's next
 // refresh (DwmFlush) while anything moves, or sleeps until input or the engine wakes it.
 
@@ -269,7 +269,7 @@ func runWindow(u *UI, e *Engine) {
 		f, _, _ := pGetForeground2.Call()
 		return k&0x8000 != 0 && f == h
 	}
-	{ // U-W-U's entrance: a ripple opens the window from the pointer
+	{ // entrance: a ripple opens the window from the pointer
 		var pt [2]int32
 		pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 		pScreenToClient.Call(h, uintptr(unsafe.Pointer(&pt)))
@@ -620,11 +620,12 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 			paths = append(paths, syscall.UTF16ToString(buf[:l]))
 		}
 		pDragFinish.Call(wp)
-		if len(paths) == 2 && isImagePath(paths[1]) { // an image: the wallpaper (the script's drop zone)
+		if len(paths) == 2 && isImagePath(paths[1]) { // an image: the wallpaper (the drop zone)
 			u.ui.useWallpaper(paths[1])
 			return 0
 		}
 		u.eng.Send(paths...)
+		u.ui.addAt = u.t // the clips page follows once they're in the list
 		u.say("Adding " + itoa(int(n)) + " file(s)...")
 		return 0
 	}

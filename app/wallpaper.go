@@ -1,6 +1,6 @@
 package main
 
-// The script's wallpaper: an image of your own behind everything (fitted to cover the window, blurred by the
+// The wallpaper: an image of your own behind everything (fitted to cover the window, blurred by the
 // Wallpaper blur, with its grain, tint and dim), and its accent: the wallpaper's dominant vivid hue (a weighted hue
 // histogram, not one lucky pixel), nudged into a range that reads well as tinted glass.
 
@@ -176,7 +176,7 @@ func hslToRgb(h, s, l float64) (float64, float64, float64) {
 	return (r + m) * 255, (g + m) * 255, (b + m) * 255
 }
 
-// wallAccent: the script's extractAccent (48 x 48, 36 hue bins)
+// wallAccent: the extractAccent (48 x 48, 36 hue bins)
 func wallAccent(wi *wallImg) mCol {
 	const N, BINS = 48, 36
 	var bins [BINS][4]float64

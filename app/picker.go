@@ -1,6 +1,6 @@
 package main
 
-// The script's own colour picker (v6.82-6.84): a square for saturation and brightness, a hue strip, a round preview,
+// The colour picker: a square for saturation and brightness, a hue strip, a round preview,
 // the hex code and an eyedropper; the theme follows as you drag. It opens under the swatch it came from (200 ms,
 // cubic-bezier(.2,.9,.3,1.15): fading in, 6 px down, from 96% size) and closes in 140 ms (ease-in, 4 px up, 97%).
 // The eyedropper: the picker steps aside, a loupe by the pointer shows the colour under it, a click takes it,

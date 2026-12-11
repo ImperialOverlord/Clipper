@@ -1,7 +1,7 @@
 package main
 
-// U-W-U's effects, ported 1:1: its colour remaps (_tc / _flash), ClickFX (the ripple that starts where you
-// click), IntroRipple (the window's entrance), PageCascadeIntro / _TweaksIntro (a page's cards rising into place)
+// effects: colour remaps per theme, the click ripple (the ripple that starts where you
+// click), IntroRipple (the window's entrance), PageCascadeIntro / (a page's cards rising into place)
 // and the GlassMenu open / close.
 
 import (
@@ -9,7 +9,7 @@ import (
 	"unsafe"
 )
 
-// ---- colours: U-W-U draws in Liquid Blue's colours and each theme remaps the ones it changes
+// ---- colours: Clipper draws in Liquid Blue's colours and each theme remaps the ones it changes
 type remapC struct {
 	c mCol
 	k float64
@@ -64,7 +64,7 @@ func init() {
 	themeFlash["prism_glow"] = [2]any{c8(255, 255, 255, 255), 1.0}
 }
 
-// tc: U-W-U's _tc - a Liquid Blue colour (alpha 0..255) in the active theme
+// tc: a Liquid Blue colour (alpha 0..255) in the active theme
 func tc(r, g, b int, a float64) mCol {
 	if m, ok := themeRemap[T.key][[3]int{r, g, b}]; ok {
 		return withA(m.c, clampF(a*m.k, 0, 255)/255)
@@ -78,7 +78,7 @@ func tc(r, g, b int, a float64) mCol {
 	return c8(r, g, b, int(clampF(a, 0, 255)))
 }
 
-// flashC: _flash - the bright core of ripples and reveal rings
+// flashC: the bright core of ripples and reveal rings
 func flashC(a float64) mCol {
 	f, ok := themeFlash[T.key]
 	if !ok {
@@ -367,7 +367,7 @@ func (u *UI) composeIntro(win *mCanvas) bool {
 	return true
 }
 
-// ---- PageCascadeIntro / _TweaksIntro: when a page opens, its cards (and a list's rows, one by one) rise 22 px
+// ---- PageCascadeIntro /: when a page opens, its cards (and a list's rows, one by one) rise 22 px
 // into place and fade in, each a little after the one before (32 ms apart, 70 ms on Recording; 420 ms each).
 // Whatever isn't a card fades in with the first.
 type piece struct {
@@ -521,7 +521,7 @@ func mix32(a, b, k uint32) uint32 {
 	return rb | ga
 }
 
-// fadeText: U-W-U's FadeLabel - when the text changes the new text fades in over 340 ms (OutCubic)
+// fadeText: when the text changes the new text fades in over 340 ms (OutCubic)
 func (u *UI) fadeText(id, text string) float64 {
 	if u.strs["fl:"+id] != text {
 		if u.rec {

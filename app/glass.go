@@ -1,10 +1,10 @@
 package main
 
-// Liquid glass: a CPU port of the glass in "YouTube Zen Glass" (the attached user script) - its WebGL shader
+// Liquid glass: rendered on the CPU: a lens shader
 // (GL_FS_GLASS: a rounded box whose rim bends what's behind it towards the edge, (1 - depth/band)^2.2, with the
 // three colours bent slightly apart, the sharp picture along the rim fading into the frost inside, saturation and
 // brightness), its CSS material on top (GLASS_BG: pointer light, gloss, tint) and its rim light (RIM) and drop
-// shadow (DROP). Every number below comes from the script; the settings are its settings.
+// shadow (DROP). The settings are in Themes > Liquid glass.
 //
 // What's behind a piece of glass is whatever has already been drawn there in this frame, read straight from the
 // frame, so glass over a card, a list or a video bends and frosts that. A finished piece is cached until what's
@@ -16,7 +16,7 @@ import (
 	"unsafe"
 )
 
-// GlassSettings: the user script's DEFAULTS, all of them (Themes > Liquid glass).
+// GlassSettings: the defaults, all of them (Themes > Liquid glass).
 type GlassSettings struct {
 	Blur         float64 `json:"blur"`         // px of blur in the backdrop
 	Dim          float64 `json:"dim"`          // extra darkening of the backdrop (0-1)
@@ -37,13 +37,13 @@ type GlassSettings struct {
 	Wallpaper    string  `json:"wallpaper"`    // an image of your own behind everything ("" none)
 }
 
-// the defaults: clear glass (-90), a light 2 px blur, the script's highlights and refraction, 20% panels
+// the defaults: clear glass (-90), a light 2 px blur, the highlights and refraction, 20% panels
 func defaultGlass() GlassSettings {
 	return GlassSettings{Blur: 40, Dim: 0, Tint: "#ffffff", TintAmt: 0, Glass: 0.20, Grain: 0, AccentAuto: true, AccentCustom: "#ffffff",
 		Clarity: -0.9, GlassBlur: 2, Specular: true, Highlights: 1, Refraction: 1, Zoom: true, InlineBar: true, Motion: 0}
 }
 
-// speedOf: the script's motion setting -> a duration multiplier (0 instant, 1 normal, 2 twice as long)
+// speedOf: the motion setting -> a duration multiplier (0 instant, 1 normal, 2 twice as long)
 func speedOf(m float64) float64 {
 	if m <= -0.99 {
 		return 0
@@ -54,7 +54,7 @@ func speedOf(m float64) float64 {
 	return 1 + m
 }
 
-// glassVars: the script's glassVars() - what the clarity slider does to the material
+// glassVars: the glassVars() - what the clarity slider does to the material
 type glassVars struct {
 	fill, deep, fillA, float, sat float64
 	gt                            mCol // glass tint colour (the accent as coloured glass) and its strength in A
@@ -121,7 +121,7 @@ type glassKey struct {
 var glassCache = map[glassKey]*glassPiece{}
 
 // a box blur of an RGB float image (3 passes ~ gaussian)
-// gauss13: the script's blur pass (GL_FS_BLUR): 13 taps a side, spread so the last reaches 3 sigma, across then
+// gauss13: the blur pass (GL_FS_BLUR): 13 taps a side, spread so the last reaches 3 sigma, across then
 // down, the edge held (texture clamp)
 type gtap struct {
 	i0, i1 int32
@@ -357,7 +357,7 @@ func (u *UI) drawGlass(c *mCanvas, x, y, w, h, r float64, tint mCol, style int, 
 		shadows()
 	}
 	// the frost: what's behind, blurred by Glass blur (at half size: the frost is soft, so it's the same)
-	// the frost, as the script's GPU glass makes it: what's behind at full size, shrunk by sigma/3, a 13-tap gaussian
+	// the frost, as the GPU glass makes it: what's behind at full size, shrunk by sigma/3, a 13-tap gaussian
 	// of sigma 3 there, and read back with bilinear filtering (sigma = Glass blur x 1.36, the CSS glass's multiple)
 	sigma := gv.blur * s * 1.36
 	// worked out at up to a third of the size: shrunk further, the bilinear read back drew diamonds and rings
@@ -480,7 +480,7 @@ func (u *UI) drawGlass(c *mCanvas, x, y, w, h, r float64, tint mCol, style int, 
 						A *= 1 - a
 						Br, Bg, Bb = Br*(1-a)+cr*a, Bg*(1-a)+cg*a, Bb*(1-a)+cb*a
 					}
-					// the accent as coloured glass, at the same strength on every piece of glass (the script's v6.58:
+					// the accent as coloured glass, at the same strength on every piece of glass (the v6.58:
 					// --zg-gtk = its share of light held back x the floating body's strength); pop-ups (POP_BG) have
 					// no deep frost under it
 					if style != stFloat {
@@ -504,7 +504,7 @@ func (u *UI) drawGlass(c *mCanvas, x, y, w, h, r float64, tint mCol, style int, 
 						}
 					}
 					dIn := -d // distance inside the edge
-					// the script's inset shadows are lines along the edge that faces their offset: the top edge (and the
+					// the inset shadows are lines along the edge that faces their offset: the top edge (and the
 					// top of the corners) lit, the bottom one faintly, the top-left a little more; the sides stay dark
 					if hair := 1 * s; dIn < hair*1.2 {
 						e := clampF(1-dIn/(hair*1.2), 0, 1)
@@ -724,7 +724,7 @@ func (u *UI) shadowK() float64 {
 	return .45
 }
 
-// ---- U-W-U's cards: paint_glass on the glass themes, _paint_flat on the flat ones
+// ---- cards: on the glass themes, on the flat ones
 func (u *UI) card(c *mCanvas, x, y, w, h, r float64, a float64, grad bool) {
 	if c.NoDraw {
 		return

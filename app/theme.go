@@ -1,6 +1,6 @@
 package main
 
-// The themes of Ultimate Windows Utility (U-W-U), same names, colours and glass, drawn by Clipper's own renderer.
+// Clipper's themes: names, colours and glass, drawn by Clipper's own renderer.
 // A theme is pure data; switching one redraws the cached backdrop once and nothing else.
 
 import (
@@ -41,7 +41,7 @@ type Theme struct {
 	glassRim                        [2]float64 // (0, 0): the standard rim
 	prism                           bool
 	swatch                          [3]mCol
-	dialog, switchOn, ripple, glowC mCol // menus' body; the switch's on colour, click ripple and glow (U-W-U's remaps)
+	dialog, switchOn, ripple, glowC mCol // menus' body; the switch's on colour, click ripple and glow (remaps)
 }
 
 func hx(s string, a ...float64) mCol {
@@ -143,7 +143,7 @@ func init() {
 	for k, t := range themes {
 		t.key = k
 	}
-	// U-W-U: dialog_bg, and its remaps of (120,218,176) the switch, (150,230,195) the ripple, (170,240,210) the glow
+	// dialog_bg, and its remaps of (120,218,176) the switch, (150,230,195) the ripple, (170,240,210) the glow
 	set := func(k, dlg string, on, rip, glow mCol) {
 		t := themes[k]
 		t.dialog, t.switchOn, t.ripple, t.glowC = hx(dlg), on, rip, glow
@@ -170,7 +170,7 @@ func mixC(a, b mCol, t float64) mCol {
 	return mCol{a.R + (b.R-a.R)*t, a.G + (b.G-a.G)*t, a.B + (b.B-a.B)*t, a.A + (b.A-a.A)*t}
 }
 
-// the U-W-U helpers (alpha in 0..255 as there)
+// colour helpers (alpha in 0..255 as there)
 func surface(a float64) mCol {
 	if T.surfBase < 0 {
 		return withA(c8(255, 255, 255, 255), clampF(a*T.surfK, 0, 255)/255)
@@ -185,13 +185,13 @@ func muted() mCol          { return withA(T.text, T.mutedA/255) }
 func faint() mCol          { return withA(T.text, T.mutedA/255*0.62) }
 
 // the accent: the theme's own (its primary gradient), or the custom one from the glass settings. A custom accent
-// works like the script's coloured glass: its pure colour (accCol) at the share of light it holds back (accK,
+// works like the coloured glass: its pure colour (accCol) at the share of light it holds back (accK,
 // 1 - its darkest channel), so white is perfectly clear glass with no tint at all.
 var (
 	accCustom bool
 	accCol    mCol // the accent as coloured glass: its pure colour, holding back accK of the light
 	accK      = 1.0
-	accRaw    mCol // the accent itself (the script's --zg-accent): filled buttons, switches, highlights
+	accRaw    mCol // the accent itself (the --zg-accent): filled buttons, switches, highlights
 )
 
 // themeAccent: each theme's own accent, one colour that sits in its palette (used for every accent: filled
@@ -222,12 +222,12 @@ func setAccent(custom bool, c mCol) {
 func accA(t, a float64) mCol { return withA(accentAt(t), a) }
 
 // onAcc: text on an accent fill of strength a: on (nearly) clear glass the normal text, else white or near-black,
-// whichever reads better (the script's contrast pick)
+// whichever reads better (the contrast pick)
 func onAcc(a float64) mCol {
 	if !accCustom {
 		return T.onAccent
 	}
-	f := mixC(T.base, accRaw, a) // what the label sits on: the accent at the fill's strength (the script's base mix)
+	f := mixC(T.base, accRaw, a) // what the label sits on: the accent at the fill's strength (the base mix)
 	if contrast(f, c8(255, 255, 255, 255)) >= contrast(f, c8(17, 17, 17, 255)) {
 		return c8(255, 255, 255, 255)
 	}

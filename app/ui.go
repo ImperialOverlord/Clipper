@@ -94,7 +94,7 @@ type scroller struct {
 	grabY, grabPos   float64
 }
 
-// popup: U-W-U's GlassMenu (dropdown lists and the right-click menu)
+// popup: the glass menu (dropdown lists and the right-click menu)
 type popup struct {
 	id       string
 	r        rect // the dropdown button (zero for a right-click menu)
@@ -265,7 +265,7 @@ func (u *UI) applyTheme() {
 	u.gv = u.set.Glass.vars(T.brand)
 	if accCustom {
 		g := mixC(accRaw, c8(255, 255, 255, 255), 0)
-		if themeDef { // a theme's own accent tints its glass gently (picked by hand, it's as strong as the script's)
+		if themeDef { // a theme's own accent tints its glass gently (picked by hand, it's as strong as intended)
 			g = mixC(accRaw, c8(255, 255, 255, 255), .5)
 		}
 		u.gv = u.set.Glass.vars(hx(hexOf(g.R, g.G, g.B)))
@@ -861,7 +861,7 @@ func (u *UI) btn(c *mCanvas, id string, r rect, label string, style int, enabled
 	hv := u.ease(id+"#h", b2f(enabled && u.hovered(id)), 18)
 	pr := u.ease(id+"#p", b2f(enabled && u.pressed(id)), 30)
 	en := u.ease(id+"#e", b2f(enabled), 10)
-	// U-W-U's GlassButton: a press squishes it (110 ms in, 520 ms OutBack 2.6 back) and sends a ripple from the
+	// glass button: a press squishes it (110 ms in, 520 ms OutBack 2.6 back) and sends a ripple from the
 	// pointer; it glows for a moment after
 	fx := u.fxOf(id, 950)
 	if enabled && u.pressedNow(id) {
@@ -895,13 +895,13 @@ func (u *UI) btn(c *mCanvas, id string, r rect, label string, style int, enabled
 	u.addHit(id, full, enabled, tip)
 	if !c.NoDraw {
 		u.gsq = full   // the glass is cached at its full size and drawn squished
-		rad := r.h / 2 // the script's buttons are capsules (border-radius: 999px)
+		rad := r.h / 2 // the buttons are capsules (border-radius: 999px)
 		var tint mCol
 		tcol := textC()
 		ta := .55
 		switch style {
 		case stPrimary, stOn:
-			// the script's accent-filled glass (FILL_A: Subscribe, a picked chip)
+			// the accent-filled glass (FILL_A: Subscribe, a picked chip)
 			if !T.dark {
 				ta = .86 // on a light backdrop .55 washes out and white text loses its contrast
 			}
@@ -909,7 +909,7 @@ func (u *UI) btn(c *mCanvas, id string, r rect, label string, style int, enabled
 			if !T.dark {
 				plain = withA(c8(255, 255, 255, 255), .34+u.gv.fill)
 			}
-			tint = withA(accentAt(.5), ta) // the script's filled glass: the accent itself (white: frosted white, dark text)
+			tint = withA(accentAt(.5), ta) // the filled glass: the accent itself (white: frosted white, dark text)
 			if style == stPrimary {
 				tint = plain // its accent (the theme's gradient) is laid over the glass below
 			}
@@ -925,7 +925,7 @@ func (u *UI) btn(c *mCanvas, id string, r rect, label string, style int, enabled
 			if !T.dark {
 				tcol = c8(255, 255, 255, 255)
 			}
-		default: // every other button is the script's plain glass button: the accent at the glass fill (white: clear)
+		default: // every other button is the plain glass button: the accent at the glass fill (white: clear)
 			tint = withA(accentAt(.5), u.gv.fill)
 			if !T.dark {
 				tint = withA(c8(255, 255, 255, 255), .34+u.gv.fill)
@@ -970,7 +970,7 @@ func (u *UI) btn(c *mCanvas, id string, r rect, label string, style int, enabled
 		if live {
 			fx.paint(u, c, [][]mPt{roundRect(r.x, r.y, r.w, r.h, rad)}, r, tc(160, 192, 255, 255))
 		}
-		if glow > .01 { // the glow round it (U-W-U's paint_outer_glow)
+		if glow > .01 { // the glow round it ()
 			for _, g := range [][3]float64{{6, .05, 5}, {3, .11, 3}, {0, .85, 1.5}, {1, .30, 1.5}} {
 				i := g[0] * u.s
 				c.outline(roundRect(r.x-i, r.y-i, r.w+2*i, r.h+2*i, rad+i), true, g[2]*u.s, false, solid(tc(170, 200, 255, 255*g[1]*glow)))
@@ -988,13 +988,13 @@ func b2f(b bool) float64 {
 	return 0
 }
 
-// toggle: U-W-U's ToggleSwitch with its label - the knob springs over with an overshoot (OutBack 1.2, 320 ms),
+// toggle: a switch with its label - the knob springs over with an overshoot (OutBack 1.2, 320 ms),
 // stretches while pressed (120 ms in, 460 ms OutBack 2.2 back), a click sends a ripple across the glass track and
 // a soft glow round the knob. Returns true when flipped.
 func (u *UI) toggle(c *mCanvas, id string, r rect, label string, on, enabled bool, tip string) bool {
 	s := u.s
 	fx := u.fxOf(id, 950)
-	// U-W-U flips its switches on the press, not the release: they always answer at once
+	// Clipper flips its switches on the press, not the release: they always answer at once
 	flip := enabled && u.pressedNow(id)
 	if flip {
 		fx.trigger(u.mx, u.my, u.t)
@@ -1040,7 +1040,7 @@ func (u *UI) toggle(c *mCanvas, id string, r rect, label string, on, enabled boo
 	old := c.Alpha
 	c.Alpha = old * (.5 + .5*en)
 	tcl := clampF(pos, 0, 1)
-	onC := withA(accentAt(.5), math.Max(.85, T.switchOn.A)) // the script's switch: an accent track (white: a white track)
+	onC := withA(accentAt(.5), math.Max(.85, T.switchOn.A)) // the switch: an accent track (white: a white track)
 	col := mixC(ink(38), onC, tcl)
 	u.paintGlass(c, track.x, track.y, track.w, track.h, TH/2, col, .22, .10)
 	if live { // the ripple, inside the rounded track only
@@ -1052,7 +1052,7 @@ func (u *UI) toggle(c *mCanvas, id string, r rect, label string, on, enabled boo
 	c.fill([][]mPt{roundRect(knob.x, knob.y+1.6*s, knob.w, knob.h, d/2)}, solid(withA(c8(0, 0, 0, 255), 55./255)))
 	c.fill([][]mPt{roundRect(knob.x, knob.y, knob.w, knob.h, d/2)}, linear(mPt{knob.x, knob.y}, mPt{knob.x, knob.y + knob.h}, c8(255, 255, 255, 255), tc(226, 231, 246, 255)))
 	c.outline(roundRect(knob.x+.5, knob.y+.5, knob.w-1, knob.h-1, d/2), true, 1, false, solid(withA(c8(255, 255, 255, 255), 140./255)))
-	// the knob's glow (U-W-U's outer layer: over everything round it, never over the knob)
+	// the knob's glow (outer layer: over everything round it, never over the knob)
 	if g := fx.glow(u); g > .01 {
 		cx, cy := knob.x+knob.w/2, knob.y+knob.h/2
 		gc := tc(170, 240, 210, 120*g)
@@ -1139,7 +1139,7 @@ func (u *UI) dropdown(c *mCanvas, id string, r rect, opts []string, sel int, ena
 	}
 }
 
-// floatTint: the script's floating glass (menus, the colour picker): the accent's glass colour at its share of the
+// floatTint: the floating glass (menus, the colour picker): the accent's glass colour at its share of the
 // light times the float strength (none for a white accent), on light themes a milky body so dark text reads
 func (u *UI) floatTint() mCol {
 	if !T.dark {
@@ -1165,7 +1165,7 @@ func (u *UI) popOpen(id string) bool {
 	return u.pop != nil && u.pop.id == id && !u.pop.closing && u.pop.fire < 0
 }
 
-// closePopup: the menu fades out and lifts 8 px from wherever its entrance had got to (U-W-U's _close_reversed)
+// closePopup: the menu fades out and lifts 8 px from wherever its entrance had got to
 func (u *UI) closePopup() {
 	p := u.pop
 	if p == nil || p.closing || p.fire >= 0 {
@@ -1796,7 +1796,7 @@ const (
 	curveBack22
 	curveIO
 	curveBack26
-	curveIOCubic // U-W-U's row ease (4p^3, then 1 - (2 - 2p)^3 / 2)
+	curveIOCubic // row ease (4p^3, then 1 - (2 - 2p)^3 / 2)
 )
 
 type ripple struct{ x, y, t0 float64 }
@@ -1858,7 +1858,7 @@ func (u *UI) menuBody(c *mCanvas, x, y, w, h, r float64) {
 	u.drawGlass(c, x, y, w, h, r, withA(T.dialog, .84), 0, 0, 0, 0, 0)
 }
 
-// paintGlass: U-W-U's paint_glass (glass themes) / _paint_flat (flat themes) for a small part, without a shadow
+// paintGlass: (glass themes) / (flat themes) for a small part, without a shadow
 func (u *UI) paintGlass(c *mCanvas, x, y, w, h, r float64, fill mCol, top, bottom float64) {
 	path := [][]mPt{roundRect(x, y, w, h, r)}
 	if !T.glass {
@@ -1912,7 +1912,7 @@ func parallelRows(y0, y1 int, f func(a, b int)) {
 	}
 }
 
-// ---- U-W-U's theme switch: a clean diagonal edge sweeps from the old theme to the new one, lit in the new theme's
+// ---- theme switch: a clean diagonal edge sweeps from the old theme to the new one, lit in the new theme's
 // accent - a soft glow and a faint sheen trail it, a fine bright line rides on it, a light shadow falls just ahead of
 // it, and sparks peel off it and fade (760 ms; TILT 0.30, GLOW 190, SHEEN 540, SHADE 120, 30 sparks)
 type wipeFx struct {
@@ -2001,7 +2001,7 @@ func (u *UI) composeWipe(win *mCanvas) {
 	}
 	W, H := u.W, u.H
 	const shade, glow, sheenW = 120.0, 190.0, 540.0
-	// per pixel: which picture, then the light (screen-blended on dark themes, as U-W-U does)
+	// per pixel: which picture, then the light (screen-blended on dark themes)
 	parallelRows(0, H, func(ya, yb int) {
 		for y := ya; y < yb; y++ {
 			o := y * W * 4
@@ -2103,7 +2103,7 @@ func (u *UI) composeWipe(win *mCanvas) {
 }
 
 // warmUp: while nothing happens, draw the other pages once off screen, so their cards and glass are ready the
-// first time they open (U-W-U warms its hidden pages the same way). New glass keeps its time budget per pass.
+// first time they open. New glass keeps its time budget per pass.
 func (u *UI) warmUp() {
 	key := T.key + "|" + itoa(u.W) + "x" + itoa(u.H) + "|" + ftoa(u.s) + "|" + itoa(int(u.staticGen))
 	if u.warm == nil || u.warm["key"] != true || u.warm[key] != true {

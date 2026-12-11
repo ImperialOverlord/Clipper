@@ -1,6 +1,6 @@
 package main
 
-// The tray: Clipper's icon by the clock, and U-W-U's GlassMenu on a right-click - the same liquid glass, ripples,
+// The tray: Clipper's icon by the clock, and a glass menu on a right-click - the same liquid glass, ripples,
 // hover and entrance as the menus inside the window, drawn into a layered window over a picture of the desktop
 // behind it (taken just before it opens, so the glass bends and frosts what's really there).
 
@@ -123,7 +123,7 @@ func trayMenuProc(hwnd, msg, wp, lp uintptr) uintptr {
 		tm.tracking = false
 		tm.hot = -1
 		return 0
-	case 0x0201, 0x0204: // WM_LBUTTONDOWN, WM_RBUTTONDOWN: the press ripple (U-W-U answers on the press)
+	case 0x0201, 0x0204: // WM_LBUTTONDOWN, WM_RBUTTONDOWN: the press ripple (it answers on the press)
 		if i := tm.rowAt(x, y); i >= 0 && tm.items[i].on && !tm.closing && tm.fire < 0 {
 			tm.clickRow = i
 			tm.click.trigger(x, y, tm.t)
@@ -278,7 +278,7 @@ func openTrayMenu(owner uintptr) {
 		tm.destroy()
 		return
 	}
-	// live glass, as the script's: the menu is left out of screen captures, so what's behind it (a video playing,
+	// live glass, as intended: the menu is left out of screen captures, so what's behind it (a video playing,
 	// say) is read again each frame without the menu itself in the picture
 	if r, _, _ := pSetDispAffinity.Call(tm.hwnd, 0x11); r != 0 { // WDA_EXCLUDEFROMCAPTURE (Windows 10 2004+)
 		tm.live = true
@@ -347,7 +347,7 @@ func trayTick() bool {
 	return true
 }
 
-// render: the menu as U-W-U's GlassMenu draws it, into the layered window
+// render: the glass menu, into the layered window
 func (tm *trayMenu) render() {
 	u := theWin.ui
 	s := u.s
@@ -406,7 +406,7 @@ func (tm *trayMenu) render() {
 	pReleaseDC.Call(0, sdc)
 }
 
-// showMain: the window back from the tray, with U-W-U's entrance
+// showMain: the window back from the tray, with entrance
 func showMain(h uintptr) {
 	if v, _, _ := pIsWindowVisible.Call(h); v == 0 { // from the tray: the entrance ripple, from where the pointer is
 		// shown cloaked, its first frame drawn, then uncloaked: Windows never gets to show an empty (white) window

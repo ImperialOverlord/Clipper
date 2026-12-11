@@ -19,7 +19,7 @@ type appUI struct {
 	seekT    float64 // the playhead while the user drags it (shown at once)
 	seekHeld bool
 	seekSent time.Time
-	// the smooth progress bar (U-W-U's _ScanBar)
+	// the smooth progress bar
 	sbX, sbV     float64
 	sbSamples    [][2]float64
 	sbItem       int
@@ -28,6 +28,9 @@ type appUI struct {
 	libSel       map[int]bool
 	drag         trackDrag
 	hellos       int
+	addAt        float64 // when clips were last brought in (dropped, Add to clip list): the clips page follows once they arrive
+	qLen         int
+	engPage      int // the engine's page last seen (it goes to the clips page itself when Open puts a clip in the editor)
 	libAnchor    int
 	secs         map[string]*tsec
 	secDelta     float64
@@ -67,6 +70,9 @@ func (a *appUI) cBtn(c *mCanvas, id int, r rect, style int, label string) {
 		return
 	}
 	if a.u.btn(c, "c"+itoa(id), r, label, style, k.E != 0, a.u.eng.st.Tip(id)) {
+		if id == IDL_ADD {
+			a.addAt = a.u.t
+		}
 		a.u.eng.Click(id)
 	}
 }
@@ -460,7 +466,7 @@ func (a *appUI) clipRow(c *mCanvas, r rect, it QItem, sel bool, q QState) {
 }
 
 // the clip's right-click menu (the classic window's: Open file, Open export, Show in folder, Copy file)
-// openContext: the clip's right-click menu (a GlassMenu at the pointer)
+// openContext: the clip's right-click menu (a glass menu at the pointer)
 func (a *appUI) openContext(it QItem, x, y float64) {
 	opts := []string{"Open file", "Show in folder", "Copy file"}
 	acts := []string{"open", "show", "copy"}
@@ -890,6 +896,24 @@ func (a *appUI) syncLive() {
 			a.u.eng.Send("page", "1")
 		}
 	}
+	// clips brought in (dropped on the window, Add to clip list): once they're in the list, show them on the clips page
+	if n := len(a.u.eng.st.Queue().Items); n != a.qLen {
+		if n > a.qLen && a.addAt > 0 && a.u.t-a.addAt < 20 && a.u.page != pageClips {
+			a.goPage(pageClips)
+		}
+		if n > a.qLen {
+			a.addAt = 0
+		}
+		a.qLen = n
+	}
+	// Open (or a double-click) in the library puts the clip in the editor and the engine switches to its clips page:
+	// follow it there
+	if ep := a.u.eng.st.Misc().Page; ep != a.engPage {
+		if a.engPage == 1 && ep == 0 && a.u.page == pageLibrary {
+			a.goPage(pageClips)
+		}
+		a.engPage = ep
+	}
 	want := -1
 	if a.u.page == pageLive {
 		want = a.u.set.LiveMs
@@ -1009,7 +1033,7 @@ func (a *appUI) liveView(c *mCanvas, r rect, f *Frame, name, hint string) {
 	u.dropdown(c, "liverate", dr, opts, sel, true, "", nil)
 }
 
-// scanBar: U-W-U's progress bar - it follows the real rate of progress, never jumps or runs backwards, and
+// scanBar: progress bar - it follows the real rate of progress, never jumps or runs backwards, and
 // finishes with a spring
 func (a *appUI) scanBar(c *mCanvas, r rect, item int, p float64, run bool) {
 	u := a.u
@@ -1339,7 +1363,7 @@ func (a *appUI) themeCard(c *mCanvas, r rect, t *Theme) {
 	}
 }
 
-// every setting of the user script, in its own words where they fit
+// every liquid glass setting
 func (a *appUI) glassSettings(c *mCanvas, r rect) float64 {
 	u := a.u
 	s := u.s
@@ -1358,7 +1382,7 @@ func (a *appUI) glassSettings(c *mCanvas, r rect) float64 {
 	pct := func(v float64) string { return itoa(int(math.Round(v*100))) + "%" }
 	px := func(v float64) string { return itoa(int(math.Round(v))) + " px" }
 	x1 := func(v float64) string { return fmtF(v, 2) + "×" }
-	// a signed number from -100 to +100 (0 is the script's own default), easy to read back and remember
+	// a signed number from -100 to +100 (0 is the own default), easy to read back and remember
 	signed := func(v float64) string {
 		n := int(math.Round(v * 100))
 		if n > 0 {
@@ -1373,13 +1397,13 @@ func (a *appUI) glassSettings(c *mCanvas, r rect) float64 {
 		return signed(v)
 	}
 	sliders := []sl{
-		{"clarity", "Clear ↔ Tinted", "-100 is the clearest glass, +100 the most tinted, 0 the script's default.", &g.Clarity, -1, 1, clar},
+		{"clarity", "Clear ↔ Tinted", "-100 is the clearest glass, +100 the most tinted, 0 the default.", &g.Clarity, -1, 1, clar},
 		{"glassBlur", "Glass blur", "How much the glass blurs what's behind it.", &g.GlassBlur, 0, 60, px},
 		{"highlights", "Highlights", "The rim light and gloss on every glass surface.", &g.Highlights, 0, 2, x1},
 		{"refraction", "Refraction", "How much the glass bends what's behind it near its edges.", &g.Refraction, 0, 2, x1},
 		{"glass", "Panel opacity", "How solid cards and panels are.", &g.Glass, 0, 1, pct},
 		{"motion", "Animation speed", "-100 is instant, 0 normal, +100 twice as long.", &g.Motion, -1, 1, mot},
-		{"blur", "Wallpaper blur", "How much your wallpaper is blurred (the script's Wallpaper > Blur).", &g.Blur, 0, 100, px},
+		{"blur", "Wallpaper blur", "How much your wallpaper is blurred.", &g.Blur, 0, 100, px},
 		{"dim", "Backdrop dim", "Extra darkening of the backdrop.", &g.Dim, 0, 1, pct},
 		{"tintAmt", "Backdrop tint", "How strong the tint colour is over the backdrop.", &g.TintAmt, 0, 1, pct},
 		{"grain", "Film grain", "Grain over the backdrop; hides banding.", &g.Grain, 0, .15, pct},
@@ -1414,9 +1438,9 @@ func (a *appUI) glassSettings(c *mCanvas, r rect) float64 {
 		}
 		toggles := []tg{
 			{"specular", "Specular rim light", "Bright rim light and gloss on every glass surface.", &g.Specular},
-			{"zoom", "Page intros", "A page's cards rise into place as it opens (U-W-U's cascade).", &g.Zoom},
+			{"zoom", "Page intros", "A page's cards rise into place as it opens.", &g.Zoom},
 			{"inlineBar", "Progress bar inside the live view", "The live view's progress bar sits in the picture instead of under it.", &g.InlineBar},
-			{"accentAuto", "Accent from the theme or wallpaper", "With a wallpaper: its dominant colour (the script's From wallpaper). Off: the custom accent below.", &g.AccentAuto},
+			{"accentAuto", "Accent from the theme or wallpaper", "With a wallpaper: its dominant colour. Off: the custom accent below.", &g.AccentAuto},
 		}
 		for i, t := range toggles {
 			cx := x + float64(i%cols)*(colW+24*s)
@@ -1448,7 +1472,7 @@ func (a *appUI) glassSettings(c *mCanvas, r rect) float64 {
 		})
 		a.swatch(c, "sw:acc", rect{fr.x, fr.y + 3*s, 28 * s, 28 * s}, hx(g.AccentCustom), func(v string) { g.AccentCustom = v; g.AccentAuto = false; changed() })
 		y += 48 * s
-		if u.btn(c, "g:reset", rect{x, y, 180 * s, 34 * s}, "Reset glass", stQuiet, true, "Back to the script's defaults") {
+		if u.btn(c, "g:reset", rect{x, y, 180 * s, 34 * s}, "Reset glass", stQuiet, true, "Back to the defaults") {
 			*g = defaultGlass()
 			changed()
 		}
@@ -1487,7 +1511,7 @@ func (a *appUI) glassSettings(c *mCanvas, r rect) float64 {
 	if _, ok := a.secs["glass"]; !ok {
 		a.secs["glass"] = &tsec{open: false, el: 0}
 	}
-	return a.tweakSection(c, "glass", r.x, r.y, r.w, "sparkle", "Liquid glass", "Every setting from the Zen Glass script: wallpaper, glass, motion and accent", []tweakRow{row})
+	return a.tweakSection(c, "glass", r.x, r.y, r.w, "sparkle", "Liquid glass", "Wallpaper, glass, motion and accent", []tweakRow{row})
 }
 
 func (a *appUI) swatch(c *mCanvas, id string, r rect, col mCol, set func(hex string)) {
@@ -1907,7 +1931,7 @@ func fillRRectOpaqueBut(c *mCanvas, r rect, rad float64, R, G, B byte, skip *rec
 	}
 }
 
-// wallpaperZone: the script's "Choose a wallpaper / or drop an image here" card (your image in it, when there is
+// wallpaperZone: the "Choose a wallpaper / or drop an image here" card (your image in it, when there is
 // one) and Remove wallpaper
 func (a *appUI) wallpaperZone(c *mCanvas, x, y, w float64, changed func()) float64 {
 	u := a.u
@@ -1977,7 +2001,7 @@ func (a *appUI) useWallpaper(p string) {
 		return
 	}
 	u.set.Glass.Wallpaper = dst
-	u.set.Glass.AccentAuto = true // the script's "From wallpaper": the bar, the buttons and the glass take its colour
+	u.set.Glass.AccentAuto = true // the "From wallpaper": the bar, the buttons and the glass take its colour
 	u.save()
 	u.applyTheme()
 	u.changed = true

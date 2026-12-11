@@ -9,7 +9,7 @@ type trayItem struct {
 	sep   bool // a line above it
 }
 
-// drawTrayMenu: the tray's menu (U-W-U's GlassMenu) over the desktop picture shot, into bits (premultiplied)
+// drawTrayMenu: the tray's glass menu over the desktop picture shot, into bits (premultiplied)
 func drawTrayMenu(u *UI, shot, bits []byte, W, H int, bd float64, items []trayItem, hov []float64, intro, click *clickFx, clickRow int, rowRect func(int) rect) {
 	s := u.s
 	x, y, w, hh := bd, bd, float64(W)-2*bd, float64(H)-2*bd

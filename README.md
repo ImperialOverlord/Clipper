@@ -4,7 +4,7 @@ A replay-buffer clipper, recorder, frame blender (motion blur) and clip editor f
 
 Clipper is one exe, `Clipper.exe`, about 22 MB, with no installer or runtime. It's two parts:
 
-- **The app** draws the window. It's written in Go with no cgo and no third-party modules, the same way AuralMix is built.
+- **The app** draws the window. It's written in Go with no cgo and no third-party modules.
 - **The engine** does everything Clipper does: capture, encoding, the replay buffer, hotkeys, blending, exports, the editor
   and the library. It's Clipper's own C++ engine (about 19 MB, most of it the GPU kernels), carried inside the app and run
   hidden.
@@ -136,7 +136,7 @@ Every clip in your save folder and watch folder, newest first, each with a pictu
   Clear all WAVs.
 
 ### Recording
-Laid out like U-W-U's Tweaks page: five folders (Capture, Encoding, Hotkeys, Folders, Audio tracks), each with a short
+Five folders (Capture, Encoding, Hotkeys, Folders, Audio tracks), each with a short
 description and, where it has switches, how many are on. Press a folder's head to fold it up or open it again.
 
 Together they hold the monitor, capture method, resolution, fps, clip length, cursor, buffer mode, codec, rate control,
@@ -211,6 +211,14 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
   4. Encoding with NVENC (HEVC, or AV1 with the AV1 box ticked).
 - **Pointer, drags and HUD:** the recorded pointer, windows dragged with it and still HUD elements get their own handling, so
   they stay sharp or streak exactly instead of being warped.
+  - A dragged window's step from one frame to the next is measured exactly, to the pixel, from the window itself (the
+    desktop moves windows by whole pixels). A step 1-2 px off used to be accepted when it "mostly" fit, which drew two
+    copies of the window a little apart.
+  - Windows reads the pointer's position when it composes a frame, out of step with the capture, so an evenly moving
+    pointer is recorded at uneven steps. Its redrawn streak follows a path smoothed over a few frames: the same trajectory at
+    even speed, so it doesn't break up into bright lumps that look like separate pointers. Stops and jumps stay as recorded.
+  - Where the pointer holds a window, what's under it is never visible in any frame; it's filled from the pixels around it
+    instead of an old view of that spot.
 - **Modes:**
   - *Auto blur*: the best quality, several times slower. Output: `(auto blur).mkv`.
   - *Auto config*: the blur amount, interpolated fps and deduplication are chosen from each clip.
@@ -257,7 +265,7 @@ A second script, *Clipper Fix Audio*, remakes a timeline clip's WAVs after it wa
 scripts from inside Resolve, so the last click happens there.
 
 ## Themes and liquid glass
-**Themes** has the seven themes of Ultimate Windows Utility, with their own colours, backdrops and card styles:
+**Themes** has seven themes, each with its own colours, backdrop and card style:
 - Liquid Blue
 - Minimal Light
 - Minimal Dark
@@ -268,15 +276,14 @@ scripts from inside Resolve, so the last click happens there.
 
 The title bar takes each theme's colours on Windows 11.
 
-**Liquid glass:** every button, dropdown, the page tabs and the menus are liquid glass. It's ported from the attached
-"YouTube Zen Glass" user script:
-- **The bend:** its GPU shader's rounded-box refraction ((1 - depth / band)^2.2 towards the rim), red, green and blue bent
+**Liquid glass:** every button, dropdown, the page tabs and the menus are liquid glass:
+- **The bend:** a rounded-box refraction ((1 - depth / band)^2.2 towards the rim), red, green and blue bent
   slightly apart, sharp at the rim and frosted inside, with saturation and brightness.
-- **The material:** its CSS layers on top: the pointer light, gloss and tint.
-- **The edges:** its rim light and drop shadow.
+- **The material:** layers on top: the pointer light, gloss and tint.
+- **The edges:** a rim light and a drop shadow.
 - **What's behind:** the glass bends and frosts whatever is really behind it in the window.
 
-**All of the script's settings** are under Themes > Liquid glass:
+**The glass settings** are under Themes > Liquid glass:
 - Clear ↔ Tinted (clarity)
 - Glass blur
 - Specular rim light
@@ -285,16 +292,16 @@ The title bar takes each theme's colours on Windows 11.
 - Panel opacity
 - Wallpaper and wallpaper blur; backdrop dim, tint colour and tint strength
 - Film grain
-- Accent from the theme, or a custom accent. Like the script, a custom accent tints glass the way coloured glass
+- Accent from the theme, or a custom accent. A custom accent tints glass the way coloured glass
   does: white is perfectly clear glass with no tint at all, and text on accent fills turns dark or light to stay
-  readable. Click either colour swatch (tint or accent) for the script's colour picker: a square for saturation and
+  readable. Click either colour swatch (tint or accent) for the colour picker: a square for saturation and
   brightness, a hue strip, the hex code and an eyedropper that picks any colour in the window (Escape cancels). The
   theme follows as you drag.
 - Page intros
 - Animation speed
-- Progress bar inside the live view (stands in for the script's *inline bar*)
+- Progress bar inside the live view 
 
-All of them use the script's defaults, except backdrop dim and tint, which start at zero so each theme looks as designed.
+The defaults: Clear ↔ Tinted -90, a 2 px glass blur, highlights and refraction 1.00×, 20% panels, wallpaper blur 40 px, and backdrop dim, tint and grain at zero so each theme looks as designed.
 *Reset glass* restores them.
 
 **Your own themes:** the **+** after the last theme makes a new theme from what's showing: its look, every liquid
@@ -309,16 +316,16 @@ always keep their own.
 
 **AMOLED Dark** (true black) and **White** sit with the other themes.
 
-**Wallpaper** (the script's main setting): choose an image (PNG, JPG or GIF) in Themes > Liquid glass, or drop one
+**Wallpaper:** choose an image (PNG, JPG or GIF) in Themes > Liquid glass, or drop one
 anywhere on the window. It covers the window behind everything, blurred by *Wallpaper blur*, with the tint, dim and
 grain over it; with *Accent from the theme or wallpaper* on, the accent becomes the wallpaper's dominant vivid colour
-(the script's hue histogram). *Remove wallpaper* goes back to the theme's backdrop.
+(from a hue histogram). *Remove wallpaper* goes back to the theme's backdrop.
 
-**The glass's frost** is made the way the script's GPU glass makes it: what's behind at full size, shrunk by
+**The glass's frost** is made like a GPU blur: what's behind at full size, shrunk by
 sigma / 3, a 13-tap gaussian there, read back with bilinear filtering (sigma = Glass blur x 1.36). Menus and the colour
-picker are the script's floating glass: frosted all through, bent only at the rim.
+picker are floating glass: frosted all through, bent only at the rim.
 
-**U-W-U's animations**, ported from its code with its timings:
+**Animations:**
 - **Opening the window:** a ripple opens it from the pointer, with rings riding its edge (1.35 s).
 - **Opening a page:** its cards, and a list's rows one by one, rise 22 px into place and fade in (420 ms each, 32 ms
   apart; 70 ms on Recording). Turn this off with *Page intros*.
@@ -326,27 +333,19 @@ picker are the script's floating glass: frosted all through, bent only at the ri
 - **Switches:** they flip the moment you press, not when you let go. The knob springs over and stretches while held, a
   ripple spreads across the track from where you pressed, and the knob glows.
 - **Buttons:** a press squishes the button and sends a ripple from the pointer; a glow fades out round it.
-- **Dropdowns and the right-click menu:** liquid glass like the buttons, frosted with the script's floating-glass
+- **Dropdowns and the right-click menu:** liquid glass like the buttons, frosted with the floating-glass
   blur and tinted by the accent. They fade in sliding 8 px down, with a ripple from the pointer. Rows light up
   under the pointer, and a picked row ripples before the menu fades and acts. Clicking away fades it out upwards.
-- **The page dock** (U-W-U's NavDock): each page has an icon and a label, Settings a gear after a divider. The pill
+- **The page dock:** each page has an icon and a label, Settings a gear after a divider. The pill
   slides to the open page, its leading edge first (250 ms) and the trailing one after (60 ms later, 330 ms), thinning a
   little while it's stretched; labels turn white exactly where it covers them. Hovering lifts and tints a label,
   pressing shrinks it, letting go opens the page. Hold Ctrl for a moment to see each page's number.
-- **Recording's folders** unroll pictures of their rows, taken as the folder starts to move (as U-W-U does), so a
+- **Recording's folders** unroll pictures of their rows, taken as the folder starts to move, so a
   folder full of controls moves as smoothly as an empty one.
 - **A changed dropdown choice** crossfades. **A new status message** fades in.
 
 ## How the app stays smooth
-Ultimate Windows Utility is a PyQt6 app. Packaged as an exe, its look comes with costs:
-- Python draws every gradient and glass layer in `paintEvent` while holding the global interpreter lock.
-- Many timers keep the interface thread busy, the fastest firing every 8 ms.
-- Process scans with `psutil` sit in the same process.
-- PyInstaller unpacks itself at every start.
-
-That's where its stutter comes from.
-
-**Clipper's app draws the same themes in compiled Go, the AuralMix way:**
+**Clipper's app draws its themes in compiled Go:**
 - **One thread owns the window.** It handles input, lays out, paints into its own bitmap and shows only the parts that
   changed (`BitBlt`).
 - **Two passes per frame.** The first lays out and handles input (about 0.02 ms in tests). The second repaints only what
@@ -414,9 +413,6 @@ cd app && GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -H window
 memory `Local\ClipperEngine-<token>`; see `src/engine_ipc.h`. Started on its own, `ClipperEngine.exe` is still the classic window.
 
 ## Licenses and credits
-- **Renderer and font reader:** `app/mdraw.go` and `app/mfont.go` come from AuralMix.
-- **Themes:** the theme data is from Ultimate Windows Utility.
-- **Liquid glass:** ported from the YouTube Zen Glass user script.
 - **NVENC header:** `src/nvEncodeAPI.h` and the `ffnvcodec` headers are NVIDIA's MIT-licensed headers from
   FFmpeg/nv-codec-headers.
 - **Blur configs:** the format follows Blur by f0e.
