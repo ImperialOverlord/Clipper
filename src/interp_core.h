@@ -25,6 +25,7 @@ IC_HD int ic_clampi(int v, int a, int b) { return v < a ? a : v > b ? b : v; }
 IC_HD float ic_clampf(float v, float a, float b) { return v < a ? a : v > b ? b : v; }
 IC_HD int ic_absi(int v) { return v < 0 ? -v : v; }
 IC_HD float ic_absf(float v) { return v < 0 ? -v : v; }
+IC_HD float ic_maxf(float a, float b) { return a > b ? a : b; }
 IC_HD float ic_floorf(float v) { return __builtin_floorf(v); }
 IC_HD float ic_sqrtf(float v) { return __builtin_sqrtf(v); }
 // sin / cos for small angles (|x| <= ~1.5, a camera turn per frame): Taylor to x^11, ~1e-7 - no math library on the GPU side
@@ -586,6 +587,26 @@ IC_HD bool ic_bilin_unpaint(const ic_u8* F, int pitch, int w, int h, const ic_u8
     const int xs[4] = {x0, x1, x0, x1}, ys[4] = {y0, y0, y1, y1}; const float wt[4] = {(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy};
     for (int k = 0; k < 4; k++) { v[k] = F[ys[k] * pitch + xs[k]]; if (wt[k] > 0.f && !ic_unpaintY(sp, c, (float)xs[k], (float)ys[k], &v[k])) return false; }
     *out = wt[0] * v[0] + wt[1] * v[1] + wt[2] * v[2] + wt[3] * v[3]; return true;
+}
+// A pixel the painted cursor hides completely, filled from the same frame: the nearest visible pixels left, right, above and
+// below it (soft cursor pixels taken off exactly), weighted by closeness. Where the cursor holds a window it moves with it, so
+// no other frame ever shows what's under it - and an older clean view of that spot holds something else by now: either one
+// put a cursor-shaped patch of the wrong picture into every real frame, and blended along the drag those patches showed as
+// separate cursors next to the redrawn streak. The pixels around it are what is under it (title bars, flat UI, text rows).
+IC_HD float ic_cur_fill(const ic_u8* F, int pitch, int w, int h, const ic_u8* sp, const ic_cursor& c, float x, float y) {
+    const int xi = ic_clampi((int)ic_floorf(x + 0.5f), 0, w - 1), yi = ic_clampi((int)ic_floorf(y + 0.5f), 0, h - 1);
+    const int reach = (c.sw > c.sh ? c.sw : c.sh) + 2;
+    float acc = 0.f, ws = 0.f;
+    const int dxs[4] = {-1, 1, 0, 0}, dys[4] = {0, 0, -1, 1};
+    for (int d = 0; d < 4; d++)
+        for (int k = 1; k <= reach; k++) {
+            const int px = xi + dxs[d] * k, py = yi + dys[d] * k;
+            if (px < 0 || py < 0 || px >= w || py >= h) break;
+            float v = (float)F[py * pitch + px];
+            if (!ic_unpaintY(sp, c, (float)px, (float)py, &v)) continue;   // still hidden: further out
+            const float wt = 1.f / (float)k; acc += wt * v; ws += wt; break;
+        }
+    return ws > 0.f ? acc / ws : (float)F[yi * pitch + xi];
 }
 // the same for chroma channel ch (0 U, 1 V) of the chroma sample centred at luma (lx, ly): the block's four sprite pixels averaged
 IC_HD bool ic_unpaintUV(const ic_u8* sp, const ic_cursor& c, float lx, float ly, int ch, float* v) {
@@ -1172,8 +1193,14 @@ IC_HD float ic_warp_dir(const ic_u8* A, const ic_u8* B, const ic_u8* Auv, const 
                         for (int k = 0; k < 4; k++) if (px[k] >= 0 && py[k] >= 0 && px[k] < w && py[k] < h) {
                             stale = ic_absf((float)A[py[k] * p + px[k]] - (float)bg[py[k] * p + px[k]]) > 6.f; break; }
                     }
-                    if ((!okA && !okB) || !stale) a = b = g;       // motion vectors near the cursor can follow the cursor itself: the
-                }                                                  // still pixel's clean view beats a displaced sample
+                    if (!stale) a = b = g;                         // motion vectors near the cursor can follow the cursor itself: the
+                    else if (!okA && !okB) {                       // still pixel's clean view beats a displaced sample; where the
+                        a = ic_cur_fill(A, p, w, h, spA, cp->a, x - t * vx, y - t * vy);   // picture there has changed since,
+                        b = ic_cur_fill(B, p, w, h, spB, cp->b, x + s * vx, y + s * vy);   // what's around it in each frame
+                    }
+                } else if (!okA && !okB) {
+                    a = ic_cur_fill(A, p, w, h, spA, cp->a, x - t * vx, y - t * vy); b = ic_cur_fill(B, p, w, h, spB, cp->b, x + s * vx, y + s * vy);
+                }
                 curRep = 1;
             }
         }
@@ -1537,11 +1564,20 @@ IC_HD void ic_warp_drag(const ic_u8* A, const ic_u8* B, const ic_u8* Auv, const 
         float bA = (float)A[(long long)y * p + x], bB = (float)B[(long long)y * p + x];
         float wa = s * (1.f - ic_dm(M, w, h, x, y)), wb = t * (1.f - ic_dm(M, w, h, x - dx, y - dy));
         if (cp) { if (ic_curA8(spA, cp->a, (float)x, (float)y) > 0) wa = 0.f; if (ic_curA8(spB, cp->b, (float)x, (float)y) > 0) wb = 0.f; }
-        float bgv = wa + wb > 1e-3f ? (wa * bA + wb * bB) / (wa + wb) : (bg ? (float)bg[(long long)y * p + x] : s * bA + t * bB);
+        float bgv = wa + wb > 1e-3f ? (wa * bA + wb * bB) / (wa + wb) : (cp ? s * ic_cur_fill(A, p, w, h, spA, cp->a, (float)x, (float)y) + t * ic_cur_fill(B, p, w, h, spB, cp->b, (float)x, (float)y)
+                                                                         : bg ? (float)bg[(long long)y * p + x] : s * bA + t * bB);
         if (cov > 0.f) {
             float ws1, ws2, oA = ic_obj_bil(A, p, w, h, ax, ay, M, 0, 0, &ws1), oB = ic_obj_bil(B, p, w, h, bx, by, M, dx, dy, &ws2);
             float ka = s * (ws1 > 0.f ? 1.f : 0.f), kb = t * (ws2 > 0.f ? 1.f : 0.f);
-            if (cp) { if (ic_curA8(spA, cp->a, ax, ay) > 0 && ka > 0.f && kb > 0.f) ka = 0.f; else if (ic_curA8(spB, cp->b, bx, by) > 0 && ka > 0.f && kb > 0.f) kb = 0.f; }
+            if (cp) {                                              // the painted cursor is not part of the object: off, or filled in
+                const bool hA = ic_curA8(spA, cp->a, ax, ay) > 0, hB = ic_curA8(spB, cp->b, bx, by) > 0;
+                if (hA && !hB && kb > 0.f) ka = 0.f; else if (hB && !hA && ka > 0.f) kb = 0.f;
+                else if (hA && hB) {                               // hidden in both (it moves with the object): what's around it
+                    float va = oA, vb = oB;
+                    oA = ic_unpaintY(spA, cp->a, ax, ay, &va) ? va : ic_cur_fill(A, p, w, h, spA, cp->a, ax, ay);
+                    oB = ic_unpaintY(spB, cp->b, bx, by, &vb) ? vb : ic_cur_fill(B, p, w, h, spB, cp->b, bx, by);
+                }
+            }
             if (ka + kb <= 0.f) { ka = ws1 > 0.f ? 1.f : 0.f; kb = ws2 > 0.f ? 1.f : 0.f; }
             float ob = ka + kb > 0.f ? (ka * oA + kb * oB) / (ka + kb) : bgv;
             val = cov * ob + (1.f - cov) * bgv;
@@ -1899,17 +1935,19 @@ IC_HD void ic_vec_pick(const ic_u8* A, const ic_u8* B, const ic_u8* Auv, const i
 #endif
     float yv[4], cv[2];
     auto perr = [&](float ux, float uy) { return IC_X_PICKAREA ? ic_area_err(A, B, Auv, Buv, p, w, h, qx, qy, ux, uy) : ic_warp_lean_e(A, B, Auv, Buv, p, w, h, qx, qy, 0.5f, ux, uy, yv, cv, 1.f, 1.f, false); };
-    float bx = *vx, by = *vy, be = perr(bx, by);
+    // Soft pick: every candidate (the blend and the 4 block motions) is weighted by how well it explains this spot, falling off
+    // smoothly with its extra error. A hard pick flips whole patches between neighbouring blocks' motions wherever their errors are
+    // close (look-alike texture, blur, fast swings) - that flipping is what draws squares. With weights, close calls give an
+    // in-between motion that changes gradually from pixel to pixel; a clearly better motion still wins outright.
+    float ex[5], ey[5], ee[5]; int n = 0; ex[0] = *vx; ey[0] = *vy; ee[0] = perr(*vx, *vy); n = 1; float emin = ee[0];
     for (int k = 0; k < 4; k++) {
         bool dup = false; for (int j = 0; j < k; j++) if (cvx[j] == cvx[k] && cvy[j] == cvy[k]) dup = true; if (dup) continue;
-        float e = perr(cvx[k], cvy[k]);
-#ifdef IC_PICK_MARGIN
-        if (e * IC_PICK_MARGIN + 2.f < be) { be = e; bx = cvx[k]; by = cvy[k]; }
-#else
-        if (e + 2.f < be) { be = e; bx = cvx[k]; by = cvy[k]; }
-#endif
+        ex[n] = cvx[k]; ey[n] = cvy[k]; ee[n] = perr(cvx[k], cvy[k]); emin = ee[n] < emin ? ee[n] : emin; n++;
     }
-    *vx = bx; *vy = by;
+    const float sc = 1.f / (0.12f * emin + 3.f);
+    float sw = 0.f, ax = 0.f, ay = 0.f;
+    for (int k = 0; k < n; k++) { float d = (ee[k] - emin) * sc; if (d > 6.f) continue; float wk = 1.f / (1.f + d * d * d); sw += wk; ax += wk * ex[k]; ay += wk * ey[k]; }
+    *vx = ax / sw; *vy = ay / sw;
 }
 // ---- debug view: how each pixel was drawn. The quad's colour is replaced (its brightness kept, so the picture stays readable):
 // grey = normal motion, green = the camera turn drawn exactly, yellow = low-confidence fallback along the smoothed motion,
@@ -2062,6 +2100,9 @@ IC_HD void ic_synth_quad(const ic_u8* A, const ic_u8* B, int p, int w, int h, co
         }
     }
     bool boundary = nk >= 2;
+#ifdef IC_X_NOBND
+    boundary = false;
+#endif
     // the cursor only matters to samples that can reach it (within the fastest motion here): elsewhere skip its per-sample checks
     const ic_curpair* cpw = 0;
     if (cp && (cp->a.vis || cp->b.vis)) {
@@ -2096,8 +2137,8 @@ IC_HD void ic_synth_quad(const ic_u8* A, const ic_u8* B, int p, int w, int h, co
     // at occlusion boundaries (two motions, one side legitimately unmatched - handled by the occlusion-aware warps)
     ic_cf cfq; ic_cf_init(&cfq, sl, A, B, Auv, Buv, p, w, h, bw, bh, qx, qy, fab);
     bool cfOn = false;                                              // set below, once the pointer's reach is known
-    #define IC_WARP(tt, yv, cv) do { if (camF && ic_warp_cam(sl, wA, wB, wAuv, wBuv, fab, fba, bw, bh, p, w, h, qx, qy, (tt), camDn, (yv), (cv), true)) {} else if (drg) ic_warp_drag(A, B, Auv, Buv, bg, BGuv, p, w, h, qx, qy, (tt), sl->dgx, sl->dgy, dM, cp, spA, spB, (yv), (cv)); else if (obm && !cpw && !msk && obq.n) { ic_warp_obmc(&obq, wA, wB, wAuv, wBuv, p, w, h, qx, qy, (tt), (yv), (cv), true); if (cfOn) ic_cf_mix(&cfq, (tt), (yv), (cv), true); } else if (boundary) ic_warp_sel(wA, wB, wAuv, wBuv, bg, BGuv, p, w, h, qx, qy, (tt), kvx, kvy, nk, fab, fba, bw, bh, cpw, spA, spB, msk, (yv), (cv)); \
-                                     else { ic_warp_at(wA, wB, wAuv, wBuv, bg, BGuv, p, w, h, qx, qy, (tt), v1x, v1y, v2x, v2y, cpw, spA, spB, msk, (yv), (cv), &occ); IC_CAMDBG_PAINT(yv); if (cfOn) ic_cf_mix(&cfq, (tt), (yv), (cv), true); } } while (0)
+    #define IC_WARP(tt, yv, cv) do { if (camF && ic_warp_cam(sl, wA, wB, wAuv, wBuv, fab, fba, bw, bh, p, w, h, qx, qy, (tt), camDn, (yv), (cv), true)) {} else if (drg) ic_warp_drag(A, B, Auv, Buv, bg, BGuv, p, w, h, qx, qy, (tt), sl->dgx, sl->dgy, dM, cp, spA, spB, (yv), (cv)); else if (obm && !cpw && !msk && obq.n) { ic_warp_obmc(&obq, wA, wB, wAuv, wBuv, p, w, h, qx, qy, (tt), (yv), (cv), true); if (cfOn) ic_cf_mix(&cfq, (tt), (yv), (cv), true); if (coK > 0.f) ic_cf_mix(&coq, (tt), (yv), (cv), true); } else if (boundary) { ic_warp_sel(wA, wB, wAuv, wBuv, bg, BGuv, p, w, h, qx, qy, (tt), kvx, kvy, nk, fab, fba, bw, bh, cpw, spA, spB, msk, (yv), (cv)); if (coK > 0.f) ic_cf_mix(&coq, (tt), (yv), (cv), true); } \
+                                     else { ic_warp_at(wA, wB, wAuv, wBuv, bg, BGuv, p, w, h, qx, qy, (tt), v1x, v1y, v2x, v2y, cpw, spA, spB, msk, (yv), (cv), &occ); IC_CAMDBG_PAINT(yv); if (cfOn) ic_cf_mix(&cfq, (tt), (yv), (cv), true); if (coK > 0.f) ic_cf_mix(&coq, (tt), (yv), (cv), true); } } while (0)
     float ay[4], ac[2];
     for (int i = 0; i < 4; i++) ay[i] = 0; ac[0] = ac[1] = 0;
     const int lin = sl->lin;
@@ -2121,6 +2162,52 @@ IC_HD void ic_synth_quad(const ic_u8* A, const ic_u8* B, int p, int w, int h, co
         cfq.c = cfq.cmax; cfOn = cfq.c < 1.f;                          // legitimately unmatched (the occlusion-aware warps handle it) -
     }                                                                 // only where both fail (nothing matches: a sudden change) the fallback
     const bool camF = camQ && !drg && !curNear && !cpw; const ic_u8* camDn = msk ? msk + (long long)w * h * 5 : 0;   // the turn, exactly (ic_warp_cam)
+    // ---- coherence prior: where the motion found around this pixel is scattered - neighbouring blocks each matched something
+    // different (a look-alike, a repeated texture, a fast blurry swing the search lost) - every choice made per block or per quad
+    // (the picks, the two-motion selection) puts a sharp-edged patch of a differently moved picture next to the one beside it:
+    // squares. Real motion is smooth almost everywhere, so there the result is blended toward the smoothed motion field
+    // (confidence-weighted, ic_smooth_block), as far as the scatter goes. Matching errors can't referee this: in blurred, fast
+    // footage the scattered look-alikes often match A -> B better than the true motion does, so they'd keep winning. The scatter
+    // measure changes continuously across the picture (bilinear field samples on a ring), so the blend can't form an edge itself.
+    float coK = 0.f; ic_cf coq; coq.c = 1.f; coq.cmax = 1.f; coq.ks = 1.f;
+#ifndef IC_X_COT0
+#define IC_X_COT0 0.5f
+#endif
+#ifndef IC_X_COTS
+#define IC_X_COTS 1.f
+#endif
+#ifndef IC_X_NOCO
+    if (!cut && !drg && !stq && !camQ && !curNear && !cpw && !ownM && sl->smA && sl->smB) {
+#else
+    if (false) {
+#endif
+        float vcx, vcy; ic_vec(fab, bw, bh, cxp, cyp, &vcx, &vcy);
+        const float tol = ic_mv_tol(vcx, vcy, v2x, v2y);
+        float dmax = ic_absf(v1x - v2x) > ic_absf(v1y - v2y) ? ic_absf(v1x - v2x) : ic_absf(v1y - v2y);   // the two directions disagree
+        const float rr = 12.f, cs[8] = {1.f, .7071f, 0.f, -.7071f, -1.f, -.7071f, 0.f, .7071f};
+        for (int k = 0; k < 8; k++) {
+            float ux, uy; ic_vec(fab, bw, bh, cxp + rr * cs[k], cyp + rr * cs[(k + 2) & 7], &ux, &uy);
+            float d = ic_absf(ux - vcx) > ic_absf(uy - vcy) ? ic_absf(ux - vcx) : ic_absf(uy - vcy); dmax = d > dmax ? d : dmax;
+        }
+        const float inc = ic_clampf((dmax / tol - IC_X_COT0) * IC_X_COTS, 0.f, 1.f);
+        if (inc > 0.f) {
+            float ax, ay2, bx, by;
+            ic_vec((const short*)sl->smA, bw, bh, cxp, cyp, &ax, &ay2); ic_vec((const short*)sl->smB, bw, bh, cxp, cyp, &bx, &by);
+            const float svx = 0.5f * (ax - bx), svy = 0.5f * (ay2 - by);
+            // Something standing still (or nearly) where the motion around it is fast - a HUD piece, a fixed overlay, an object
+            // the camera follows - is real, not scatter: the smoothed field (dominated by the moving surroundings) would drag it.
+            const float m1 = ic_maxf(ic_maxf(ic_absf(v1x), ic_absf(v1y)), ic_maxf(ic_absf(v2x), ic_absf(v2y)));
+            const float ms = ic_maxf(ic_absf(svx), ic_absf(svy));
+            float still = ms > 2.f ? ic_clampf((m1 / ms - 0.15f) * 5.f, 0.f, 1.f) : 1.f;
+            if (still < 1.f) {                                          // only if standing still really fits better than moving along
+                const float e0 = ic_area_err(A, B, Auv, Buv, p, w, h, qx, qy, 0.f, 0.f), eS = ic_area_err(A, B, Auv, Buv, p, w, h, qx, qy, svx, svy);
+                const float fit = ic_clampf((eS - 1.5f * e0 - 8.f) * (1.f / 16.f), 0.f, 1.f);   // 1: clearly still
+                still = 1.f - fit * (1.f - still);
+            }
+            coK = inc * still;
+            if (coK > 0.f) { coq.c = 1.f - coK; coq.vx = svx; coq.vy = svy; coq.A = A; coq.B = B; coq.Auv = Auv; coq.Buv = Buv; coq.p = p; coq.w = w; coq.h = h; coq.qx = qx; coq.qy = qy; }
+        }
+    }
     // add value set (yv, cv) with weight wt, the cursor composited over it for the part [f0, f1] of entry k
     #define IC_ADD(yv, cv, wt, k, f0, f1) do { \
         if (!((curNear >> (k)) & 1ull)) { for (int i_ = 0; i_ < 4; i_++) ay[i_] += (wt) * IC_L((yv)[i_]); ac[0] += (wt) * (cv)[0]; ac[1] += (wt) * (cv)[1]; break; } \
@@ -2137,13 +2224,21 @@ IC_HD void ic_synth_quad(const ic_u8* A, const ic_u8* B, int p, int w, int h, co
             if (cp && (sl->c0[j].vis || sl->c1[j].vis)) {              // the cursor is redrawn on its path: take the painted one off first
                 const bool sb = S == B && A != B; const ic_cursor& cS = sb ? cp->b : cp->a; const ic_cursor& cO = sb ? cp->a : cp->b;
                 const ic_u8* spS = sb ? spB : spA; const ic_u8* spO = sb ? spA : spB; const ic_u8* O = sb ? A : B; const ic_u8* Ouv = sb ? Auv : Buv;
-                const bool useO = sl->liftO && O != S;
+                // the other frame / the clean view hold what's under it only if the picture round the cursor stands still
+                bool still = true;
+                { const int px[4] = {(int)cS.x - 3, (int)cS.x + cS.sw + 2, (int)cS.x + cS.sw / 2, (int)cS.x + cS.sw / 2}, py[4] = {(int)cS.y + cS.sh / 2, (int)cS.y + cS.sh / 2, (int)cS.y - 3, (int)cS.y + cS.sh + 2};
+                  for (int k = 0; k < 4 && still; k++) if (px[k] >= 0 && py[k] >= 0 && px[k] < w && py[k] < h) {
+                      const float sv = (float)S[py[k] * p + px[k]];
+                      if (O != S && ic_absf(sv - (float)O[py[k] * p + px[k]]) > 6.f) still = false;
+                      if (O == S && bg && ic_absf(sv - (float)bg[py[k] * p + px[k]]) > 6.f) still = false; } }
+                const bool useO = sl->liftO && O != S && still;
                 for (int i = 0; i < 4; i++) {                          // soft parts exactly; hidden pixels: the neighbour frame, else last clean view
                     int x = ic_clampi(2 * qx + (i & 1), 0, w - 1), y = ic_clampi(2 * qy + (i >> 1), 0, h - 1);
                     if (ic_unpaintY(spS, cS, (float)x, (float)y, &yv[i])) continue;
                     float o = useO ? (float)O[y * p + x] : 0.f;
                     if (useO && ic_unpaintY(spO, cO, (float)x, (float)y, &o)) yv[i] = o;
-                    else if (bg) yv[i] = bg[y * p + x];
+                    else if (bg && still) yv[i] = bg[y * p + x];
+                    else yv[i] = ic_cur_fill(S, p, w, h, spS, cS, (float)x, (float)y);   // (moving: what's around it here)
                 }
                 for (int c = 0; c < 2; c++) {
                     if (ic_unpaintUV(spS, cS, lx, ly, c, &cv[c])) continue;

@@ -244,6 +244,34 @@ struct InterpEngine {
             }
             k = b;
         }
+        if (!getenv("NOCURSMOOTH")) smoothCursorPath();
+    }
+    // The pointer's position is read when the desktop composes a frame, and that isn't in step with the capture: a pointer
+    // moving evenly is recorded 3, 8, 7, 4, 4, 8, 3 px apart. Drawn as it was recorded, its streak is bright where the steps
+    // are short and faint where they're long - lumps along it that read as separate pointers. Where it moves continuously
+    // (visible, no stop, no jump of its image's hotspot) its path is smoothed over +-2 frames (binomial weights): the same
+    // trajectory, even speed. Stops, starts and turns of a few frames stay as they were (a window of 5 can't span them).
+    void smoothCursorPath() {
+        const size_t n = curPath.size(); if (n < 5) return;
+        std::vector<ic_cursor> sm = curPath;
+        const int R = getenv("CURSM") ? atoi(getenv("CURSM")) : 2; std::vector<float> wt(2 * R + 1); float ws = 0;
+        for (int j = -R; j <= R; j++) { wt[j + R] = std::exp(-0.5f * (float)(j * j) / (0.25f * R * R + 0.25f)); ws += wt[j + R]; }
+        for (auto& v : wt) v /= ws;
+        for (size_t k = R; k + R < n; k++) {
+            bool ok = true; int still = 0;
+            for (size_t j = k - R; j <= k + R && ok; j++) {
+                if (!curPath[j].vis || !curSpr[j]) ok = false;
+                else if (j > k - R) {
+                    const float dx = curPath[j].x - curPath[j - 1].x, dy = curPath[j].y - curPath[j - 1].y;
+                    if (dx == 0 && dy == 0) still++;
+                    if (dx * dx + dy * dy > 400.f * 400.f) ok = false;   // a jump (teleport), not motion
+                }
+            }
+            if (!ok || still >= 2) continue;                           // a stop (or the start of one): as recorded
+            float x = 0, y = 0; for (int j = 0; j <= 2 * R; j++) { x += wt[j] * curPath[k - R + j].x; y += wt[j] * curPath[k - R + j].y; }
+            sm[k].x = x; sm[k].y = y;
+        }
+        curPath.swap(sm);
     }
     void cursorOf(int64_t pos, ic_cursor& c, uint64_t& sp) const {
         c = ic_cursor{0, 0, 0, 0, 0}; sp = 0;
@@ -285,6 +313,7 @@ struct InterpEngine {
         Pd prev = pend.empty() ? Pd{frames.back().buf, frames.back().pos} : pend.back();
         double md = 0;
         if (!be->meanDiff(prev.buf, buf, P, W, H, cursorRects(prev.pos, pos), md, sideDiff)) return fail("diff failed");
+        if (getenv("DEDUPDBG")) fprintf(stderr, "md %lld %.3f\n", (long long)pos, md);
         int range = st.dedupRange < 0 ? 32 : st.dedupRange;          // "unlimited": capped so held frames stay bounded
         if (st.dedup && range > 0 && md < st.dedupThreshold * 255.0) {
             pend.push_back({buf, pos});                                // wait: does a changed frame come within 'range'?
@@ -882,17 +911,20 @@ struct InterpEngine {
         if (q.dragDone || q.dslot < 0 || q.cut) { q.dragDone = true; return; }
         q.dragDone = true;
         int r = dragDecide(q);
+        if (getenv("DRAGDBG")) fprintf(stderr, "decide %lld-%lld r=%d drag=%d cand %d:(%d,%d)(%d,%d)(%d,%d)\n", (long long)q.p0, (long long)q.p1, r, (int)q.drag, q.dn, q.dc[0], q.dc[1], q.dc[2], q.dc[3], q.dc[4], q.dc[5]);
         // the step found in the pictures is the best rigid match of the whole window, so it may leave more unexplained: glass
         // (85% when the pair before was locked: a drag in progress keeps going - the step is still the best rigid match)
         // (WacOS's translucent sidebars show the wallpaper behind, which doesn't move with the window) - up to 45%
-        if (r == 1 && dragRefine(q)) { dragLoose = true; r = dragDecide(q); dragLoose = false; if (q.drag) dragRefined++; }
+        // (and a drag in progress whose pointer step found nothing near it - the pointer on a flat title bar - is measured too)
+        if ((r == 1 || (r == 0 && !q.drag && dragPrevOk && dragPrevEnd == q.p0)) && dragRefine(q)) { dragLoose = true; r = dragDecide(q); dragLoose = false; dragExact = false; if (q.drag) dragRefined++; }
+        dragExact = false;
         if (!q.drag) relDrag(q);
     }
     // The window's own step, found in the pictures: half-size luma of A and B (read back), the changed, textured pixels of A
     // around the pointer, matched into B over shifts up to +-512 px around the pointer's step (a robust sum: each pixel's
     // difference capped, so the background it uncovers can't outvote it) - at 1/8 size first, then +-6 half-px around the best.
     // Then the result and its +-1 px neighbours go through the same block check as a pointer step.
-    std::vector<uint8_t> dsA, dsB;
+    std::vector<uint8_t> dsA, dsB, fA, fB; bool dragExact = false;   // full-size bands for the exact step; the step being tried was measured exactly
     bool dragRefine(Pr& q) {
         const int BW = bw[0], BH = bh[0]; const size_t nb = (size_t)BW * BH;
         if (!q.dsad || L < 1) return false;
@@ -939,24 +971,39 @@ struct InterpEngine {
         for (int dy = py - R; dy <= py + R; dy += 2) for (int dx = px - R; dx <= px + R; dx += 2) { int c = cost(dx, dy, pts, stp, best); if (c < best) { best = c; bx = dx; by = dy; } }
         int fx = bx, fy = by; best = cost(bx, by, pts, 1, INT32_MAX);
         for (int dy = by - 6; dy <= by + 6; dy++) for (int dx = bx - 6; dx <= bx + 6; dx++) { int c = cost(dx, dy, pts, 1, best); if (c < best) { best = c; fx = dx; fy = dy; } }
-        // half-size steps are 2 px apart: thin text 1 px off already scores badly here, so the bar is loose; the full-size
-        // check below decides. Sub-pixel by a parabola through the neighbours, then the nearest full-size steps.
+        // half-size steps are 2 px apart: thin text 1 px off already scores badly here, so the bar is loose
         if (best > (int)pts.size() * 22) return prevOnly();               // no match at all: not one rigid thing
-        auto sub = [&](int cm, int c0, int cp) { const double d = cm - 2.0 * c0 + cp; return d > 0 ? std::max(-0.5, std::min(0.5, 0.5 * (cm - cp) / d)) : 0.0; };
-        const double fxs = fx + sub(cost(fx - 1, fy, pts, 1, INT32_MAX), best, cost(fx + 1, fy, pts, 1, INT32_MAX));
-        const double fys = fy + sub(cost(fx, fy - 1, pts, 1, INT32_MAX), best, cost(fx, fy + 1, pts, 1, INT32_MAX));
-        const double ex = fxs / k, ey = fys / k;                          // full size
-        const int mx = (int)std::lround(ex), my = (int)std::lround(ey);
-        if (!mx && !my) return prevOnly();
-        const int ax = ex >= mx ? 1 : -1, ay = ey >= my ? 1 : -1;        // the next nearest in each direction
-        // and the step the window took just before (a dragged window's speed changes little from one frame to the next): where
-        // glass or a shadow makes the pictures disagree, that is often the better one
-        int c[6] = {mx, my, mx + ax, my, mx, my + ay};
-        if (dragPrevOk && dragPrevEnd == q.p0 && (dragPrevDx != mx || dragPrevDy != my)) {
-            const double g = (double)(q.p1 - q.p0) / std::max<int64_t>(1, dragPrevLen);
-            c[4] = (int)std::lround(dragPrevDx * g); c[5] = (int)std::lround(dragPrevDy * g);
+        // the exact step at full size. The desktop moves a window by whole pixels, so the right step matches its pixels
+        // exactly (an encoder's noise apart) and every other one, even 1 px off, leaves its edges and text unexplained -
+        // which is what put copies of a dragged window apart: a step 1-2 px off still "mostly" explained it, and the
+        // two frames drawn towards each other by it disagreed. Searched +-3 px around the half-size match, around the
+        // window's step just before and around the pointer's step (whichever explains the most).
+        {
+            int minY = H, maxY = 0; for (int i : pts) { const int y = (i / w) * 2; minY = std::min(minY, y); maxY = std::max(maxY, y); }
+            const int ex0 = (int)std::lround(fx / k), ey0 = (int)std::lround(fy / k);
+            std::vector<std::pair<int, int>> starts = {{ex0, ey0}, {(int)std::lround(cb.x - ca.x), (int)std::lround(cb.y - ca.y)}};
+            if (dragPrevOk && dragPrevEnd == q.p0) { const double g = (double)(q.p1 - q.p0) / std::max<int64_t>(1, dragPrevLen); starts.push_back({(int)std::lround(dragPrevDx * g), (int)std::lround(dragPrevDy * g)}); }
+            int reach = 0; for (auto& st2 : starts) reach = std::max(reach, std::abs(st2.second));
+            const int Y0 = std::max(0, minY - reach - 8), Y1 = std::min(H, maxY + 2 + reach + 8);
+            if (Y1 - Y0 < 8) return prevOnly();
+            const size_t band = (size_t)(Y1 - Y0) * P; fA.resize(band); fB.resize(band);
+            if (!be->fieldCopy(5003, frameOf(q.p0) + (uint64_t)Y0 * P, band) || !be->fieldCopy(5004, frameOf(q.p1) + (uint64_t)Y0 * P, band) ||
+                !be->fieldRead(5003, fA.data(), band) || !be->fieldRead(5004, fB.data(), band)) return prevOnly();
+            std::vector<int> fp; fp.reserve(pts.size());               // the same points at full size (textured there too)
+            for (int i : pts) { const int X = (i % w) * 2, Y = (i / w) * 2 - Y0; if (X < 1 || X >= W - 1 || Y < 1 || Y >= Y1 - Y0 - 1) continue;
+                const int a0 = fA[(size_t)Y * P + X]; if (std::abs(a0 - fA[(size_t)Y * P + X + 1]) + std::abs(a0 - fA[(size_t)(Y + 1) * P + X]) < 12) continue; fp.push_back(Y * P + X); }
+            if (fp.size() < 40) return prevOnly();
+            auto fcost = [&](int dx, int dy, int lim) { int c = 0;
+                for (int i : fp) { const int X = i % P + dx, Y = i / P + dy;
+                    c += (X < 0 || Y < 0 || X >= W || Y >= Y1 - Y0) ? 30 : std::min(30, std::abs((int)fA[(size_t)i] - (int)fB[(size_t)Y * P + X])); if (c >= lim) return lim; }
+                return c; };
+            int bx2 = ex0, by2 = ey0, bc = INT32_MAX;
+            for (auto& st2 : starts) for (int dy = st2.second - 3; dy <= st2.second + 3; dy++) for (int dx = st2.first - 3; dx <= st2.first + 3; dx++) {
+                const int c = fcost(dx, dy, bc); if (c < bc) { bc = c; bx2 = dx; by2 = dy; } }
+            if (!bx2 && !by2) return prevOnly();
+            if (bc > (int)fp.size() * 8) return prevOnly();                   // nothing rigid moved that way (mean miss over 8 levels)
+            q.dc[0] = bx2; q.dc[1] = by2; q.dn = 1; dragExact = true;
         }
-        for (int j = 0; j < 6; j++) q.dc[j] = c[j]; q.dn = 3;
         if (!be->dragSad(frameOf(q.p0), frameOf(q.p1), P, W, H, q.dc, q.dn, q.dsad, BW, BH)) return false;
         return be->fieldCopy(q.dslot, q.dsad, nb * (q.dn + 1) * 2);
     }
@@ -976,9 +1023,13 @@ struct InterpEngine {
         const int Tm = 64 * 5, Tc = 64 * 4;
         auto core = [&](int bx, int by, int k) { int sd = S(bx, by, k), s0 = S(bx, by, n); return sd <= Tm && s0 >= 2 * sd + Tc && !underCur(bx, by); };   // the painted pointer itself is no evidence
         int best = -1, bestN = 0;
+        // where the evidence may be: next to the pointer; for a step measured exactly from the window itself, anywhere in
+        // the region it was measured in (the pointer can sit on a flat title bar with nothing to judge around it)
+        const int ex0 = dragExact ? std::max(0, std::min(dragBox[0], hx - 80)) : std::max(0, hx - 8), ey0 = dragExact ? std::max(0, std::min(dragBox[1], hy - 50)) : std::max(0, hy - 8);
+        const int ex1 = dragExact ? std::min(BW - 1, std::max(dragBox[2], hx + 80)) : std::min(BW - 1, hx + 8), ey1 = dragExact ? std::min(BH - 1, std::max(dragBox[3], hy + 50)) : std::min(BH - 1, hy + 8);
         for (int k = 0; k < n; k++) {
             int cnt = 0;
-            for (int by = std::max(0, hy - 8); by <= std::min(BH - 1, hy + 8); by++) for (int bx = std::max(0, hx - 8); bx <= std::min(BW - 1, hx + 8); bx++)
+            for (int by = ey0; by <= ey1; by++) for (int bx = ex0; bx <= ex1; bx++)
                 if (core(bx, by, k)) cnt++;
             if (cnt > bestN) { bestN = cnt; best = k; }
         }
@@ -994,6 +1045,9 @@ struct InterpEngine {
         std::vector<uint8_t> R(nb, 0); std::vector<int> st_; st_.reserve(256);
         for (int r = 1; r <= 8 && st_.empty(); r++)
             for (int by = std::max(0, hy - r); by <= std::min(BH - 1, hy + r); by++) for (int bx = std::max(0, hx - r); bx <= std::min(BW - 1, hx + r); bx++)
+                if (!R[(size_t)by * BW + bx] && core(bx, by, best)) { R[(size_t)by * BW + bx] = 2; st_.push_back(by * BW + bx); }
+        if (st_.empty() && dragExact)                                  // (measured: every block it explains in the region seeds the piece)
+            for (int by = ey0; by <= ey1; by++) for (int bx = ex0; bx <= ex1; bx++)
                 if (!R[(size_t)by * BW + bx] && core(bx, by, best)) { R[(size_t)by * BW + bx] = 2; st_.push_back(by * BW + bx); }
         while (!st_.empty()) {
             int i = st_.back(); st_.pop_back(); int bx = i % BW, by = i / BW;
@@ -1015,7 +1069,8 @@ struct InterpEngine {
                 R[j] = 2; cnt++; grew = true; x0 = std::min(x0, bx); y0 = std::min(y0, by); x1 = std::max(x1, bx); y1 = std::max(y1, by);
             }
         }
-        if (hx < x0 - 1 || hx > x1 + 1 || hy < y0 - 1 || hy > y1 + 1) return 0;   // a dragged thing is under the pointer (else: something else moving the same way)
+        const int pm = dragExact ? 12 : 1;                          // (a measured step: the pointer may hold the window by an edge just outside it)
+        if (hx < x0 - pm || hx > x1 + pm || hy < y0 - pm || hy > y1 + pm) return 0;   // a dragged thing is under the pointer (else: something else moving the same way)
         const int cx0 = x0, cy0 = y0, cx1 = x1, cy1 = y1;           // box of the clearly moving blocks
         // everything inside its box that the shift explains too: flat parts (a flat area matches any shift) and content that
         // happens to repeat at the shift (text, tiles: looks the same moved or not), and the pointer's own blocks
@@ -1074,9 +1129,11 @@ struct InterpEngine {
         // (inside the box only: its edges hold background the object uncovers or covers, which no shift explains)
         { int mov = 0, unexp = 0; const int ex = std::abs(dx) / 8 + 2, ey = std::abs(dy) / 8 + 2;
           for (int by = cy0 + ey; by <= cy1 - ey; by++) for (int bx = cx0 + ex; bx <= cx1 - ex; bx++) if (S(bx, by, n) >= Tc && !underCur(bx, by)) { mov++; if (S(bx, by, best) > Tm) unexp++; }
-          if (mov < 24 || unexp * 100 > mov * (dragLoose ? (dragPrevOk && dragPrevEnd == q.p0 ? 85 : 60) : 8)) { dragRejected++;   // (too little inside to judge: no lock on faith)
+          if (getenv("DRAGDBG")) fprintf(stderr, "  check %lld shift %d,%d mov %d unexp %d loose %d\n", (long long)q.p0, dx, dy, mov, unexp, (int)dragLoose);
+          if (mov < 24 || unexp * 100 > mov * (dragExact ? 25 : dragLoose ? (dragPrevOk && dragPrevEnd == q.p0 ? 85 : 60) : 8)) { dragRejected++;   // (too little inside to judge: no lock on faith)
                                                   if (q.dR) freeDR.push_back(q.dR); if (q.dM) freeDM.push_back(q.dM); q.dR = q.dM = 0;
                                                   dragBox[0] = cx0; dragBox[1] = cy0; dragBox[2] = cx1; dragBox[3] = cy1; return 1; } }
+        if (getenv("DRAGDBG")) fprintf(stderr, "drag %lld-%lld shift %d,%d loose %d\n", (long long)q.p0, (long long)q.p1, dx, dy, (int)dragLoose);
         q.ddx = dx; q.ddy = dy; q.drag = true; dragPairs++; dragPrevOk = true; dragPrevEnd = q.p1; dragPrevLen = q.p1 - q.p0; dragPrevDx = dx; dragPrevDy = dy;
         return 0;
     }
