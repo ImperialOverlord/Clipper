@@ -2,7 +2,7 @@
 
 A replay-buffer clipper, recorder, frame blender (motion blur) and clip editor for Windows 10/11.
 
-Clipper 2.0 is one exe, `ClipperApp.exe`, about 22 MB, with no installer or runtime. It's two parts:
+Clipper is one exe, `Clipper.exe`, about 22 MB, with no installer or runtime. It's two parts:
 
 - **The app** draws the window. It's written in Go with no cgo and no third-party modules, the same way AuralMix is built.
 - **The engine** does everything Clipper does: capture, encoding, the replay buffer, hotkeys, blending, exports, the editor
@@ -26,7 +26,7 @@ Clipper 2.0 is one exe, `ClipperApp.exe`, about 22 MB, with no installer or runt
 - [Licenses and credits](#licenses-and-credits)
 
 ## Quick start
-1. Run `ClipperApp.exe`. The first start unpacks the engine to `%LOCALAPPDATA%\Clipper\engine\`, which takes a moment once.
+1. Run `Clipper.exe`. The first start unpacks the engine to `%LOCALAPPDATA%\Clipper\engine\`, which takes a moment once.
 2. Open **Recording**. Pick the monitor, the frame rate and the clip length, set a hotkey, then press **Apply & restart**.
 3. Play. Press the clip hotkey (default **Alt+F10**) or **Save clip** at the top. The last *clip length* seconds are saved
    to your save folder as `Clip_YYYY-MM-DD_HH-MM-SS.mkv`.
@@ -48,6 +48,8 @@ Windows SmartScreen may warn on the first run because the exe isn't code-signed.
 - **Not supported:** hybrid-GPU laptops whose screen is wired to the integrated GPU.
 
 ## The window
+
+Closing the window sends Clipper to the tray, where it keeps recording and buffering. Click the tray icon to bring it back; right-click it for the glass menu: Open Clipper, Save replay, Start/Stop recording, Turn replay buffer on/off, and Exit (which closes Clipper for real).
 
 The window draws its own title bar (minimize, maximize and close in the top right), so the top strip follows every theme, true black on AMOLED Dark. Drag an empty part of the header to move the window and double-click it to maximize; the edges resize and Snap still works.
 A normal Windows window. Resize it to any size down to 900 x 600, maximize it, or snap it. The layout reflows as you drag,
@@ -379,7 +381,7 @@ That's where its stutter comes from.
 | Track WAVs for Resolve | `%TEMP%\Clipper\Audio tracks` |
 
 ## Troubleshooting
-- **"The classic Clipper window is open":** the engine and the classic `Clipper.exe` window can't run at the same time,
+- **"The classic Clipper window is open":** the engine and the classic `ClipperEngine.exe` window can't run at the same time,
   because they share hotkeys and the capture. Close the classic window and the app takes over within 2 s.
 - **Fewer frames than you set:** make the high-refresh monitor the primary display, keep Discord's window off a 60 Hz
   screen, and try Windows Graphics Capture.
@@ -388,8 +390,8 @@ That's where its stutter comes from.
 
 ## Building from source
 **Engine** (`src/`, C++17):
-- Linux: `sh build.sh` with [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on the `PATH`. It builds `Clipper.exe` and
-  then the app.
+- Linux: `sh build.sh` with [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on the `PATH`. It builds the engine, `ClipperEngine.exe`,
+  and then the app, `Clipper.exe`.
 - Windows: `build.bat` from an "x64 Native Tools" prompt. The MSVC build isn't tested and can't embed the AMD kernels, so AMD
   then blurs on the CPU.
 
@@ -400,16 +402,16 @@ That's where its stutter comes from.
 
 **App** (`app/`, Go 1.24+, pure Go):
 ```
-cp Clipper.exe app/engine/ClipperEngine.exe
-cd app && GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -H windowsgui" -o ../ClipperApp.exe .
+cp ClipperEngine.exe app/engine/ClipperEngine.exe
+cd app && GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -H windowsgui" -o ../Clipper.exe .
 ```
 - **Icon and manifest:** `app/rsrc_windows_amd64.syso`, made from `app/app.rc` with `windres`.
 - **Control ids:** `app/ids.go` has the engine's control ids, generated from `src/main.cpp`.
 - **Off Windows,** `go build` makes a tool that renders every page to PNG with sample data (`main_other.go`), for checking the
   layout.
 
-**Engine mode:** run `Clipper.exe --engine <token>`. It runs hidden and talks to the app through stdin/stdout and the shared
-memory `Local\ClipperEngine-<token>`; see `src/engine_ipc.h`. Started on its own, `Clipper.exe` is still the classic window.
+**Engine mode:** run `ClipperEngine.exe --engine <token>`. It runs hidden and talks to the app through stdin/stdout and the shared
+memory `Local\ClipperEngine-<token>`; see `src/engine_ipc.h`. Started on its own, `ClipperEngine.exe` is still the classic window.
 
 ## Licenses and credits
 - **Renderer and font reader:** `app/mdraw.go` and `app/mfont.go` come from AuralMix.
