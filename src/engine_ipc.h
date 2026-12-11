@@ -374,6 +374,7 @@ static void engCommand(const std::string& line) {
     const std::wstring& op = a[0];
     auto I = [&](size_t k) { return k < a.size() ? _wtoi(a[k].c_str()) : 0; };
     auto D = [&](size_t k) { return k < a.size() ? _wtof(a[k].c_str()) : 0.0; };
+    AllowSetForegroundWindow(ASFW_ANY);   // what a command opens (Explorer, a player, a question) may come to the front
     if (op == L"click") { const int id = I(1); HWND c = H(id); if (c && IsWindowEnabled(c)) engNotify(id, BN_CLICKED); }
     else if (op == L"set" && a.size() >= 3) {
         engSet(I(1), a[2]);
@@ -403,7 +404,9 @@ static void engCommand(const std::string& line) {
     else if (op == L"step") { if (g_ed.active) { edStop(); edSetPos(g_ed.pos + I(1), false); } }
     else if (op == L"play") { if (g_ed.active) edPlay(); }
     else if (op == L"stop") edStop();
-    else if (op == L"preview") { if (g_ed.active) edPreview(); }
+    else if (op == L"preview") { if (g_ed.active) edPreview(a.size() > 1 && D(1) > 0 ? D(1) : 2.5); }
+    else if (op == L"pvexport") edExportPreview();
+    else if (op == L"pvcancel") { g_ed.cancelPrev = true; edStop(); }   // the config window shut: no preview finishes and plays after it
     else if (op == L"queue") { if (g_ed.active) edQueue(); }
     else if (op == L"trk") edToggleTrack(I(1), I(2) != 0);
     else if (op == L"mono") {

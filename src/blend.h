@@ -293,22 +293,27 @@ struct MkvReader {
 // ------------------------------------------------------------------ cursor data stored in clips ("clipper-cursor.bin")
 // little-endian: "CLCU" v1 | srcW srcH encW encH dstX dstY dstW dstH | nShapes | shapes: id w h, w*h BGRA (straight), w*h invert |
 //                nSamples | samples: frame (int64, relative to clip start) x y shape vis [v2: raw mouse x y (int64 running totals)]
+//                [v3: flags, live pointer x y per sample] [v4: nPath | path: position (int64, millionths of a frame) x y - the live
+//                pointer at every mouse report (shape top-left, source pixels), so its path between frames is known]
 struct CursorData {
     struct Shape { int id = 0, w = 0, h = 0; std::vector<uint8_t> bgra, inv; };
-    struct Sample { int64_t frame; int x, y, shape, vis; int64_t rx = 0, ry = 0; int lx = INT32_MIN, ly = 0; };   // rx ry: raw mouse counts so far (v2+); lx ly: the live pointer (GetCursorPos, shape top-left) when the frame was taken (v3)
+    struct Sample { int64_t frame; int x, y, shape, vis; int64_t rx = 0, ry = 0; int lx = INT32_MIN, ly = 0; };
+    struct PathPt { int64_t pos; int x, y; };                          // pos: millionths of a source frame
+    std::vector<PathPt> path;   // rx ry: raw mouse counts so far (v2+); lx ly: the live pointer (GetCursorPos, shape top-left) when the frame was taken (v3)
     int srcW = 0, srcH = 0, encW = 0, encH = 0, dstX = 0, dstY = 0, dstW = 0, dstH = 0; bool hasRaw = false, hasLive = false;
     std::vector<Shape> shapes; std::vector<Sample> samples;
     static void put32(std::vector<uint8_t>& b, int32_t v) { for (int i = 0; i < 4; i++) b.push_back(uint8_t((uint32_t)v >> (8 * i))); }
     static void put64(std::vector<uint8_t>& b, int64_t v) { for (int i = 0; i < 8; i++) b.push_back(uint8_t((uint64_t)v >> (8 * i))); }
     std::vector<uint8_t> serialize() const {
-        const int ver = hasLive ? 3 : hasRaw ? 2 : 1;
+        const int ver = !path.empty() && hasLive ? 4 : hasLive ? 3 : hasRaw ? 2 : 1;
         std::vector<uint8_t> b = {'C', 'L', 'C', 'U'}; put32(b, ver);
         for (int v : {srcW, srcH, encW, encH, dstX, dstY, dstW, dstH}) put32(b, v);
         put32(b, (int)shapes.size());
         for (auto& s : shapes) { put32(b, s.id); put32(b, s.w); put32(b, s.h); b.insert(b.end(), s.bgra.begin(), s.bgra.end()); b.insert(b.end(), s.inv.begin(), s.inv.end()); }
         put32(b, (int)samples.size());
-        if (ver == 3) put32(b, hasRaw ? 1 : 0);
-        for (auto& s : samples) { put64(b, s.frame); put32(b, s.x); put32(b, s.y); put32(b, s.shape); put32(b, s.vis); if (ver >= 2) { put64(b, s.rx); put64(b, s.ry); } if (ver == 3) { put32(b, s.lx); put32(b, s.ly); } }
+        if (ver >= 3) put32(b, hasRaw ? 1 : 0);
+        for (auto& s : samples) { put64(b, s.frame); put32(b, s.x); put32(b, s.y); put32(b, s.shape); put32(b, s.vis); if (ver >= 2) { put64(b, s.rx); put64(b, s.ry); } if (ver >= 3) { put32(b, s.lx); put32(b, s.ly); } }
+        if (ver >= 4) { put32(b, (int)path.size()); for (auto& q : path) { put64(b, q.pos); put32(b, q.x); put32(b, q.y); } }
         return b;
     }
     bool parse(const std::vector<uint8_t>& b) {
@@ -316,7 +321,7 @@ struct CursorData {
         auto g32 = [&](int32_t& v) { if (p + 4 > b.size()) return false; uint32_t x = 0; for (int i = 0; i < 4; i++) x |= (uint32_t)b[p + i] << (8 * i); v = (int32_t)x; p += 4; return true; };
         auto g64 = [&](int64_t& v) { if (p + 8 > b.size()) return false; uint64_t x = 0; for (int i = 0; i < 8; i++) x |= (uint64_t)b[p + i] << (8 * i); v = (int64_t)x; p += 8; return true; };
         if (b.size() < 8 || memcmp(b.data(), "CLCU", 4)) return false; p = 4;
-        int32_t ver; if (!g32(ver) || ver < 1 || ver > 3) return false; hasRaw = ver >= 2; hasLive = ver == 3;
+        int32_t ver; if (!g32(ver) || ver < 1 || ver > 4) return false; hasRaw = ver >= 2; hasLive = ver >= 3;
         int32_t* f[8] = {&srcW, &srcH, &encW, &encH, &dstX, &dstY, &dstW, &dstH}; for (auto q : f) if (!g32(*q)) return false;
         int32_t ns; if (!g32(ns) || ns < 0 || ns > 4096) return false;
         for (int i = 0; i < ns; i++) {
@@ -326,9 +331,10 @@ struct CursorData {
             shapes.push_back(std::move(s));
         }
         int32_t nsm; if (!g32(nsm) || nsm < 0) return false;
-        if (ver == 3) { int32_t fl; if (!g32(fl)) return false; hasRaw = (fl & 1) != 0; }
+        if (ver >= 3) { int32_t fl; if (!g32(fl)) return false; hasRaw = (fl & 1) != 0; }
         for (int i = 0; i < nsm; i++) { Sample s; if (!g64(s.frame) || !g32(s.x) || !g32(s.y) || !g32(s.shape) || !g32(s.vis)) return false;
-            if (ver >= 2 && (!g64(s.rx) || !g64(s.ry))) return false; if (ver == 3 && (!g32(s.lx) || !g32(s.ly))) return false; samples.push_back(s); }
+            if (ver >= 2 && (!g64(s.rx) || !g64(s.ry))) return false; if (ver >= 3 && (!g32(s.lx) || !g32(s.ly))) return false; samples.push_back(s); }
+        if (ver >= 4) { int32_t np; if (g32(np) && np > 0) for (int i = 0; i < np; i++) { PathPt q; if (!g64(q.pos) || !g32(q.x) || !g32(q.y)) break; path.push_back(q); } }
         return srcW > 0 && srcH > 0 && dstW > 0 && dstH > 0;
     }
     // sprite for the interpolation kernels at video scale: premultiplied Y U V (BT.709 limited), alpha, invert
@@ -969,6 +975,8 @@ struct BlendCfg {
     BlurSettings blur; std::wstring suffix = L" (blur)";
     bool fps = false;                                                // first-person game: camera model always on
     bool autoBlur = false;                                           // best quality, slow (also: sharp detail - bicubic luma)
+    bool dynamicBlur = true;                                         // per output frame exposure (InterpEngine::dynAmount)
+    int camMode = 1; bool dragLock = true, evenTiming = true, hudSharp = true, linLight = false;   // the app's Clipper switches (they replace the config's clipper keys)
     bool autoConfig = false;                                         // blur amount, interpolated fps, dedup from the clip (AutoAnalysis)
     bool pathDebug = false;                                          // tint every pixel by how it was drawn (ic_path_tint)
     bool av1 = false;                                                // AV1 output when the GPU can (RTX 40+), else HEVC
@@ -1033,7 +1041,7 @@ struct ScopedTime { double& d; std::chrono::steady_clock::time_point s = std::ch
                     ~ScopedTime() { d += std::chrono::duration<double>(std::chrono::steady_clock::now() - s).count(); } };
 struct CudaBackend : ICBackend {
     CudaFunctions* cu = nullptr; CUmodule mod = nullptr; CUdeviceptr sharpPtr = 0; int sharpSet = -1;   // ic_g_sharp in the module
-    CUfunction fDown = nullptr, fMe = nullptr, fMed = nullptr, fSynth = nullptr, fFinal = nullptr, fDiff = nullptr, fBg = nullptr, fTiles = nullptr, fOccFill = nullptr, fDragSad = nullptr, fDragMask = nullptr, fWideClean = nullptr, fDragExt = nullptr, fCamFix = nullptr, fBlkTex = nullptr, fConf = nullptr, fSmooth = nullptr, fRefine = nullptr, fOvlC = nullptr, fOvlM = nullptr, fOvlF = nullptr, fOvlX = nullptr, fOvlFill = nullptr, fOvlCommit = nullptr, fOvlMerge = nullptr, fOvlDil = nullptr, fOvlMerge2 = nullptr, fBox = nullptr, fSynthF = nullptr, fOvlSelf = nullptr, fOvlScat = nullptr, fOvlBlk = nullptr, fBox2 = nullptr, fOvlLink = nullptr, fOvlScat3 = nullptr, fOvlBlk3 = nullptr, fOvlSharp = nullptr;
+    CUfunction fDown = nullptr, fMe = nullptr, fMed = nullptr, fSynth = nullptr, fFinal = nullptr, fDiff = nullptr, fBg = nullptr, fTiles = nullptr, fOccFill = nullptr, fDragSad = nullptr, fDragMask = nullptr, fWideClean = nullptr, fDragExt = nullptr, fCamFix = nullptr, fBlkTex = nullptr, fConf = nullptr, fSmooth = nullptr, fRefine = nullptr, fOvlC = nullptr, fOvlM = nullptr, fOvlF = nullptr, fOvlX = nullptr, fOvlFill = nullptr, fOvlCommit = nullptr, fOvlMerge = nullptr, fOvlDil = nullptr, fOvlMerge2 = nullptr, fBox = nullptr, fSynthF = nullptr, fOvlSelf = nullptr, fOvlScat = nullptr, fOvlBlk = nullptr, fBox2 = nullptr, fOvlLink = nullptr, fOvlScat3 = nullptr, fOvlBlk3 = nullptr, fOvlSharp = nullptr, fEdge = nullptr;
     CUdeviceptr diffBuf = 0; size_t diffCap = 0; std::vector<unsigned> diffHost;
     // sub-frame lists go through device memory (a by-value kernel argument this big would be copied by every thread)
     static const int kSlRing = 16; CUdeviceptr slRing = 0; int slNext = 0; CUdeviceptr doneBuf = 0;   // per quad: done by the lean kernel
@@ -1058,7 +1066,7 @@ struct CudaBackend : ICBackend {
                    evEl = R.elapsed ? hipElapsedWrap : nullptr; allocHost = (R.hostMalloc3 || R.hostMalloc2) && R.hostFree ? hipAllocHostWrap : nullptr; freeHost = R.hostFree ? hipFreeHostWrap : nullptr; }
         else if (HMODULE nm = GetModuleHandleW(L"nvcuda.dll")) { evEl = (PEvEl)(void*)GetProcAddress(nm, "cuEventElapsedTime");
             allocHost = (PAllocHost)(void*)GetProcAddress(nm, "cuMemAllocHost_v2"); freeHost = (PFreeHost)(void*)GetProcAddress(nm, "cuMemFreeHost"); }
-        if (!get(fDown, "k_down") || !get(fMe, "k_me") || !get(fMed, "k_median") || !get(fSynth, "k_synth") || !get(fFinal, "k_final") || !get(fDiff, "k_rowdiff") || !get(fBg, "k_bg") || !get(fTiles, "k_tiles") || !get(fOccFill, "k_occfill") || !get(fDragSad, "k_drag_sad") || !get(fDragMask, "k_drag_mask") || !get(fWideClean, "k_wide_clean") || !get(fDragExt, "k_drag_ext") || !get(fCamFix, "k_cam_fix") || !get(fBlkTex, "k_blk_tex") || !get(fConf, "k_conf") || !get(fSmooth, "k_smooth") || !get(fRefine, "k_refine") || !get(fOvlC, "k_ovl_count") || !get(fOvlM, "k_ovl_mask") || !get(fOvlF, "k_ovl_flag") || !get(fOvlX, "k_ovl_ctx") || !get(fOvlFill, "k_ovl_fill") || !get(fOvlCommit, "k_ovl_commit") || !get(fOvlMerge, "k_ovl_merge") || !get(fOvlDil, "k_ovl_dil") || !get(fOvlMerge2, "k_ovl_merge2") || !get(fBox, "k_box") || !get(fSynthF, "k_synth_fast") || !get(fOvlSelf, "k_ovl_self") || !get(fOvlScat, "k_ovl_scatter") || !get(fOvlBlk, "k_ovl_blkdil") || !get(fBox2, "k_box2") || !get(fOvlLink, "k_ovl_link") || !get(fOvlScat3, "k_ovl_scatter3") || !get(fOvlBlk3, "k_ovl_blkdil3") || !get(fOvlSharp, "k_ovl_sharp")) { err = "GPU kernels missing"; return false; }
+        if (!get(fDown, "k_down") || !get(fMe, "k_me") || !get(fMed, "k_median") || !get(fSynth, "k_synth") || !get(fFinal, "k_final") || !get(fDiff, "k_rowdiff") || !get(fBg, "k_bg") || !get(fTiles, "k_tiles") || !get(fOccFill, "k_occfill") || !get(fDragSad, "k_drag_sad") || !get(fDragMask, "k_drag_mask") || !get(fWideClean, "k_wide_clean") || !get(fDragExt, "k_drag_ext") || !get(fCamFix, "k_cam_fix") || !get(fBlkTex, "k_blk_tex") || !get(fConf, "k_conf") || !get(fSmooth, "k_smooth") || !get(fRefine, "k_refine") || !get(fOvlC, "k_ovl_count") || !get(fOvlM, "k_ovl_mask") || !get(fOvlF, "k_ovl_flag") || !get(fOvlX, "k_ovl_ctx") || !get(fOvlFill, "k_ovl_fill") || !get(fOvlCommit, "k_ovl_commit") || !get(fOvlMerge, "k_ovl_merge") || !get(fOvlDil, "k_ovl_dil") || !get(fOvlMerge2, "k_ovl_merge2") || !get(fBox, "k_box") || !get(fSynthF, "k_synth_fast") || !get(fOvlSelf, "k_ovl_self") || !get(fOvlScat, "k_ovl_scatter") || !get(fOvlBlk, "k_ovl_blkdil") || !get(fBox2, "k_box2") || !get(fOvlLink, "k_ovl_link") || !get(fOvlScat3, "k_ovl_scatter3") || !get(fOvlBlk3, "k_ovl_blkdil3") || !get(fOvlSharp, "k_ovl_sharp") || !get(fEdge, "k_edge_fix")) { err = "GPU kernels missing"; return false; }
         { size_t sz = 0; if (cu->cuModuleGetGlobal(&sharpPtr, &sz, mod, "ic_g_sharp") != CUDA_SUCCESS || sz != sizeof(int)) sharpPtr = 0; }   // sharp detail switch (0 at load)
         return true;
     }
@@ -1116,6 +1124,7 @@ struct CudaBackend : ICBackend {
         if (fEv[slot]) cu->cuEventSynchronize(fEv[slot]);             // the slot's previous copy (long done) is no longer needed
         return cu->cuMemcpyDtoHAsync(fHost[slot], (CUdeviceptr)fab, bytes, 0) == CUDA_SUCCESS && cu->cuEventRecord(fEv[slot], 0) == CUDA_SUCCESS;
     }
+    bool fieldReady(int slot) override { return slot >= 0 && slot < (int)fEv.size() && fEv[slot] && cu->cuEventQuery(fEv[slot]) == CUDA_SUCCESS; }
     bool fieldRead(int slot, void* dst, size_t bytes) override {
         if (slot < 0 || slot >= (int)fHost.size() || !fHost[slot] || fSize[slot] < bytes) return false;
         if (cu->cuEventSynchronize(fEv[slot]) != CUDA_SUCCESS) return false;
@@ -1136,6 +1145,7 @@ struct CudaBackend : ICBackend {
         void* a[] = {&A, &B, &p, &w, &h, &par, &pbw, &pbh, &out, &bw, &bh, &R, &lambda, &tf, &tbw, &tbh, &ls, &ts, &still, &ovl}; return launch(fMe, bw, bh, a);
     }
     bool median(uint64_t in, uint64_t out, int bw, int bh) override { void* a[] = {&in, &out, &bw, &bh}; return launch(fMed, bw, bh, a); }
+    bool edgeFix(uint64_t A, uint64_t B, int p, int w, int h, uint64_t in, uint64_t out, int bw, int bh, int mode, const int* vp, uint64_t other) override { int v0 = vp[0], v1 = vp[1], v2 = vp[2], v3 = vp[3], v4 = mode >= 2 ? vp[4] : 0, v5 = mode >= 2 ? vp[5] : 0; void* a[] = {&A, &B, &p, &w, &h, &in, &out, &bw, &bh, &mode, &v0, &v1, &v2, &v3, &other, &v4, &v5}; return launch(fEdge, bw, bh, a); }
     bool refine(uint64_t A, uint64_t B, int p, int w, int h, uint64_t f, uint64_t tiles, int sg, int bw, int bh, uint64_t ovl) override {
         void* a[] = {&A, &B, &p, &w, &h, &f, &tiles, &sg, &bw, &bh, &ovl}; return launch(fRefine, bw, bh, a);
     }
@@ -2086,6 +2096,7 @@ struct BlendRun {
         }
         // auto config: blur amount, interpolation, dedup from the clip (AutoAnalysis); the rest of the config as it is
         BlurSettings b = c.blur; std::string autoRep;
+        b.camModel = c.camMode; b.dragLock = c.dragLock; b.retime = !c.evenTiming; b.hudSharp = c.hudSharp; b.linearLight = c.linLight ? 1 : 0;
         if (c.autoConfig && !analyze(vids, feedFrom, feedTo, ps, lenSize, b, autoRep, progress)) return false;
 
         // Blur pipeline settings: interpolated fps, window = int(int(interp/out) * amount) (made odd), weights
@@ -2099,8 +2110,17 @@ struct BlendRun {
             if (pf > srcFps + 0.5) { preFps = pf; is.interpFps = std::max(is.interpFps, pf); }
         }
         int bf = 1;
-        if (b.blur && b.amount > 0) { int gap = (int)(is.interpFps / outFps); bf = (int)(gap * b.amount); if (bf < 1) bf = 1; if (bf % 2 == 0) bf++; }
+        // dynamic blur: the window is the full frame time (the most any frame can need); each output frame then takes as much of
+        // it as its own motion needs to leave no gap (InterpEngine::dynAmount), the blur amount being the least it gets
+        const bool dyn = c.dynamicBlur && b.blur && b.amount > 0 && is.interpFps > srcFps + 0.5;
+        const double amtWin = dyn ? 1.0 : b.amount;
+        if (b.blur && b.amount > 0) { int gap = (int)(is.interpFps / outFps); bf = (int)(gap * amtWin); if (bf < 1) bf = 1; if (bf % 2 == 0) bf++; }
         { std::string e8; if (!blurWeights(b, bf, is.weights, e8)) { err = std::wstring(e8.begin(), e8.end()); return false; } }
+        is.dynamic = dyn && bf > 1;
+        if (is.dynamic) {
+            is.dynFloor = c.autoConfig ? 0.3 : std::min(1.0, b.amount);
+            is.weightsFor = [b](int n, std::vector<double>& w) { std::string e; if (!blurWeights(b, n, w, e) || w.empty()) w.assign((size_t)n, 1.0 / n); };
+        }
         is.hq = c.autoBlur; is.overlayDebug = b.overlayDebug; is.hudSharp = b.hudSharp; is.retime = b.retime; is.dragLock = b.dragLock; is.camModel = b.camModel; is.linear = b.linearLight > 0; is.linearMode = b.linearLight;
         is.continuous = b.blur && b.amount > 0 && bf > 1;   // gap-free blur only when blurring; otherwise frames stay sharp
         is.dedup = b.deduplicate; is.dedupRange = b.dedupRange; is.dedupThreshold = b.dedupThreshold;
@@ -2148,7 +2168,7 @@ struct BlendRun {
               }
           } }
         // FPS game: the camera model on at every frame rate (first-person turns: the edges move faster than the middle)
-        if (c.fps) is.camModel = 2;
+        if (c.fps && is.camModel) is.camModel = 2;
         // Auto blur: everything for the best result, speed second - candidate motions at every motion edge, a wider final motion
         // search, half-pixel sample spacing, camera model wherever the picture shows one turn (FPS game: always), mouse data if
         // the clip has it. The rest is decided from the clip as it goes (timing, drags, HUD, duplicates) and reported below.
@@ -2167,6 +2187,15 @@ struct BlendRun {
             }
             if (F0 > 0) { size_t k = (size_t)std::min<int64_t>(F0, (int64_t)mx.size()); mx.erase(mx.begin(), mx.begin() + k); my.erase(my.begin(), my.begin() + k); }
             eng->setMouse(mx, my);
+        }
+        if (hasCur && !curd.path.empty()) {                                // the pointer at every mouse report: its path between frames
+            std::vector<double> pp; std::vector<float> px, py; pp.reserve(curd.path.size()); px.reserve(curd.path.size()); py.reserve(curd.path.size());
+            const double sx = (double)curd.dstW / curd.srcW, sy = (double)curd.dstH / curd.srcH;
+            for (auto& q : curd.path) {
+                const double f = q.pos / 1e6 - (double)F0; if (f < -2) continue;
+                pp.push_back(f); px.push_back((float)(curd.dstX + q.x * sx)); py.push_back((float)(curd.dstY + q.y * sy));
+            }
+            eng->setCursorFine(pp, px, py);
         }
         if (hasCur && curd.hasLive) {                                      // the live pointer per source frame (drag candidates)
             std::vector<ic_cursor> lv(sampleAt.size(), ic_cursor{0, 0, 0, 0, 0});

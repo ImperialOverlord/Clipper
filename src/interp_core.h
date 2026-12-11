@@ -303,6 +303,191 @@ IC_HD void ic_conf_block(const ic_u8* A, const ic_u8* B, int p, int w, int h, co
     float c = 1.f - (m - lo) / (hi - lo); c = c < 0.f ? 0.f : (c > 1.f ? 1.f : c);
     out[by * bw + bx] = (ic_u8)(c * 255.f + 0.5f);
 }
+// ---- the picture's edges. Where the camera turns, new content comes in at one edge and leaves at the other: there the block
+// search has nothing to find (its match lies outside the other frame), and whatever look-alike it settles on warps and smears
+// the edge (the classic bubbly, stretched border of interpolated turns). The motion there is the motion just inside, carried
+// on to the edge: the field is continued from the first blocks inward whose own match lies inside the frame (their value,
+// and the trend between them and the ones two further in), along each row from the left / right edge and each column from
+// the top / bottom. A block takes the continued motion only where that motion really does reach outside the other frame
+// (content arriving / leaving) and its own motion matches badly - so a gun, a hand or a HUD at the edge that holds still on
+// screen (and matches) keeps its own. mode 1: copy in -> out (the fix is written to a scratch field, then copied back).
+IC_HD void ic_edge_vec(const short* F, int bw, int bh, int bx, int by, float* vx, float* vy) {
+    // median of the block and its neighbours across the row/column it isn't scanned along (robust to one stray block)
+    float xs[3], ys[3]; int n = 0;
+    for (int o = -1; o <= 1; o++) { int yy = ic_clampi(by + o, 0, bh - 1); xs[n] = F[2 * (yy * bw + bx)]; ys[n] = F[2 * (yy * bw + bx) + 1]; n++; }
+    float a = xs[0], b = xs[1], c = xs[2]; *vx = a > b ? (b > c ? b : (a > c ? c : a)) : (a > c ? a : (b > c ? c : b));
+    a = ys[0]; b = ys[1]; c = ys[2]; *vy = a > b ? (b > c ? b : (a > c ? c : a)) : (a > c ? a : (b > c ? c : b));
+}
+IC_HD void ic_edge_vecv(const short* F, int bw, int bh, int bx, int by, float* vx, float* vy) {
+    float xs[3], ys[3]; int n = 0;
+    for (int o = -1; o <= 1; o++) { int xx = ic_clampi(bx + o, 0, bw - 1); xs[n] = F[2 * (by * bw + xx)]; ys[n] = F[2 * (by * bw + xx) + 1]; n++; }
+    float a = xs[0], b = xs[1], c = xs[2]; *vx = a > b ? (b > c ? b : (a > c ? c : a)) : (a > c ? a : (b > c ? c : b));
+    a = ys[0]; b = ys[1]; c = ys[2]; *vy = a > b ? (b > c ? b : (a > c ? c : a)) : (a > c ? a : (b > c ? c : b));
+}
+// ---- repeating textures. Sand, grass, bricks, tiles: an 8x8 block of a pattern that repeats every 16 px matches itself
+// 16 px further on just as well, and in fast motion the search lands on such a copy - neighbouring blocks on different copies
+// (the field shows jumps of exactly 16, 32, 48 px), and the in-between frames bubble and warp. A bigger window sees what an 8x8
+// block can't (the pattern's irregularities, a shadow, an edge), so each block's motion is decided again among a few
+// candidates - its own, the backward field's at its match, its neighbours' two and four blocks away, the median around it -
+// by the match over a 32x32 window round the block (every 2nd pixel), with a small pull towards the median around it.
+IC_HD int ic_min2(int a, int b) { return a < b ? a : b; }
+IC_HD int ic_sad32(const ic_u8* A, const ic_u8* B, int p, int w, int h, int cx, int cy, int vx, int vy, int best) {
+    int s = 0;
+    for (int yy = -15; yy < 16; yy += 2) {
+        const int ay = ic_clampi(cy + yy, 0, h - 1), by2 = ic_clampi(cy + yy + vy, 0, h - 1);
+        for (int xx = -15; xx < 16; xx += 2) {
+            const int ax = ic_clampi(cx + xx, 0, w - 1), bx2 = ic_clampi(cx + xx + vx, 0, w - 1);
+            s += ic_absi((int)A[(long long)ay * p + ax] - (int)B[(long long)by2 * p + bx2]);
+        }
+        if (s >= best) return s;
+    }
+    return s;
+}
+// ---- where the motion can't be told. At low frame rates a big turn over plain ground (sand, grass, water, a wall) has no
+// one answer: every block finds a different copy of the pattern, the two fields disagree, and the in-between frames bubble
+// where a shadow or an edge crosses that patchwork. A block whose forward and backward motion don't meet again
+// (A -> B -> back to A misses) takes the median of the blocks around it that do (up to 12 blocks away) - one smooth motion for the
+// whole plain stretch, so edges crossing it move as one piece and blur into clean streaks; with none around, the picture's
+// overall motion.
+IC_HD bool ic_fb_ok(const short* f, const short* g, int bw, int bh, int x, int y) {
+    const int vx = f[2 * (y * bw + x)], vy = f[2 * (y * bw + x) + 1];
+    const int tx = ic_clampi((x * 8 + 4 + vx) >> 3, 0, bw - 1), ty = ic_clampi((y * 8 + 4 + vy) >> 3, 0, bh - 1);
+    const int e = ic_absi(vx + g[2 * (ty * bw + tx)]) + ic_absi(vy + g[2 * (ty * bw + tx) + 1]);
+    return e * 20 <= 60 + 3 * (ic_absi(vx) + ic_absi(vy));
+}
+IC_HD void ic_fb_fill_block(const short* in, const short* other, short* out, int bw, int bh, int bx, int by, int gvx, int gvy) {
+    const int i = by * bw + bx;
+    out[2 * i] = in[2 * i]; out[2 * i + 1] = in[2 * i + 1];
+    if (ic_fb_ok(in, other, bw, bh, bx, by)) return;
+    short mx[49], my[49]; int n = 0;
+    for (int dy = -12; dy <= 12; dy += 4) for (int dx = -12; dx <= 12; dx += 4) {
+        const int xx = bx + dx, yy = by + dy;
+        if (xx < 0 || yy < 0 || xx >= bw || yy >= bh || !ic_fb_ok(in, other, bw, bh, xx, yy)) continue;
+        mx[n] = in[2 * (yy * bw + xx)]; my[n] = in[2 * (yy * bw + xx) + 1]; n++;
+    }
+    if (n < 3) { out[2 * i] = (short)gvx; out[2 * i + 1] = (short)gvy; return; }
+    for (int a = 1; a < n; a++) { short t = mx[a]; int b = a - 1; while (b >= 0 && mx[b] > t) { mx[b + 1] = mx[b]; b--; } mx[b + 1] = t; }
+    for (int a = 1; a < n; a++) { short t = my[a]; int b = a - 1; while (b >= 0 && my[b] > t) { my[b + 1] = my[b]; b--; } my[b + 1] = t; }
+    out[2 * i] = mx[n / 2]; out[2 * i + 1] = my[n / 2];
+}
+IC_HD void ic_alias_fix_block(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* in, const short* other, short* out, int bw, int bh, int bx, int by, int gvx, int gvy,
+                                int vx0 = 0, int vy0 = 0, int vx1 = 1 << 20, int vy1 = 1 << 20) {
+    const int i = by * bw + bx;
+    const int ox = in[2 * i], oy = in[2 * i + 1];
+    out[2 * i] = (short)ox; out[2 * i + 1] = (short)oy;
+    // what the region does: the median over 15x15 blocks (every 3rd) - smooth where the blocks themselves jump between copies
+    short mx[25], my[25]; int n = 0;
+    for (int dy = -6; dy <= 6; dy += 3) for (int dx = -6; dx <= 6; dx += 3) {
+        const int xx = ic_clampi(bx + dx, 0, bw - 1), yy = ic_clampi(by + dy, 0, bh - 1);
+        mx[n] = in[2 * (yy * bw + xx)]; my[n] = in[2 * (yy * bw + xx) + 1]; n++;
+    }
+    for (int a = 1; a < n; a++) { short t = mx[a]; int b = a - 1; while (b >= 0 && mx[b] > t) { mx[b + 1] = mx[b]; b--; } mx[b + 1] = t; }
+    for (int a = 1; a < n; a++) { short t = my[a]; int b = a - 1; while (b >= 0 && my[b] > t) { my[b + 1] = my[b]; b--; } my[b + 1] = t; }
+    const int medx = mx[n / 2], medy = my[n / 2];
+    int cvx[24], cvy[24], nc = 0;
+    auto add = [&](int x, int y) { for (int k = 0; k < nc; k++) if (cvx[k] == x && cvy[k] == y) return; if (nc < 24) { cvx[nc] = x; cvy[nc] = y; nc++; } };
+    add(ox, oy);
+    for (int r = 0; r <= 4; r += 2) {                                 // the region's and the picture's motion, and a little around them
+        add(medx + r, medy); add(medx - r, medy); add(medx, medy + r); add(medx, medy - r);
+        add(gvx + r, gvy); add(gvx - r, gvy); add(gvx, gvy + r); add(gvx, gvy - r);
+    }
+    {   // the backward field where this block lands: its reverse
+        const int tx = ic_clampi((bx * 8 + 4 + ox) / 8, 0, bw - 1), ty = ic_clampi((by * 8 + 4 + oy) / 8, 0, bh - 1);
+        add(-other[2 * (ty * bw + tx)], -other[2 * (ty * bw + tx) + 1]);
+    }
+    const int nb[4][2] = {{-3, 0}, {3, 0}, {0, -3}, {0, 3}};
+    for (int k = 0; k < 4; k++) { const int xx = ic_clampi(bx + nb[k][0], 0, bw - 1), yy = ic_clampi(by + nb[k][1], 0, bh - 1); add(in[2 * (yy * bw + xx)], in[2 * (yy * bw + xx) + 1]); }
+    const int cx = bx * 8 + 4, cy = by * 8 + 4;
+    // the match over 32x32 plus a pull towards the region's motion: a jump to another copy of the pattern costs as much as a
+    // clearly worse match, so the region stays in one piece; real separate motion (an edge, a mob) still wins by its match
+    // a block of the picture never takes its content from the bars round it (a taskbar, a window border): that's the smear
+    // of dark blobs dragged into the game along the bottom
+    const bool inside = cx >= vx0 && cx < vx1 && cy >= vy0 && cy < vy1;
+    auto cost = [&](int vx, int vy, int lim) {
+        if (inside && (cx + vx < vx0 - 2 || cx + vx >= vx1 + 2 || cy + vy < vy0 - 2 || cy + vy >= vy1 + 2)) return lim;
+        const int dev = ic_min2(ic_absi(vx - medx) + ic_absi(vy - medy), ic_absi(vx - gvx) + ic_absi(vy - gvy));
+        const int pen = 12 * ic_min2(dev, 64);
+        return pen >= lim ? lim : pen + ic_sad32(A, B, p, w, h, cx, cy, vx, vy, lim - pen);
+    };
+    int best = cost(ox, oy, (1 << 30) - 1), bvx = ox, bvy = oy;
+    if (best == (1 << 30) - 1) { bvx = medx; bvy = medy; best = cost(medx, medy, (1 << 30) - 1); if (best == (1 << 30) - 1) { bvx = 0; bvy = 0; } }
+    for (int k = 1; k < nc; k++) { const int c = cost(cvx[k], cvy[k], best); if (c < best) { best = c; bvx = cvx[k]; bvy = cvy[k]; } }
+    out[2 * i] = (short)bvx; out[2 * i + 1] = (short)bvy;
+}
+IC_HD void ic_edge_fix_block(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* in, short* out, int bw, int bh, int bx, int by, int mode,
+                             int vx0, int vy0, int vx1, int vy1) {
+    // (vx0, vy0) - (vx1, vy1): the moving part of the picture in pixels - the frame, less still bars along its sides (a taskbar,
+    // a title bar, the black or desktop round a windowed game): content goes under those exactly as past the frame's edge
+    const int i = by * bw + bx;
+    out[2 * i] = in[2 * i]; out[2 * i + 1] = in[2 * i + 1];
+    if (mode == 1) return;
+    const int x0 = bx * 8, y0 = by * 8;
+    if (x0 < vx0 || y0 < vy0 || x0 + 8 > vx1 || y0 + 8 > vy1) return;   // in a bar: its own (still) motion
+    const int cb0 = (vx0 + 7) / 8, cb1 = vx1 / 8 - 1, rb0 = (vy0 + 7) / 8, rb1 = vy1 / 8 - 1;   // the blocks inside
+    if (cb1 - cb0 < 8 || rb1 - rb0 < 8) return;
+    const float fx0 = (float)vx0, fy0 = (float)vy0, fx1 = (float)vx1, fy1 = (float)vy1;
+    float ox = in[2 * i], oy = in[2 * i + 1];
+    float ex = ox, ey = oy; bool have = false;
+    const int RX = (cb1 - cb0) / 3, RY = (rb1 - rb0) / 3;
+    if (bx - cb0 < RX) {                                            // from the left edge
+        for (int k = bx + 1; k < bx + RX && k + 2 <= cb1; k++) {
+            float ux, uy; ic_edge_vec(in, bw, bh, k, by, &ux, &uy);
+            if (8 * k + ux < fx0 || 8 * k + 8 + ux > fx1) continue;   // its own match is outside too: further in
+            float wx, wy; ic_edge_vec(in, bw, bh, k + 2, by, &wx, &wy);
+            float sx = ic_clampf((ux - wx) * 0.5f, -1.5f, 1.5f), sy = ic_clampf((uy - wy) * 0.5f, -1.5f, 1.5f);
+            float cx = ux + sx * (float)(k - bx), cy = uy + sy * (float)(k - bx);
+            if ((float)x0 + cx < fx0) { ex = cx; ey = cy; have = true; }   // it reaches outside the other frame
+            break;
+        }
+    }
+    if (!have && cb1 - bx < RX) {                                   // from the right edge
+        for (int k = bx - 1; k > bx - RX && k - 2 >= cb0; k--) {
+            float ux, uy; ic_edge_vec(in, bw, bh, k, by, &ux, &uy);
+            if (8 * k + ux < fx0 || 8 * k + 8 + ux > fx1) continue;
+            float wx, wy; ic_edge_vec(in, bw, bh, k - 2, by, &wx, &wy);
+            float sx = ic_clampf((ux - wx) * 0.5f, -1.5f, 1.5f), sy = ic_clampf((uy - wy) * 0.5f, -1.5f, 1.5f);
+            float cx = ux + sx * (float)(bx - k), cy = uy + sy * (float)(bx - k);
+            if ((float)x0 + 8.f + cx > fx1) { ex = cx; ey = cy; have = true; }
+            break;
+        }
+    }
+    if (by - rb0 < RY) {                                            // from the top edge (a turn up / down)
+        for (int k = by + 1; k < by + RY && k + 2 <= rb1; k++) {
+            float ux, uy; ic_edge_vecv(in, bw, bh, bx, k, &ux, &uy);
+            if (8 * k + uy < fy0 || 8 * k + 8 + uy > fy1) continue;
+            float wx, wy; ic_edge_vecv(in, bw, bh, bx, k + 2, &wx, &wy);
+            float sx = ic_clampf((ux - wx) * 0.5f, -1.5f, 1.5f), sy = ic_clampf((uy - wy) * 0.5f, -1.5f, 1.5f);
+            float cx = ux + sx * (float)(k - by), cy = uy + sy * (float)(k - by);
+            if ((float)y0 + cy < fy0) { if (!have) { ex = cx; ey = cy; } else { ey = cy; } have = true; }
+            break;
+        }
+    } else if (rb1 - by < RY) {                                     // from the bottom edge
+        for (int k = by - 1; k > by - RY && k - 2 >= rb0; k--) {
+            float ux, uy; ic_edge_vecv(in, bw, bh, bx, k, &ux, &uy);
+            if (8 * k + uy < fy0 || 8 * k + 8 + uy > fy1) continue;
+            float wx, wy; ic_edge_vecv(in, bw, bh, bx, k - 2, &wx, &wy);
+            float sx = ic_clampf((ux - wx) * 0.5f, -1.5f, 1.5f), sy = ic_clampf((uy - wy) * 0.5f, -1.5f, 1.5f);
+            float cx = ux + sx * (float)(by - k), cy = uy + sy * (float)(by - k);
+            if ((float)y0 + 8.f + cy > fy1) { if (!have) { ex = cx; ey = cy; } else { ey = cy; } have = true; }
+            break;
+        }
+    }
+    if (!have) return;
+    // its own motion: kept if it matches (something holding still at the edge, or a real local motion); its match quality is
+    // judged against the block's own detail (a flat block matches anything)
+    int gs = 0;
+    for (int yy = 0; yy < 8; yy++) for (int xx = 0; xx < 8; xx++) {
+        int x = ic_clampi(x0 + xx, 0, w - 1), y = ic_clampi(y0 + yy, 0, h - 1), a = A[(long long)y * p + x];
+        gs += ic_absi(a - (int)A[(long long)y * p + ic_clampi(x + 1, 0, w - 1)]) + ic_absi(a - (int)A[(long long)ic_clampi(y + 1, 0, h - 1) * p + x]);
+    }
+    const int ivx = (int)ox, ivy = (int)oy;
+    const bool ownIn = x0 + ivx >= vx0 && y0 + ivy >= vy0 && x0 + 8 + ivx <= vx1 && y0 + 8 + ivy <= vy1;
+    const int sad = ic_sad8(A, B, p, w, h, x0, y0, ivx, ivy, 1 << 30);
+    const float m = sad * (1.f / 64.f), g = gs * (1.f / 128.f);
+    const bool good = ownIn && m < 4.f + 0.35f * g;
+    if (good && ic_absf(ox - ex) + ic_absf(oy - ey) > 2.f) return;   // a match of its own, different from the turn: keep it
+    out[2 * i] = (short)(ex + (ex >= 0.f ? 0.5f : -0.5f)); out[2 * i + 1] = (short)(ey + (ey >= 0.f ? 0.5f : -0.5f));
+}
 // the fallback motion: each block's motion averaged with its neighbours' (5x5 blocks, weighted by their confidence, so bad
 // blocks don't pollute it) - smooth, so it can't make block edges, and still following the scene (a camera turn keeps streaking)
 IC_HD void ic_smooth_block(const short* F, const ic_u8* C, int bw, int bh, int bx, int by, short* out) {
@@ -1029,6 +1214,18 @@ IC_HD int ic_ovl_unapply(const ic_u8* M, int w, int h, float x, float y, float* 
 }
 // bilinear fetch of the background only: each of the 4 source pixels that is overlay is either seen through (reversible
 // overlay: the hidden background recovered) or left out; *q = how much of the fetch is background (0..1)
+// ic_bg_along: the picture where the motion leaves the moving part of the frame. A sample that lands inside a static
+// overlay (a taskbar, a title bar, a bar round a windowed game) has no background there in that frame - it went under the
+// overlay, exactly like content leaving past the frame's own edge. The nearest point back along the motion (from (x0, y0),
+// the pixel drawn, towards (x, y)) that isn't overlay is what continues the content to the edge - the same as at the
+// frame's border - instead of the overlay's colour pulled into the picture (dark bubbles along a taskbar). *q: 1 found.
+IC_HD float ic_bg_along(const ic_u8* F, int pitch, const ic_u8* M, int w, int h, float x0, float y0, float x, float y, float* q) {
+    for (int k = 7; k >= 0; k--) {
+        const float u = (float)k * (1.f / 8.f), px = x0 + (x - x0) * u, py = y0 + (y - y0) * u;
+        if (ic_mskv(M, w, h, px, py) <= 0.f && ic_mskv(M, w, h, px + 1.f, py + 1.f) <= 0.f) { *q = 1.f; return ic_bilin(F, pitch, w, h, px, py); }
+    }
+    *q = 0.f; return ic_bilin(F, pitch, w, h, x, y);
+}
 IC_HD float ic_bilin_bg(const ic_u8* F, int pitch, const ic_u8* M, int w, int h, float x, float y, float* q) {
     x = x < 0.f ? 0.f : (x > (float)(w - 1) ? (float)(w - 1) : x); y = y < 0.f ? 0.f : (y > (float)(h - 1) ? (float)(h - 1) : y);
     int x0 = (int)x, y0 = (int)y, x1 = x0 + 1 < w ? x0 + 1 : x0, y1 = y0 + 1 < h ? y0 + 1 : y0; float fx = x - x0, fy = y - y0;
@@ -1211,6 +1408,11 @@ IC_HD float ic_warp_dir(const ic_u8* A, const ic_u8* B, const ic_u8* Auv, const 
             if (!curRep) { a = a2; b = b2; }
             float wa = bs * qa, wb = bt * qb, ws = wa + wb;
             if (ws > 1e-3f) { e += (qa < qb ? qa : qb) * ic_absf(a - b); yv[i] = (wa * a + wb * b) / ws; continue; }
+            if (ic_mskv(msk, w, h, x, y) <= 0.f) {                 // both went under the overlay: carried on to its edge, as at the frame's border
+                float ra, rb, a3 = ic_bg_along(A, p, msk, w, h, x, y, x - t * vx, y - t * vy, &ra), b3 = ic_bg_along(B, p, msk, w, h, x, y, x + s * vx, y + s * vy, &rb);
+                float wa3 = bs * ra, wb3 = bt * rb, ws3 = wa3 + wb3;
+                if (ws3 > 1e-3f) { yv[i] = (wa3 * a3 + wb3 * b3) / ws3; e += ic_absf(a3 - b3); continue; }
+            }
         }
         e += ic_absf(a - b); yv[i] = bs * a + bt * b;
     }
@@ -1232,6 +1434,15 @@ IC_HD float ic_warp_dir(const ic_u8* A, const ic_u8* B, const ic_u8* Auv, const 
             if (mb > 0.f && ic_ovl_unapply(msk, w, h, lx + s * vx, ly + s * vy, &r) < 0) { b += mb * (256.f - 2.f * b); mb = 0.f; }
             float wa = bs * (1.f - ma), wb = bt * (1.f - mb), ws = wa + wb;
             if ((ma > 0.f || mb > 0.f) && ws > 1e-3f) { cv[c] = (wa * a + wb * b) / ws; continue; }
+            if (ma > 0.f && mb > 0.f && ic_mskv(msk, w, h, lx, ly) <= 0.f) {   // both under the overlay: carried on to its edge (ic_bg_along)
+                float sa = 0.f, sb = 0.f, a3 = a, b3 = b;
+                for (int k = 7; k >= 0 && sa == 0.f; k--) { const float u = k * (1.f / 8.f), px = lx - t * vx * u, py = ly - t * vy * u;
+                    if (ic_mskv(msk, w, h, px, py) <= 0.f) { a3 = ic_bilinUV(Auv, p, cw, ch, px * 0.5f - 0.25f, py * 0.5f - 0.25f, c); sa = 1.f; } }
+                for (int k = 7; k >= 0 && sb == 0.f; k--) { const float u = k * (1.f / 8.f), px = lx + s * vx * u, py = ly + s * vy * u;
+                    if (ic_mskv(msk, w, h, px, py) <= 0.f) { b3 = ic_bilinUV(Buv, p, cw, ch, px * 0.5f - 0.25f, py * 0.5f - 0.25f, c); sb = 1.f; } }
+                const float w3a = bs * sa, w3b = bt * sb;
+                if (w3a + w3b > 1e-3f) { cv[c] = (w3a * a3 + w3b * b3) / (w3a + w3b); continue; }
+            }
         }
         cv[c] = bs * a + bt * b;
     }
@@ -1315,6 +1526,25 @@ IC_HD int ic_occ_cands(const ic_occ* o, int qx, int qy, float v1x, float v1y, fl
 // sits where both real frames show background, so the pixel's own motion estimate misses it. Every nearby motion is tried:
 // does the block it would come from (A at x - t v, B at x + s v) really move that way, and do A and B agree along it? The
 // candidates are mixed smoothly by that score, which draws the object along its path instead of only where the frames have it.
+// ic_side_k: which frames can show a pixel moving by v. The motion found where its sample lands in A (and in B) should be
+// about v: where it's something else entirely - a still taskbar, title bar, hotbar or hand on screen, while the world moves
+// under it - the content went under that layer in that frame and the sample there shows the layer, not the content. Like a
+// sample past the frame's edge, that side is left out and the other frame shows the pixel alone (both sides off: no
+// information - both kept). Loose on purpose (it only acts on clearly different motion, so a noisy field changes nothing).
+IC_HD void ic_side_k(const short* fab, const short* fba, int bw, int bh, int qx, int qy, float t, float vx, float vy, float* kA, float* kB) {
+    float cx = 2.f * qx + 0.5f, cy = 2.f * qy + 0.5f, s = 1.f - t, ax, ay, bx, by;
+    ic_vec_nn(fab, bw, bh, cx - t * vx, cy - t * vy, &ax, &ay);
+    ic_vec_nn(fba, bw, bh, cx + s * vx, cy + s * vy, &bx, &by); bx = -bx; by = -by;
+    float m = ic_absf(vx) > ic_absf(vy) ? ic_absf(vx) : ic_absf(vy);
+    if (m < 4.f) { *kA = *kB = 1.f; return; }                      // slow: nothing goes far under anything
+    float tol = 3.f + 0.3f * m;
+    float da = ic_absf(ax - vx) > ic_absf(ay - vy) ? ic_absf(ax - vx) : ic_absf(ay - vy);
+    float db = ic_absf(bx - vx) > ic_absf(by - vy) ? ic_absf(bx - vx) : ic_absf(by - vy);
+    float a = 2.f - da / tol, b = 2.f - db / tol;                  // 1 up to tol, 0 from 2 tol
+    a = a < 0.f ? 0.f : (a > 1.f ? 1.f : a); b = b < 0.f ? 0.f : (b > 1.f ? 1.f : b);
+    if (a + b < 0.05f) { *kA = *kB = 1.f; return; }
+    *kA = 0.02f + a; *kB = 0.02f + b;
+}
 IC_HD void ic_warp_sel(const ic_u8* A, const ic_u8* B, const ic_u8* Auv, const ic_u8* Buv, const ic_u8* bg, const ic_u8* BGuv,
                        int p, int w, int h, int qx, int qy, float t, const float* cvx, const float* cvy, int nc,
                        const short* fab, const short* fba, int bw, int bh,
@@ -1326,7 +1556,8 @@ IC_HD void ic_warp_sel(const ic_u8* A, const ic_u8* B, const ic_u8* Auv, const i
         ic_vec_nn(fab, bw, bh, cx - t * vx, cy - t * vy, &ax, &ay);
         ic_vec_nn(fba, bw, bh, cx + s * vx, cy + s * vy, &bx, &by); bx = -bx; by = -by;
         float ca = ic_absf(ax - vx) + ic_absf(ay - vy), cb = ic_absf(bx - vx) + ic_absf(by - vy), cons = ca < cb ? ca : cb;
-        float e = ic_warp_dir(A, B, Auv, Buv, bg, BGuv, p, w, h, qx, qy, t, vx, vy, cp, spA, spB, msk, ty, tc);
+        float kA, kB; ic_side_k(fab, fba, bw, bh, qx, qy, t, vx, vy, &kA, &kB);   // a side under a still layer is left out
+        float e = ic_warp_dir(A, B, Auv, Buv, bg, BGuv, p, w, h, qx, qy, t, vx, vy, cp, spA, spB, msk, ty, tc, kA, kB);
         float sc = e + 16.f * cons, wk = 1.f / (1.f + sc * sc * (1.f / 576.f));
         for (int i = 0; i < 4; i++) yv[i] += wk * ty[i];
         cv[0] += wk * tc[0]; cv[1] += wk * tc[1]; W += wk;
@@ -1348,7 +1579,8 @@ IC_HD void ic_warp_at(const ic_u8* A, const ic_u8* B, const ic_u8* Auv, const ic
     float f = ic_two_mv(v1x, v1y, v2x, v2y, dv);
     float e = 0, ya[4], ca[2]; bool haveA = false;                  // ya/ca: the one warp along the mean motion (also the fallback below)
     if (f < 1.f) {
-        e = ic_warp_dir(A, B, Auv, Buv, bg, BGuv, p, w, h, qx, qy, t, 0.5f * (v1x + v2x), 0.5f * (v1y + v2y), cp, spA, spB, msk, yv, cv);
+        float kA = 1.f, kB = 1.f; if (oc) ic_side_k(oc->fab, oc->fba, oc->bw, oc->bh, qx, qy, t, 0.5f * (v1x + v2x), 0.5f * (v1y + v2y), &kA, &kB);
+        e = ic_warp_dir(A, B, Auv, Buv, bg, BGuv, p, w, h, qx, qy, t, 0.5f * (v1x + v2x), 0.5f * (v1y + v2y), cp, spA, spB, msk, yv, cv, kA, kB);
         for (int i = 0; i < 4; i++) ya[i] = yv[i]; ca[0] = cv[0]; ca[1] = cv[1]; haveA = true;
     }
     if (f > 0.f) {

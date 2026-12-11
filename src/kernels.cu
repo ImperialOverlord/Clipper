@@ -32,6 +32,12 @@ G k_me(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* par, in
        const short* tf, int tbw, int tbh, int ls, float ts, int still, const ic_u8* ovl) {
     int bx = gx(), by = gy(); if (bx < bw && by < bh) ic_me_block(A, B, p, w, h, par, pbw, pbh, out, bw, bx, by, R, lambda, tf, tbw, tbh, ls, ts, still, ovl);
 }
+G k_edge_fix(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* in, short* out, int bw, int bh, int mode, int vx0, int vy0, int vx1, int vy1, const short* other, int gvx, int gvy) {
+    int bx = gx(), by = gy(); if (bx >= bw || by >= bh) return;
+    if (mode == 3) ic_fb_fill_block(in, other, out, bw, bh, bx, by, gvx, gvy);
+    else if (mode == 2) ic_alias_fix_block(A, B, p, w, h, in, other, out, bw, bh, bx, by, gvx, gvy, vx0, vy0, vx1, vy1);
+    else ic_edge_fix_block(A, B, p, w, h, in, out, bw, bh, bx, by, mode, vx0, vy0, vx1, vy1);
+}
 G k_median(const short* in, short* out, int bw, int bh) {
     int bx = gx(), by = gy(); if (bx < bw && by < bh) ic_median_block(in, out, bw, bh, bx, by);
 }
