@@ -390,6 +390,10 @@ func (u *UI) piece(c *mCanvas, r rect) {
 	if !u.pieceRec || u.noPiece > 0 || u.warming || c.NoDraw {
 		return
 	}
+	// with the glass's rim light, outline and the edge of its shadow, which lie just outside the box (left out,
+	// they showed before the card came in)
+	m := 6 * u.s
+	r = rect{r.x - m, r.y - m, r.w + 2*m, r.h + 2*m}
 	x0, y0 := math.Max(r.x, float64(c.clip[0])), math.Max(r.y, float64(c.clip[1]))
 	x1, y1 := math.Min(r.x+r.w, float64(c.clip[2])), math.Min(r.y+r.h, float64(c.clip[3]))
 	if x1-x0 < 2 || y1-y0 < 2 {

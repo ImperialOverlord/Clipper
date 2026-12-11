@@ -206,7 +206,11 @@ type UI struct {
 	opaque                   []rect  // parts of the window something opaque covers whole (the video views)
 	revealing                int     // drawing rows that are unrolling (their glass is never rendered then)
 	picker                   *colorPicker
-	winMin, winMax, winClose func() // (Windows) the title bar's buttons
+	winMin, winMax, winClose func()           // (Windows) the title bar's buttons
+	reshown                  bool             // back from minimized or the tray: the engine is told the page again
+	autoStart                func() bool      // (Windows) is Clipper started with Windows
+	setAutoStart             func(bool, bool) // on/off, and whether it opens into the tray
+	openFolder               func(string)
 	isMax                    func() bool
 	ctrlHeld                 func() bool // (Windows) Ctrl is down and the window is in front
 	grab                     bool        // drawGlass hands its piece back instead of drawing it
@@ -241,10 +245,16 @@ func (u *UI) applyTheme() {
 		T = themes["liquid_blue"]
 	}
 	u.accent = T.brand
+	themeDef := false
 	if wi := loadWall(u.set.Glass.Wallpaper); wi != nil && u.set.Glass.AccentAuto { // "From wallpaper"
 		setAccent(true, wi.accent)
+	} else if !u.set.Glass.AccentAuto {
+		setAccent(true, hx(u.set.Glass.AccentCustom))
+	} else if a := themeAccent[u.baseKey(u.set.Theme)]; a != "" { // the theme's own accent, used like a picked one
+		setAccent(true, hx(a))
+		themeDef = true
 	} else {
-		setAccent(!u.set.Glass.AccentAuto, hx(u.set.Glass.AccentCustom))
+		setAccent(false, T.brand)
 	}
 	if accCustom {
 		u.accent = accRaw // highlights and marks: the accent's colour (white: the text colour, nothing tinted)
@@ -254,7 +264,11 @@ func (u *UI) applyTheme() {
 	}
 	u.gv = u.set.Glass.vars(T.brand)
 	if accCustom {
-		u.gv = u.set.Glass.vars(hx(hexOf(accCol.R*accK+255*(1-accK), accCol.G*accK+255*(1-accK), accCol.B*accK+255*(1-accK))))
+		g := mixC(accRaw, c8(255, 255, 255, 255), 0)
+		if themeDef { // a theme's own accent tints its glass gently (picked by hand, it's as strong as the script's)
+			g = mixC(accRaw, c8(255, 255, 255, 255), .5)
+		}
+		u.gv = u.set.Glass.vars(hx(hexOf(g.R, g.G, g.B)))
 	}
 	u.staticGen++
 	u.full = true
@@ -880,7 +894,7 @@ func (u *UI) btn(c *mCanvas, id string, r rect, label string, style int, enabled
 	u.markGlass(id, rect{full.x - gm, full.y - gm, full.w + 2*gm, full.h + 2*gm}, h.h)
 	u.addHit(id, full, enabled, tip)
 	if !c.NoDraw {
-		u.gsq = full // the glass is cached at its full size and drawn squished
+		u.gsq = full   // the glass is cached at its full size and drawn squished
 		rad := r.h / 2 // the script's buttons are capsules (border-radius: 999px)
 		var tint mCol
 		tcol := textC()
@@ -1015,7 +1029,11 @@ func (u *UI) toggle(c *mCanvas, id string, r rect, label string, on, enabled boo
 	h := newH().s(label).f(pos, pr, en, r.w, b2f(on))
 	fx.hash(u, h)
 	u.mark(id, rect{r.x - glowM, r.y - glowM, r.w + 2*glowM, r.h + 2*glowM}, h.h)
-	u.addHit(id, r, enabled, tip)
+	hit := r
+	if strings.HasPrefix(id, "hdr:") { // in the title bar only the switch itself: its label is part of the drag area
+		hit = rect{track.x - 4*s, track.y - 4*s, track.w + 8*s, track.h + 8*s}
+	}
+	u.addHit(id, hit, enabled, tip)
 	if c.NoDraw {
 		return flip
 	}
@@ -1127,7 +1145,9 @@ func (u *UI) floatTint() mCol {
 	if !T.dark {
 		return withA(c8(255, 255, 255, 255), .34+u.gv.fill)
 	}
-	return withA(c8(255, 255, 255, 255), .03) // POP_BG's body is the accent glass alone (laid in drawGlass)
+	// POP_BG's body is the accent glass (laid in drawGlass), over a little white that follows Clear <-> Tinted, so
+	// the setting shows on menus even with a white (clear) accent
+	return withA(c8(255, 255, 255, 255), math.Max(.02, u.gv.fill))
 }
 
 // openPopup: shows a menu (it fades in 8 px down over 220 ms, and a ripple spreads from the pointer)
@@ -1315,12 +1335,12 @@ func (u *UI) drawPopup(c *mCanvas) {
 		}
 	}
 	if len(p.intro.rs) > 0 {
-		p.intro.paint(u, lc, [][]mPt{body}, box, tc(150, 200, 255, 255))
+		p.intro.paint(u, lc, [][]mPt{body}, box, accFx())
 	}
 	if len(p.click.rs) > 0 && p.clickRow >= start {
 		rr := rowR(p.clickRow)
 		cr := rect{rr.x + 4*s, rr.y, rr.w - 8*s, rr.h}
-		p.click.paint(u, lc, [][]mPt{roundRect(cr.x, cr.y, cr.w, cr.h, 10*s)}, cr, tc(160, 192, 255, 255))
+		p.click.paint(u, lc, [][]mPt{roundRect(cr.x, cr.y, cr.w, cr.h, 10*s)}, cr, accFx())
 	}
 	for i := start; i < min(n, start+vis); i++ {
 		rr := rowR(i)
@@ -2122,3 +2142,6 @@ func (u *UI) warmUp() {
 		return // one page (or part of one) per idle frame
 	}
 }
+
+// accFx: the colour of a menu's ripples - the accent, lightened a little so it glows (white stays white)
+func accFx() mCol { return mixC(accentAt(.5), c8(255, 255, 255, 255), .3) }

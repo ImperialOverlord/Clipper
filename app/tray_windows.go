@@ -1,0 +1,527 @@
+package main
+
+// The tray: Clipper's icon by the clock, and U-W-U's GlassMenu on a right-click - the same liquid glass, ripples,
+// hover and entrance as the menus inside the window, drawn into a layered window over a picture of the desktop
+// behind it (taken just before it opens, so the glass bends and frosts what's really there).
+
+import (
+	"math"
+	"os"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+var (
+	shell32t          = syscall.NewLazyDLL("shell32.dll")
+	pShellNotifyIcon  = shell32t.NewProc("Shell_NotifyIconW")
+	user32t           = syscall.NewLazyDLL("user32.dll")
+	pUpdateLayered    = user32t.NewProc("UpdateLayeredWindow")
+	pRegisterWinMsg   = user32t.NewProc("RegisterWindowMessageW")
+	pMonitorFromPoint = user32t.NewProc("MonitorFromPoint")
+	pGetMonitorInfo   = user32t.NewProc("GetMonitorInfoW")
+	pDestroyWindow    = user32t.NewProc("DestroyWindow")
+	pIsWindowVisible  = user32t.NewProc("IsWindowVisible")
+	pSetDispAffinity  = user32t.NewProc("SetWindowDisplayAffinity")
+	pBringToTop       = user32t.NewProc("BringWindowToTop")
+)
+
+const wmTray = 0x8000 + 7
+
+var wmTaskbarCreated uintptr
+
+type notifyIconData struct {
+	cbSize           uint32
+	hWnd             uintptr
+	uID              uint32
+	uFlags           uint32
+	uCallbackMessage uint32
+	hIcon            uintptr
+	szTip            [128]uint16
+	dwState          uint32
+	dwStateMask      uint32
+	szInfo           [256]uint16
+	uVersion         uint32
+	szInfoTitle      [64]uint16
+	dwInfoFlags      uint32
+	guidItem         [16]byte
+	hBalloonIcon     uintptr
+}
+
+var trayIcon uintptr
+
+func trayAdd(hwnd, icon uintptr) {
+	trayIcon = icon
+	if wmTaskbarCreated == 0 {
+		wmTaskbarCreated, _, _ = pRegisterWinMsg.Call(uintptr(unsafe.Pointer(u16("TaskbarCreated"))))
+	}
+	var d notifyIconData
+	d.cbSize = uint32(unsafe.Sizeof(d))
+	d.hWnd, d.uID, d.uFlags, d.uCallbackMessage, d.hIcon = hwnd, 1, 1|2|4, wmTray, icon // NIF_MESSAGE|ICON|TIP
+	copy(d.szTip[:], utf16From("Clipper"))
+	pShellNotifyIcon.Call(0, uintptr(unsafe.Pointer(&d))) // NIM_ADD
+}
+
+func trayRemove(hwnd uintptr) {
+	var d notifyIconData
+	d.cbSize = uint32(unsafe.Sizeof(d))
+	d.hWnd, d.uID = hwnd, 1
+	pShellNotifyIcon.Call(2, uintptr(unsafe.Pointer(&d))) // NIM_DELETE
+}
+
+// ---- the menu ----
+
+type trayMenu struct {
+	hwnd           uintptr
+	x, y, w, h     int // the window, on the screen (the menu body inside it, past the shadow's margin)
+	m              int
+	items          []trayItem
+	shot           []byte // the desktop under it
+	t, t0, ct0     float64
+	cop            float64
+	closing        bool
+	fire, clickRow int
+	ft0            float64
+	hot            int
+	hov            []float64
+	intro, click   clickFx
+	started        bool
+	last           time.Time
+	dc, bmp, old   uintptr
+	bits           []byte
+	lastHash       uint64
+	tracking       bool
+	live           bool // the desktop under it is read again every frame (it's left out of its own capture)
+}
+
+var tray *trayMenu
+var trayClassDone bool
+
+func trayMenuProc(hwnd, msg, wp, lp uintptr) uintptr {
+	tm := tray
+	if tm == nil || tm.hwnd != hwnd {
+		r, _, _ := pDefWindowProcW.Call(hwnd, msg, wp, lp)
+		return r
+	}
+	x, y := float64(int16(lp&0xFFFF)), float64(int16(lp>>16&0xFFFF))
+	switch msg {
+	case 0x0200: // WM_MOUSEMOVE
+		if !tm.tracking {
+			tme := struct {
+				size, flags uint32
+				hwnd        uintptr
+				hover       uint32
+				_           uint32
+			}{flags: 2, hwnd: hwnd} // TME_LEAVE
+			tme.size = uint32(unsafe.Sizeof(tme))
+			pTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tme)))
+			tm.tracking = true
+		}
+		tm.hot = tm.rowAt(x, y)
+		return 0
+	case 0x02A3: // WM_MOUSELEAVE
+		tm.tracking = false
+		tm.hot = -1
+		return 0
+	case 0x0201, 0x0204: // WM_LBUTTONDOWN, WM_RBUTTONDOWN: the press ripple (U-W-U answers on the press)
+		if i := tm.rowAt(x, y); i >= 0 && tm.items[i].on && !tm.closing && tm.fire < 0 {
+			tm.clickRow = i
+			tm.click.trigger(x, y, tm.t)
+		}
+		return 0
+	case 0x0202, 0x0205: // WM_LBUTTONUP, WM_RBUTTONUP: the pick (acted on once the ripple has had its moment)
+		if i := tm.rowAt(x, y); i >= 0 && i == tm.clickRow && tm.items[i].on && !tm.closing && tm.fire < 0 {
+			tm.fire, tm.ft0 = i, tm.t
+		}
+		return 0
+	case 0x0006: // WM_ACTIVATE: clicking anywhere else closes it
+		if wp&0xFFFF == 0 {
+			tm.close()
+		}
+		return 0
+	case 0x0100: // WM_KEYDOWN: Esc closes
+		if wp == 0x1B {
+			tm.close()
+		}
+		return 0
+	case 0x0021: // WM_MOUSEACTIVATE
+		return 1
+	}
+	r, _, _ := pDefWindowProcW.Call(hwnd, msg, wp, lp)
+	return r
+}
+
+func (tm *trayMenu) close() {
+	if tm.closing || tm.fire >= 0 {
+		return
+	}
+	tm.cop = tm.opacity()
+	tm.closing, tm.ct0 = true, tm.t
+}
+
+func (tm *trayMenu) k() float64 {
+	k := math.Max(speedOf(theWin.ui.set.Glass.Motion), 1e-6)
+	if speedOf(theWin.ui.set.Glass.Motion) <= .001 {
+		k = 1e-6
+	}
+	return k
+}
+
+func (tm *trayMenu) opacity() float64 { return easeOutCubic((tm.t - tm.t0) / (.22 * tm.k())) }
+
+func (tm *trayMenu) rowH() float64 { return 34 * theWin.ui.s }
+
+func (tm *trayMenu) rowRect(i int) rect {
+	s := theWin.ui.s
+	y := float64(tm.m) + 6*s
+	for j := 0; j < i; j++ {
+		y += tm.rowH()
+		if tm.items[j+1].sep {
+			y += 9 * s
+		}
+	}
+	return rect{float64(tm.m) + 6*s, y, float64(tm.w-2*tm.m) - 12*s, tm.rowH()}
+}
+
+func (tm *trayMenu) rowAt(x, y float64) int {
+	for i := range tm.items {
+		r := tm.rowRect(i)
+		if x >= r.x && x < r.x+r.w && y >= r.y && y < r.y+r.h {
+			return i
+		}
+	}
+	return -1
+}
+
+// openTrayMenu: at the pointer (above it, the way the tray's menus open), the desktop under it caught first
+func openTrayMenu(owner uintptr) {
+	w := theWin
+	u := w.ui
+	if tray != nil {
+		tray.destroy()
+	}
+	misc := u.eng.st.Misc()
+	clipOK := false
+	if c, ok := u.eng.st.Ctl(IDC_CLIP); ok {
+		clipOK = c.E != 0
+	}
+	rec := "Start recording"
+	if misc.Rec == 1 {
+		rec = "Stop recording"
+	}
+	buf := "Turn replay buffer on"
+	if misc.Clip == 1 {
+		buf = "Turn replay buffer off"
+	}
+	items := []trayItem{
+		{label: "Open Clipper", on: true, act: func() { showMain(owner) }},
+		{label: "Save replay", on: clipOK && misc.Clip == 1, act: func() { u.eng.Click(IDC_CLIP) }, sep: true},
+		{label: rec, on: true, act: func() { u.eng.Click(IDC_RECORD) }},
+		{label: buf, on: true, act: func() { u.eng.Click(IDC_CLIPONOFF) }},
+		{label: "Exit", on: true, act: func() { quitApp(owner) }, sep: true},
+	}
+	s := u.s
+	tm := &trayMenu{items: items, fire: -1, clickRow: -1, hot: -1, hov: make([]float64, len(items)), last: time.Now()}
+	tm.intro.dur, tm.click.dur = 1.1, .95
+	tm.m = int(math.Ceil(18 * s))
+	bw := 200 * s
+	for _, it := range items {
+		bw = math.Max(bw, u.tw(it.label, 13, false)+56*s)
+	}
+	bh := 12 * s
+	for _, it := range items {
+		bh += tm.rowH()
+		if it.sep {
+			bh += 9 * s
+		}
+	}
+	tm.w, tm.h = int(math.Ceil(bw))+2*tm.m, int(math.Ceil(bh))+2*tm.m
+	var pt [2]int32
+	pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	work := [4]int32{0, 0, 1920, 1080}
+	if mon, _, _ := pMonitorFromPoint.Call(uintptr(*(*uint64)(unsafe.Pointer(&pt))), 2); mon != 0 {
+		var mi [40]byte
+		*(*uint32)(unsafe.Pointer(&mi[0])) = 40
+		if r, _, _ := pGetMonitorInfo.Call(mon, uintptr(unsafe.Pointer(&mi[0]))); r != 0 {
+			work = *(*[4]int32)(unsafe.Pointer(&mi[20]))
+		}
+	}
+	bx, by := int(pt[0])-tm.m, int(pt[1])-tm.h+tm.m
+	if by < int(work[1]) {
+		by = int(pt[1]) - tm.m
+	}
+	bx = max(int(work[0])-tm.m, min(bx, int(work[2])-tm.w+tm.m))
+	by = max(int(work[1])-tm.m, min(by, int(work[3])-tm.h+tm.m))
+	tm.x, tm.y = bx, by
+	// what's behind it, from the screen
+	tm.dc, tm.bmp, tm.old, tm.bits = newDIB(tm.w, tm.h)
+	if tm.bits == nil {
+		return
+	}
+	sdc, _, _ := pGetDC.Call(0)
+	pBitBlt.Call(tm.dc, 0, 0, uintptr(tm.w), uintptr(tm.h), sdc, uintptr(bx), uintptr(by), 0x00CC0020|0x40000000) // CAPTUREBLT
+	pReleaseDC.Call(0, sdc)
+	tm.shot = append([]byte(nil), tm.bits...)
+	if !trayClassDone {
+		inst, _, _ := pGetModuleHandleW.Call(0)
+		arrow, _, _ := pLoadCursorW.Call(0, 32512)
+		wc := wndClassEx{wndProc: syscall.NewCallback(trayMenuProc), instance: inst, cursor: arrow, className: u16("ClipperTrayMenu")}
+		wc.cbSize = uint32(unsafe.Sizeof(wc))
+		pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+		trayClassDone = true
+	}
+	inst, _, _ := pGetModuleHandleW.Call(0)
+	tm.hwnd, _, _ = pCreateWindowExW.Call(0x00080000|0x00000080|0x00000008, // WS_EX_LAYERED | TOOLWINDOW | TOPMOST
+		uintptr(unsafe.Pointer(u16("ClipperTrayMenu"))), 0, 0x80000000, // WS_POPUP
+		uintptr(bx), uintptr(by), uintptr(tm.w), uintptr(tm.h), 0, 0, inst, 0) // no owner: showing it never brings the window back
+	if tm.hwnd == 0 {
+		tm.destroy()
+		return
+	}
+	// live glass, as the script's: the menu is left out of screen captures, so what's behind it (a video playing,
+	// say) is read again each frame without the menu itself in the picture
+	if r, _, _ := pSetDispAffinity.Call(tm.hwnd, 0x11); r != 0 { // WDA_EXCLUDEFROMCAPTURE (Windows 10 2004+)
+		tm.live = true
+	}
+	tray = tm
+	tm.t, tm.t0 = 0, 0
+	tm.render()
+	pShowWindow.Call(tm.hwnd, 5)
+	pSetForegroundWindow.Call(tm.hwnd)
+}
+
+func (tm *trayMenu) destroy() {
+	if tm.hwnd != 0 {
+		pDestroyWindow.Call(tm.hwnd)
+		tm.hwnd = 0
+	}
+	if tm.bmp != 0 {
+		pSelectObject.Call(tm.dc, tm.old)
+		pDeleteObject.Call(tm.bmp)
+		pDeleteDC.Call(tm.dc)
+		tm.bmp = 0
+	}
+	if tray == tm {
+		tray = nil
+	}
+}
+
+// trayTick: one frame of the menu (from the window's loop); false once it's gone
+func trayTick() bool {
+	tm := tray
+	if tm == nil {
+		return false
+	}
+	now := time.Now()
+	dt := math.Min(.05, now.Sub(tm.last).Seconds())
+	tm.last = now
+	tm.t += dt
+	k := tm.k()
+	a := 1 - math.Exp(-dt*18)
+	for i := range tm.hov {
+		tg := b2f(tm.hot == i && tm.items[i].on && !tm.closing && tm.fire < 0)
+		v := tm.hov[i] + (tg-tm.hov[i])*a
+		if math.Abs(tg-v) < .004 {
+			v = tg
+		}
+		tm.hov[i] = v
+	}
+	if tm.closing {
+		dur := math.Max(.07, .22*math.Max(tm.cop, .25)) * k
+		if (tm.t-tm.ct0)/dur >= 1 {
+			tm.destroy()
+			return false
+		}
+	}
+	if tm.fire >= 0 {
+		if el := tm.t - tm.ft0; el > (.26+.15)*k {
+			act := tm.items[tm.fire].act
+			if act != nil { // while the menu still has the foreground (so the window may take it)
+				act()
+			}
+			tm.destroy()
+			return false
+		}
+	}
+	tm.render()
+	return true
+}
+
+// render: the menu as U-W-U's GlassMenu draws it, into the layered window
+func (tm *trayMenu) render() {
+	u := theWin.ui
+	s := u.s
+	op := tm.opacity()
+	dy := -8 * s * (1 - op)
+	if tm.closing {
+		v := easeOutCubic((tm.t - tm.ct0) / (math.Max(.07, .22*math.Max(tm.cop, .25)) * tm.k()))
+		op, dy = tm.cop*(1-v), -8*s*tm.cop*v
+	}
+	if tm.fire >= 0 {
+		wait, fade := .26*tm.k(), .15*tm.k()
+		if el := tm.t - tm.ft0; el > wait {
+			op = 1 - easeOutCubic((el-wait)/fade)
+		}
+		dy = 0
+	}
+	ut := u.t // the ripples run on the menu's own clock
+	u.t = tm.t
+	defer func() { u.t = ut }()
+	h := newH().f(math.Round(op*255), math.Round(dy*4))
+	for _, v := range tm.hov {
+		h.f(math.Round(v * 100))
+	}
+	tm.intro.hash(u, h)
+	tm.click.hash(u, h)
+	live := tm.intro.live(u) || tm.click.live(u) || tm.live
+	if h.h == tm.lastHash && !live {
+		return
+	}
+	if tm.live && tm.hwnd != 0 { // what's behind it now
+		sdc, _, _ := pGetDC.Call(0)
+		pBitBlt.Call(tm.dc, 0, 0, uintptr(tm.w), uintptr(tm.h), sdc, uintptr(tm.x), uintptr(tm.y+int(math.Round(dy))), 0x00CC0020|0x40000000)
+		pReleaseDC.Call(0, sdc)
+		copy(tm.shot, tm.bits)
+	}
+	tm.lastHash = h.h
+	W, H := tm.w, tm.h
+	bd := float64(tm.m)
+	x, y, w, hh := bd, bd, float64(W)-2*bd, float64(H)-2*bd
+	if !tm.started {
+		tm.started = true
+		var pt [2]int32
+		pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+		tm.intro.trigger(clampF(float64(int(pt[0])-tm.x), x, x+w), clampF(float64(int(pt[1])-tm.y), y, y+hh), tm.t)
+	}
+	clear(tm.bits)
+	drawTrayMenu(u, tm.shot, tm.bits, W, H, float64(tm.m), tm.items, tm.hov, &tm.intro, &tm.click, tm.clickRow, tm.rowRect)
+	// on the screen, faded and lifted as it opens and closes
+	sdc, _, _ := pGetDC.Call(0)
+	pos := [2]int32{int32(tm.x), int32(tm.y + int(math.Round(dy)))}
+	size := [2]int32{int32(W), int32(H)}
+	src := [2]int32{0, 0}
+	blend := uint32(0) | uint32(0)<<8 | uint32(clampF(op, 0, 1)*255)<<16 | uint32(1)<<24 // AC_SRC_OVER, AC_SRC_ALPHA
+	pUpdateLayered.Call(tm.hwnd, sdc, uintptr(unsafe.Pointer(&pos)), uintptr(unsafe.Pointer(&size)), tm.dc,
+		uintptr(unsafe.Pointer(&src)), 0, uintptr(unsafe.Pointer(&blend)), 2) // ULW_ALPHA
+	pReleaseDC.Call(0, sdc)
+}
+
+// showMain: the window back from the tray, with U-W-U's entrance
+func showMain(h uintptr) {
+	if v, _, _ := pIsWindowVisible.Call(h); v == 0 { // from the tray: the entrance ripple, from where the pointer is
+		// shown cloaked, its first frame drawn, then uncloaked: Windows never gets to show an empty (white) window
+		one := int32(1)
+		pDwmSetAttr.Call(h, 13, uintptr(unsafe.Pointer(&one)), 4) // DWMWA_CLOAK
+		if theWin != nil && theWin.ui.set.Maximized {
+			pShowWindow.Call(h, 3)
+		} else {
+			pShowWindow.Call(h, 5)
+		}
+		if ic, _, _ := pIsIconic.Call(h); ic != 0 {
+			pShowWindow.Call(h, 9)
+		}
+		if w := theWin; w != nil {
+			u := w.ui
+			u.full = true
+			var pt [2]int32
+			pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+			pScreenToClient.Call(h, uintptr(unsafe.Pointer(&pt)))
+			u.startIntro(float64(pt[0]), float64(pt[1])) // (outside the window: from its nearest edge)
+			w.hidden = false
+			u.reshown = true
+			w.last = time.Now()
+			w.frame()
+			pDwmFlush.Call()
+		}
+		zero := int32(0)
+		pDwmSetAttr.Call(h, 13, uintptr(unsafe.Pointer(&zero)), 4)
+	} else if ic, _, _ := pIsIconic.Call(h); ic != 0 { // minimized: just back, no entrance
+		pShowWindow.Call(h, 9)
+	}
+	// to the front (Windows only lets the app that has the foreground hand it on: the tray's menu, or a click)
+	pBringToTop.Call(h)
+	pSetForegroundWindow.Call(h)
+}
+
+// quitApp: Clipper closes for real (the engine saves anything in flight first)
+func quitApp(h uintptr) {
+	w := theWin
+	if w != nil {
+		w.saveRect()
+	}
+	trayRemove(h)
+	u := w.ui
+	u.eng.quit.Store(true)
+	u.eng.Send("quit")
+	pShowWindow.Call(h, 0)
+	go func() {
+		for i := 0; i < 1200 && u.eng.running(); i++ {
+			time.Sleep(50 * time.Millisecond)
+		}
+		os.Exit(0)
+	}()
+}
+
+// ---- starting with Windows: the Run key (HKCU), with --tray when it should start quietly
+
+var (
+	advapi32t      = syscall.NewLazyDLL("advapi32.dll")
+	pRegOpenKeyEx  = advapi32t.NewProc("RegOpenKeyExW")
+	pRegSetValueEx = advapi32t.NewProc("RegSetValueExW")
+	pRegQueryValue = advapi32t.NewProc("RegQueryValueExW")
+	pRegDeleteVal  = advapi32t.NewProc("RegDeleteValueW")
+	pRegCloseKey   = advapi32t.NewProc("RegCloseKey")
+	pShellExecute  = shell32t.NewProc("ShellExecuteW")
+)
+
+const runKey = `Software\Microsoft\Windows\CurrentVersion\Run`
+
+func runKeyOpen(write bool) uintptr {
+	var k uintptr
+	acc := uintptr(0x20019) // KEY_READ
+	if write {
+		acc = 0x20006 // KEY_WRITE
+	}
+	if r, _, _ := pRegOpenKeyEx.Call(0x80000001, uintptr(unsafe.Pointer(u16(runKey))), 0, acc, uintptr(unsafe.Pointer(&k))); r != 0 {
+		return 0
+	}
+	return k
+}
+
+func autoStartOn() bool {
+	k := runKeyOpen(false)
+	if k == 0 {
+		return false
+	}
+	defer pRegCloseKey.Call(k)
+	var n uint32
+	r, _, _ := pRegQueryValue.Call(k, uintptr(unsafe.Pointer(u16("Clipper"))), 0, 0, 0, uintptr(unsafe.Pointer(&n)))
+	return r == 0 && n > 0
+}
+
+func setAutoStart(on, shown bool) {
+	k := runKeyOpen(true)
+	if k == 0 {
+		return
+	}
+	defer pRegCloseKey.Call(k)
+	if !on {
+		pRegDeleteVal.Call(k, uintptr(unsafe.Pointer(u16("Clipper"))))
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	cmd := `"` + exe + `"`
+	if !shown {
+		cmd += " --tray"
+	}
+	v := utf16From(cmd)
+	v = append(v, 0)
+	pRegSetValueEx.Call(k, uintptr(unsafe.Pointer(u16("Clipper"))), 0, 1 /* REG_SZ */, uintptr(unsafe.Pointer(&v[0])), uintptr(len(v)*2))
+}
+
+func openFolder(p string) {
+	pShellExecute.Call(0, uintptr(unsafe.Pointer(u16("open"))), uintptr(unsafe.Pointer(u16(p))), 0, 0, 1)
+}

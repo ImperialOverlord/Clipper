@@ -149,6 +149,10 @@ func (a *appUI) draw(c *mCanvas) {
 	hh := 60 * s
 	a.header(c, rect{0, 0, W, hh})
 	foot := 30 * s
+	noFoot := u.page == pageLive && !u.set.LiveStatus // the Live page can use the whole height
+	if noFoot {
+		foot = 8 * s
+	}
 	body := rect{16 * s, hh + 4*s, W - 32*s, H - hh - foot - 8*s}
 	// (page changes are mixed in when the window is shown: see startPageFx)
 	if !up {
@@ -169,7 +173,9 @@ func (a *appUI) draw(c *mCanvas) {
 			a.settings(c, body)
 		}
 	}
-	a.footer(c, rect{16 * s, H - foot, W - 32*s, foot})
+	if !noFoot {
+		a.footer(c, rect{16 * s, H - foot, W - 32*s, foot})
+	}
 }
 
 func (a *appUI) goPage(p int) {
@@ -177,6 +183,10 @@ func (a *appUI) goPage(p int) {
 	if p == u.page {
 		return
 	}
+	for _, st := range a.secs { // every folder starts shut on a page you come to: open the one you want
+		*st = tsec{}
+	}
+	a.wantScrollID = ""
 	u.startPageFx()
 	u.page = p
 	u.set.Page = p
@@ -501,7 +511,8 @@ func (a *appUI) view(c *mCanvas, id string, r rect, slot int, caption, hint stri
 		seq = f.Seq
 	}
 	u.mark(id, r, newH().f(float64(seq), r.w, r.h).s(caption, hint).h)
-	if u.rec && !u.warming {
+	pic := f != nil && f.W > 0 && f.H > 0 && (hint == "" || slot == 2)
+	if u.rec && !u.warming && pic {
 		u.opaque = append(u.opaque, rect{r.x + 1, r.y + 18*s, r.w - 2, r.h - 36*s})
 	}
 	if closable {
@@ -519,14 +530,16 @@ func (a *appUI) view(c *mCanvas, id string, r rect, slot int, caption, hint stri
 	// draw the card first, then the picture, then the close button again on top
 	u.piece(c, r)
 	var fr *rect
-	if f != nil && f.W > 0 && f.H > 0 && (hint == "" || slot == 2) {
+	hintCol := c8(255, 255, 255, 190)
+	if pic {
 		x0 := int(r.x + (r.w-float64(f.W))/2)
 		y0 := int(r.y + (r.h-float64(f.H))/2)
 		fr = &rect{float64(x0), float64(y0), float64(f.W), float64(f.H)}
 		fillRRectOpaqueBut(c, r, 18*s, 0, 0, 0, fr) // black only round the picture
 		blitBGRA(c, f.Pix, f.W, f.H, x0, y0, roundedMask(r, 18*s))
-	} else {
-		fillRRectOpaque(c, r, 18*s, 0, 0, 0)
+	} else { // nothing to show: the theme's own card, not a black hole
+		u.card(c, r.x, r.y, r.w, r.h, 18*s, 11, false)
+		hintCol = muted()
 	}
 	if caption != "" {
 		w := u.tw(caption, 12, true) + 20*s
@@ -537,7 +550,7 @@ func (a *appUI) view(c *mCanvas, id string, r rect, slot int, caption, hint stri
 		lines := u.wrap(hint, 14, math.Min(r.w-60*s, 520*s), false)
 		y := r.y + r.h/2 - float64(len(lines))*11*s
 		for _, l := range lines {
-			u.textC(c, rect{r.x, y, r.w, 22 * s}, l, 14, c8(255, 255, 255, 190), false)
+			u.textC(c, rect{r.x, y, r.w, 22 * s}, l, 14, hintCol, false)
 			y += 22 * s
 		}
 	}
@@ -869,8 +882,9 @@ func (a *appUI) syncLive() {
 	if a.u.warming {
 		return
 	}
-	if h := a.u.eng.st.Hellos(); h != a.hellos { // a (re)started engine: tell it the page and the live rate again
+	if h := a.u.eng.st.Hellos(); h != a.hellos || a.u.reshown { // a (re)started engine, or back from the tray: tell it the page and the live rate again
 		a.hellos = h
+		a.u.reshown = false
 		a.lastLiveMs = -2
 		if a.u.page == pageLibrary {
 			a.u.eng.Send("page", "1")
@@ -962,7 +976,13 @@ func (a *appUI) liveView(c *mCanvas, r rect, f *Frame, name, hint string) {
 		return
 	}
 	u.piece(c, r)
-	fillRRectOpaque(c, r, 20*s, 0, 0, 0)
+	liveCol := c8(255, 255, 255, 200)
+	if f != nil {
+		fillRRectOpaque(c, r, 20*s, 0, 0, 0)
+	} else { // nothing yet: the theme's own card
+		u.card(c, r.x, r.y, r.w, r.h, 20*s, 11, false)
+		liveCol = muted()
+	}
 	if f != nil && hint == "" {
 		x0 := int(r.x + (r.w-float64(f.W))/2)
 		y0 := int(r.y + (r.h-float64(f.H))/2)
@@ -982,7 +1002,7 @@ func (a *appUI) liveView(c *mCanvas, r rect, f *Frame, name, hint string) {
 		lines := u.wrap(hint, 15, math.Min(r.w-80*s, 560*s), false)
 		y := r.y + r.h/2 - float64(len(lines))*12*s
 		for _, l := range lines {
-			u.textC(c, rect{r.x, y, r.w, 24 * s}, l, 15, c8(255, 255, 255, 200), false)
+			u.textC(c, rect{r.x, y, r.w, 24 * s}, l, 15, liveCol, false)
 			y += 24 * s
 		}
 	}
@@ -1338,37 +1358,27 @@ func (a *appUI) glassSettings(c *mCanvas, r rect) float64 {
 	pct := func(v float64) string { return itoa(int(math.Round(v*100))) + "%" }
 	px := func(v float64) string { return itoa(int(math.Round(v))) + " px" }
 	x1 := func(v float64) string { return fmtF(v, 2) + "×" }
-	clar := func(v float64) string {
-		switch {
-		case v <= -0.97:
-			return "Clearest"
-		case v >= 0.97:
-			return "Tinted"
-		case math.Abs(v) < 0.03:
-			return "Default"
-		case v < 0:
-			return "Clearer"
+	// a signed number from -100 to +100 (0 is the script's own default), easy to read back and remember
+	signed := func(v float64) string {
+		n := int(math.Round(v * 100))
+		if n > 0 {
+			return "+" + itoa(n)
 		}
-		return "More tinted"
+		return itoa(n)
 	}
-	mot := func(v float64) string {
-		switch {
-		case v <= -0.99:
-			return "Instant"
-		case math.Abs(v) < 0.03:
-			return "Normal"
-		case v < 0:
-			return "Faster"
+	clar, mot := signed, func(v float64) string {
+		if v <= -0.99 {
+			return "-100 (instant)"
 		}
-		return "Slower"
+		return signed(v)
 	}
 	sliders := []sl{
-		{"clarity", "Clear ↔ Tinted", "Like iOS 27's slider: clearer glass lets more through; tinted glass frosts darker.", &g.Clarity, -1, 1, clar},
+		{"clarity", "Clear ↔ Tinted", "-100 is the clearest glass, +100 the most tinted, 0 the script's default.", &g.Clarity, -1, 1, clar},
 		{"glassBlur", "Glass blur", "How much the glass blurs what's behind it.", &g.GlassBlur, 0, 60, px},
 		{"highlights", "Highlights", "The rim light and gloss on every glass surface.", &g.Highlights, 0, 2, x1},
 		{"refraction", "Refraction", "How much the glass bends what's behind it near its edges.", &g.Refraction, 0, 2, x1},
 		{"glass", "Panel opacity", "How solid cards and panels are.", &g.Glass, 0, 1, pct},
-		{"motion", "Animation speed", "Instant ... normal ... twice as long.", &g.Motion, -1, 1, mot},
+		{"motion", "Animation speed", "-100 is instant, 0 normal, +100 twice as long.", &g.Motion, -1, 1, mot},
 		{"blur", "Wallpaper blur", "How much your wallpaper is blurred (the script's Wallpaper > Blur).", &g.Blur, 0, 100, px},
 		{"dim", "Backdrop dim", "Extra darkening of the backdrop.", &g.Dim, 0, 1, pct},
 		{"tintAmt", "Backdrop tint", "How strong the tint colour is over the backdrop.", &g.TintAmt, 0, 1, pct},
@@ -1500,9 +1510,39 @@ func (a *appUI) settings(c *mCanvas, r rect) {
 	s := u.s
 	w := math.Min(r.w, 720*s)
 	cr := rect{r.x + (r.w-w)/2, r.y, w, 0}
+	tog := func(id string, x, y, w float64, label string, on bool, tip string, flip func()) float64 {
+		if u.toggle(c, id, rect{x, y, w, 30 * s}, label, on, true, tip) {
+			flip()
+			u.save()
+			u.changed = true
+		}
+		return 36 * s
+	}
 	u.scrollArea(c, "settings", r, func(c *mCanvas, oy float64) float64 {
-		cr.y = r.y + oy
-		h := a.recCard(c, "set", cr, 13, "Settings", func(c *mCanvas, x, y, w float64) float64 {
+		y := r.y + oy
+		// Clipper itself: starting, closing, the tray
+		h := a.recCard(c, "set:app", rect{cr.x, y, w, 0}, 13, "Clipper", func(c *mCanvas, x, y, w float64) float64 {
+			y0 := y
+			auto := u.autoStart != nil && u.autoStart()
+			y += tog("set:auto", x, y, w, "Start Clipper with Windows", auto, "Clipper starts when you sign in, so the replay buffer and hotkeys are ready.", func() {
+				if u.setAutoStart != nil {
+					u.setAutoStart(!auto, u.set.StartShown)
+				}
+			})
+			y += tog("set:shown", x, y, w, "Open the window when it starts with Windows", u.set.StartShown, "Off: it starts quietly in the tray.", func() {
+				u.set.StartShown = !u.set.StartShown
+				if auto && u.setAutoStart != nil {
+					u.setAutoStart(true, u.set.StartShown)
+				}
+			})
+			y += tog("set:tray", x, y, w, "Closing the window keeps Clipper running in the tray", !u.set.CloseExits, "Off: the close button quits Clipper (recording and the replay buffer stop).", func() {
+				u.set.CloseExits = !u.set.CloseExits
+			})
+			return y - y0
+		})
+		y += h + 14*s
+		// what the pages show
+		h = a.recCard(c, "set:views", rect{cr.x, y, w, 0}, 13, "Views", func(c *mCanvas, x, y, w float64) float64 {
 			y0 := y
 			lw := 220 * s
 			opts := []string{"Off", "Every 1 second", "Every 0.5 seconds", "Every newest frame"}
@@ -1514,35 +1554,31 @@ func (a *appUI) settings(c *mCanvas, r rect) {
 				}
 			}
 			u.dropdown(c, "set:live", a.field(c, "flive", x, y, w, "Live view frame rate", lw), opts, sel, true,
-				"How often the Live page shows the blend's newest frame. Each frame is copied straight from the GPU into memory and overwritten by the next: nothing is written to disk, and a blend never waits for the view.",
+				"How often the Live page shows the blend's newest frame. Nothing is written to disk, and a blend never waits for the view. Every newest frame costs about 1-2% of a blend's speed while the Live page is open.",
 				func(i int) { u.set.LiveMs = vals[i]; u.save() })
-			y += 42 * s
-			y += a.hintLine(c, "set:livehint", x, y, w, "Every 1 s and every 0.5 s cost nothing measurable. Every newest frame copies up to 60 frames a second while the Live page is open (about 1-2% of a blend's speed); no copies are made while it's closed.")
-			y += 6 * s
-			if u.toggle(c, "set:num", rect{x, y, w, 30 * s}, "Show progress as numbers (like the classic window)", u.set.NumericProg, true, "Off: the smooth progress bar.") {
-				u.set.NumericProg = !u.set.NumericProg
-				u.save()
-				u.changed = true
-			}
-			y += 36 * s
-			if u.toggle(c, "set:pv", rect{x, y, w, 30 * s}, "Keep the blur preview view open", u.set.ShowPreview, true, "Off: the Clips page shows one view; the second opens when you press Preview blur.") {
-				u.set.ShowPreview = !u.set.ShowPreview
-				u.save()
-				u.changed = true
-			}
 			y += 44 * s
-			bw := (w - 8*s) / 2
-			if u.btn(c, "set:restart", rect{x, y, bw, 36 * s}, "Restart the engine", stQuiet, true, "Stops and restarts Clipper's engine (recordings in progress are saved first).") {
-				u.eng.Send("quit")
-			}
-			if u.btn(c, "set:tips", rect{x + bw + 8*s, y, bw, 36 * s}, "Reload tooltips", stQuiet, true, "") {
-				u.eng.Send("tips")
-			}
-			y += 46 * s
-			y += a.hintLine(c, "set:about", x, y, w, "Clipper "+appVersion+". The interface draws itself at your display's refresh rate; everything Clipper records, blends and exports runs in its engine, which restarts by itself if it ever stops. Settings: "+settingsPath())
+			y += tog("set:num", x, y, w, "Show progress as numbers", u.set.NumericProg, "Off: the smooth progress bar.", func() { u.set.NumericProg = !u.set.NumericProg })
+			y += tog("set:livest", x, y, w, "Hide the status line on the Live page", !u.set.LiveStatus, "On: the live view uses the whole height of the window.", func() { u.set.LiveStatus = !u.set.LiveStatus })
+			y += tog("set:pv", x, y, w, "Keep the blur preview view open", u.set.ShowPreview, "Off: the Clips page shows one view; the second opens when you press Preview blur.", func() { u.set.ShowPreview = !u.set.ShowPreview })
 			return y - y0
 		})
-		return h + 20*s
+		y += h + 14*s
+		// the engine and where things are kept
+		h = a.recCard(c, "set:engine", rect{cr.x, y, w, 0}, 13, "Engine and files", func(c *mCanvas, x, y, w float64) float64 {
+			y0 := y
+			bw := (w - 8*s) / 2
+			if u.btn(c, "set:restart", rect{x, y, bw, 36 * s}, "Restart the engine", stGlass, true, "Stops and restarts Clipper's engine (recordings in progress are saved first).") {
+				u.eng.Send("quit")
+			}
+			if u.btn(c, "set:folder", rect{x + bw + 8*s, y, bw, 36 * s}, "Open settings folder", stGlass, true, "Settings, logs and your custom themes.") && u.openFolder != nil {
+				u.openFolder(filepath.Dir(settingsPath()))
+			}
+			y += 46 * s
+			y += a.hintLine(c, "set:about", x, y, w, "Everything Clipper records, blends and exports runs in its engine, which restarts by itself if it ever stops. Settings are kept in "+settingsPath())
+			return y - y0
+		})
+		y += h + 20*s
+		return y - (r.y + oy)
 	})
 }
 

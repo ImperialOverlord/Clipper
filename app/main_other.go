@@ -59,6 +59,57 @@ func main() {
 			pages = append(pages, p)
 		}
 	}
+	if os.Getenv("TRAY") != "" { // the tray's menu over a desktop picture, mid-entrance and settled
+		u.frame(newCanvas(w, h, make([]byte, w*h*4)), .016)
+		s := u.s
+		items := []trayItem{{label: "Open Clipper", on: true}, {label: "Save replay", on: true, sep: true}, {label: "Stop recording", on: true}, {label: "Turn replay buffer off", on: true}, {label: "Exit", on: true, sep: true}}
+		bd := math.Ceil(18 * s)
+		rowH := 34 * s
+		W := int(240*s + 2*bd)
+		H := int(12*s+5*rowH+18*s) + int(2*bd)
+		rowRect := func(i int) rect {
+			y := bd + 6*s
+			for j := 0; j < i; j++ {
+				y += rowH
+				if items[j+1].sep {
+					y += 9 * s
+				}
+			}
+			return rect{bd + 6*s, y, float64(W) - 2*bd - 12*s, rowH}
+		}
+		shot := make([]byte, W*H*4)
+		for y := 0; y < H; y++ {
+			for x := 0; x < W; x++ {
+				o := (y*W + x) * 4
+				shot[o], shot[o+1], shot[o+2], shot[o+3] = byte(120+x/3), byte(60+y/2), byte(30+(x*y)%90), 255
+				if (x/24+y/24)%2 == 0 {
+					shot[o+1] = 200
+				}
+			}
+		}
+		var intro, click clickFx
+		intro.dur, click.dur = 1.1, .95
+		u.t = 0
+		intro.trigger(bd+30, float64(H)-bd-20, 0)
+		hov := []float64{0, 0, 1, 0, 0}
+		for i, t := range []float64{.2, 1.5} {
+			u.t = t
+			bits := make([]byte, W*H*4)
+			t0 := time.Now()
+			drawTrayMenu(u, shot, bits, W, H, bd, items, hov, &intro, &click, -1, rowRect)
+			fmt.Println("tray frame", time.Since(t0))
+			out := make([]byte, W*H*4)
+			for p := 0; p < W*H*4; p += 4 {
+				a := 255 - int(bits[p+3])
+				for c := 0; c < 3; c++ {
+					out[p+c] = byte(int(bits[p+c]) + int(shot[p+c])*a/255)
+				}
+				out[p+3] = 255
+			}
+			savePNG(fmt.Sprintf("/tmp/shots/tray_%d.png", i), out, W, H)
+		}
+		return
+	}
 	if os.Getenv("FX") != "" {
 		pix := make([]byte, w*h*4)
 		c := newCanvas(w, h, pix)
@@ -80,7 +131,11 @@ func main() {
 				}
 			}
 		}
-		u.ui.goPage(pageRecording)
+		pg := pageRecording
+		if os.Getenv("FXPAGE") != "" {
+			pg, _ = strconv.Atoi(os.Getenv("FXPAGE"))
+		}
+		u.ui.goPage(pg)
 		var tt time.Duration
 		for i := 0; i < 16; i++ {
 			t := time.Now()
@@ -315,10 +370,13 @@ func main() {
 		u.full = true
 		t0 := time.Now()
 		nf := 3
-		if os.Getenv("POPUP") != "" || os.Getenv("PICK") != "" {
+		if os.Getenv("POPUP") != "" || os.Getenv("PICK") != "" || os.Getenv("SETTLE") != "" {
 			nf = 30
 		}
 		for i := 0; i < nf; i++ { // a few frames so cards measure themselves
+			if os.Getenv("LASTFULL") != "" && i == nf-1 {
+				u.full = true
+			}
 			u.frame(c, 0.016)
 		}
 		el := time.Since(t0)

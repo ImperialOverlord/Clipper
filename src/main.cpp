@@ -84,6 +84,11 @@ static std::string utf8(const std::wstring& w) {
     WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, nullptr, nullptr);
     return s;
 }
+static std::wstring utf8to16(const std::string& u) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, u.data(), (int)u.size(), nullptr, 0);
+    std::wstring w((size_t)std::max(0, n), L'\0'); if (n > 0) MultiByteToWideChar(CP_UTF8, 0, u.data(), (int)u.size(), &w[0], n);
+    return w;
+}
 static std::wstring fmt(const wchar_t* f, ...) {
     wchar_t b[1024]; va_list a; va_start(a, f); _vsnwprintf(b, 1023, f, a); va_end(a); b[1023] = 0; return b;
 }
@@ -1626,7 +1631,9 @@ static void fillControls() {
     SendMessageW(H(IDC_MON), CB_RESETCONTENT, 0, 0);
     for (auto& m : mons) SendMessageW(H(IDC_MON), CB_ADDSTRING, 0, (LPARAM)m.label.c_str());
     SendMessageW(H(IDC_MON), CB_SETCURSEL, std::min<int>(g_set.monitor, (int)mons.size() - 1), 0);
-    SetWindowTextW(H(IDC_RES), g_set.outW > 0 ? fmt(L"%dx%d", g_set.outW, g_set.outH).c_str() : L"Native");
+    { const std::wstring rt = g_set.outW > 0 ? fmt(L"%dx%d", g_set.outW, g_set.outH) : std::wstring(L"Native");   // the list's own entry when there is one (so it shows as picked), else typed
+      const int ri = (int)SendMessageW(H(IDC_RES), CB_FINDSTRINGEXACT, (WPARAM)-1, (LPARAM)rt.c_str());
+      if (ri >= 0) SendMessageW(H(IDC_RES), CB_SETCURSEL, ri, 0); else SetWindowTextW(H(IDC_RES), rt.c_str()); }
     SetWindowTextW(H(IDC_FPS), fmt(L"%d", g_set.fps).c_str());
     SetWindowTextW(H(IDC_BR), fmt(L"%d", g_set.mbps).c_str());
     SendMessageW(H(IDC_PRESET), CB_SETCURSEL, g_set.preset - 1, 0);
@@ -3130,7 +3137,8 @@ static LRESULT CALLBACK WaveProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     SelectObject(dc, ob); DeleteObject(bm); DeleteDC(dc); EndPaint(hw, &ps);
     return 0;
 }
-static void edRepaint() { InvalidateRect(H(IDE_PANE0), nullptr, FALSE); InvalidateRect(H(IDE_PANE1), nullptr, FALSE); InvalidateRect(H(IDE_WAVE), nullptr, FALSE); }
+static void engEdPublish();
+static void edRepaint() { InvalidateRect(H(IDE_PANE0), nullptr, FALSE); InvalidateRect(H(IDE_PANE1), nullptr, FALSE); InvalidateRect(H(IDE_WAVE), nullptr, FALSE); engEdPublish(); }
 // the keep boxes: one per audio track (name from the clip), ticked = in the export
 // the open clip's audio tracks as a check list - every track, however many (it scrolls); ticked = in the export
 static bool g_trkFilling = false;                                   // filling the list: its check changes aren't clicks
@@ -3606,10 +3614,12 @@ static void libScan() {                                              // the fold
         }
     });
 }
+static void engLibThumb(int index, const SmallFrame& f);
 static void libOnThumb(LibThumb* r) {
     if (!g_lib.active || r->gen != g_lib.gen || r->index < 0 || r->index >= (int)g_lib.all.size()) { delete r; return; }
     LibItem& it = g_lib.all[(size_t)r->index];
     if (r->ok) {
+        engLibThumb(r->index, r->f);
         it.dur = r->dur; it.fps = r->fps;
         HDC sdc = GetDC(g_wnd); HDC dc = CreateCompatibleDC(sdc); HBITMAP bm = CreateCompatibleBitmap(sdc, g_lib.tw, g_lib.th); HGDIOBJ ob = SelectObject(dc, bm);
         RECT rc{0, 0, g_lib.tw, g_lib.th}; FillRect(dc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH)); drawSmall(dc, rc, r->f, g_lib.px);
@@ -3719,12 +3729,19 @@ static void unpark() {
     if (g_parkLib && g_page == 1) { g_parkLib = false; libScan(); }
 }
 
+#include "engine_ipc.h"
 static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_HWINFO: updateHwInfo(); return 0;
     case WM_RESOLVEFIX: { std::unique_ptr<std::wstring> w((std::wstring*)lp); resolveFixRequest(*w); return 0; }
     case WM_HOTKEY: if (wp == 1) saveClip(); else if (wp == 2) recToggle(); return 0;
+    case WM_ENGINE_CMD: { std::string* c = (std::string*)lp; engCommand(*c); delete c; return 0; }
+    case WM_ED_SHARP: engOnSharp((EdSharp*)lp); return 0;
+    case WM_WINDOWPOSCHANGING:                                         // engine mode: never shown (another Clipper start asked: the app comes forward)
+        if (g_engine) { WINDOWPOS* p = (WINDOWPOS*)lp; if (p->flags & SWP_SHOWWINDOW) { p->flags &= ~SWP_SHOWWINDOW; engWrite("{\"front\":1}"); } }
+        break;
     case WM_TIMER:
+        if (wp == 61) { engTick(); return 0; }                        // engine mode: state to the app
         if (wp == 8) { edTick(); return 0; }                          // editor playback
         if (wp == 10) { updateClipButton(); return 0; }              // the recording's clock in the header
         if (wp == 9) { KillTimer(hw, 9); park(); return 0; }         // 2 minutes in another app
@@ -4020,6 +4037,7 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 static void tip(HWND c, const wchar_t* text) {
+    if (c && text) g_tipText[GetDlgCtrlID(c)] = text;
     tipFor(g_tip, g_wnd, c, text);
     wchar_t cls[32]; GetClassNameW(c, cls, 32);
     if (!_wcsicmp(cls, L"ComboBox")) { HWND e = FindWindowExW(c, nullptr, L"Edit", nullptr); if (e) tipFor(g_tip, g_wnd, e, text); }   // editable combo: its edit box too
@@ -4267,9 +4285,12 @@ static void startRawMouse() {
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int show) {
     std::vector<std::wstring> startPaths;                           // "Clipper.exe --blend <files>" (Explorer menu)
     { int argc = 0; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc); bool bl = false;
-      for (int i = 1; argv && i < argc; i++) { if (!_wcsicmp(argv[i], L"--blend")) bl = true; else if (bl) startPaths.push_back(argv[i]); }
+      for (int i = 1; argv && i < argc; i++) {
+          if (!_wcsicmp(argv[i], L"--engine") && i + 1 < argc) { g_engine = true; g_engToken = argv[++i]; continue; }
+          if (!_wcsicmp(argv[i], L"--blend")) bl = true; else if (bl) startPaths.push_back(argv[i]); }
       if (argv) LocalFree(argv); }
     HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Clipper_single_instance");
+    if (GetLastError() == ERROR_ALREADY_EXISTS && g_engine) return 3;   // engine mode: the classic Clipper window is open
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND o = nullptr; for (int i = 0; i < 50 && !(o = FindWindowW(L"ClipperWnd", nullptr)); i++) Sleep(100);   // it may be starting up too
         if (o) { if (!startPaths.empty()) sendPathsTo(o, startPaths); ShowWindow(o, SW_RESTORE); SetForegroundWindow(o); }
@@ -4323,8 +4344,9 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int show) {
     ChangeWindowMessageFilterEx(g_wnd, 0x0049 /* WM_COPYGLOBALDATA */, MSGFLT_ALLOW, nullptr);
     fillControls();
     syncOpts(); refreshQueue(); updateClipButton(); updateExplorerButton(); edTrackBoxes(); edLabels();
-    ShowWindow(g_wnd, show);
+    if (!g_engine) ShowWindow(g_wnd, show);
     applyAndStart();
+    if (g_engine) engStart();
     watchStart();
     hwCheckAsync();                                                    // GPU / CPU: shown on the Recording page
     wavTempCleanup();                                                  // WAVs of clips no longer in the save folder: gone

@@ -19,8 +19,31 @@ import (
 type wallImg struct {
 	path   string
 	w, h   int
-	rgb    []float32 // at most 1280 wide, linear rows of r, g, b
+	rgb    []uint8 // at most 3840 wide, rows of r, g, b
 	accent mCol
+	half   *wallImg // the same at half size (made when needed): sampled sparsely, a big picture sparkles
+}
+
+// level: the picture halved until a sample of `per` source pixels is no more than ~1.5 of its pixels
+func (wi *wallImg) level(per float64) (*wallImg, float64) {
+	for per > 1.5 && wi.w > 64 && wi.h > 64 {
+		if wi.half == nil {
+			W, H := wi.w/2, wi.h/2
+			h := &wallImg{path: wi.path, w: W, h: H, rgb: make([]uint8, W*H*3), accent: wi.accent}
+			for y := 0; y < H; y++ {
+				for x := 0; x < W; x++ {
+					for ch := 0; ch < 3; ch++ {
+						a := (2*y*wi.w + 2*x) * 3
+						b := a + wi.w*3
+						h.rgb[(y*W+x)*3+ch] = uint8((int(wi.rgb[a+ch]) + int(wi.rgb[a+3+ch]) + int(wi.rgb[b+ch]) + int(wi.rgb[b+3+ch]) + 2) / 4)
+					}
+				}
+			}
+			wi.half = h
+		}
+		wi, per = wi.half, per/2
+	}
+	return wi, per
 }
 
 var wall *wallImg
@@ -58,9 +81,9 @@ func loadWall(path string) *wallImg {
 	if sw < 2 || sh < 2 {
 		return nil
 	}
-	W := min(sw, 1280)
+	W := min(sw, 3840)
 	H := max(2, int(math.Round(float64(sh)*float64(W)/float64(sw))))
-	wi := &wallImg{path: path, w: W, h: H, rgb: make([]float32, W*H*3)}
+	wi := &wallImg{path: path, w: W, h: H, rgb: make([]uint8, W*H*3)}
 	parallelRows(0, H, func(y0, y1 int) {
 		for y := y0; y < y1; y++ { // area average of the source pixels under each one
 			sy0, sy1 := b.Min.Y+y*sh/H, b.Min.Y+max((y+1)*sh/H, y*sh/H+1)
@@ -75,7 +98,7 @@ func loadWall(path string) *wallImg {
 					}
 				}
 				i := (y*W + x) * 3
-				wi.rgb[i], wi.rgb[i+1], wi.rgb[i+2] = float32(r/n), float32(g/n), float32(bl/n)
+				wi.rgb[i], wi.rgb[i+1], wi.rgb[i+2] = uint8(r/n+.5), uint8(g/n+.5), uint8(bl/n+.5)
 			}
 		}
 	})
@@ -205,6 +228,8 @@ func wallAccent(wi *wallImg) mCol {
 func wallSample(wi *wallImg, w, h, sw, sh int, f, blur float64) []float32 {
 	out := make([]float32, sw*sh*3)
 	k := math.Max(float64(w)/float64(wi.w), float64(h)/float64(wi.h)) // cover
+	wi, _ = wi.level(f / k)
+	k = math.Max(float64(w)/float64(wi.w), float64(h)/float64(wi.h))
 	ox, oy := (float64(w)-float64(wi.w)*k)/2, (float64(h)-float64(wi.h)*k)/2
 	parallelRows(0, sh, func(y0, y1 int) {
 		for y := y0; y < y1; y++ {
@@ -216,8 +241,8 @@ func wallSample(wi *wallImg, w, h, sw, sh int, f, blur float64) []float32 {
 				x1, y1 := min(x0+1, wi.w-1), min(y0+1, wi.h-1)
 				tx, ty := float32(fx-float64(x0)), float32(fy-float64(y0))
 				for ch := 0; ch < 3; ch++ {
-					a := wi.rgb[(y0*wi.w+x0)*3+ch]*(1-tx) + wi.rgb[(y0*wi.w+x1)*3+ch]*tx
-					b := wi.rgb[(y1*wi.w+x0)*3+ch]*(1-tx) + wi.rgb[(y1*wi.w+x1)*3+ch]*tx
+					a := float32(wi.rgb[(y0*wi.w+x0)*3+ch])*(1-tx) + float32(wi.rgb[(y0*wi.w+x1)*3+ch])*tx
+					b := float32(wi.rgb[(y1*wi.w+x0)*3+ch])*(1-tx) + float32(wi.rgb[(y1*wi.w+x1)*3+ch])*tx
 					out[(y*sw+x)*3+ch] = a*(1-ty) + b*ty
 				}
 			}

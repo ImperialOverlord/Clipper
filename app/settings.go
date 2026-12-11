@@ -15,6 +15,9 @@ type Settings struct {
 	LiveMs       int                      `json:"liveMs"`          // live view: -1 off, 0 every newest frame, else every N ms
 	NumericProg  bool                     `json:"numericProgress"` // percentages (as the classic window) instead of the smooth bar
 	ShowPreview  bool                     `json:"showPreview"`     // the blur preview's second view stays open
+	CloseExits   bool                     `json:"closeExits"`      // the close button quits instead of going to the tray
+	StartShown   bool                     `json:"startShown"`      // started with Windows: open the window (else just the tray)
+	LiveStatus   bool                     `json:"liveStatus"`      // the status line under the Live page (hidden unless turned on)
 	WinX         int                      `json:"winX"`
 	WinY         int                      `json:"winY"`
 	WinW         int                      `json:"winW"`

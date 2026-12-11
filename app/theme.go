@@ -123,7 +123,7 @@ var themes = map[string]*Theme{
 		blobs:   []blob{{0.50, 0.46, 0.55, c8(255, 160, 210, 46)}, {0.12, 0.10, 0.45, c8(200, 170, 255, 40)}, {0.90, 0.85, 0.50, c8(150, 230, 210, 34)}},
 		primary: stops(0.0, "#ff9ec7", 0.25, "#ffd59e", 0.5, "#a8f0c6", 0.75, "#9fd8ff", 1.0, "#c9a8ff"), onAccent: hx("#241c33"), prism: true,
 		dwmDark: true, dwmCaption: 0x0038222A, dwmBorder: 0x00E6B8F2, dwmText: 0x00FFF4F7, swatch: [3]mCol{hx("#4e4878"), hx("#ff9ec7"), hx("#9fd8ff")}},
-	"amoled_dark": {name: "AMOLED Dark", blurb: "True black, for OLED screens; soft periwinkle accents.", glass: false, dark: true,
+	"amoled_dark": {name: "AMOLED Dark", blurb: "True black and pure white, for OLED screens.", glass: false, dark: true,
 		base: hx("#000000"), text: hx("#ffffff"), mutedA: 140, brand: hx("#8ea2ff"), brandSoft: hx("#ffffff"), danger: hx("#ff7a85"),
 		green: hx("#7fe0b0"), amber: hx("#ffc36b"), lavender: hx("#c9b8ff"), rule: hx("#8a8f99"),
 		ink: c8(255, 255, 255, 255), inkK: 0.8, sheenK: 0.08, shadow: c8(0, 0, 0, 255), shadowK: 2.0, surface: c8(10, 10, 12, 255), surfBase: 252, surfGain: 0.4, surfK: 1,
@@ -193,6 +193,14 @@ var (
 	accK      = 1.0
 	accRaw    mCol // the accent itself (the script's --zg-accent): filled buttons, switches, highlights
 )
+
+// themeAccent: each theme's own accent, one colour that sits in its palette (used for every accent: filled
+// buttons, switches, highlights and the glass's tint, so they always agree); "" keeps the theme's gradient
+var themeAccent = map[string]string{
+	"liquid_blue": "#6f9cff", "minimal_light": "#7c6cf2", "minimal_dark": "#9d8cf8", "blush_glass": "#d95d72",
+	"minimalist_red": "#d33a2c", "charcoal_orange": "#fc9a04", "prism_glow": "", "amoled_dark": "#ffffff",
+	"pure_white": "#2f6bff",
+}
 
 func setAccent(custom bool, c mCol) {
 	accCustom = custom
@@ -264,12 +272,17 @@ func accentAt(t float64) mCol { // the primary gradient (or the brand colour), o
 // It's rendered at a quarter of the size and scaled up: the gradients are soft, so it looks the same and a 4K window
 // redraws its backdrop in a few milliseconds when it's resized.
 func paintBackdrop(w, h int, grain float64, dim float64, tint mCol, tintAmt float64, reuse []byte, wi *wallImg, wblur float64) []byte {
-	const f = 4
+	// the theme's gradient is soft, so a quarter-size picture scaled up is the same; a wallpaper has detail: full
+	// size, or half when it's blurred a lot
+	f := 4
+	if wi != nil { // (shrunk so the blur stays within ~4 texels there: wider, the blur's taps make a grid of dots)
+		f = clampI(int(math.Ceil(wblur/4)), 1, 4)
+	}
 	sw, sh := max(2, (w+f-1)/f), max(2, (h+f-1)/f)
 	small := make([]float32, sw*sh*3)
 	span := math.Max(float64(w), float64(h))
 	if wi != nil { // the wallpaper: covering the window, blurred, the tint laid over at its strength, then dimmed
-		ws := wallSample(wi, w, h, sw, sh, f, wblur)
+		ws := wallSample(wi, w, h, sw, sh, float64(f), wblur)
 		for i := 0; i < len(small); i += 3 {
 			r, g, b := float64(ws[i]), float64(ws[i+1]), float64(ws[i+2])
 			r, g, b = r+(tint.R-r)*tintAmt, g+(tint.G-g)*tintAmt, b+(tint.B-b)*tintAmt
@@ -282,7 +295,7 @@ func paintBackdrop(w, h int, grain float64, dim float64, tint mCol, tintAmt floa
 			return
 		}
 		for y := ya; y < yb; y++ {
-			py := (float64(y) + .5) * f
+			py := (float64(y) + .5) * float64(f)
 			t := py / float64(h)
 			c := T.bg[0].col
 			for i := 1; i < len(T.bg); i++ {
@@ -294,7 +307,7 @@ func paintBackdrop(w, h int, grain float64, dim float64, tint mCol, tintAmt floa
 				}
 			}
 			for x := 0; x < sw; x++ {
-				px := (float64(x) + .5) * f
+				px := (float64(x) + .5) * float64(f)
 				r, g, b := c.R, c.G, c.B
 				for _, bl := range T.blobs {
 					d := math.Hypot(px-bl.fx*float64(w), py-bl.fy*float64(h)) / (bl.fr * span)

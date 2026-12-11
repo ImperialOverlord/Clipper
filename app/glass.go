@@ -37,10 +37,10 @@ type GlassSettings struct {
 	Wallpaper    string  `json:"wallpaper"`    // an image of your own behind everything ("" none)
 }
 
-// the script's defaults, except the backdrop group (dim, tint) which starts neutral so each U-W-U theme looks as designed
+// the defaults: clear glass (-90), a light 2 px blur, the script's highlights and refraction, 20% panels
 func defaultGlass() GlassSettings {
-	return GlassSettings{Blur: 40, Dim: 0, Tint: "#37326a", TintAmt: 0, Glass: 0.45, Grain: 0.02, AccentAuto: true, AccentCustom: "#8c8cff",
-		Clarity: 0, GlassBlur: 22, Specular: true, Highlights: 1, Refraction: 1, Zoom: true, InlineBar: false, Motion: 0}
+	return GlassSettings{Blur: 40, Dim: 0, Tint: "#ffffff", TintAmt: 0, Glass: 0.20, Grain: 0, AccentAuto: true, AccentCustom: "#ffffff",
+		Clarity: -0.9, GlassBlur: 2, Specular: true, Highlights: 1, Refraction: 1, Zoom: true, InlineBar: true, Motion: 0}
 }
 
 // speedOf: the script's motion setting -> a duration multiplier (0 instant, 1 normal, 2 twice as long)
@@ -123,9 +123,44 @@ var glassCache = map[glassKey]*glassPiece{}
 // a box blur of an RGB float image (3 passes ~ gaussian)
 // gauss13: the script's blur pass (GL_FS_BLUR): 13 taps a side, spread so the last reaches 3 sigma, across then
 // down, the edge held (texture clamp)
+type gtap struct {
+	i0, i1 int32
+	t, k   float32
+}
+type tapKey struct {
+	m     int
+	sigma float64
+}
+
+var (
+	tapCache                   = map[tapKey][]gtap{}
+	scrSharp, scrFrost, scrTmp []float32
+)
+
+// scratchF: a reused buffer of n floats (its old contents are left: every user writes all of it)
+func scratchF(b *[]float32, n int) []float32 {
+	if cap(*b) < n {
+		*b = make([]float32, n+n/4)
+	}
+	return (*b)[:n]
+}
+
 func gauss13(img []float32, w, h int, sigma float64) {
+	// wider than 13 taps reach (3 sigma at 4 texels): a few narrower passes, which add up to the same gaussian
+	if k := min(4, int(math.Ceil(sigma*sigma/16))); k > 1 {
+		for i := 0; i < k; i++ {
+			gauss13once(img, w, h, sigma/math.Sqrt(float64(k)))
+		}
+		return
+	}
+	gauss13once(img, w, h, sigma)
+}
+
+func gauss13once(img []float32, w, h int, sigma float64) {
 	sigma = math.Max(.35, sigma)
-	step := math.Max(1, sigma*3/12)
+	// one texel apart, always: spaced wider, the taps skipped over detail and left a grid of dots (callers shrink
+	// the picture so sigma stays within about 4 texels, where 13 taps reach 3 sigma)
+	step := 1.0
 	// taps out to 3 sigma (all 13 for a wide blur; a narrow one needs far fewer)
 	n := min(13, int(math.Ceil(3*sigma/step))+1)
 	var wt [13]float32
@@ -143,14 +178,17 @@ func gauss13(img []float32, w, h int, sigma float64) {
 	for i := range wt {
 		wt[i] = float32(ws[i] / sum)
 	}
-	tmp := make([]float32, len(img))
+	tmp := scratchF(&scrTmp, len(img))
 	// the taps along a line of m texels: for each texel, 25 (index, index+1, frac, weight) - the same for every line
-	type tap struct {
-		i0, i1 int32
-		t, k   float32
-	}
-	taps := func(m int) []tap {
-		out := make([]tap, 0, m*(2*n-1))
+	taps := func(m int) []gtap {
+		tk := tapKey{m, sigma}
+		if t, ok := tapCache[tk]; ok {
+			return t
+		}
+		if len(tapCache) > 64 {
+			clear(tapCache)
+		}
+		out := make([]gtap, 0, m*(2*n-1))
 		for b := 0; b < m; b++ {
 			for i := 0; i < n; i++ {
 				for sg := -1; sg <= 1; sg += 2 {
@@ -159,10 +197,11 @@ func gauss13(img []float32, w, h int, sigma float64) {
 					}
 					p := clampF(float64(b)+float64(sg*i)*step, 0, float64(m-1))
 					p0 := int(p)
-					out = append(out, tap{int32(p0), int32(min(p0+1, m-1)), float32(p - float64(p0)), wt[i]})
+					out = append(out, gtap{int32(p0), int32(min(p0+1, m-1)), float32(p - float64(p0)), wt[i]})
 				}
 			}
 		}
+		tapCache[tk] = out
 		return out
 	}
 	nt := 2*n - 1
@@ -303,7 +342,7 @@ func (u *UI) drawGlass(c *mCanvas, x, y, w, h, r float64, tint mCol, style int, 
 	if rw <= 2 || rh <= 2 {
 		return
 	}
-	sharp := make([]float32, rw*rh*3)
+	sharp := scratchF(&scrSharp, rw*rh*3) // reused buffers: a fresh few MB every frame made the collector stall now and then
 	for yy := 0; yy < rh; yy++ {
 		o := ((Y0+yy-c.OY)*c.W + X0 - c.OX) * 4
 		for xx := 0; xx < rw; xx++ {
@@ -321,10 +360,17 @@ func (u *UI) drawGlass(c *mCanvas, x, y, w, h, r float64, tint mCol, style int, 
 	// the frost, as the script's GPU glass makes it: what's behind at full size, shrunk by sigma/3, a 13-tap gaussian
 	// of sigma 3 there, and read back with bilinear filtering (sigma = Glass blur x 1.36, the CSS glass's multiple)
 	sigma := gv.blur * s * 1.36
-	fi := max(1, int(math.Ceil(sigma/2.5))) // a small blur is worked out at half size too (full size, it cost more than a big one)
+	// worked out at up to a third of the size: shrunk further, the bilinear read back drew diamonds and rings
+	// round bright spots at high blur; past that the 13 taps just spread wider
+	// shrunk by sigma/3 (13 taps then reach past 3 sigma), and at least to half size for any real blur: at full
+	// size a small blur cost more than a big one
+	fi := max(1, int(math.Ceil(sigma/3)))
+	if sigma >= 1 {
+		fi = max(fi, 2)
+	}
 	f := float64(fi)
 	fw, fh := max(1, (rw+fi-1)/fi), max(1, (rh+fi-1)/fi)
-	frost := make([]float32, fw*fh*3)
+	frost := scratchF(&scrFrost, fw*fh*3)
 	for yy := 0; yy < fh; yy++ {
 		for xx := 0; xx < fw; xx++ {
 			var a [3]float32

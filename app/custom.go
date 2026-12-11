@@ -326,10 +326,10 @@ func accentOf(ct *CustomTheme) mCol {
 	return hx(g.AccentCustom)
 }
 
-func thumbRGB(t *thumb) []float32 {
-	o := make([]float32, t.w*t.h*3)
+func thumbRGB(t *thumb) []uint8 {
+	o := make([]uint8, t.w*t.h*3)
 	for i := 0; i < t.w*t.h; i++ {
-		o[i*3], o[i*3+1], o[i*3+2] = float32(t.pix[i*4+2]), float32(t.pix[i*4+1]), float32(t.pix[i*4])
+		o[i*3], o[i*3+1], o[i*3+2] = t.pix[i*4+2], t.pix[i*4+1], t.pix[i*4]
 	}
 	return o
 }

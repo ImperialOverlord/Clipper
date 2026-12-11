@@ -116,6 +116,7 @@ type msgT struct {
 func u16(s string) *uint16 { p, _ := syscall.UTF16PtrFromString(s); return p }
 
 type win struct {
+	hidden             bool // minimized or in the tray
 	inFrame            bool // a frame is being drawn: anything that would start another (a resize) waits for it
 	hwnd               uintptr
 	ui                 *UI
@@ -193,11 +194,11 @@ func runWindow(u *UI, e *Engine) {
 	hand, _, _ := pLoadCursorW.Call(0, 32649)
 	cross, _, _ := pLoadCursorW.Call(0, 32515)
 	icon, _, _ := pLoadIconW.Call(inst, 1)
-	wc := wndClassEx{style: 0x0008 /* CS_DBLCLKS */, wndProc: cb, instance: inst, cursor: 0, icon: icon, iconSm: icon, className: u16("ClipperApp")}
+	wc := wndClassEx{style: 0x0008 /* CS_DBLCLKS */, wndProc: cb, instance: inst, cursor: 0, icon: icon, iconSm: icon, className: u16("ClipperWindow")}
 	wc.cbSize = uint32(unsafe.Sizeof(wc))
 	pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 	const style = 0x00CF0000 // WS_OVERLAPPEDWINDOW: resizable, maximize box
-	h, _, err := pCreateWindowExW.Call(0x10 /* WS_EX_ACCEPTFILES */, uintptr(unsafe.Pointer(u16("ClipperApp"))), uintptr(unsafe.Pointer(u16("Clipper"))),
+	h, _, err := pCreateWindowExW.Call(0x10 /* WS_EX_ACCEPTFILES */, uintptr(unsafe.Pointer(u16("ClipperWindow"))), uintptr(unsafe.Pointer(u16("Clipper"))),
 		style, 0x80000000, 0x80000000, 1400, 900, 0, 0, inst, 0)
 	if h == 0 {
 		log.Println("window:", err)
@@ -228,6 +229,7 @@ func runWindow(u *UI, e *Engine) {
 	u.winClose = func() { pPostMessageW.Call(h, 0x0010, 0, 0) }
 	u.isMax = func() bool { z, _, _ := pIsZoomed.Call(h); return z != 0 }
 	pDragAcceptFiles.Call(h, 1)
+	trayAdd(h, icon)
 	e.wake = func() { pPostMessageW.Call(h, wmWake, 0, 0) }
 	// size: the last one, else a comfortable one for this screen
 	dpi, _, _ := pGetDpiForWindow.Call(h)
@@ -244,12 +246,24 @@ func runWindow(u *UI, e *Engine) {
 		x, y = (int(sw)-ww)/2, (int(sh)-hh)/2
 	}
 	pSetWindowPos.Call(h, 0, uintptr(x), uintptr(y), uintptr(ww), uintptr(hh), 0x0004|0x0010)
-	if u.set.Maximized {
+	u.autoStart, u.setAutoStart, u.openFolder = autoStartOn, setAutoStart, openFolder
+	if autoStartOn() { // keep the Run entry pointing at this exe (it may have been moved or renamed)
+		setAutoStart(true, u.set.StartShown)
+	}
+	quiet := false
+	for _, a := range os.Args[1:] {
+		quiet = quiet || a == "--tray"
+	}
+	if quiet { // started with Windows: just the tray (the window comes with the tray icon's click)
+		w.hidden = true
+	} else if u.set.Maximized {
 		pShowWindow.Call(h, 3)
 	} else {
 		pShowWindow.Call(h, 1)
 	}
-	pSetForegroundWindow.Call(h)
+	if !quiet {
+		pSetForegroundWindow.Call(h)
+	}
 	u.ctrlHeld = func() bool {
 		k, _, _ := pGetKeyState2.Call(0x11)
 		f, _, _ := pGetForeground2.Call()
@@ -274,11 +288,34 @@ func runWindow(u *UI, e *Engine) {
 			pTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 			pDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 		}
-		if ic, _, _ := pIsIconic.Call(h); ic != 0 {
-			pMsgWaitForMultiple.Call(0, 0, 500, 0x04FF, 0x0004)
+		menu := trayTick()
+		ic, _, _ := pIsIconic.Call(h)
+		vis, _, _ := pIsWindowVisible.Call(h)
+		if hidden := ic != 0 || vis == 0; hidden != w.hidden {
+			w.hidden = hidden
+			if hidden { // minimized or in the tray: only the engine's own work goes on (recording, the buffer, exports)
+				u.eng.Send("live", "-1") // no live frames
+				u.eng.Send("page", "0")  // no library thumbnails
+				u.closePopup()
+				go func() { runtime.GC(); debug.FreeOSMemory() }() // hand back what the drawing used (its caches stay, so coming back is instant)
+			} else {
+				u.reshown, u.full = true, true
+			}
+		}
+		if ic != 0 || vis == 0 { // minimized or in the tray: nothing to draw but the tray's menu
+			if menu {
+				if r, _, _ := pDwmFlush.Call(); r != 0 {
+					time.Sleep(4 * time.Millisecond)
+				}
+			} else {
+				pMsgWaitForMultiple.Call(0, 0, 500, 0x04FF, 0x0004)
+			}
 			continue
 		}
 		w.frame()
+		if menu {
+			u.busy = true
+		}
 		// while anything moves, the next frame waits for the display's refresh; when still, sleep until something happens
 		if u.busy || time.Since(u.lastInput) < 600*time.Millisecond {
 			if r, _, _ := pDwmFlush.Call(); r != 0 {
@@ -381,6 +418,10 @@ func (w *win) saveRect() {
 }
 
 func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
+	if msg == wmTaskbarCreated && wmTaskbarCreated != 0 { // Explorer restarted: the icon again
+		trayAdd(hwnd, trayIcon)
+		return 0
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("input: %v\n%s", r, debug.Stack())
@@ -397,17 +438,23 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 	switch msg {
 	case wmWake:
 		return 0
-	case 0x0010: // WM_CLOSE: Clipper closes (the engine saves anything in flight first)
+	case 0x0011, 0x0016: // WM_QUERYENDSESSION, WM_ENDSESSION: Windows is shutting down - the tray icon goes
+		trayRemove(hwnd)
+	case 0x0010: // WM_CLOSE: Clipper goes to the tray and keeps running (Exit in the tray's menu closes it)
+		if u.set.CloseExits {
+			quitApp(hwnd)
+			return 0
+		}
 		w.saveRect()
-		u.eng.quit.Store(true)
-		u.eng.Send("quit")
 		pShowWindow.Call(hwnd, 0)
-		go func() { // give the engine its time to save, then go
-			for i := 0; i < 1200 && u.eng.running(); i++ {
-				time.Sleep(50 * time.Millisecond)
-			}
-			os.Exit(0)
-		}()
+		return 0
+	case wmTray: // the tray icon: a right-click opens the menu, a click brings the window back
+		switch lp & 0xFFFF {
+		case 0x0205: // WM_RBUTTONUP
+			openTrayMenu(hwnd)
+		case 0x0202, 0x0203: // WM_LBUTTONUP, WM_LBUTTONDBLCLK (and a second start of Clipper)
+			showMain(hwnd)
+		}
 		return 0
 	case 0x0002: // WM_DESTROY
 		pPostQuitMessage.Call(0)
@@ -602,10 +649,9 @@ func clipboardText() string {
 	return syscall.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(p)), 1<<16))
 }
 
-func bringToFront() {
+func bringToFront() { // (from the engine's goroutine: handed to the window's own thread)
 	if theWin != nil {
-		pShowWindow.Call(theWin.hwnd, 9) // SW_RESTORE
-		pSetForegroundWindow.Call(theWin.hwnd)
+		pPostMessageW.Call(theWin.hwnd, wmTray, 0, 0x0203)
 	}
 }
 
