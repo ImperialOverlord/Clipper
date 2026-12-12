@@ -72,6 +72,7 @@ struct ICBackend {
 struct InterpSettings {
     double srcFps = 240, interpFps = 240, outFps = 60;  // interpFps == srcFps -> plain Blur blending of real frames
     std::vector<double> weights;                        // Blur weights over the window (odd count)
+    int noBlocks = 1;                                   // "Never show blocks": 0 off, 1 auto (fast moments), 2 on (see smoothK)
     bool dynamic = false; double dynFloor = 0.3;        // dynamic blur: per output frame window (InterpEngine::dynAmount), at least dynFloor of the full one
     std::function<void(int, std::vector<double>&)> weightsFor;   // the weights for an n-frame window (n odd)
     bool dedup = false; double dedupThreshold = 0.001;  // Blur: frame vs previous frame, normalized mean luma difference
@@ -100,6 +101,9 @@ struct InterpSettings {
     bool continuous = true;                             // each sub-frame stands for its whole 1/interpFps slice of time: gap-free motion blur
 };
 
+#ifndef IC_DRAG_PTR_WARP
+#define IC_DRAG_PTR_WARP 0
+#endif
 struct InterpEngine {
     ICBackend* be = nullptr; int W = 0, H = 0, P = 0; InterpSettings st; int r = 0;
     struct Fr { uint64_t buf = 0; int64_t pos = 0; double tau = 0; bool tauOk = false; uint64_t pyr[4] = {0, 0, 0, 0}; uint64_t sb[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; ic_cursor cur{0, 0, 0, 0, 0}; uint64_t sprite = 0; };
@@ -114,7 +118,7 @@ struct InterpEngine {
     std::deque<Pd> pend; int64_t lastIn = -1;
     std::deque<int64_t> dupPos, stillPos;                  // dedup: dropped repeats / repeats kept (still stretches), by slot
     uint64_t bgBuf = 0; bool bgInit = false;            // last clean (cursor-free) view of every pixel   // dedup: duplicates waiting for a changed frame
-    struct Pr { int64_t p0, p1; uint64_t fab = 0, fba = 0, cA = 0, cB = 0, sA = 0, sB = 0; bool cut = false, camDone = false, confDone = false; int slot = -1, texSlot = -1, imgSlot = -1; double m = -1, mx = 0, my = 0, mf = 0;
+    struct Pr { int64_t p0, p1; uint64_t fab = 0, fba = 0, cA = 0, cB = 0, sA = 0, sB = 0; bool cut = false, camDone = false, confDone = false; int slot = -1, texSlot = -1, imgSlot = -1; double m = -1, mx = 0, my = 0, mf = 0; float smk = 0.f, gx = 0.f, gy = 0.f;
                 bool camOn = false; float camW[3] = {0, 0, 0}, camF = 0;   // the camera turn applied to the fields (camFinish): rotation vector, focal length
                 // dragged object: candidate shifts (dc, dn), their block SADs (dsad, read back via dslot), the decision (drag, d, box,
                 // block map dR, pixel mask dM)
@@ -124,10 +128,11 @@ struct InterpEngine {
     bool sideDiff = false;                              // frames arrive on the backend's side queue (decoder input)
     int L = 0; int lw[5], lh[5], bw[5], bh[5]; uint64_t tmpF[2][5] = {{0}}; uint64_t tmpW[2] = {0, 0};   // per-level temp fields, 2 directions
     uint64_t accY = 0, accUV = 0;
-    uint64_t edgeTmp = 0, edgeTmp2 = 0;                 // scratch fields for the edge / repeating-texture fixes
+    uint64_t edgeTmp = 0, edgeTmp2 = 0, objTmp = 0, stillA = 0, stillB = 0;                // scratch fields for the edge / repeating-texture fixes
     // the moving part of the picture: the frame less still bars along its sides (taskbar, title bar, the surroundings of a
     // windowed game), found from the motion: the rows / columns at each side where nearly every block holds still while the
     // middle moves. Read from the previous pair's field (copied back meanwhile: no wait); the bars barely ever change.
+    float vpFast = 0.f, smkLast = 0.f;   // the last pair's fastest motion, and the smoothing it got (smoothK)
     int vp[6] = {0, 0, 0, 0, 0, 0};   // viewport l,t,r,b + the picture's overall motion (median, last pair) for ic_alias_fix_block
     int vpPar = 0; bool vpPend = false; std::vector<short> vpF;
     void viewport(uint64_t fab) {
@@ -139,6 +144,12 @@ struct InterpEngine {
             {   // the overall motion: a candidate the repeating-texture fix can't get from the neighbourhood when a whole region aliased
                 std::vector<int> gx, gy; for (int y = BH / 8; y < 7 * BH / 8; y += 2) for (int x = BW / 8; x < 7 * BW / 8; x += 2) { const short* v = &vpF[2 * ((size_t)y * BW + x)]; gx.push_back(v[0]); gy.push_back(v[1]); }
                 if (!gx.empty()) { std::nth_element(gx.begin(), gx.begin() + gx.size() / 2, gx.end()); std::nth_element(gy.begin(), gy.begin() + gy.size() / 2, gy.end()); vp[4] = gx[gx.size() / 2]; vp[5] = gy[gy.size() / 2]; }
+            }
+            {   // the fast motion of the picture (90th percentile of block lengths: a tenth of the picture or more - a turn, not a casing
+                // or a particle flying past, which would smooth away the very motion that moves it): "Never show blocks" on Auto (smoothK)
+                std::vector<float> mg; mg.reserve((size_t)BW * BH / 4);
+                for (int y = 0; y < BH; y += 2) for (int x = 0; x < BW; x += 2) { const short* v = &vpF[2 * ((size_t)y * BW + x)]; mg.push_back(std::hypot((float)v[0], (float)v[1])); }
+                if (!mg.empty()) { const size_t k = std::min(mg.size() - 1, mg.size() * 90 / 100); std::nth_element(mg.begin(), mg.begin() + k, mg.end()); vpFast = mg[k]; }
             }
             std::nth_element(mid.begin(), mid.begin() + mid.size() / 2, mid.end());
             if (!mid.empty() && mid[mid.size() / 2] >= 3.f) {          // the middle moves: the bars can be told
@@ -154,6 +165,74 @@ struct InterpEngine {
             }
         }
         vpPend = be->fieldCopy(9000 + vpPar, fab, nb * 4); vpPar ^= 1;
+    }
+    // ---- the whole picture's motion, found directly. A fast flick moves everything further than the block search reaches; the
+    // field then comes out smoothly wrong (no jumps to catch) and the in-between frames break into blocks. The shift that lays
+    // the two frames best on each other is found on the smallest pyramid level by trying every shift (up to a third of the
+    // picture), then refined two levels finer - it can't miss, whatever the speed. It becomes the "overall motion" every
+    // cleanup pass offers each block (ic_alias_fix_block takes it where it matches, ic_fb_fill_block where nothing agrees).
+    std::vector<uint8_t> gsA, gsB;
+    // only where the picture changed between the two (what stands still - the HUD, a hand, a taskbar - would vote for "no
+    // motion" and hide the turn)
+    static int64_t gsSad(const uint8_t* A, const uint8_t* B, int w, int h, int dx, int dy, int st, int64_t& n) {
+        int64_t s = 0; n = 0;
+        const int x0 = std::max(0, -dx), x1 = std::min(w, w - dx), y0 = std::max(0, -dy), y1 = std::min(h, h - dy);
+        for (int y = y0; y < y1; y += st) { const uint8_t* a = A + (size_t)y * w; const uint8_t* b = B + (size_t)(y + dy) * w + dx; const uint8_t* b0 = B + (size_t)y * w;
+            for (int x = x0; x < x1; x += st) { if (std::abs((int)a[x] - (int)b0[x]) < 6) continue; s += std::abs((int)a[x] - (int)b[x]); n++; } }
+        return s;
+    }
+    bool readLvl(const Fr& F, int l, std::vector<uint8_t>& out, int slot) {
+        const size_t n = (size_t)lw[l] * lh[l]; out.resize(n);
+        if (l == 0) return false;
+        return be->fieldCopy(slot, lvl(F, l), n) && be->fieldRead(slot, out.data(), n);
+    }
+    void globalShift(const Fr& A, const Fr& B) {
+        if (L < 2) return;
+        const int l = L, w = lw[l], h = lh[l];
+        if (!readLvl(A, l, gsA, 9200) || !readLvl(B, l, gsB, 9201)) return;
+        const int Rx = w / 3, Ry = h / 3; int64_t best = INT64_MAX; int bx = 0, by = 0, n0 = 1;
+        for (int dy = -Ry; dy <= Ry; dy += 2) for (int dx = -Rx; dx <= Rx; dx += 2) {   // every other shift, every other pixel
+            int64_t n; const int64_t sd = gsSad(gsA.data(), gsB.data(), w, h, dx, dy, 2, n);
+            if (n < (int64_t)(w / 2) * (h / 2) / 12) continue;              // (enough changed picture overlapping to judge)
+            const int64_t sc2 = sd * 1024 / n + 60 * (std::abs(dx) + std::abs(dy));   // (a far shift must match clearly better: repeating ground matches itself far away)
+            if (sc2 < best) { best = sc2; bx = dx; by = dy; }
+        }
+        best = INT64_MAX; int cx = bx, cy = by;
+        for (int dy = by - 2; dy <= by + 2; dy++) for (int dx = bx - 2; dx <= bx + 2; dx++) {
+            int64_t n; const int64_t sd = gsSad(gsA.data(), gsB.data(), w, h, dx, dy, 1, n); if (!n) continue;
+            if (sd * 1024 / n < best) { best = sd * 1024 / n; cx = dx; cy = dy; }
+        }
+        // two levels finer (4x the detail): around the coarse answer
+        const int lf = l - 2, wf = lw[lf], hf = lh[lf];
+        int fx = cx * 4, fy = cy * 4;
+        if (lf >= 1 && readLvl(A, lf, gsA, 9200) && readLvl(B, lf, gsB, 9201)) {
+            best = INT64_MAX; int ex = fx, ey = fy;
+            for (int dy = fy - 5; dy <= fy + 5; dy++) for (int dx = fx - 5; dx <= fx + 5; dx++) {
+                int64_t n; const int64_t sd = gsSad(gsA.data(), gsB.data(), wf, hf, dx, dy, 2, n); if (!n) continue;
+                if (sd * 1024 / n < best) { best = sd * 1024 / n; ex = dx; ey = dy; }
+            }
+            fx = ex; fy = ey;
+            // only if it clearly beats what the motion field already says (the field's median) - else that stays
+            const int sc0 = (W + wf - 1) / wf, px = vp[4] / sc0, py = vp[5] / sc0;
+            int64_t n1, n2; const int64_t s1 = gsSad(gsA.data(), gsB.data(), wf, hf, fx, fy, 2, n1), s2 = gsSad(gsA.data(), gsB.data(), wf, hf, px, py, 2, n2);
+            if (!n1 || (n2 && s1 * 1024 / n1 * 100 > s2 * 1024 / n2 * 85)) { if (getenv("GSDBG")) fprintf(stderr, "global shift kept field %d %d\n", vp[4], vp[5]); return; }
+        } else return;
+        const int sc = (W + wf - 1) / wf;
+        vp[4] = fx * sc; vp[5] = fy * sc;
+        if (getenv("GSDBG")) fprintf(stderr, "global shift %d %d (level %d)\n", vp[4], vp[5], lf >= 1 ? lf : l);
+    }
+    // "Never show blocks" for this pair: On 1, Off 0; Auto from the clip's own motion - the fastest things in the picture (last
+    // pair's 99.5th percentile, full-resolution px per frame) against what the block search follows cleanly. Up to 1.5% of the
+    // width per frame (29 px at 1080p) the detailed field is kept; from 3% it's fully smoothed; between, partly. So a slow
+    // stretch keeps every edge, a flick never shows blocks - decided moment by moment, from this clip's own frame rate and
+    // speed (a 360 fps clip almost never gets there, a 60 fps one in every fast turn). Eases off over a few pairs.
+    float smoothK() {
+        if (st.noBlocks == 0) return 0.f;
+        if (st.noBlocks == 2) return 1.f;
+        const float t0 = 0.015f * (float)W, t1 = 0.03f * (float)W;   // (29 / 58 px at 1080p: turns get smooth a little sooner)
+        float k = std::min(1.f, std::max(0.f, (vpFast - t0) / (t1 - t0)));
+        k = std::max(k, smkLast - 0.25f); smkLast = k;
+        return k;
     }
     uint64_t ovlC = 0;                                  // static overlay detector state per pixel (see ic_ovl_count)
     int64_t nextOut = 0, srcCount = 0, lastPos = -1; bool ended = false;
@@ -489,20 +568,51 @@ struct InterpEngine {
                     if (!be->tiles(pr.fab, pr.fba, bw[0], bh[0]) ||
                         !be->refine(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, T, 1, bw[0], bh[0], ovlC) ||
                         !be->refine(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, T, -1, bw[0], bh[0], ovlC)) return fail("motion cleanup failed");
-                if (st.hq && !be->tiles(pr.fab, pr.fba, bw[0], bh[0])) return fail("motion candidates failed");
+                // flat blocks take the motion of the textured ones round them (ic_flat_fill_block): both fields
+                if (!getenv("NOFLATFILL")) {
+                    const size_t fb = (size_t)bw[0] * bh[0] * 4;
+                    if ((!edgeTmp && !be->alloc(edgeTmp, fb))) return fail("out of GPU memory");
+                    if (!be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 11, vp) || !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fab, bw[0], bh[0], 1, vp) ||
+                        !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, edgeTmp, bw[0], bh[0], 11, vp) || !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fba, bw[0], bh[0], 1, vp)) return fail("motion cleanup failed");
+                }
+                // things flying fast on their own (ic_obj_search_block): where each frame's motion leaves pixels unexplained, then
+                // the jumps between those places. Before the candidates, so the quads get the thing's motion to try
+                if (!getenv("NOOBJ")) {                                   // (with or without Auto blur: duplicates are never wanted)
+                    const size_t fb = (size_t)bw[0] * bh[0] * 4;
+                    if ((!edgeTmp && !be->alloc(edgeTmp, fb)) || (!edgeTmp2 && !be->alloc(edgeTmp2, fb)) || (!objTmp && !be->alloc(objTmp, fb))) return fail("out of GPU memory");
+                    if (!be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 8, vp) ||
+                        !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, edgeTmp2, bw[0], bh[0], 8, vp) ||
+                        !be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, objTmp, bw[0], bh[0], 9, vp, edgeTmp2) ||
+                        !be->edgeFix(0, 0, P, W, H, objTmp, pr.fab, bw[0], bh[0], 1, vp) ||
+                        !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, objTmp, bw[0], bh[0], 9, vp, edgeTmp) ||
+                        !be->edgeFix(0, 0, P, W, H, objTmp, pr.fba, bw[0], bh[0], 1, vp) ||
+                        !be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, objTmp, bw[0], bh[0], 9, vp, edgeTmp2) ||   // (twice: spreads over the thing)
+                        !be->edgeFix(0, 0, P, W, H, objTmp, pr.fab, bw[0], bh[0], 1, vp) ||
+                        !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, objTmp, bw[0], bh[0], 9, vp, edgeTmp) ||
+                        !be->edgeFix(0, 0, P, W, H, objTmp, pr.fba, bw[0], bh[0], 1, vp)) return fail("motion cleanup failed");
+                }
+                if (!be->tiles(pr.fab, pr.fba, bw[0], bh[0])) return fail("motion candidates failed");
                 if (st.overlay && (!be->overlay(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, bw[0], bh[0], ovlC) ||
                                    !be->ovlLink(tp && pairs.size() >= 2 && pairs[pairs.size() - 2].p1 == tp->p0 && !pairs[pairs.size() - 2].cut ? pairs[pairs.size() - 2].fab : 0,
                                                 tp ? tp->fab : 0, pr.fab, W, H, bw[0], bh[0], ovlC))) return fail("overlay detection failed");
             }
-            if (!cut && !getenv("NOEDGEFIX")) {                         // the picture's edges: the motion just inside carried on (ic_edge_fix_block)
+            if (!cut && !getenv("NOEDGEFIX")) {
+                // the fields as the search left them: blocks it held still (the crosshair, HUD pieces) are put back after the fixes
+                // below if still matches their pixels at least as well (ic_still_keep_block) - smoothing a turn, carrying motion
+                // in from the edges or the area's steadiness all spread the turn's motion over them, and the crosshair smeared
+                const size_t sfb = (size_t)bw[0] * bh[0] * 4;
+                if ((!stillA && !be->alloc(stillA, sfb)) || (!stillB && !be->alloc(stillB, sfb))) return fail("out of GPU memory");
+                if (!be->edgeFix(0, 0, P, W, H, pr.fab, stillA, bw[0], bh[0], 1, vp) || !be->edgeFix(0, 0, P, W, H, pr.fba, stillB, bw[0], bh[0], 1, vp)) return fail("motion cleanup failed");                         // the picture's edges: the motion just inside carried on (ic_edge_fix_block)
                 if (!edgeTmp && !be->alloc(edgeTmp, (size_t)bw[0] * bh[0] * 4)) return fail("out of GPU memory");
                 const Fr& fa = frames.back();
                 viewport(pr.fab);
+                pr.gx = (float)vp[4]; pr.gy = (float)vp[5];             // the picture's overall motion (for ic_cf_init where nothing matches)
                 // repeating textures first (ic_alias_fix_block): each field decided again with the other one's help. Both read
                 // the fields as they were: the forward one into the scratch, the backward one into the forward's old place is
                 // not possible, so: forward -> scratch, backward -> (a second scratch), then both copied back
                 if (!getenv("NOALIASFIX")) {
                     if (!edgeTmp2 && !be->alloc(edgeTmp2, (size_t)bw[0] * bh[0] * 4)) return fail("out of GPU memory");
+                    if (st.srcFps <= 150.0 && getenv("GLOBALSHIFT")) globalShift(fa, f);   // (off: on repeating ground it found far look-alikes - kept to try)   // the whole picture's real motion (big flicks)
                     const int vq[6] = {vp[0], vp[1], vp[2], vp[3], -vp[4], -vp[5]};
                     if (st.srcFps <= IC_LOWFPS && !getenv("NOFBFILL") && (    // low frame rates: plain stretches first (ic_fb_fill_block)
                         !be->edgeFix(0, 0, P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 3, vp, pr.fba) ||
@@ -512,6 +622,39 @@ struct InterpEngine {
                         !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, edgeTmp2, bw[0], bh[0], 2, vq, pr.fab) ||
                         !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fab, bw[0], bh[0], 1, vp) || !be->edgeFix(0, 0, P, W, H, edgeTmp2, pr.fba, bw[0], bh[0], 1, vp)) return fail("motion cleanup failed");
                 }
+                if (!getenv("NOEDGECAM")) {                              // the screen's edges follow the camera (ic_edge_cam_block)
+                    if (!edgeTmp2 && !be->alloc(edgeTmp2, (size_t)bw[0] * bh[0] * 4)) return fail("out of GPU memory");
+                    if (!be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 4, vp) ||
+                        !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, edgeTmp2, bw[0], bh[0], 4, vp) ||
+                        !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fab, bw[0], bh[0], 1, vp) || !be->edgeFix(0, 0, P, W, H, edgeTmp2, pr.fba, bw[0], bh[0], 1, vp)) return fail("motion cleanup failed");
+                }
+                // steady over time (ic_temporal_block): against the previous pair's fields, when it's the pair just before
+                if (!getenv("NOTEMPORAL") && !pairs.empty() && pairs.back().p1 == pr.p0 && !pairs.back().cut && pairs.back().fab && pairs.back().fba) {
+                    if (!edgeTmp2 && !be->alloc(edgeTmp2, (size_t)bw[0] * bh[0] * 4)) return fail("out of GPU memory");
+                    const Pr& pv = pairs.back();
+                    if (!be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 6, vp, pv.fab) || !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fab, bw[0], bh[0], 1, vp) ||
+                        !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, edgeTmp2, bw[0], bh[0], 6, vp, pv.fba) || !be->edgeFix(0, 0, P, W, H, edgeTmp2, pr.fba, bw[0], bh[0], 1, vp)) return fail("motion check failed");
+                }
+                // small things moving on their own get their motion in both fields (ic_proj_fill_block): each field from the other's
+                // view. Both read the fields as they were (scratch, then copied back)
+                if (!getenv("NOPROJFILL")) {
+                    if (!edgeTmp2 && !be->alloc(edgeTmp2, (size_t)bw[0] * bh[0] * 4)) return fail("out of GPU memory");
+                    if (!be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 7, vp, pr.fba) ||
+                        !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, edgeTmp2, bw[0], bh[0], 7, vp, pr.fab) ||
+                        !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fab, bw[0], bh[0], 1, vp) || !be->edgeFix(0, 0, P, W, H, edgeTmp2, pr.fba, bw[0], bh[0], 1, vp)) return fail("motion check failed");
+                }
+                // "Never show blocks" (ic_box_smooth_block): how far, for this pair
+                pr.smk = smoothK();
+                if (pr.smk > 0.f) {
+                    if (!edgeTmp2 && !be->alloc(edgeTmp2, (size_t)bw[0] * bh[0] * 4)) return fail("out of GPU memory");
+                    const int kv[6] = {(int)(pr.smk * 1000.f), 0, 0, 0, 0, 0};
+                    for (int pass = 0; pass < 2; pass++)                   // twice: a 9x9 block bell, no jumps left
+                        if (!be->edgeFix(0, 0, P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 5, kv) || !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fab, bw[0], bh[0], 1, vp) ||
+                            !be->edgeFix(0, 0, P, W, H, pr.fba, edgeTmp2, bw[0], bh[0], 5, kv) || !be->edgeFix(0, 0, P, W, H, edgeTmp2, pr.fba, bw[0], bh[0], 1, vp)) return fail("motion smoothing failed");
+                }
+                if (!getenv("NOSTILLKEEP") && (
+                    !be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 10, vp, stillA) || !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fab, bw[0], bh[0], 1, vp) ||
+                    !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, edgeTmp, bw[0], bh[0], 10, vp, stillB) || !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fba, bw[0], bh[0], 1, vp))) return fail("motion cleanup failed");
                 if (!be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 0, vp) || !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fab, bw[0], bh[0], 1, vp) ||
                     !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, edgeTmp, bw[0], bh[0], 0, vp) || !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fba, bw[0], bh[0], 1, vp) ||
                     !be->tiles(pr.fab, pr.fba, bw[0], bh[0])) return fail("edge motion failed");
@@ -1309,7 +1452,7 @@ struct InterpEngine {
         for (size_t i = 0; i < nb; i++) { float x = fieldTmp[2 * i], y = fieldTmp[2 * i + 1]; mag.push_back(std::sqrt(x * x + y * y)); }
         std::sort(mag.begin(), mag.end());
         size_t a = nb / 4, z = nb * 3 / 4; double sum = 0; for (size_t i = a; i < z; i++) sum += mag[i];
-        q.mf = nb ? mag[std::min(nb - 1, nb * 9 / 10)] : 0;    // fast motion in the picture (90th percentile), for dynamic blur
+        q.mf = nb ? mag[std::min(nb - 1, nb * 995 / 1000)] : 0;   // the fastest motion in the picture (99.5th percentile: any fast thing, not stray vectors), for dynamic blur
         q.m = z > a ? sum / (double)(z - a) : 0;
         // typical motion as a vector (mean of the blocks whose length is in that middle half): signed, so a camera reversing
         // passes smoothly through zero instead of a V in the length
@@ -1465,7 +1608,7 @@ struct InterpEngine {
     }
     // ---- dynamic blur. An output frame's streak covers amount * M px of a motion of M px per output frame, the next frame's
     // streak starts M px on: (1 - amount) * M px are left uncovered. Below g px (1 px per 1000 of width) the gap can't be seen,
-    // so each frame gets amount = 1 - g / M for the fastest motion around it (the picture's 90th percentile, the pointer) - fast
+    // so each frame gets amount = 1 - g / M for the fastest motion around it (anything moving in the picture, the pointer) - fast
     // motion the full frame time, slow motion sharp, never a gap at any output rate or speed. It rises at once and falls
     // gently (no pumping), and never below the floor.
     double dynLast = -1; std::map<int, std::vector<double>> dynW;
@@ -1503,19 +1646,25 @@ struct InterpEngine {
         if (!be->zero(accY, (size_t)W * H * 4) || !be->zero(accUV, (size_t)W * (H / 2) * 4)) return fail("clear failed");
         int64_t mmax = ended ? interpCount() - 1 : INT64_MAX;
         // group sub-frames by the frame pair they fall in
-        const Fr* gA = nullptr; const Fr* gB = nullptr; const Pr* gP = nullptr; ic_sublist sl; sl.n = 0; sl.drag = 0; sl.confA = sl.confB = sl.smA = sl.smB = 0; sl.cam = 0; sl.step = st.sampleStep; sl.hq = st.hq ? 1 : 0; sl.lin = st.linear ? st.linearMode : 0; sl.ovl = st.overlay ? 1 : 0; sl.dbg = st.overlayDebug ? 1 : 0; sl.sharp = st.sharp ? 1 : 0; sl.pathDbg = st.pathDebug ? 1 : 0;
+        const Fr* gA = nullptr; const Fr* gB = nullptr; const Pr* gP = nullptr; ic_sublist sl; sl.n = 0; sl.smk = 0.f; sl.fP = sl.fN = 0; sl.gvx = sl.gvy = 0.f; sl.drag = 0; sl.confA = sl.confB = sl.smA = sl.smB = 0; sl.cam = 0; sl.step = st.sampleStep; sl.hq = st.hq ? 1 : 0; sl.lin = st.linear ? st.linearMode : 0; sl.ovl = st.overlay ? 1 : 0; sl.dbg = st.overlayDebug ? 1 : 0; sl.sharp = st.sharp ? 1 : 0; sl.pathDbg = st.pathDebug ? 1 : 0;
         auto flush = [&]() -> bool {
             if (!sl.n) return true;
             ic_curpair cp; cp.a = gA->cur; cp.b = gB->cur;
             sl.drag = 0; sl.confA = gP ? gP->cA : 0; sl.confB = gP ? gP->cB : 0; sl.smA = gP ? gP->sA : 0; sl.smB = gP ? gP->sB : 0;
+            sl.gvx = gP ? gP->gx : 0.f; sl.gvy = gP ? gP->gy : 0.f;
+            sl.fP = sl.fN = 0;                                         // the neighbouring pairs, for the curved paths of things (ic_objl_curve)
+            if (gP) for (const Pr& q : pairs) { if (q.cut) continue; if (q.p1 == gP->p0 && q.fba) sl.fP = q.fba; if (q.p0 == gP->p1 && q.fab) sl.fN = q.fab; }
             sl.cam = gP && gP->camOn ? 1 : 0; if (sl.cam) { sl.cw[0] = gP->camW[0]; sl.cw[1] = gP->camW[1]; sl.cw[2] = gP->camW[2]; sl.cf = gP->camF; sl.ccx = W * 0.5f; sl.ccy = H * 0.5f; }
             if (gP && gP->drag && gP->dM) { sl.drag = 1; sl.dgx = (float)gP->ddx; sl.dgy = (float)gP->ddy; sl.dbx0 = gP->dbox[0]; sl.dby0 = gP->dbox[1]; sl.dbx1 = gP->dbox[2]; sl.dby1 = gP->dbox[3]; sl.dmask = gP->dM; dragFrames++; }
+            sl.smk = gP ? gP->smk : 0.f;
             sl.sbOk = gA->sb[0] && gB->sb[0] ? 1 : 0; for (int i = 0; i < 10; i++) { sl.sA[i] = gA->sb[i]; sl.sB[i] = gB->sb[i]; }
             int mask = hasCursor && curMode != 2 ? 1 : 0;
             // Dragging a window: the pointer rides on it (moves exactly with it), so the window's pixels under it are never seen
             // in any frame - lifting it could only put stale background there. Here the painted pointer is simply part of the
             // dragged object: warped and blurred with it, exactly like the real pointer moved, and not drawn a second time.
-            if (sl.drag && curMode == 0 && gA->cur.vis && gB->cur.vis && gA->sprite && gA->sprite == gB->sprite &&
+            // (only with IC_DRAG_PTR_WARP: the warp drew the pointer as fading copies wherever the drag mask missed part of it - a
+            //  selection box being drawn counted as a drag - so the exact path, which is known, draws it: one continuous streak)
+            if (IC_DRAG_PTR_WARP && sl.drag && curMode == 0 && gA->cur.vis && gB->cur.vis && gA->sprite && gA->sprite == gB->sprite &&
                 gB->cur.x - gA->cur.x == (float)gP->ddx && gB->cur.y - gA->cur.y == (float)gP->ddy) {
                 mask = 0; for (int j = 0; j < sl.n; j++) { sl.c0[j].vis = sl.c1[j].vis = 0; sl.s0[j] = sl.s1[j] = 0; }
             }
@@ -1781,7 +1930,15 @@ struct CpuBackend : ICBackend {
     }
     bool edgeFix(uint64_t A, uint64_t B, int p, int w, int h, uint64_t in, uint64_t out, int bw, int bh, int mode, const int* vp, uint64_t other) override {
         par(bh, [&](int by) { for (int bx = 0; bx < bw; bx++) {
-            if (mode == 3) ic_fb_fill_block((const short*)(uintptr_t)in, (const short*)(uintptr_t)other, (short*)(uintptr_t)out, bw, bh, bx, by, vp[4], vp[5]);
+            if (mode == 6) ic_temporal_block((const short*)(uintptr_t)in, (const short*)(uintptr_t)other, (short*)(uintptr_t)out, bw, bh, bx, by, (const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h);
+            else if (mode == 5) ic_box_smooth_block((const short*)(uintptr_t)in, (short*)(uintptr_t)out, bw, bh, bx, by, (float)vp[0] * 0.001f);
+            else if (mode == 4) ic_edge_cam_block((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h, (const short*)(uintptr_t)in, (short*)(uintptr_t)out, bw, bh, bx, by, vp[0], vp[1], vp[2], vp[3]);
+            else if (mode == 3) ic_fb_fill_block((const short*)(uintptr_t)in, (const short*)(uintptr_t)other, (short*)(uintptr_t)out, bw, bh, bx, by, vp[4], vp[5]);
+            else if (mode == 8) ic_resid_block((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h, (const short*)(uintptr_t)in, (short*)(uintptr_t)out, bw, bx, by);
+            else if (mode == 9) ic_obj_search_block((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h, (const short*)(uintptr_t)in, (const short*)(uintptr_t)other, (short*)(uintptr_t)out, bw, bh, bx, by);
+            else if (mode == 11) ic_flat_fill_block((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h, (const short*)(uintptr_t)in, (short*)(uintptr_t)out, bw, bh, bx, by);
+            else if (mode == 10) ic_still_keep_block((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h, (const short*)(uintptr_t)in, (const short*)(uintptr_t)other, (short*)(uintptr_t)out, bw, bx, by);
+            else if (mode == 7) ic_proj_fill_block((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h, (const short*)(uintptr_t)in, (const short*)(uintptr_t)other, (short*)(uintptr_t)out, bw, bh, bx, by);
             else if (mode == 2) ic_alias_fix_block((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h, (const short*)(uintptr_t)in, (const short*)(uintptr_t)other, (short*)(uintptr_t)out, bw, bh, bx, by, vp[4], vp[5], vp[0], vp[1], vp[2], vp[3]);
             else ic_edge_fix_block((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h, (const short*)(uintptr_t)in, (short*)(uintptr_t)out, bw, bh, bx, by, mode, vp[0], vp[1], vp[2], vp[3]); } }); return true;
     }

@@ -11,9 +11,11 @@ static const SizePreset kSizePresets[] = {
     {L"Original quality", L"", 0},
     {L"Discord (under 10 MB, free)", L"discord", 10},
     {L"Discord Nitro Basic (under 50 MB)", L"discord 50MB", 50},
+    {L"Discord server boost (under 100 MB)", L"discord 100MB", 100},
     {L"Discord Nitro (under 500 MB)", L"discord nitro", 500},
+    {L"Custom size", L"", 0},                                          // the size from the app's slider (presetMb / presetTag)
 };
-static const int kNumSizePresets = 4;
+static const int kNumSizePresets = 6, kCustomPreset = 5;
 
 // ------------------------------------------------------------------ audio tracks -> PCM on one timeline (trim, mute, mix)
 // decode one track's blocks with t in [t0, t1) ms into stereo float at its own rate, placed by timestamp (t0 = sample 0)

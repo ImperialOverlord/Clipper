@@ -209,8 +209,22 @@ static void engWave() {                                               // the wav
     engWrite(o + "]}}");
 }
 static void engSharpTick();
+// clips in the list whose file is gone (recycled from the library, deleted in Explorer) come off the list - checked once a second
+static void pruneMissing() {
+    std::vector<std::pair<int, std::wstring>> v;
+    { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.state != Q_RUN && !(q.state == Q_DONE && q.delAfter)) v.push_back({q.id, q.path}); }
+    std::vector<int> gone;
+    for (auto& e : v) if (GetFileAttributesW(e.second.c_str()) == INVALID_FILE_ATTRIBUTES) { const DWORD er = GetLastError(); if (er == ERROR_FILE_NOT_FOUND || er == ERROR_PATH_NOT_FOUND) gone.push_back(e.first); }
+    if (gone.empty()) return;
+    if (g_ed.active && std::find(gone.begin(), gone.end(), g_ed.itemId) != gone.end()) closeEditor();
+    { std::lock_guard<std::mutex> l(g_qMtx);
+      for (size_t i = g_queue.size(); i-- > 0;) if (g_queue[i].state != Q_RUN && std::find(gone.begin(), gone.end(), g_queue[i].id) != gone.end()) g_queue.erase(g_queue.begin() + (ptrdiff_t)i); }
+    refreshQueue();
+    status(fmt(L"Took %d clip%s off the list - the file is gone (deleted or moved).", (int)gone.size(), gone.size() == 1 ? L"" : L"s"));
+}
 static void engTick() {                                              // on the engine's UI thread, every 33 ms
     if (!g_engine) return;
+    { static int k = 0; if (++k >= 30) { k = 0; pruneMissing(); } }
     engSection(0, "ctl", engControls());
     engSection(1, "q", engQueue());
     engSection(2, "ed", engEditor());
@@ -305,6 +319,11 @@ static void engOnSharp(EdSharp* r) {
 // the editor's two pictures (called whenever the classic window would repaint its panes)
 static void engEdPublish() {
     if (!g_engine) return;
+    if (g_pvSolo) {                                                    // the config window previews: only its picture (pane 1) is made
+        const int k = g_ed.play == 2 ? g_ed.pvFrame : edPvIndexAt(edPosT());
+        engPublishSmall(1, g_ed.active && k >= 0 ? &g_ed.pv->blurred[(size_t)k] : nullptr);
+        return;
+    }
     const int k = g_ed.play == 2 ? g_ed.pvFrame : edPvIndexAt(edPosT());
     const SmallFrame* f0 = nullptr; const SmallFrame* f1 = nullptr;
     if (g_ed.active) {
@@ -375,9 +394,14 @@ static void engCommand(const std::string& line) {
     auto I = [&](size_t k) { return k < a.size() ? _wtoi(a[k].c_str()) : 0; };
     auto D = [&](size_t k) { return k < a.size() ? _wtof(a[k].c_str()) : 0.0; };
     AllowSetForegroundWindow(ASFW_ANY);   // what a command opens (Explorer, a player, a question) may come to the front
+    if (op == L"click" && I(1) == IDL_DELNOW) { libCommand(IDL_DELNOW); return; }   // (no control of its own: the library's right-click menu)
     if (op == L"click") { const int id = I(1); HWND c = H(id); if (c && IsWindowEnabled(c)) engNotify(id, BN_CLICKED); }
     else if (op == L"set" && a.size() >= 3) {
         engSet(I(1), a[2]);
+        if (I(1) == IDC_CUSTOMMB) {                                 // the Custom size: kept at once
+            wchar_t b[32]; GetWindowTextW(H(IDC_CUSTOMMB), b, 32); const int v = _wtoi(b);
+            if (v >= 1) { g_set.customMb = std::min(4000, v); saveSettings(g_set); syncOpts(); }
+        }
         if (I(1) == IDC_RES) {                                      // kept in Clipper.ini at once (used from the next start)
             wchar_t rb[64]; GetWindowTextW(H(IDC_RES), rb, 64); int w = 0, h = 0;
             if (swscanf(rb, L"%dx%d", &w, &h) == 2 && w >= 128 && h >= 128 && w <= 8192 && h <= 8192) { g_set.outW = w & ~1; g_set.outH = h & ~1; } else { g_set.outW = g_set.outH = 0; }
@@ -406,6 +430,13 @@ static void engCommand(const std::string& line) {
     else if (op == L"stop") edStop();
     else if (op == L"preview") { if (g_ed.active) edPreview(a.size() > 1 && D(1) > 0 ? D(1) : 2.5); }
     else if (op == L"pvexport") edExportPreview();
+    else if (op == L"capview") g_capView = I(1) != 0;               // the app's Home shows the screen (Recorder::capPreview)
+    else if (op == L"cliponly") g_clipOnly = I(1) != 0;             // Clipping only: no blur, library Open plays
+    else if (op == L"cfgreset") {                                   // the config window: config n back to the default (for this PC's GPU)
+        const int n = I(1);
+        if (n >= 1 && n <= 3) { std::wstring p = ensureBlurConfig(n); if (FILE* f = _wfopen(p.c_str(), L"wb")) { fputs(defaultBlurCfg().c_str(), f); fclose(f); } }
+    }
+    else if (op == L"pvsolo") { g_pvSolo = I(1) != 0; if (!g_pvSolo) engEdPublish(); }   // the config window's preview open: it alone plays
     else if (op == L"pvcancel") { g_ed.cancelPrev = true; edStop(); }   // the config window shut: no preview finishes and plays after it
     else if (op == L"queue") { if (g_ed.active) edQueue(); }
     else if (op == L"trk") edToggleTrack(I(1), I(2) != 0);

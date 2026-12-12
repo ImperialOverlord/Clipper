@@ -81,9 +81,12 @@ of its file at once.
 
 **The list (left):**
 - Bar colours: grey not queued, amber waiting, accent working, green done, red failed.
+- A clip whose file is gone (deleted or recycled from the Library, or in Explorer) comes off the list within a second.
 - Ctrl+click picks several clips. Right-click a clip for *Open file*, *Open export* (done clips only), *Show in folder* and
   *Copy file*.
-- **Blend queue** blurs every queued clip. While it's running it becomes Cancel.
+- **Blend queue** blurs every queued clip. While a blur runs it splits in two: **Cancel** (stops it and deletes the
+  unfinished file) and **Keep progress** (stops it where it is and finishes the file properly as `... (partial)`, audio cut
+  to the same length, ready to watch; waiting clips stay in the list).
 - **Copy file** copies the picked clips to the clipboard: a done clip's export, any other clip (raw recordings too) as it
   is.
 - **Open folder** becomes **Show in folder** while a clip is picked.
@@ -98,10 +101,12 @@ of its file at once.
 - Under that are the transport buttons: step, play, 1/4 speed, set start, set end, clear trim.
 
 **The column (right):**
-- **Blur:** the config (1-3), Edit config, Auto config, Auto blur, FPS game, AV1, Pixel debug view.
+- **Blur:** the config (1-3), Edit config, Auto config, Auto blur. (Drag lock, blend as light and the pixel debug view are in the
+  config: `drag lock: true`, `blend as light: false` and `pixel debug view: false` under `- clipper`.) The sharp HUD is always on.
 - **Audio tracks:** keep or leave out each track, and make it mono in the export.
-- **Export:** size, file type, 4K, copy when done, delete original after export.
-- **Blur now**, **Add to queue** and **Export only** (export without blur).
+- **Export:** size (with a Custom size slider), file type, 4K, AV1 (smaller files, RTX 40-series and newer), copy when done,
+  date exports now, delete original after export.
+- **Blur now**, **Add to queue** and **Export only** (export without blur). Once the blur is done and the export runs, the live view says so.
 
 **Keys:**
 
@@ -128,10 +133,20 @@ The output of the blur that's running, nearly full window, with a progress bar u
   - *Every 1 s* and *Every 0.5 s* cost nothing measurable.
   - *Every frame* copies at most about 60 frames a second, roughly 1-2% of a blur's speed (an estimate, not measured).
 
+### Home (Clipping only)
+With **Clipping only** on (Settings), Clipper is just the clipper: no blur anywhere, the Live page goes and the Clips page
+becomes Home - the buffer's state in one line, big **Save clip**, **Record** and **Show screen** buttons, and a live view of
+the screen as it's captured (copied from the recording itself, about 30 times a second, only while Home is open with the
+view on - minimized or in the tray it's off and costs nothing). The Library's Open plays the clip, and the watch folder
+never blurs anything.
+
 ### Library
 Every clip in your save folder and watch folder, newest first, each with a picture.
 - **Search** filters the list.
-- Click picks a clip and Ctrl+click picks several. Double-click (or Enter) opens a clip on the Clips page.
+- Click picks a clip and Ctrl+click picks several. Drag on the empty space between clips for a selection box (like Explorer;
+  hold Ctrl to add to what's selected). Double-click (or Enter) opens a clip on the Clips page.
+- **Right-click** a clip (or any of the selected ones): Open, Show in folder, Copy, Move to Recycle Bin... and Delete
+  permanently... - both deletes ask first.
 - **Buttons:** Open, Add to clip list, Copy, Show in folder, To DaVinci, Delete... (to the Recycle Bin), Refresh (F5) and
   Clear all WAVs.
 
@@ -150,6 +165,9 @@ devices. Changes take effect with **Apply & restart**.
 See [Themes and liquid glass](#themes-and-liquid-glass).
 
 **Settings has:**
+- start with Windows, open the window then, close to the tray, **Clipping only**
+- **Hotkeys and recording:** Save clip / Record / To DaVinci hotkeys, recording FPS, clip length, resolution (with Apply &
+  restart)
 - the live view's update rate
 - numeric progress
 - keep the preview view open
@@ -180,6 +198,14 @@ See [Themes and liquid glass](#themes-and-liquid-glass).
   - Memory follows what the encoder really produces, plus a little for the keyframe before the start. The bitrate cap sets
     a hard ceiling.
   - *Temp-file buffer* keeps it in a temporary file instead, which uses less RAM.
+  - **Always filling while it's on:** a watchdog checks the capture every 1.5 s. If it isn't running it's started; if no
+    new frame has come for 3 s it's restarted; a start that fails keeps being retried. Whatever happened before (a blur
+    using the encoder, a display change, clipping switched off and on quickly), the buffer is filling whenever clipping
+    is on.
+  - **Nothing buffered is lost on a restart:** before the capture is restarted, what was already in the buffer is kept
+    aside. Saving a clip in the next clip-length + 10 s saves that part too, as `<name>_before_restart.mkv` next to the
+    clip (or on its own if the new buffer is still empty).
+  - **Record while capture isn't running:** capture is started and the recording begins the moment it runs.
 - **Clips:**
   - Saved as `Clip_YYYY-MM-DD_HH-MM-SS.mkv`. If that name exists, `_2`, `_3` and so on are added; nothing is overwritten.
   - The start snaps to a keyframe. Clipper records one every 2 s.
@@ -196,7 +222,8 @@ See [Themes and liquid glass](#themes-and-liquid-glass).
   - Saved as 48 kHz, 16-bit, lossless FLAC (or PCM).
   - A track can be recorded as mono, so both ears get the same sound.
 - **Cursor:** Clipper stores the pointer's position and image for every frame as a small Matroska attachment that players
-  ignore. Blending uses it to draw the pointer's streak exactly.
+  ignore. Blending uses it to draw the pointer's streak exactly - also while something is dragged (a window, a selection
+  box): the pointer is always drawn from its own exact path, never warped along with the dragged thing.
 - **Comments:** every clip, recording and export carries Clipper's message about it inside the file. In Explorer:
   Properties > Details > Comments.
 
@@ -211,6 +238,7 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
   - With a clip open, *Preview blur* widens the window: the settings on the left, a 3 or 5 second blurred preview
     round the playhead on the right, which renders again by itself a moment after a setting changes. *Export
     preview* blurs and exports just that part.
+  - Right-click 1 / 2 / 3 for *Copy to Config N* and *Reset to default...* (asked again before it's done).
   - Drag the title to move it, any edge or corner to resize it; the full-size button (or a double click on the title,
     or F11) fills the app with it. Esc closes it.
 - **The steps for each clip:**
@@ -229,11 +257,39 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
   - Where the pointer holds a window, what's under it is never visible in any frame; it's filled from the pixels around it
     instead of an old view of that spot.
 - **Modes:**
-  - *Auto blur*: the best quality, several times slower. Output: `(auto blur).mkv`.
+  - *Auto blur*: the best quality, slower, and everything automatic (no switches of its own). Output: `(auto blur).mkv`.
+    It turns on:
+    - **Dynamic blur:** each output frame gets just the exposure its motion needs - the fastest thing in the picture and
+      the pointer decide - so there's never a gap between frames at any output fps or speed, and slow motion stays sharp.
+    - **Per-pixel motion:** each pixel follows the block motion that looks like it (an edge-aware filter of the motion
+      field), so motion edges follow the picture's outlines, not the 8x8 grid - in calm moments; it fades out in fast turns
+      where the smooth streak matters more.
+    - **The camera model** at every frame rate, from the picture and the recorded mouse, blended in gradually where the
+      picture follows the turn (never switched on and off spot by spot).
+    - **Never show blocks (Auto):** in fast moments (the fastest motion over 1.5-3% of the width per frame) the motion is
+      smoothed so it can't jump from one block to the next - no blocks, a soft streak instead.
+    - **Frame timing from the motion** (where the capture's pacing was uneven), **sharp HUD**, more candidate motions at
+      every edge, twice the samples and sharp detail.
   - *Auto config*: the blur amount, interpolated fps and deduplication are chosen from each clip.
-  - *FPS game*: the first-person camera model.
-  - *AV1*: smaller files, RTX 40-series and newer.
-  - *Pixel debug view*: tints each pixel by how it was drawn.
+  - *Drag lock* (config key `drag lock`, on by default): a dragged window moves as one piece. *Blend as light* (config key
+    `blend as light`): highlights stay bright in the blur.
+  - *Pixel debug view* (config key `pixel debug view: true`): tints each pixel by how it was drawn.
+- **Fast motion, how artifacts are kept out:** every pair of frames' motion is cleaned before it's used - repeating
+  textures (a block matching a copy of the pattern further on), the screen's edges (they follow the camera), blocks whose
+  forward and backward motion disagree, blocks that disagree with every block round them, and blocks whose motion swings
+  about from one pair to the next while the area round them moves steadily (they take the area's motion). Where nothing
+  can tell the motion, the in-between picture is smeared along the motion instead of showing two copies or a square. Small things moving on their own
+  (a casing flying out, the marker over a running teammate, a particle) are tracked too: their motion is found by jumping
+  between the places where each frame has pixels the background's motion can't explain (up to 240 px a frame; in a fast turn too, for things that move a lot - a cone the view flies past - while things standing still on screen are left to the HUD logic). The crosshair's spot at the very centre of the screen, once found, is always pasted from the nearest real frame - through a colour change on a target or a player running behind it, spread over the whole thing, given to both directions, and
+  drawn as its own layer: at every instant its pixels from A are carried along its path and its pixels from B
+  the rest of the way, over the background taken from whichever frame shows it there - one streak from its place in A to its place in B,
+  even when it turns on the way, never two fading copies. The path is a curve, not a straight line: the thing's motion in the
+  pairs before and after sets its direction at each end (a thrown casing's arc, a hand's ease-in and out). Its motion also counts for Dynamic blur, so the exposure covers
+  the whole step (no gap between frames). In fast moments nothing but the HUD
+  is held still or left unmoved, so a changing effect in a flick (spikes, sparks) streaks with the turn instead of leaving dark
+  specks.
+- **First blur after an update:** the NVIDIA driver compiles the blur for your GPU once. Clipper does that in the
+  background a few seconds after it starts; if a blur starts first, the status line says "Preparing the GPU blur...".
 - **Output:** next to the original, e.g. `Clip_... (blur).mkv` or `(blur, trimmed).mkv`.
 - **Delete original after export:** the original is moved to the Recycle Bin only after the output is checked: it opens, has
   video, every kept audio track, and the full length.
@@ -243,7 +299,8 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
   Windows 11 it's under *Show more options*. It's registered for your account only.
 
 ## Exports
-- **Size:** *Original quality*, or a Discord limit: 10 MB (free), 50 MB (Nitro Basic) or 500 MB (Nitro).
+- **Size:** *Original quality*, a Discord limit - 10 MB (free), 50 MB (Nitro Basic), 100 MB (boosted server) or 500 MB
+  (Nitro) - or *Custom size*: a slider (1 MB - 1 GB) and a box to type any size up to 4000 MB.
   - The video bitrate is the limit minus the audio, divided by the length, with a 6% margin.
   - The frame rate is capped at 60, and the kept audio tracks are mixed into one AAC track.
   - A file that still comes out too big is redone smaller.
@@ -258,10 +315,12 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
 - **Export without blur** at Original quality copies the packets as they are. The start goes to the keyframe at or before
   your start; the end is exact.
 - **Copy when done** puts the finished file on the clipboard.
+- **Date exports now** (on by default): an export is dated when it was made. Off: it keeps the original's dates.
 
 ## Library
 See [Library](#library) under *The window*. Thumbnails, durations and sizes are read in the background, so a big folder
-never freezes the window.
+never freezes the window. Leaving the page stops the thumbnails at once (nothing keeps loading in the background), so
+switching pages quickly never stalls.
 
 ## DaVinci Resolve
 **To DaVinci** makes one WAV per audio track, named after its device, in `%TEMP%\Clipper\Audio tracks`. It also installs a
@@ -274,7 +333,7 @@ A second script, *Clipper Fix Audio*, remakes a timeline clip's WAVs after it wa
 scripts from inside Resolve, so the last click happens there.
 
 ## Themes and liquid glass
-**Themes** has seven themes, each with its own colours, backdrop and card style:
+**Themes** has its themes, each with its own colours, backdrop and card style (AMOLED Dark is the default):
 - Liquid Blue
 - Minimal Light
 - Minimal Dark

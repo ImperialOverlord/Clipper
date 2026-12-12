@@ -595,6 +595,7 @@ struct BlurSettings {
     bool overlayDebug = false;                       // clipper debug overlay: paint pixels treated as UI magenta
     int camModel = 1;                                // clipper camera model: auto (default: 60 fps-ish sources) | on | off
     bool dragLock = true;                            // clipper drag lock: on (default) | off
+    bool pathDebug = false;                          // clipper pixel debug view: tint each pixel by how it was drawn (off by default)
     bool gpu = true;                                 // Blur's "gpu": false = Clipper's CPU engine on AMD / Intel (NVIDIA always uses CUDA)
     bool retime = true;                              // clipper frame timing: motion (default) | even
     bool hudSharp = false;                           // clipper hud: sharp (UI from the nearest real frame) | blend (default)
@@ -644,9 +645,10 @@ static inline BlurSettings parseBlurConfig(const std::string& text) {
         else if (k == "clipper camera model" || k == "camera model") { std::string l = bl_lower(v); s.camModel = (l == "off" || l == "false" || l == "no") ? 0 : (l == "on" || l == "true" || l == "yes") ? 2 : 1; }
         else if (k == "gpu") s.gpu = bl_bool(v);
         else if (k == "clipper drag lock" || k == "drag lock") { std::string l = bl_lower(v); s.dragLock = !(l == "off" || l == "false" || l == "no"); }
+        else if (k == "clipper pixel debug view" || k == "pixel debug view") { std::string l = bl_lower(v); s.pathDebug = (l == "on" || l == "true" || l == "yes"); }
         else if (k == "clipper frame timing" || k == "frame timing") { std::string l = bl_lower(v); s.retime = !(l == "even" || l == "off" || l == "false" || l == "no"); }
         else if (k == "clipper hud" || k == "hud") { std::string l = bl_lower(v); s.hudSharp = !(l == "blend" || l == "blended" || l == "mix"); }
-        else if (k == "linear light") { std::string l = bl_lower(v); s.linearLight = l == "full" || l == "2" ? 2 : (bl_bool(v) || l == "balanced" || l == "1" ? 1 : 0); }
+        else if (k == "linear light" || k == "blend as light" || k == "clipper blend as light") { std::string l = bl_lower(v); s.linearLight = l == "full" || l == "2" ? 2 : (bl_bool(v) || l == "balanced" || l == "1" ? 1 : 0); }
         else if (k == "pre-interpolated fps") s.preInterpolatedFps = v;
         else if (k == "interpolation method" || k == "interpolation program (svp/rife/rife-ncnn)") s.interpMethod = bl_lower(v);
         else if (k == "deduplicate range") s.advRange = (int)bl_num(v, 2);
@@ -976,6 +978,7 @@ struct BlendCfg {
     bool fps = false;                                                // first-person game: camera model always on
     bool autoBlur = false;                                           // best quality, slow (also: sharp detail - bicubic luma)
     bool dynamicBlur = true;                                         // per output frame exposure (InterpEngine::dynAmount)
+    int noBlocks = 1;                                                // "Never show blocks": 0 off, 1 auto, 2 on
     int camMode = 1; bool dragLock = true, evenTiming = true, hudSharp = true, linLight = false;   // the app's Clipper switches (they replace the config's clipper keys)
     bool autoConfig = false;                                         // blur amount, interpolated fps, dedup from the clip (AutoAnalysis)
     bool pathDebug = false;                                          // tint every pixel by how it was drawn (ic_path_tint)
@@ -1520,6 +1523,25 @@ static inline void lenToAnnexB(const std::vector<uint8_t>& pk, int lenSize, cons
     for (size_t q = 0; q + lenSize <= pk.size();) { size_t l = 0; for (int bb = 0; bb < lenSize; bb++) l = (l << 8) | pk[q + bb]; q += lenSize; if (q + l > pk.size()) break;
         ab.insert(ab.end(), {0, 0, 0, 1}); ab.insert(ab.end(), pk.begin() + q, pk.begin() + q + l); q += l; }
 }
+// what the blur is doing before it has progress to show (the app's status line): set by the app
+inline std::function<void(const std::wstring&)> g_blendNote;
+// The blur kernels ship as PTX, which the NVIDIA driver compiles for the GPU the first time they're loaded (and keeps in its
+// cache, ~/AppData/Local/NVIDIA/ComputeCache). That compile took up to a minute at the start of the first blur after every
+// update - before anything said so. gpuPrewarm does it in the background when Clipper starts (lowest priority), so a blur
+// finds it done; the cache is made big enough to keep it.
+inline void gpuPrewarm() {
+    CudaFunctions* cu = nullptr;
+    if (cuda_load_functions(&cu, nullptr) < 0) return;
+    CUdevice dev = 0; CUcontext ctx = nullptr;
+    if (cu->cuInit(0) == CUDA_SUCCESS && cu->cuDeviceGet(&dev, 0) == CUDA_SUCCESS && cu->cuCtxCreate(&ctx, 0x04, dev) == CUDA_SUCCESS) {
+        { CUmodule mod = nullptr; if (cu->cuModuleLoadData(&mod, kKernelsPtx) == CUDA_SUCCESS && mod) cu->cuModuleUnload(mod); }
+        cu->cuCtxDestroy(ctx);
+    }
+    cuda_free_functions(&cu);
+}
+// "Keep progress" (the app's second button while a blur runs): the clip being blended ends where it is - what was decoded is
+// blended and the file is finished normally (audio cut to the same length), instead of thrown away
+inline std::atomic<bool> g_blendStopEarly{false};
 // Windows' decoder (no NVIDIA GPU) over packets [a, b) of a clip - a run starts at a keyframe; the parameter sets go before
 // every keyframe. onFrame(Y, UV, pitch, time ms) for each picture, in display order; returning false from it ends the run.
 static inline bool mfDecodeRun(MkvReader& rd, gmf::MfVideoDecoder& d, const std::vector<const MkvBlockRef*>& vids, size_t a, size_t b, const std::vector<uint8_t>& ps, int lenSize,
@@ -1601,7 +1623,7 @@ struct BlendRun {
     // trim / preview range, on the clip's own clock (ms). Frames in [accA, accB] are fed to the blending (the range plus room for
     // the blur window and the motion pairs); output frames whose moment lies in [rA, rB) are kept, renumbered from 0 (k0).
     bool rTrim = false; int64_t rA = INT64_MIN, rB = INT64_MAX, accA = INT64_MIN, accB = INT64_MAX, tClip0 = 0, F0 = 0;
-    int64_t k0 = 0, kEnd = INT64_MAX, aShift = 0, aEnd = INT64_MAX; bool rangeDone = false;
+    int64_t k0 = 0, kEnd = INT64_MAX, aShift = 0, aEnd = INT64_MAX; bool rangeDone = false, stoppedEarly = false;   // stoppedEarly: "Keep progress" (g_blendStopEarly)
     std::map<uint64_t, std::unique_ptr<MonoBlock>> monos;             // audio tracks made mono, by track number
     MonoBlock* monoFor(uint64_t tn) { auto it = monos.find(tn); return it == monos.end() ? nullptr : it->second.get(); }
     PreviewSink* prev = nullptr; int prevS = 1; std::vector<uint8_t> prevHost; std::map<int64_t, SmallFrame> prevOrig;
@@ -2092,11 +2114,12 @@ struct BlendRun {
         if (cu->cuInit(0) != CUDA_SUCCESS || cu->cuDeviceGet(&dev, 0) != CUDA_SUCCESS) { err = L"No CUDA device."; return false; }
         if (cu->cuCtxCreate(&ctx, 0x04 /*CU_CTX_SCHED_BLOCKING_SYNC: no busy-waiting*/, dev) != CUDA_SUCCESS) { err = L"CUDA context failed."; return false; }
         cb.reset(new CudaBackend());
+        if (g_blendNote) g_blendNote(L"Preparing the GPU blur (the first blur after an update has the driver build it for your GPU - up to a minute, once)...");
         if (!cb->load(cu)) { err = std::wstring(cb->err.begin(), cb->err.end()); return false; }
         }
         // auto config: blur amount, interpolation, dedup from the clip (AutoAnalysis); the rest of the config as it is
         BlurSettings b = c.blur; std::string autoRep;
-        b.camModel = c.camMode; b.dragLock = c.dragLock; b.retime = !c.evenTiming; b.hudSharp = c.hudSharp; b.linearLight = c.linLight ? 1 : 0;
+        b.camModel = c.camMode; b.dragLock = c.dragLock; b.retime = !c.evenTiming; b.hudSharp = c.hudSharp; b.linearLight = c.linLight ? (b.linearLight ? b.linearLight : 1) : 0;
         if (c.autoConfig && !analyze(vids, feedFrom, feedTo, ps, lenSize, b, autoRep, progress)) return false;
 
         // Blur pipeline settings: interpolated fps, window = int(int(interp/out) * amount) (made odd), weights
@@ -2121,6 +2144,7 @@ struct BlendRun {
             is.dynFloor = c.autoConfig ? 0.3 : std::min(1.0, b.amount);
             is.weightsFor = [b](int n, std::vector<double>& w) { std::string e; if (!blurWeights(b, n, w, e) || w.empty()) w.assign((size_t)n, 1.0 / n); };
         }
+        is.noBlocks = c.noBlocks;
         is.hq = c.autoBlur; is.overlayDebug = b.overlayDebug; is.hudSharp = b.hudSharp; is.retime = b.retime; is.dragLock = b.dragLock; is.camModel = b.camModel; is.linear = b.linearLight > 0; is.linearMode = b.linearLight;
         is.continuous = b.blur && b.amount > 0 && bf > 1;   // gap-free blur only when blurring; otherwise frames stay sharp
         is.dedup = b.deduplicate; is.dedupRange = b.dedupRange; is.dedupThreshold = b.dedupThreshold;
@@ -2172,7 +2196,7 @@ struct BlendRun {
         // Auto blur: everything for the best result, speed second - candidate motions at every motion edge, a wider final motion
         // search, half-pixel sample spacing, camera model wherever the picture shows one turn (FPS game: always), mouse data if
         // the clip has it. The rest is decided from the clip as it goes (timing, drags, HUD, duplicates) and reported below.
-        if (c.autoBlur) { is.accurate = true; is.sampleStep = 0.5f; if (is.camModel == 1) is.camModel = 2; }
+        if (c.autoBlur) { is.accurate = true; is.sampleStep = 0.5f; }   // (camera model left on Auto: it switches itself on for game clips, off for desktop ones)
         eng.reset(new InterpPipeline());
         if (F0 > 0 && hasCur) {                                        // trimmed: frame numbers start at the first fed frame
             size_t k = (size_t)std::min<int64_t>(F0, (int64_t)drawn.size());
@@ -2246,6 +2270,7 @@ struct BlendRun {
             double lastProg = -1; std::deque<std::pair<double, int64_t>> spdHist;
             auto onFrame = [&](const uint8_t* y, const uint8_t* uv, int pitch, int64_t tms) -> bool {
                 if (failed || rangeDone) return false;
+                if (g_blendStopEarly) { rangeDone = stoppedEarly = true; return false; }   // "Keep progress": the clip ends here
                 if (tms < accA || tms > accB) return true;                // outside the (trimmed) range
                 uint64_t fb = eng->acquireFrame();
                 if (!fb) { if (err.empty()) err = std::wstring(eng->err.begin(), eng->err.end()); if (err.empty()) err = L"Out of memory."; failed = true; return false; }
@@ -2289,6 +2314,7 @@ struct BlendRun {
         std::vector<uint8_t> pk, ab;
         double lastProg = -1; std::deque<std::pair<double, int64_t>> spdHist;   // live speed: the last ~3 s, not the average since the start
         for (size_t i = feedFrom; i < feedTo && !rangeDone; i++) {
+            if (g_blendStopEarly) { rangeDone = stoppedEarly = true; break; }   // "Keep progress": the clip ends here (what's decoded is finished)
             if (cancel && *cancel) { err = L"cancelled"; return false; }
             if (!rd.read(*vids[i], pk)) { err = L"Read error."; return false; }
             ab.clear(); if (i == feedFrom) ab = ps;
@@ -2338,7 +2364,7 @@ struct BlendRun {
             nReady = nSent;
         }
         if (!drainEnc()) return false;
-        if (!writeAudioUpTo(INT64_MAX) || !mw.finish((double)nOut * 1000.0 / outFps)) { err = L"Couldn't finish the output file."; return false; }
+        if (!writeAudioUpTo(stoppedEarly ? std::llround((double)nOut * 1000.0 / outFps) : INT64_MAX) || !mw.finish((double)nOut * 1000.0 / outFps)) { err = L"Couldn't finish the output file."; return false; }
         bool ok = fclose(of) == 0; of = nullptr;
         if (!ok) err = L"Couldn't finish the output file.";
         char pb[48] = ""; if (preFps > 0) snprintf(pb, sizeof pb, "pre-interpolated %.0f -> ", preFps);

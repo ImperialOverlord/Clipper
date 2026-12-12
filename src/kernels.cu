@@ -34,7 +34,15 @@ G k_me(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* par, in
 }
 G k_edge_fix(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* in, short* out, int bw, int bh, int mode, int vx0, int vy0, int vx1, int vy1, const short* other, int gvx, int gvy) {
     int bx = gx(), by = gy(); if (bx >= bw || by >= bh) return;
-    if (mode == 3) ic_fb_fill_block(in, other, out, bw, bh, bx, by, gvx, gvy);
+    if (mode == 6) ic_temporal_block(in, other, out, bw, bh, bx, by, A, B, p, w, h);
+    else if (mode == 5) ic_box_smooth_block(in, out, bw, bh, bx, by, (float)vx0 * 0.001f);
+    else if (mode == 4) ic_edge_cam_block(A, B, p, w, h, in, out, bw, bh, bx, by, vx0, vy0, vx1, vy1);
+    else if (mode == 3) ic_fb_fill_block(in, other, out, bw, bh, bx, by, gvx, gvy);
+    else if (mode == 8) ic_resid_block(A, B, p, w, h, in, out, bw, bx, by);
+    else if (mode == 9) ic_obj_search_block(A, B, p, w, h, in, other, out, bw, bh, bx, by);
+    else if (mode == 11) ic_flat_fill_block(A, B, p, w, h, in, out, bw, bh, bx, by);
+    else if (mode == 10) ic_still_keep_block(A, B, p, w, h, in, other, out, bw, bx, by);
+    else if (mode == 7) ic_proj_fill_block(A, B, p, w, h, in, other, out, bw, bh, bx, by);
     else if (mode == 2) ic_alias_fix_block(A, B, p, w, h, in, other, out, bw, bh, bx, by, gvx, gvy, vx0, vy0, vx1, vy1);
     else ic_edge_fix_block(A, B, p, w, h, in, out, bw, bh, bx, by, mode, vx0, vy0, vx1, vy1);
 }
