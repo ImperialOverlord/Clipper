@@ -260,18 +260,30 @@ func (f *clickFx) paint(u *UI, c *mCanvas, shape [][]mPt, b rect, col mCol) {
 // out across the window with a soft lit edge, four rings ride the edge, and a flash marks where it began.
 type introFx struct {
 	t0, ox, oy float64
+	ready      bool    // the page behind is drawn (its glass and cards built): the ripple's clock runs from then
+	w0         float64 // when it started waiting
 }
 
 func (u *UI) startIntro(x, y float64) {
 	if speedOf(u.set.Glass.Motion) <= .001 {
 		return
 	}
-	u.intro = &introFx{t0: u.t, ox: x, oy: y}
+	u.intro = &introFx{t0: u.t, ox: x, oy: y, w0: u.t}
 	u.busy = true
 }
 
 func (u *UI) composeIntro(win *mCanvas) bool {
 	p := u.intro
+	// the first frames build the page (glass, cards, the engine's first state): the ripple waits on its first frame - the
+	// window veiled - until that's done (at most 1.2 s), then runs at full frame rate from the start
+	if !p.ready {
+		up, _ := u.eng.st.Up()
+		if (u.frameNo >= 3 && len(u.redo) == 0 && up && u.dt < .025) || u.t-p.w0 > 1.2 {
+			p.ready, p.t0 = true, u.t
+		} else {
+			p.t0 = u.t
+		}
+	}
 	t := (u.t - p.t0) / (1.35 * speedOf(u.set.Glass.Motion))
 	if t >= 1 {
 		u.intro = nil

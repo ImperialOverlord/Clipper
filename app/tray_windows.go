@@ -522,6 +522,14 @@ func setAutoStart(on, shown bool) {
 	pRegSetValueEx.Call(k, uintptr(unsafe.Pointer(u16("Clipper"))), 0, 1 /* REG_SZ */, uintptr(unsafe.Pointer(&v[0])), uintptr(len(v)*2))
 }
 
+// openFolder: Explorer at p, in front even when an Explorer window is already open (it gets reused; without the foreground
+// handed on it only blinked in the taskbar). Off the UI thread: Explorer can take a moment.
 func openFolder(p string) {
-	pShellExecute.Call(0, uintptr(unsafe.Pointer(u16("open"))), uintptr(unsafe.Pointer(u16(p))), 0, 0, 1)
+	go func() {
+		pAllowSetFg.Call(^uintptr(0)) // ASFW_ANY
+		r, _, _ := pShellExecute.Call(0, uintptr(unsafe.Pointer(u16("explore"))), uintptr(unsafe.Pointer(u16(p))), 0, 0, 1)
+		if r <= 32 {
+			pShellExecute.Call(0, uintptr(unsafe.Pointer(u16("open"))), uintptr(unsafe.Pointer(u16("explorer.exe"))), uintptr(unsafe.Pointer(u16(`"`+p+`"`))), 0, 1)
+		}
+	}()
 }

@@ -189,6 +189,15 @@ func (w *win) applyDWM() {
 
 func runWindow(u *UI, e *Engine) {
 	runtime.LockOSThread()
+	// the window's thread first: menus, the tray's menu and the glass keep their frame rate while a blur works the CPU
+	// (the engine is another process at normal priority; this one is just above it)
+	{
+		k32 := syscall.NewLazyDLL("kernel32.dll")
+		cur, _, _ := k32.NewProc("GetCurrentProcess").Call()
+		k32.NewProc("SetPriorityClass").Call(cur, 0x8000) // ABOVE_NORMAL_PRIORITY_CLASS
+		th, _, _ := k32.NewProc("GetCurrentThread").Call()
+		k32.NewProc("SetThreadPriority").Call(th, 2) // THREAD_PRIORITY_HIGHEST
+	}
 	pSetThreadDpiCtx.Call(^uintptr(3)) // per-monitor v2
 	inst, _, _ := pGetModuleHandleW.Call(0)
 	cb := syscall.NewCallback(wndProc)
@@ -301,7 +310,8 @@ func runWindow(u *UI, e *Engine) {
 		if hidden := ic != 0 || vis == 0; hidden != w.hidden {
 			w.hidden = hidden
 			if hidden { // minimized or in the tray: only the engine's own work goes on (recording, the buffer, exports)
-				u.eng.Send("live", "-1") // no live frames
+				u.eng.Send("live", "-1")    // no live frames
+				u.eng.Send("capview", "0") // no screen view (Home): back on when the window is
 				u.eng.Send("page", "0")  // no library thumbnails
 				u.closePopup()
 				go func() { runtime.GC(); debug.FreeOSMemory() }() // hand back what the drawing used (its caches stay, so coming back is instant)

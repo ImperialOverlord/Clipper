@@ -1340,7 +1340,9 @@ func (u *UI) drawPopup(c *mCanvas) {
 				p.clickRow = i
 				p.click.trigger(u.mx, u.my, u.t)
 			}
-			if u.clicked == id {
+			// (not in its first quarter second: a quick second click on the button - or one that bounced - landed on whatever
+			// row opened under the pointer and picked it, the last one, without being meant)
+			if u.clicked == id && u.t-p.t0 > .25 {
 				p.fire, p.ft0 = i, u.t
 			}
 		}

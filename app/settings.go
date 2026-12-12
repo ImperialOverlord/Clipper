@@ -18,6 +18,7 @@ type Settings struct {
 	CloseExits   bool                     `json:"closeExits"`      // the close button quits instead of going to the tray
 	StartShown   bool                     `json:"startShown"`      // started with Windows: open the window (else just the tray)
 	LiveStatus   bool                     `json:"liveStatus"`      // the status line under the Live page (hidden unless turned on)
+	ClipOnly     bool                     `json:"clipOnly"`        // Clipping only: no blur anywhere - a simple Home page with the screen view
 	WinX         int                      `json:"winX"`
 	WinY         int                      `json:"winY"`
 	WinW         int                      `json:"winW"`
@@ -38,7 +39,7 @@ type Settings struct {
 }
 
 func defaultSettings() Settings {
-	return Settings{Theme: "liquid_blue", Glass: defaultGlass(), LiveMs: 1000, WinW: 0, WinH: 0, Page: pageClips}
+	return Settings{Theme: "amoled_dark", Glass: defaultGlass(), LiveMs: 1000, WinW: 0, WinH: 0, Page: pageClips}
 }
 
 func settingsPath() string {

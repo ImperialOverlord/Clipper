@@ -419,18 +419,30 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 	}
 	folders := []tweakRow{
 		{id: "dir", glyph: "folder", label: "Save folder", ctl: folder(IDC_DIR, IDC_BROWSE), tip: tip(IDC_DIR)},
-		{id: "watch", glyph: "eye", label: lbl(IDC_WATCH, "Auto-blur new clips in"), ctl: sw(IDC_WATCH), tog: IDC_WATCH, tip: tip(IDC_WATCH)},
-		{id: "wdir", glyph: "folder", label: "Watched folder", ctl: folder(IDC_WATCHDIR, IDC_WATCHBR), tip: tip(IDC_WATCHDIR)},
+
 		{id: "exp", glyph: "menu", label: "Explorer menu", ctl: func(c *mCanvas, r rect) { a.cBtn(c, IDC_EXPLORER, r, stGlass, "") }, tip: tip(IDC_EXPLORER)},
 	}
-	trkH := u.anim["trk#h"]
-	if trkH == 0 {
-		trkH = 200 * s
+	if !u.set.ClipOnly { // (Clipping only: nothing is blurred, so no folder to blur from)
+		folders = append(folders[:1:1], append([]tweakRow{
+			{id: "watch", glyph: "eye", label: lbl(IDC_WATCH, "Auto-blur new clips in"), ctl: sw(IDC_WATCH), tog: IDC_WATCH, tip: tip(IDC_WATCH)},
+			{id: "wdir", glyph: "folder", label: "Watched folder", ctl: folder(IDC_WATCHDIR, IDC_WATCHBR), tip: tip(IDC_WATCHDIR)},
+		}, folders[1:]...)...)
 	}
-	audio := []tweakRow{{id: "trk", h: trkH, body: func(c *mCanvas, x, y, w float64) float64 {
+	trkH := u.anim["trk#h"]
+	trkBody := func(c *mCanvas, x, y, w float64) float64 {
 		h := a.audioTracks(c, x, y+6*s, w) + 16*s
 		h += a.hintLine(c, "hw", x, y+h, w, amp(a.ctl(IDC_HWINFO).T))
-		h += 8 * s
+		return h + 8*s
+	}
+	if trkH == 0 { // never measured: measure it now, without drawing (a guess drawn first, then the real height, jumped the
+		// folder's contents on the first open)
+		mc := *c
+		mc.NoDraw = true
+		trkH = trkBody(&mc, 0, 0, math.Min(1180*s, float64(u.W)-64*s)-60*s)
+		u.anim["trk#h"] = trkH
+	}
+	audio := []tweakRow{{id: "trk", h: trkH, body: func(c *mCanvas, x, y, w float64) float64 {
+		h := trkBody(c, x, y, w)
 		if (u.rec || u.warming) && math.Abs(h-trkH) > .5 {
 			u.anim["trk#h"] = h
 			u.changed = true

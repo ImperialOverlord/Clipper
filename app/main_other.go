@@ -12,6 +12,7 @@ import (
 	"image/png"
 	"math"
 	"os"
+	"runtime"
 	"runtime/pprof"
 	"strconv"
 	"strings"
@@ -474,6 +475,10 @@ func main() {
 		u.newCustomTheme()
 		u.wipe = nil
 	}
+	if os.Getenv("CLIPONLY") != "" {
+		u.set.ClipOnly = true
+		u.ui.capOn = os.Getenv("CAPON") != ""
+	}
 	for _, p := range pages {
 		u.page = p
 		u.anim["page#t"] = 1
@@ -630,7 +635,9 @@ func sample(e *Engine) {
 	ctl(IDC_CFGSEL, "c", "", "s", 0, "o", []string{"Config 1: 180 fps, 50% shutter", "Config 2", "Config 3"})
 	ctl(IDC_AUTO, "k", "Auto blur (best quality, slow)", "k", 0)
 	ctl(IDC_DYNBLUR, "k", "Dynamic blur", "k", 1)
+	ctl(IDC_NOWDATE, "k", "Date exports now", "k", 1)
 	ctl(IDC_CAMAUTO, "c", "", "s", 2, "o", []string{"Off", "On", "Auto"})
+	ctl(IDC_NOBLOCKS, "c", "", "s", 0, "o", []string{"Auto", "On", "Off"})
 	ctl(IDC_DRAGLOCK, "k", "Drag lock", "k", 1)
 	ctl(IDC_EVENTIME, "k", "Even frame timing", "k", 1)
 	ctl(IDC_HUDSHARP, "k", "Sharp HUD", "k", 1)
@@ -638,7 +645,9 @@ func sample(e *Engine) {
 	ctl(IDC_HQ, "k", "FPS game (camera turns)", "k", 1)
 	ctl(IDC_AV1, "k", "AV1 (smaller files)", "k", 0)
 	ctl(IDC_PATHDBG, "k", "Pixel debug view", "k", 0)
-	ctl(IDC_OUTPRESET, "c", "", "s", 0, "o", []string{"Original quality", "Discord (10 MB)", "Discord Nitro Basic (50 MB)", "Discord Nitro (500 MB)"})
+	ctl(IDC_OUTPRESET, "c", "", "s", map[bool]int{true: 5, false: 0}[os.Getenv("CUSTSEL") != ""], "o", []string{"Original quality", "Discord (10 MB)", "Discord Nitro Basic (50 MB)", "Discord server boost (100 MB)", "Discord Nitro (500 MB)", "Custom size"})
+	ctl(IDC_CUSTOMMB, "e", "25")
+	ctl(IDC_BLENDKEEP, "b", "Keep progress")
 	ctl(IDE_FTON, "k", "File type:", "k", 1)
 	ctl(IDE_FTYPE, "c", "", "s", 0, "o", []string{"MP4", "MOV", "MKV", "WebM (AV1)", "AV1 (.mp4)"})
 	ctl(IDE_K4, "k", "Export at 4K", "k", 0)
@@ -879,7 +888,9 @@ func cfgShots(u *UI, w, h int) {
 			dragProf, _ = os.Create("/tmp/drag.prof")
 			pprof.StartCPUProfile(dragProf)
 		}
-		tm("drag frames", 40, func(i int) { u.events = append(u.events, event{k: evMove, x: x0 - float64(i%40)*9, y: y0 + float64(i%40)*3}) })
+		tm("drag frames", 40, func(i int) {
+			u.events = append(u.events, event{k: evMove, x: x0 - float64(i%40)*9, y: y0 + float64(i%40)*3})
+		})
 		if dragProf != nil {
 			pprof.StopCPUProfile()
 			dragProf.Close()
@@ -975,10 +986,35 @@ func cfgShots(u *UI, w, h int) {
 			click(hh.r.cx(), hh.r.cy())
 		}
 	}
-	for i := 0; i < 12; i++ {
-		frame()
+	var ep *os.File
+	if os.Getenv("PROFEXP") != "" {
+		runtime.SetCPUProfileRate(2000)
+		ep, _ = os.Create("/tmp/exp.prof")
+		pprof.StartCPUProfile(ep)
 	}
-	shot("cfg_expanding")
+	{
+		var te, mx time.Duration
+		for i := 0; i < 24; i++ {
+			t0 := time.Now()
+			frame()
+			d := time.Since(t0)
+			te += d
+			if os.Getenv("EXPT") != "" {
+				fmt.Printf("%.1f ", float64(d.Microseconds())/1000)
+			}
+			if d > mx {
+				mx = d
+			}
+			if i == 11 {
+				shot("cfg_expanding")
+			}
+		}
+		fmt.Println("expanding frames avg", te/24, "max", mx)
+	}
+	if ep != nil {
+		pprof.StopCPUProfile()
+		ep.Close()
+	}
 	if os.Getenv("PROF") != "" {
 		pf, _ := os.Create("/tmp/cfgexp.prof")
 		pprof.StartCPUProfile(pf)

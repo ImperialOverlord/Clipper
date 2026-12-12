@@ -31,7 +31,15 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 	H := 41 * s
 	inL, inT, inR, inB := 4*s, 1*s, 4*s, 6*s
 	pad, div, slotW, icon := 4*s, 13*s, 38*s, 16*s
-	n := len(pageNames)
+	// the pages shown (Clipping only: no Live page, the Clips page is the simple Home)
+	ids, names, glyphs, tips := a.navPages()
+	curPos := 0
+	for i, id := range ids {
+		if id == u.page {
+			curPos = i
+		}
+	}
+	n := len(names)
 	// the slots: every page but Settings with its label; then a divider and Settings' icon
 	var slots []rect
 	var divs []float64
@@ -41,7 +49,7 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 	compact := false
 	for pass := 0; pass < 2; pass++ {
 		tw := inL + pad
-		for i, name := range pageNames {
+		for i, name := range names {
 			if i == n-1 || compact {
 				tw += slotW
 			} else {
@@ -57,7 +65,7 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 	d.compact = compact
 	tw := inL + pad
 	ws := make([]float64, n)
-	for i, name := range pageNames {
+	for i, name := range names {
 		if i == n-1 || compact {
 			ws[i] = slotW
 		} else {
@@ -78,7 +86,7 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 	y0 := dock.y + inT + pad
 	sh := H - inT - inB - 2*pad
 	x := dock.x + inL + pad
-	for i := range pageNames {
+	for i := range names {
 		slots = append(slots, rect{x, y0, ws[i], sh})
 		x += ws[i]
 		if i == n-2 {
@@ -89,8 +97,8 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 	// the pill's travel
 	k := math.Max(speedOf(u.set.Glass.Motion), 1e-6)
 	if !d.ready || speedOf(u.set.Glass.Motion) <= .001 {
-		t := slots[u.page]
-		d.page, d.l, d.r, d.anim, d.ready = u.page, t.x, t.x+t.w, false, true
+		t := slots[curPos]
+		d.page, d.l, d.r, d.anim, d.ready = curPos, t.x, t.x+t.w, false, true
 	}
 	now := u.t
 	cur := func() (float64, float64) {
@@ -106,11 +114,11 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 		}
 		return d.l0 + (d.l1-d.l0)*kl, d.r0 + (d.r1-d.r0)*kr
 	}
-	if d.page != u.page && !u.warming {
+	if d.page != curPos && !u.warming {
 		l, rr := cur()
-		t := slots[u.page]
+		t := slots[curPos]
 		d.right = t.x+t.w/2 > (l+rr)/2
-		d.l0, d.r0, d.l1, d.r1, d.animT0, d.anim, d.page = l, rr, t.x, t.x+t.w, now, true, u.page
+		d.l0, d.r0, d.l1, d.r1, d.animT0, d.anim, d.page = l, rr, t.x, t.x+t.w, now, true, curPos
 	}
 	if d.anim && (now-d.animT0)*1000/k >= navTrailDelayMs+navTrailMs && !u.warming {
 		d.anim, d.l, d.r = false, d.l1, d.r1
@@ -120,11 +128,11 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 	}
 	l, rr := cur()
 	if !d.anim {
-		t := slots[u.page] // (the window may have been resized)
+		t := slots[curPos] // (the window may have been resized)
 		l, rr = t.x, t.x+t.w
 		d.l, d.r = l, rr
 	}
-	base := slots[u.page]
+	base := slots[curPos]
 	stretch := math.Max(0, (rr-l)/math.Max(1, base.w)-1)
 	squash := math.Min(3*s, 1.6*stretch*s)
 	pill := rect{l, base.y + squash, math.Max(1, rr-l), base.h - 2*squash}
@@ -149,15 +157,15 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 	// hover, press and the click (on the release, as dock)
 	type st struct{ hov, press float64 }
 	sts := make([]st, n)
-	for i, name := range pageNames {
+	for i, name := range names {
 		id := "tab:" + name
 		hit := rect{slots[i].x - 2*s, slots[i].y - pad, slots[i].w + 4*s, slots[i].h + 2*pad}
-		u.addHit(id, hit, true, pageTips[i])
+		u.addHit(id, hit, true, tips[i])
 		sts[i].hov = u.ease(id+"#h", b2f(u.hovered(id)), 16)
 		sts[i].press = u.ease(id+"#p", b2f(u.pressed(id) && u.hovered(id)), 32)
-		u.mark(id, slots[i], newH().f(sts[i].hov, sts[i].press).b(i == u.page).h)
+		u.mark(id, slots[i], newH().f(sts[i].hov, sts[i].press).b(i == curPos).h)
 		if u.clicked == id {
-			a.goPage(i)
+			a.goPage(ids[i])
 		}
 	}
 	if c.NoDraw {
@@ -165,8 +173,8 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 	}
 	body := rect{dock.x + inL, dock.y + inT, dock.w - inL - inR, dock.h - inT - inB}
 	u.drawGlass(c, body.x, body.y, body.w, body.h, body.h/2, withA(c8(255, 255, 255, 255), u.gv.fill*.8), 0, 0, 0, 0, 0)
-	for i := range pageNames { // the hover wash behind the other pages
-		if h := sts[i].hov; h > .01 && i != u.page {
+	for i := range names { // the hover wash behind the other pages
+		if h := sts[i].hov; h > .01 && i != curPos {
 			sl := slots[i]
 			c.fill([][]mPt{roundRect(sl.x, sl.y, sl.w, sl.h, sl.h/2)}, solid(ink(16*h)))
 		}
@@ -186,12 +194,12 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 	c.fill([][]mPt{roundRect(pill.x, pill.y, pill.w, pill.h, pr)}, linear(mPt{pill.x, 0}, mPt{pill.x + pill.w, 0}, accA(0, .92), accA(1, .92)))
 	c.fill([][]mPt{roundRect(pill.x, pill.y, pill.w, pill.h, pr)}, linear(mPt{0, pill.y}, mPt{0, pill.y + pill.h*.62}, sheen(.36*.3*255), withA(c8(255, 255, 255, 255), 0)))
 	c.outline(roundRect(pill.x+.5, pill.y+.5, pill.w-1, pill.h-1, pr), true, 1, false, linear(mPt{pill.x, pill.y}, mPt{pill.x + pill.w, pill.y + pill.h}, withA(c8(255, 255, 255, 255), .36*1.8*T.sheenK+.1), withA(c8(255, 255, 255, 255), .2)))
-	if h := sts[u.page].hov; h > .01 {
+	if h := sts[curPos].hov; h > .01 {
 		c.fill([][]mPt{roundRect(pill.x, pill.y, pill.w, pill.h, pr)}, solid(withA(c8(255, 255, 255, 255), 26./255*h)))
 	}
 	// the labels; then again in white, only where the pill is
 	items := func(white bool) {
-		for i := range pageNames {
+		for i := range names {
 			sl := slots[i]
 			hv, prs := sts[i].hov, sts[i].press
 			var col mCol
@@ -199,7 +207,7 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 				col = onAcc(.92)
 			} else {
 				base := withA(T.text, clampF((178+62*hv)/255, 0, 1))
-				if i == u.page {
+				if i == curPos {
 					base = T.text
 				}
 				col = mixC(base, withA(u.accent, base.A), .85*hv)
@@ -213,19 +221,19 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 				continue
 			}
 			if compact {
-				drawGlyph(c, navGlyphs[i], sl.cx(), sl.cy()+lift, icon*sc, col, s)
+				drawGlyph(c, glyphs[i], sl.cx(), sl.cy()+lift, icon*sc, col, s)
 				continue
 			}
 			ix := sl.x + 12*s + icon/2
 			if sc != 1 {
 				ix = sl.cx() + (ix-sl.cx())*sc
 			}
-			drawGlyph(c, navGlyphs[i], ix, sl.cy()+lift, icon*sc, col, s)
+			drawGlyph(c, glyphs[i], ix, sl.cy()+lift, icon*sc, col, s)
 			lx := sl.x + 12*s + icon + 7*s
 			if sc != 1 {
 				lx = sl.cx() + (lx-sl.cx())*sc
 			}
-			u.textAt(c, lx, sl.cy()+lift, pageNames[i], 12.5*sc, col, true)
+			u.textAt(c, lx, sl.cy()+lift, names[i], 12.5*sc, col, true)
 		}
 	}
 	items(false)
@@ -238,7 +246,7 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 	if hk > .01 { // Ctrl: each page's number
 		old := c.Alpha
 		c.Alpha = old * hk
-		for i := range pageNames {
+		for i := range names {
 			sl := slots[i]
 			ix := sl.x + 12*s + icon/2
 			if i == n-1 {
@@ -369,10 +377,7 @@ func (a *appUI) slideSeg(c *mCanvas, id string, r rect, opts []string, sel int, 
 			if white {
 				col = onAcc(.92)
 			} else {
-				b := withA(T.text, clampF((178+62*hov[i])/255, 0, 1))
-				if i == sel {
-					b = T.text
-				}
+				b := T.text   // (every tab label in the normal text colour - no dimmer unselected ones)
 				col = mixC(b, withA(u.accent, b.A), .85*hov[i])
 			}
 			sc := 1 - .06*prs[i]
@@ -388,4 +393,19 @@ func (a *appUI) slideSeg(c *mCanvas, id string, r rect, opts []string, sel int, 
 	}
 	c.clip = oc
 	return picked
+}
+
+// navPages: the dock's pages - every page, or with Clipping only (no blur at all) Home, Library, Recording, Themes, Settings
+func (a *appUI) navPages() (ids []int, names, glyphs, tips []string) {
+	for i := range pageNames {
+		if a.u.set.ClipOnly && i == pageLive {
+			continue
+		}
+		name, tip := pageNames[i], pageTips[i]
+		if a.u.set.ClipOnly && i == pageClips {
+			name, tip = "Home", "Home   (Ctrl+1)"
+		}
+		ids, names, glyphs, tips = append(ids, i), append(names, name), append(glyphs, navGlyphs[i]), append(tips, tip)
+	}
+	return
 }

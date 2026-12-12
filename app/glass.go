@@ -39,8 +39,8 @@ type GlassSettings struct {
 
 // the defaults: clear glass (-90), a light 2 px blur, the highlights and refraction, 20% panels
 func defaultGlass() GlassSettings {
-	return GlassSettings{Blur: 40, Dim: 0, Tint: "#ffffff", TintAmt: 0, Glass: 0.20, Grain: 0, AccentAuto: true, AccentCustom: "#ffffff",
-		Clarity: -0.9, GlassBlur: 2, Specular: true, Highlights: 1, Refraction: 1, Zoom: true, InlineBar: true, Motion: 0}
+	return GlassSettings{Blur: 0, Dim: 0, Tint: "#ffffff", TintAmt: 0, Glass: 0, Grain: 0, AccentAuto: true, AccentCustom: "#ffffff",
+		Clarity: -0.9, GlassBlur: 2, Specular: true, Highlights: 0, Refraction: 1, Zoom: true, InlineBar: true, Motion: 0}
 }
 
 // speedOf: the motion setting -> a duration multiplier (0 instant, 1 normal, 2 twice as long)
@@ -425,6 +425,9 @@ func (u *UI) drawGlass(c *mCanvas, x, y, w, h, r float64, tint mCol, style int, 
 	bd := math.Max(.5, math.Min(band, mh))
 	sw := clampF(bd*.25, 1, 32)
 	sat := float32(gv.sat)
+	if style == stFloat { // menus, popups and the config window: what's behind keeps its own colours (boosted, it looked oversaturated)
+		sat = 1
+	}
 	// the material on top (GLASS_BG), as plain colour layers per pixel
 	glossK := gv.hl
 	sK := 1.0

@@ -369,6 +369,8 @@ func cfgMod(i, n int) int {
 // ---- the window
 
 type cfgWin struct {
+	sf            []byte // cfgStandIn's picture at full size, tinted
+	sfKey         uint64
 	dimU          []byte // the page behind, darkened (cfgCompose)
 	dimKey        uint64
 	dimLR         rect
@@ -860,7 +862,9 @@ func (a *appUI) cfgFrost(dst *mCanvas, box, at rect, alpha float64) {
 	dst.Alpha = old * alpha
 	ax, ay, aw, ah := math.Floor(at.x), math.Floor(at.y), math.Round(at.w), math.Round(at.h)
 	if w.frHalf && w.frBox.w == aw && w.frBox.h == ah { // the half-size glass (dragging), twice as big
-		blitScaledFast(dst, g, ax, ay, aw, ah, dst.Alpha)
+		// laid on at the even pixel its half-size samples came from: what's behind stays locked to the screen while the window
+		// moves (at an odd x or y it shifted with the window for one pixel, then jumped back: the jitter behind the glass)
+		blitScaledFast(dst, g, 2*math.Floor(ax/2), 2*math.Floor(ay/2), 2*math.Round(bw/2), 2*math.Round(bh/2), dst.Alpha)
 	} else if w.frBox.w == aw && w.frBox.h == ah { // the same size: laid on where the window is
 		q := *g
 		q.x0, q.y0 = int(ax), int(ay)
@@ -969,10 +973,30 @@ func (a *appUI) cfgCompose(win *mCanvas) {
 	s := u.s
 	box := w.box()
 	lr := w.layerRect(box, s)
+	if w.moving && w.grabbing == "" && math.Abs(w.sc-1) < .002 && w.op > .999 {
+		// growing to (or shrinking from) the preview's size on its own: the window as it will be is drawn once, at its final
+		// size, and each frame only shows as much of it as the box has reached (laying out and drawing the whole body again
+		// every frame of the animation made it stutter)
+		t := w.target(u)
+		tb := rect{math.Round(t.x), math.Round(t.y), math.Round(t.w), math.Round(t.h)}
+		tlr := w.layerRect(tb, s)
+		a.cfgFullLayer(tb, tlr)
+		w.lastComposeOK = false
+		copy(win.Pix, a.cfgDimmed(a.cfgDim()))
+		win.resetClip()
+		a.cfgShadow(win, box)
+		a.cfgFrost(win, box, box, 1)
+		q := glassPiece{int(tlr.x + box.x - tb.x), int(tlr.y + box.y - tb.y), int(tlr.w), int(tlr.h), w.full1}
+		oc := win.clip
+		win.setClip(math.Max(box.x, float64(oc[0])), math.Max(box.y, float64(oc[1])), math.Min(box.x+box.w, float64(oc[2])), math.Min(box.y+box.h, float64(oc[3])))
+		u.blitPiece(win, &q)
+		win.clip = oc
+		return
+	}
 	if w.moving && w.grabbing != "cfg:hdr" && math.Abs(w.sc-1) < .002 && w.op > .999 {
 		// changing size: every frame is new, so it's drawn straight onto the window (no layer to clear and copy)
 		w.lastComposeOK = false
-		dimCopy(win.Pix, w.under, u.W, u.H, a.cfgDim())
+		copy(win.Pix, a.cfgDimmed(a.cfgDim()))
 		win.resetClip()
 		a.cfgShadow(win, box)
 		a.cfgFrost(win, box, box, 1)
@@ -985,17 +1009,7 @@ func (a *appUI) cfgCompose(win *mCanvas) {
 	a.cfgFullLayer(box, lr)
 	// the darkened page behind: made once and kept (it doesn't change while the window moves); dragged, only where the
 	// window was and is now is put back - the rest of the frame is already right
-	dim := a.cfgDim() * w.op
-	dk := newH().f(dim, float64(w.underGen), float64(u.W), float64(u.H)).h
-	if dk != w.dimKey || len(w.dimU) != len(w.under) {
-		if cap(w.dimU) < len(w.under) {
-			w.dimU = make([]byte, len(w.under))
-		}
-		w.dimU = w.dimU[:len(w.under)]
-		dimCopy(w.dimU, w.under, u.W, u.H, dim)
-		w.dimKey = dk
-		w.dimLR = rect{}
-	}
+	a.cfgDimmed(a.cfgDim() * w.op)
 	pad := 40 * s
 	cur := rect{lr.x - pad, lr.y - pad + math.Min(0, w.dy), lr.w + 2*pad, lr.h + 2*pad + math.Abs(w.dy)}
 	if w.grabbing == "cfg:hdr" && w.dimLR.w > 0 && w.lastComposeOK && math.Abs(w.sc-1) < .002 {
@@ -1035,6 +1049,22 @@ func (a *appUI) cfgCompose(win *mCanvas) {
 			blitBGRA(win, f.Pix, f.W, f.H, int(r.x+(r.w-float64(f.W))/2), int(r.y+(r.h-float64(f.H))/2), roundedMask(r, 14*s))
 		}
 	}
+}
+
+// cfgDimmed: the page behind, darkened by dim - made once per change and kept (copying it is far cheaper than darkening)
+func (a *appUI) cfgDimmed(dim float64) []byte {
+	u, w := a.u, a.cfg
+	dk := newH().f(dim, float64(w.underGen), float64(u.W), float64(u.H)).h
+	if dk != w.dimKey || len(w.dimU) != len(w.under) {
+		if cap(w.dimU) < len(w.under) {
+			w.dimU = make([]byte, len(w.under))
+		}
+		w.dimU = w.dimU[:len(w.under)]
+		dimCopy(w.dimU, w.under, u.W, u.H, dim)
+		w.dimKey = dk
+		w.dimLR = rect{}
+	}
+	return w.dimU
 }
 
 // dimCopy: dst = src darkened by a
@@ -1349,6 +1379,12 @@ func (a *appUI) cfgBody(c *mCanvas, box rect, live bool) {
 	}); i >= 0 {
 		a.cfgSwitch(i)
 	}
+	for i := 0; i < 3; i++ { // right-click a config: copy it to another one, or reset it
+		if a.cfg.liveNow && u.rclicked == "cfg:cs:"+itoa(i) {
+			a.cfgMenu(i)
+		}
+	}
+
 	bx := box.x + box.w - 16*s - 32*s
 	if a.cfgIcon(c, "cfg:x", rect{bx, box.y + hh/2 - 16*s, 32 * s, 32 * s}, "close", true, "Close (Esc)") {
 		a.closeConfig()
@@ -2164,7 +2200,11 @@ func (a *appUI) cfgStandIn(dst *mCanvas, box rect) {
 	}
 	fw, fh := (u.W+f-1)/f, (u.H+f-1)/f
 	key := newH().f(float64(f), sigma, float64(w.underGen), float64(u.W), float64(u.H)).h
-	if key != w.sbKey && (u.t-w.sbT > .05 || len(w.sb) != fw*fh*3) || len(w.sb) != fw*fh*3 { // (a page changing behind: 20 a second is plenty for a stand-in)
+	every := .05 // (a page changing behind: 20 a second is plenty for a stand-in; while the window animates, a few - each costs a frame)
+	if w.moving {
+		every = .4
+	}
+	if key != w.sbKey && (u.t-w.sbT > every || len(w.sb) != fw*fh*3) || len(w.sb) != fw*fh*3 {
 		w.sbKey, w.sbT = key, u.t
 		if cap(w.sb) < fw*fh*3 {
 			w.sb = make([]float32, fw*fh*3)
@@ -2198,47 +2238,70 @@ func (a *appUI) cfgStandIn(dst *mCanvas, box rect) {
 	tint := u.floatTint()
 	ta := float32(tint.A)
 	rad := 22 * s
-	fb, FW, FH, FF := w.sb, w.sbW, w.sbH, float64(w.sbF)
+	// the blurred, tinted picture at full size, made once per change (it was sampled afresh for every pixel of the window,
+	// every frame of a resize or the preview's expanding): each frame then only copies rows of it
+	fk := newH().f(float64(w.sbKey), tint.R, tint.G, tint.B, tint.A).h
+	if fk != w.sfKey || len(w.sf) != u.W*u.H*4 {
+		w.sfKey = fk
+		if cap(w.sf) < u.W*u.H*4 {
+			w.sf = make([]byte, u.W*u.H*4)
+		}
+		w.sf = w.sf[:u.W*u.H*4]
+		fb, FW, FH, FF := w.sb, w.sbW, w.sbH, float64(w.sbF)
+		W := u.W
+		tc := [3]float32{float32(tint.B), float32(tint.G), float32(tint.R)}
+		parallelRows(0, u.H, func(ya, yb int) {
+			for Y := ya; Y < yb; Y++ {
+				fy := clampF((float64(Y)+.5)/FF-.5, 0, float64(FH-1))
+				y0 := int(fy)
+				y1 := min(y0+1, FH-1)
+				ty := float32(fy - float64(y0))
+				r0, r1 := fb[y0*FW*3:(y0+1)*FW*3], fb[y1*FW*3:(y1+1)*FW*3]
+				o := Y * W * 4
+				for X := 0; X < W; X++ {
+					fx := clampF((float64(X)+.5)/FF-.5, 0, float64(FW-1))
+					x0 := int(fx)
+					x1 := min(x0+1, FW-1)
+					tx := float32(fx - float64(x0))
+					for ch := 0; ch < 3; ch++ {
+						v := (r0[x0*3+ch]*(1-tx)+r0[x1*3+ch]*tx)*(1-ty) + (r1[x0*3+ch]*(1-tx)+r1[x1*3+ch]*tx)*ty
+						w.sf[o+X*4+ch] = byte(clampF(float64(v*(1-ta)+tc[ch]*ta), 0, 255))
+					}
+					w.sf[o+X*4+3] = 255
+				}
+			}
+		})
+	}
 	ga := float32(clampF(dst.Alpha, 0, 1))
 	Y0, Y1 := max(int(box.y), dst.clip[1]), min(int(math.Ceil(box.y+box.h)), dst.clip[3])
+	sf, W := w.sf, u.W
 	parallelRows(Y0, Y1, func(ya, yb int) {
 		for Y := ya; Y < yb; Y++ {
 			sa, sb, ok := rrSpan(box.x, box.y, box.w, box.h, rad, float64(Y)+.5)
-			if !ok {
+			if !ok || Y < 0 || Y >= u.H {
 				continue
 			}
-			fy := clampF((float64(Y)+.5)/FF-.5, 0, float64(FH-1))
-			y0 := int(fy)
-			y1 := min(y0+1, FH-1)
-			ty := float32(fy - float64(y0))
-			r0, r1 := fb[y0*FW*3:(y0+1)*FW*3], fb[y1*FW*3:(y1+1)*FW*3]
-			xa, xb := max(int(math.Floor(sa)), dst.clip[0]), min(int(math.Ceil(sb)), dst.clip[2])
+			xa, xb := max(int(math.Floor(sa)), dst.clip[0], 0), min(int(math.Ceil(sb)), dst.clip[2], W)
 			do := ((Y-dst.OY)*dst.W - dst.OX) * 4
-			for X := xa; X < xb; X++ {
-				fx := (float64(X)+.5)/FF - .5
-				if fx < 0 {
-					fx = 0
-				} else if fx > float64(FW-1) {
-					fx = float64(FW - 1)
+			so := Y * W * 4
+			ia, ib := xa, xa // fully inside: copied as is
+			if ga >= .999 {
+				ia, ib = max(int(math.Ceil(sa)), xa), min(int(math.Floor(sb)), xb)
+				if ia < ib {
+					copy(dst.Pix[do+ia*4:do+ib*4], sf[so+ia*4:so+ib*4])
 				}
-				x0 := int(fx)
-				x1 := min(x0+1, FW-1)
-				tx := float32(fx - float64(x0))
+			}
+			for X := xa; X < xb; X++ {
+				if X >= ia && X < ib {
+					continue
+				}
 				cov := ga
 				if p := float64(X); p < sa || p+1 > sb {
 					cov *= float32(clampF(math.Min(p+1, sb)-math.Max(p, sa), 0, 1))
 				}
 				d := dst.Pix[do+X*4 : do+X*4+4 : do+X*4+4]
 				for ch := 0; ch < 3; ch++ {
-					v := (r0[x0*3+ch]*(1-tx)+r0[x1*3+ch]*tx)*(1-ty) + (r1[x0*3+ch]*(1-tx)+r1[x1*3+ch]*tx)*ty
-					tc := float32(tint.B)
-					if ch == 1 {
-						tc = float32(tint.G)
-					} else if ch == 2 {
-						tc = float32(tint.R)
-					}
-					v = v*(1-ta) + tc*ta
-					d[ch] = byte(float32(d[ch])*(1-cov) + v*cov)
+					d[ch] = byte(float32(d[ch])*(1-cov) + float32(sf[so+X*4+ch])*cov)
 				}
 				d[3] = byte(float32(d[3])*(1-cov) + 255*cov)
 			}
@@ -2267,4 +2330,63 @@ func halfDown(src []byte, w, h int, dst []byte) []byte {
 		}
 	})
 	return dst
+}
+
+// cfgMenu: a config's right-click menu - Copy to (the other two), Reset to default (asked again before it's done)
+func (a *appUI) cfgMenu(i int) {
+	u := a.u
+	var opts []string
+	var acts []func()
+	for j := 0; j < 3; j++ {
+		if j == i {
+			continue
+		}
+		j := j
+		opts = append(opts, "Copy to Config "+itoa(j+1))
+		acts = append(acts, func() { a.cfgCopy(i, j) })
+	}
+	opts = append(opts, "Reset to default...")
+	acts = append(acts, func() {
+		at := mPt{u.mx, u.my}
+		u.openPopup(&popup{id: "cfgreset", at: at, opts: []string{"Reset Config " + itoa(i+1) + " to default", "Cancel"}, sel: -1, speed: 1, pick: func(k int) {
+			if k == 0 {
+				a.cfgReset(i)
+			}
+		}})
+	})
+	u.openPopup(&popup{id: "cfgmenu", at: mPt{u.mx, u.my}, opts: opts, sel: -1, speed: 1, pick: func(k int) {
+		if k >= 0 && k < len(acts) {
+			acts[k]()
+		}
+	}})
+}
+
+// cfgCopy: config from (0..2) written over config to - what's on screen is saved first, so the copy has the latest changes
+func (a *appUI) cfgCopy(from, to int) {
+	w := a.cfg
+	if from == w.idx {
+		w.file.save()
+	}
+	b, err := os.ReadFile(blurCfgPath(from + 1))
+	if err != nil {
+		return
+	}
+	os.MkdirAll(filepath.Dir(blurCfgPath(to+1)), 0o755)
+	if os.WriteFile(blurCfgPath(to+1), b, 0o644) == nil && to == w.idx {
+		w.file = loadCfgFile(to + 1)
+		w.wheels = map[string]*cfgWheel{}
+		a.cfgChanged()
+	}
+	a.u.changed = true
+}
+
+// cfgReset: the engine writes the default config for this PC's GPU over it; read again as soon as it's there
+func (a *appUI) cfgReset(i int) {
+	w := a.cfg
+	if i == w.idx {
+		w.file.dirty = false
+	}
+	a.u.eng.Send("cfgreset", itoa(i+1))
+	w.checkT = -10 // (look for the new file at once)
+	a.u.changed = true
 }
