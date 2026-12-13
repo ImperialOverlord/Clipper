@@ -315,7 +315,7 @@ func runWindow(u *UI, e *Engine) {
 				u.eng.Send("capview", "0") // no screen view (Home): back on when the window is
 				u.eng.Send("page", "0")  // no library thumbnails
 				u.closePopup()
-				go func() { runtime.GC(); debug.FreeOSMemory() }() // hand back what the drawing used (its caches stay, so coming back is instant)
+				go func() { debug.FreeOSMemory() }() // hand back what the drawing used (its caches stay, so coming back is instant)
 			} else {
 				u.reshown, u.full = true, true
 			}
@@ -323,7 +323,7 @@ func runWindow(u *UI, e *Engine) {
 		if ic != 0 || vis == 0 { // minimized or in the tray: nothing to draw but the tray's menu
 			if menu {
 				if r, _, _ := pDwmFlush.Call(); r != 0 {
-					time.Sleep(4 * time.Millisecond)
+					pMsgWaitForMultiple.Call(0, 0, 1, 0x04FF, 0x0004)
 				}
 			} else {
 				pMsgWaitForMultiple.Call(0, 0, 500, 0x04FF, 0x0004)
@@ -337,7 +337,7 @@ func runWindow(u *UI, e *Engine) {
 		// while anything moves, the next frame waits for the display's refresh; when still, sleep until something happens
 		if u.busy || time.Since(u.lastInput) < 600*time.Millisecond {
 			if r, _, _ := pDwmFlush.Call(); r != 0 {
-				time.Sleep(4 * time.Millisecond)
+				pMsgWaitForMultiple.Call(0, 0, 1, 0x04FF, 0x0004)
 			}
 		} else if u.ambient { // only the recording light breathes: ~60 frames a second, still on the refresh
 			pMsgWaitForMultiple.Call(0, 0, 12, 0x04FF, 0x0004)

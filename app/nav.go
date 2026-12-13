@@ -262,8 +262,6 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 	return dock
 }
 
-var pageTips = []string{"Clips   (Ctrl+1)", "Live   (Ctrl+2)", "Library   (Ctrl+3)", "Recording   (Ctrl+4)", "Themes   (Ctrl+5)", "Settings   (Ctrl+6)"}
-
 var navRot float64 // the gear's turn (Settings, hovered)
 
 // slideSeg: a small row of choices with the page dock's pill (navDock): it slides to the picked one with the same
@@ -377,7 +375,7 @@ func (a *appUI) slideSeg(c *mCanvas, id string, r rect, opts []string, sel int, 
 			if white {
 				col = onAcc(.92)
 			} else {
-				b := T.text   // (every tab label in the normal text colour - no dimmer unselected ones)
+				b := T.text // (every tab label in the normal text colour - no dimmer unselected ones)
 				col = mixC(b, withA(u.accent, b.A), .85*hov[i])
 			}
 			sc := 1 - .06*prs[i]
@@ -397,14 +395,19 @@ func (a *appUI) slideSeg(c *mCanvas, id string, r rect, opts []string, sel int, 
 
 // navPages: the dock's pages - every page, or with Clipping only (no blur at all) Home, Library, Recording, Themes, Settings
 func (a *appUI) navPages() (ids []int, names, glyphs, tips []string) {
-	for i := range pageNames {
-		if a.u.set.ClipOnly && i == pageLive {
+	order := []int{pageClips, pageLive, pageLibrary, pageRecording, pageThemes, pageSettings}
+	if a.u.set.Noob {
+		order = []int{pageRecording, pageClips, pageLive, pageLibrary, pageThemes, pageSettings}
+	}
+	for _, i := range order {
+		if a.u.set.ClipOnly && (i == pageLive || (a.u.set.Noob && i == pageClips)) {
 			continue
 		}
-		name, tip := pageNames[i], pageTips[i]
-		if a.u.set.ClipOnly && i == pageClips {
-			name, tip = "Home", "Home   (Ctrl+1)"
+		name := pageNames[i]
+		if (a.u.set.Noob && i == pageRecording) || (a.u.set.ClipOnly && i == pageClips) {
+			name = "Home"
 		}
+		tip := name + "   (Ctrl+" + itoa(len(ids)+1) + ")"
 		ids, names, glyphs, tips = append(ids, i), append(names, name), append(glyphs, navGlyphs[i]), append(tips, tip)
 	}
 	return

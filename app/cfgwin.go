@@ -847,7 +847,9 @@ func (a *appUI) cfgFrost(dst *mCanvas, box, at rect, alpha float64) {
 		uc := &mCanvas{W: u.W, H: u.H, Pix: w.under, Alpha: 1, clip: full, base: full}
 		oldPC, oldDY := u.paintClip, u.glassDY
 		u.paintClip, u.glassDY = full, 0
+		u.reuseGlass = w.frGlass
 		gp := u.glassPieceFor(uc, bx, by, bw, bh, 22*s, u.floatTint())
+		u.reuseGlass = nil
 		u.paintClip, u.glassDY = oldPC, oldDY
 		if gp != nil {
 			w.frGlass, w.frHalf = gp, false
@@ -968,7 +970,7 @@ func (a *appUI) cfgComposing() bool {
 	return w != nil && w.open && w.compose && w.underOK
 }
 
-func (a *appUI) cfgCompose(win *mCanvas) {
+func (a *appUI) cfgCompose(win *mCanvas) (region rect) {
 	u := a.u
 	w := a.cfg
 	s := u.s
@@ -1007,20 +1009,30 @@ func (a *appUI) cfgCompose(win *mCanvas) {
 		w.fullHash = 0
 		return
 	}
+	oldHash := w.fullHash
 	a.cfgFullLayer(box, lr)
 	// the darkened page behind: made once and kept (it doesn't change while the window moves); dragged, only where the
 	// window was and is now is put back - the rest of the frame is already right
 	a.cfgDimmed(a.cfgDim() * w.op)
 	pad := 40 * s
 	cur := rect{lr.x - pad, lr.y - pad + math.Min(0, w.dy), lr.w + 2*pad, lr.h + 2*pad + math.Abs(w.dy)}
-	if w.grabbing == "cfg:hdr" && w.dimLR.w > 0 && w.lastComposeOK && math.Abs(w.sc-1) < .002 {
-		for _, r := range []rect{w.dimLR, cur} {
-			x0, y0 := max(0, int(r.x)), max(0, int(r.y))
-			x1, y1 := min(u.W, int(math.Ceil(r.x+r.w))), min(u.H, int(math.Ceil(r.y+r.h)))
+	if prev := w.dimLR; u.cfgComp && w.grabbing == "cfg:hdr" && prev.w > 0 && w.lastComposeOK && math.Abs(w.sc-1) < .002 && w.op == 1 {
+		// A held title bar can receive many events at the same physical pixel.
+		if prev == cur && oldHash == w.fullHash && !w.seekShow && !w.vrShow && w.dy == 0 && w.sc == 1 && !w.moving {
+			return rect{w: -1}
+		}
+		// Restore overlapping pixels once, and present only the area affected.
+		x0, y0 := max(0, int(min(prev.x, cur.x))), max(0, int(min(prev.y, cur.y)))
+		x1, y1 := min(u.W, int(math.Ceil(max(prev.x+prev.w, cur.x+cur.w)))), min(u.H, int(math.Ceil(max(prev.y+prev.h, cur.y+cur.h))))
+		if x1 > x0 && y1 > y0 {
+			region = rect{float64(x0), float64(y0), float64(x1 - x0), float64(y1 - y0)}
 			for y := y0; y < y1; y++ {
 				o := (y*u.W + x0) * 4
-				copy(win.Pix[o:o+(x1-x0)*4], w.dimU[o:o+(x1-x0)*4])
+				end := o + (x1-x0)*4
+				copy(win.Pix[o:end], w.dimU[o:end])
 			}
+		} else {
+			copy(win.Pix, w.dimU)
 		}
 	} else {
 		copy(win.Pix, w.dimU)
@@ -1050,6 +1062,7 @@ func (a *appUI) cfgCompose(win *mCanvas) {
 			blitBGRA(win, f.Pix, f.W, f.H, int(r.x+(r.w-float64(f.W))/2), int(r.y+(r.h-float64(f.H))/2), roundedMask(r, 14*s))
 		}
 	}
+	return
 }
 
 // cfgDimmed: the page behind, darkened by dim - made once per change and kept (copying it is far cheaper than darkening)

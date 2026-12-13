@@ -97,11 +97,13 @@ type LibState struct {
 	Items []LibItem `json:"items"`
 }
 type Misc struct {
-	Rec    int    `json:"rec"`
-	Clip   int    `json:"clip"`
-	Page   int    `json:"page"`
-	Status string `json:"status"`
-	Live   int    `json:"live"`
+	Pending  int    `json:"pending"`
+	Starting int    `json:"starting"`
+	Rec      int    `json:"rec"`
+	Clip     int    `json:"clip"`
+	Page     int    `json:"page"`
+	Status   string `json:"status"`
+	Live     int    `json:"live"`
 }
 type Wave struct {
 	ID  int         `json:"id"`

@@ -165,6 +165,12 @@ func (a *appUI) draw(c *mCanvas) {
 	u := a.u
 	s := u.s
 	W, H := float64(u.W), float64(u.H)
+	if u.set.ClipOnly && (u.page == pageLive || u.page == pageClips && u.set.Noob) {
+		u.page = pageClips
+		if u.set.Noob {
+			u.page = pageRecording
+		}
+	}
 	a.syncLive()
 	up, why := u.eng.st.Up()
 	// header
@@ -177,9 +183,6 @@ func (a *appUI) draw(c *mCanvas) {
 	}
 	body := rect{16 * s, hh + 4*s, W - 32*s, H - hh - foot - 8*s}
 	// (page changes are mixed in when the window is shown: see startPageFx)
-	if u.set.ClipOnly && u.page == pageLive { // (Clipping only has no Live page)
-		u.page = pageClips
-	}
 	if !up {
 		a.engineDown(c, body, why)
 	} else {
@@ -195,7 +198,11 @@ func (a *appUI) draw(c *mCanvas) {
 		case pageLibrary:
 			a.library(c, body)
 		case pageRecording:
-			a.recording(c, body)
+			if u.set.Noob {
+				a.easyHome(c, body)
+			} else {
+				a.recording(c, body)
+			}
 		case pageThemes:
 			a.themesPage(c, body)
 		case pageSettings:
@@ -248,6 +255,9 @@ func (a *appUI) header(c *mCanvas, r rect) {
 	light := rect{rx - 18*s, r.cy() - 9*s, 18 * s, 18 * s}
 	a.recLight(c, light, misc)
 	rx -= 34 * s
+	if u.set.Noob && u.page == pageRecording {
+		return
+	}
 	if u.set.ClipOnly && u.page == pageClips { // Home has its own big Save clip / Record: the header keeps only the buffer switch
 		bufR := rect{rx - 150*s, r.cy() - 15*s, 150 * s, 30 * s}
 		if rx-150*s > bar.x+bar.w+8*s {
@@ -260,6 +270,9 @@ func (a *appUI) header(c *mCanvas, r rect) {
 	recW := 104 * s
 	recR := rect{rx - recW, r.cy() - 17*s, recW, 34 * s}
 	recLbl := "Record"
+	if misc.Pending == 1 {
+		recLbl = "Cancel"
+	}
 	st := stGlass
 	if misc.Rec == 1 {
 		recLbl, st = "Stop", stDanger
@@ -292,6 +305,8 @@ func (a *appUI) recLight(c *mCanvas, r rect, m Misc) {
 		col = c8(255, 59, 48, 255)
 		pulse = .5 + .5*math.Sin(u.t*2*math.Pi/1.6) // one breath every 1.6 s
 		u.ambient = true
+	case m.Clip == 1 && m.Starting == 1:
+		col = c8(255, 180, 50, 255)
 	case m.Clip == 1:
 		col = c8(64, 214, 140, 255)
 	default:
@@ -321,6 +336,9 @@ func (a *appUI) recLight(c *mCanvas, r rect, m Misc) {
 func (a *appUI) footer(c *mCanvas, r rect) {
 	u := a.u
 	st := amp(u.eng.st.Misc().Status)
+	if u.eng.sendErrorUntil.Load() > time.Now().UnixMilli() {
+		st = "Engine command failed. Check recording and clip status before trying again."
+	}
 	u.mark("footer", r, newH().s(st).f(r.w).h)
 	u.addHit("footer", r, false, st)
 	if !c.NoDraw {
@@ -858,7 +876,7 @@ func (a *appUI) inspector(c *mCanvas, r rect, ed EdState) {
 		y += 42 * s
 		// the switches (Auto config covers Dynamic config; Auto blur covers the camera model, never showing blocks, frame timing and the sharp HUD
 		// in their automatic modes: no switches of their own)
-		for _, id := range []int{IDC_AUTOCFG, IDC_AUTO} {   // (drag lock and the pixel debug view: in the config; AV1: under Export)
+		for _, id := range []int{IDC_AUTOCFG, IDC_AUTO} { // (drag lock and the pixel debug view: in the config; AV1: under Export)
 			a.cToggle(c, id, rect{x, y, w, 32 * s}, "")
 			y += 36 * s
 		}
@@ -947,6 +965,8 @@ func (a *appUI) syncLive() {
 	}
 	if h := a.u.eng.st.Hellos(); h != a.hellos || a.u.reshown { // a (re)started engine, or back from the tray: tell it the page and the live rate again
 		a.hellos = h
+		a.capSent = -1
+		a.coSent = -1
 		a.u.reshown = false
 		a.lastLiveMs = -2
 		if a.u.page == pageLibrary {
@@ -976,9 +996,6 @@ func (a *appUI) syncLive() {
 		a.u.eng.Send("pvsolo", map[bool]string{true: "1", false: "0"}[solo])
 	}
 	// the screen view (Clipping only's Home): the engine copies the captured picture only while it's shown
-	if a.u.reshown {
-		a.capSent = -1
-	}
 	cw := 0
 	if a.u.set.ClipOnly && a.u.page == pageClips && a.capOn {
 		cw = 1
@@ -1833,8 +1850,15 @@ func (a *appUI) settings(c *mCanvas, r rect) {
 			y += tog("set:tray", x, y, w, "Closing the window keeps Clipper running in the tray", !u.set.CloseExits, "Off: the close button quits Clipper (recording and the replay buffer stop).", func() {
 				u.set.CloseExits = !u.set.CloseExits
 			})
-			y += tog("set:cliponly", x, y, w, "Clipping only", u.set.ClipOnly, "Just the clipper: no blur anywhere. The Clips page becomes a simple Home (buffer, Save clip, Record and a live view of your screen), the Live page goes, and nothing is blurred automatically.", func() {
+			y += tog("set:noob", x, y, w, "Noob mode (simple Home)", u.set.Noob, "Show recording basics on Home. Turn this off for advanced recording settings.", func() {
+				u.set.Noob = !u.set.Noob
+				if u.set.Noob {
+					a.goPage(pageRecording)
+				}
+			})
+			y += tog("set:cliponly", x, y, w, "Clipping only", u.set.ClipOnly, "Hide Clips and Live. Library opens videos in your player. Automatic blending stops. Jobs already submitted can finish.", func() {
 				u.set.ClipOnly = !u.set.ClipOnly
+				u.eng.Send("cliponly", itoa(int(b2f(u.set.ClipOnly))))
 				if u.set.ClipOnly && u.page == pageLive {
 					u.page = pageClips
 				}
@@ -1865,28 +1889,30 @@ func (a *appUI) settings(c *mCanvas, r rect) {
 			return y - y0
 		})
 		y += h + 14*s
-		// what the pages show
-		h = a.recCard(c, "set:views", rect{cr.x, y, w, 0}, 13, "Views", func(c *mCanvas, x, y, w float64) float64 {
-			y0 := y
-			lw := 220 * s
-			opts := []string{"Off", "Every 1 second", "Every 0.5 seconds", "Every newest frame"}
-			vals := []int{-1, 1000, 500, 0}
-			sel := 1
-			for i, v := range vals {
-				if v == u.set.LiveMs {
-					sel = i
+		if !u.set.ClipOnly {
+			// what the pages show
+			h = a.recCard(c, "set:views", rect{cr.x, y, w, 0}, 13, "Views", func(c *mCanvas, x, y, w float64) float64 {
+				y0 := y
+				lw := 220 * s
+				opts := []string{"Off", "Every 1 second", "Every 0.5 seconds", "Every newest frame"}
+				vals := []int{-1, 1000, 500, 0}
+				sel := 1
+				for i, v := range vals {
+					if v == u.set.LiveMs {
+						sel = i
+					}
 				}
-			}
-			u.dropdown(c, "set:live", a.field(c, "flive", x, y, w, "Live view frame rate", lw), opts, sel, true,
-				"How often the Live page shows the blend's newest frame. Nothing is written to disk, and a blend never waits for the view. Every newest frame costs about 1-2% of a blend's speed while the Live page is open.",
-				func(i int) { u.set.LiveMs = vals[i]; u.save() })
-			y += 44 * s
-			y += tog("set:num", x, y, w, "Show progress as numbers", u.set.NumericProg, "Off: the smooth progress bar.", func() { u.set.NumericProg = !u.set.NumericProg })
-			y += tog("set:livest", x, y, w, "Hide the status line on the Live page", !u.set.LiveStatus, "On: the live view uses the whole height of the window.", func() { u.set.LiveStatus = !u.set.LiveStatus })
-			y += tog("set:pv", x, y, w, "Keep the blur preview view open", u.set.ShowPreview, "Off: the Clips page shows one view; the second opens when you press Preview blur.", func() { u.set.ShowPreview = !u.set.ShowPreview })
-			return y - y0
-		})
-		y += h + 14*s
+				u.dropdown(c, "set:live", a.field(c, "flive", x, y, w, "Live view frame rate", lw), opts, sel, true,
+					"How often the Live page shows the blend's newest frame. Nothing is written to disk, and a blend never waits for the view. Every newest frame costs about 1-2% of a blend's speed while the Live page is open.",
+					func(i int) { u.set.LiveMs = vals[i]; u.save() })
+				y += 44 * s
+				y += tog("set:num", x, y, w, "Show progress as numbers", u.set.NumericProg, "Off: the smooth progress bar.", func() { u.set.NumericProg = !u.set.NumericProg })
+				y += tog("set:livest", x, y, w, "Hide the status line on the Live page", !u.set.LiveStatus, "On: the live view uses the whole height of the window.", func() { u.set.LiveStatus = !u.set.LiveStatus })
+				y += tog("set:pv", x, y, w, "Keep the blur preview view open", u.set.ShowPreview, "Off: the Clips page shows one view; the second opens when you press Preview blur.", func() { u.set.ShowPreview = !u.set.ShowPreview })
+				return y - y0
+			})
+			y += h + 14*s
+		}
 		// the engine and where things are kept
 		h = a.recCard(c, "set:engine", rect{cr.x, y, w, 0}, 13, "Engine and files", func(c *mCanvas, x, y, w float64) float64 {
 			y0 := y
@@ -2113,7 +2139,7 @@ func (a *appUI) audioTracks(c *mCanvas, x, y, w float64) float64 {
 		}
 		// its own controls (on top of the row)
 		mr := rect{rr.x + rr.w - 166*s, rr.y + (rowH-30*s)/2, 116 * s, 30 * s}
-		if u.toggle(c, "rtm:"+r.key, mr, "Mono", r.mono, !d.on, "Record this track in mono: the same sound in both ears.") {
+		if !(u.set.Noob && u.page == pageRecording) && u.toggle(c, "rtm:"+r.key, mr, "Mono", r.mono, !d.on, "Record this track in mono: the same sound in both ears.") {
 			v := "1"
 			if r.mono {
 				v = "0"
@@ -2462,6 +2488,63 @@ func (a *appUI) customSize(c *mCanvas, x, y, w float64) float64 {
 	return h
 }
 
+// Home reuses the recording controls and the same device IDs as the advanced page.
+func (a *appUI) easyHome(c *mCanvas, r rect) {
+	u := a.u
+	s := u.s
+	m := u.eng.st.Misc()
+	rec := m.Rec == 1
+	width := math.Min(r.w, 760*s)
+	x := r.x + (r.w-width)/2
+	u.scrollArea(c, "simple", r, func(c *mCanvas, oy float64) float64 {
+		y := r.y + oy + 6*s
+		top := y
+		y += a.recCard(c, "easy:rec", rect{x, y, width, 0}, 13, "Recording", func(c *mCanvas, x, y, w float64) float64 {
+			start := y
+			if u.toggle(c, "easy:buffer", rect{x, y, w, 32 * s}, "Keep the last few moments for clips", m.Clip == 1, !rec, "Turn this on before the moment you want to save.") {
+				u.eng.Click(IDC_CLIPONOFF)
+			}
+			y += 38 * s
+			y += a.hintLine(c, "easy:state", x, y, w, amp(a.ctl(IDC_RECSTATE).T)) + 8*s
+			bw := (w - 12*s) / 2
+			if u.btn(c, "easy:save", rect{x, y, bw, 42 * s}, "Save last clip", stPrimary, a.ctl(IDC_CLIP).E != 0, "Save the last few moments to your video folder.") {
+				u.eng.Click(IDC_CLIP)
+			}
+			label, style := "Start recording", stGlass
+			if m.Pending == 1 {
+				label = "Cancel start"
+			}
+			if rec {
+				label, style = "Stop and save", stDanger
+			}
+			if u.btn(c, "easy:record", rect{x + bw + 12*s, y, bw, 42 * s}, label, style, true, "Record until you press Stop and save.") {
+				u.eng.Click(IDC_RECORD)
+			}
+			y += 52 * s
+			y += a.hintLine(c, "easy:dir", x, y, w, "Save folder   "+a.ctl(IDC_DIR).T)
+			return y - start + 6*s
+		}) + 12*s
+		y += a.recCard(c, "easy:settings", rect{x, y, width, 0}, 13, "Recording settings", func(c *mCanvas, x, y, w float64) float64 {
+			start := y
+			a.cEdit(c, IDC_FPS, a.field(c, "easy:fps", x, y, w, "Recording FPS", 200*s))
+			y += 42 * s
+			a.cEdit(c, IDC_LEN, a.field(c, "easy:length", x, y, w, "Clip length (seconds)", 200*s))
+			y += 42 * s
+			y += a.section(c, "easy:audio", x, y, w, "Audio Devices")
+			y += a.hintLine(c, "easy:help", x, y, w, "Press + to add your headphones or speakers for game sound. Add your mic for voice.")
+			y += a.audioTracks(c, x, y+6*s, w) + 14*s
+			if rec {
+				y += a.hintLine(c, "easy:stop", x, y, w, "Stop recording before applying changes.")
+			} else {
+				a.cBtn(c, IDC_APPLY, rect{x, y, w, 38 * s}, stPrimary, map[bool]string{true: "Apply settings and restart buffer", false: "Save settings"}[m.Clip == 1])
+				y += 46 * s
+			}
+			return y - start + 6*s
+		})
+		return y - top + 24*s
+	})
+}
+
 // ================================================================== Home (Clipping only)
 // Clipping only: Clipper is just the clipper. One calm page: what the buffer is doing, Save clip and Record in reach, and the
 // screen as it's being captured - shown only on request, copied from the recording (no second capture), and only while this
@@ -2490,6 +2573,9 @@ func (a *appUI) home(c *mCanvas, r rect) {
 		u.eng.Click(IDC_CLIP)
 	}
 	recLbl, recSt := "Record", stGlass
+	if misc.Pending == 1 {
+		recLbl = "Cancel start"
+	}
 	if misc.Rec == 1 {
 		recLbl, recSt = "Stop recording", stDanger
 	}

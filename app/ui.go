@@ -218,7 +218,7 @@ type UI struct {
 	isMax                    func() bool
 	ctrlHeld                 func() bool // (Windows) Ctrl is down and the window is in front
 	grab                     bool        // drawGlass hands its piece back instead of drawing it
-	grabbed                  *glassPiece
+	grabbed, reuseGlass      *glassPiece
 	gsq                      rect    // a squished button: its full box (the glass is cached at that size)
 	glassDY                  float64 // inside a scroll area: its offset (glass is cached by where it sits in the content)
 	wipe                     *wipeFx
@@ -345,6 +345,9 @@ func (u *UI) frame(c *mCanvas, dt float64) []rect {
 		u.warmUp()
 	}
 	all := []rect{{0, 0, float64(u.W), float64(u.H)}}
+	if u.cfgComp && (u.wipe != nil || u.pfx != nil || u.intro != nil || u.fxEnd) && u.ui.cfg != nil {
+		u.ui.cfg.lastComposeOK = false
+	}
 	if u.wipe != nil {
 		u.composeWipe(win)
 		u.busy = true
@@ -372,9 +375,15 @@ func (u *UI) frame(c *mCanvas, dt float64) []rect {
 		return all
 	}
 	if u.ui.cfgComposing() { // the config window opening, closing or moving: composed over the page
-		u.ui.cfgCompose(win)
+		region := u.ui.cfgCompose(win)
 		u.busy = true
 		u.cfgComp = true
+		if region.w < 0 {
+			return nil
+		}
+		if region.w > 0 {
+			all[0] = region
+		}
 		return all
 	}
 	if u.cfgComp { // (and back to the normal repaint: the whole frame once)
@@ -1946,26 +1955,27 @@ func (u *UI) paintGlass(c *mCanvas, x, y, w, h, r float64, fill mCol, top, botto
 
 // parallelRows: rows [y0, y1) split over the CPU's cores (for whole-window mixes)
 func parallelRows(y0, y1 int, f func(a, b int)) {
-	n := max(1, min(8, runtime.NumCPU()))
+	n := min(12, runtime.GOMAXPROCS(0))
 	if y1-y0 < 64 || n == 1 {
 		f(y0, y1)
 		return
 	}
 	var wg sync.WaitGroup
 	var bad atomic.Value
-	for i := 0; i < n; i++ {
-		a, b := y0+(y1-y0)*i/n, y0+(y1-y0)*(i+1)/n
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer func() { // handed to the caller's goroutine, where the frame's own recover catches it
-				if r := recover(); r != nil {
-					bad.Store(fmt.Sprint(r))
-				}
-			}()
-			f(a, b)
+	run := func(i int) {
+		defer wg.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				bad.Store(fmt.Sprint(r))
+			}
 		}()
+		f(y0+(y1-y0)*i/n, y0+(y1-y0)*(i+1)/n)
 	}
+	wg.Add(n)
+	for i := 1; i < n; i++ {
+		go run(i)
+	}
+	run(0)
 	wg.Wait()
 	if r := bad.Load(); r != nil {
 		panic(r)

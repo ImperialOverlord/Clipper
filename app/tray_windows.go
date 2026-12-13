@@ -206,6 +206,9 @@ func openTrayMenu(owner uintptr) {
 		clipOK = c.E != 0
 	}
 	rec := "Start recording"
+	if misc.Pending == 1 {
+		rec = "Cancel recording request"
+	}
 	if misc.Rec == 1 {
 		rec = "Stop recording"
 	}

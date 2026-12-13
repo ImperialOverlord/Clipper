@@ -422,6 +422,9 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 
 		{id: "exp", glyph: "menu", label: "Explorer menu", ctl: func(c *mCanvas, r rect) { a.cBtn(c, IDC_EXPLORER, r, stGlass, "") }, tip: tip(IDC_EXPLORER)},
 	}
+	if u.set.ClipOnly {
+		folders = folders[:1]
+	}
 	if !u.set.ClipOnly { // (Clipping only: nothing is blurred, so no folder to blur from)
 		folders = append(folders[:1:1], append([]tweakRow{
 			{id: "watch", glyph: "eye", label: lbl(IDC_WATCH, "Auto-blur new clips in"), ctl: sw(IDC_WATCH), tog: IDC_WATCH, tip: tip(IDC_WATCH)},
@@ -465,7 +468,7 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 			{"capture", "monitor", "Capture", "What's recorded, how, and how much of it is kept", capture},
 			{"encode", "film", "Encoding", "Codec, rate control, quality and the audio format", enc},
 			{"keys", "key", "Hotkeys", "Save a clip, record, or send to DaVinci from anywhere", keys},
-			{"folders", "folder", "Folders", "Where clips go, and a folder Clipper blurs on its own", folders},
+			{"folders", "folder", "Folders", map[bool]string{true: "Where your clips are saved", false: "Save folder and automatic blending"}[u.set.ClipOnly], folders},
 			{"audio", "speaker", "Audio tracks", "Each device is its own track; drag to reorder", audio},
 		} {
 			y += a.tweakSection(c, sc.id, x, y, w, sc.glyph, sc.title, sc.sub, sc.rows) + 6*s

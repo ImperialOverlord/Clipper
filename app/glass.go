@@ -12,6 +12,7 @@ package main
 
 import (
 	"math"
+	"sync/atomic"
 	"time"
 	"unsafe"
 )
@@ -120,22 +121,14 @@ type glassKey struct {
 
 var glassCache = map[glassKey]*glassPiece{}
 
-// a box blur of an RGB float image (3 passes ~ gaussian)
-// gauss13: the blur pass (GL_FS_BLUR): 13 taps a side, spread so the last reaches 3 sigma, across then
-// down, the edge held (texture clamp)
-type gtap struct {
-	i0, i1 int32
-	t, k   float32
-}
-type tapKey struct {
-	m     int
-	sigma float64
+var scrSharp, scrFrost, scrTmp []float32
+
+type sampleX struct {
+	left, right int
+	frac        float32
 }
 
-var (
-	tapCache                   = map[tapKey][]gtap{}
-	scrSharp, scrFrost, scrTmp []float32
-)
+var scrCols []sampleX
 
 // scratchF: a reused buffer of n floats (its old contents are left: every user writes all of it)
 func scratchF(b *[]float32, n int) []float32 {
@@ -179,54 +172,48 @@ func gauss13once(img []float32, w, h int, sigma float64) {
 		wt[i] = float32(ws[i] / sum)
 	}
 	tmp := scratchF(&scrTmp, len(img))
-	// the taps along a line of m texels: for each texel, 25 (index, index+1, frac, weight) - the same for every line
-	taps := func(m int) []gtap {
-		tk := tapKey{m, sigma}
-		if t, ok := tapCache[tk]; ok {
-			return t
-		}
-		if len(tapCache) > 64 {
-			clear(tapCache)
-		}
-		out := make([]gtap, 0, m*(2*n-1))
-		for b := 0; b < m; b++ {
-			for i := 0; i < n; i++ {
-				for sg := -1; sg <= 1; sg += 2 {
-					if i == 0 && sg > 0 {
+	// The tap step is exactly one texel. Preserve centre, left, right
+	// accumulation order and edge replication without fractional lookups.
+	pass := func(src, dst []float32, vertical bool) {
+		parallelRows(0, h, func(lo, hi int) {
+			for y := lo; y < hi; y++ {
+				// Only the interior has an unclamped, constant stride.
+				start, end, stride := n-1, w-(n-1), 3
+				if vertical {
+					start, end, stride = 0, w, 3*w
+					if y < n-1 || y > h-n {
+						end = 0
+					}
+				}
+				count := (end - start) / 4 * 4
+				for x := 0; x < w; {
+					o := (y*w + x) * 3
+					if x == start && count > 0 && gaussianSpan(&src[o], &dst[o], &wt[0], stride, n, count) {
+						x += count
 						continue
 					}
-					p := clampF(float64(b)+float64(sg*i)*step, 0, float64(m-1))
-					p0 := int(p)
-					out = append(out, gtap{int32(p0), int32(min(p0+1, m-1)), float32(p - float64(p0)), wt[i]})
+					a, b, c := src[o]*wt[0], src[o+1]*wt[0], src[o+2]*wt[0]
+					for k := 1; k < n; k++ {
+						i, j := (y*w+max(0, x-k))*3, (y*w+min(w-1, x+k))*3
+						if vertical {
+							i, j = (max(0, y-k)*w+x)*3, (min(h-1, y+k)*w+x)*3
+						}
+						v := wt[k]
+						a += src[i] * v
+						b += src[i+1] * v
+						c += src[i+2] * v
+						a += src[j] * v
+						b += src[j+1] * v
+						c += src[j+2] * v
+					}
+					dst[o], dst[o+1], dst[o+2] = a, b, c
+					x++
 				}
 			}
-		}
-		tapCache[tk] = out
-		return out
+		})
 	}
-	nt := 2*n - 1
-	pass := func(src, dst []float32, lines, m, sa, sb int) { // lines of m texels; texel (a, b) at a*sa + b*sb
-		tp := taps(m)
-		for a := 0; a < lines; a++ {
-			base := a * sa
-			q := 0
-			for b := 0; b < m; b++ {
-				var c0, c1, c2 float32
-				for _, t := range tp[q : q+nt] {
-					i0, i1 := (base+int(t.i0)*sb)*3, (base+int(t.i1)*sb)*3
-					u, v := t.k*(1-t.t), t.k*t.t
-					c0 += src[i0]*u + src[i1]*v
-					c1 += src[i0+1]*u + src[i1+1]*v
-					c2 += src[i0+2]*u + src[i1+2]*v
-				}
-				q += nt
-				o := (base + b*sb) * 3
-				dst[o], dst[o+1], dst[o+2] = c0, c1, c2
-			}
-		}
-	}
-	pass(img, tmp, h, w, w, 1)
-	pass(tmp, img, w, h, 1, w)
+	pass(img, tmp, false)
+	pass(tmp, img, true)
 }
 
 func blur3(img []float32, w, h int, r int) {
@@ -342,13 +329,16 @@ func (u *UI) drawGlass(c *mCanvas, x, y, w, h, r float64, tint mCol, style int, 
 	if rw <= 2 || rh <= 2 {
 		return
 	}
-	sharp := scratchF(&scrSharp, rw*rh*3) // reused buffers: a fresh few MB every frame made the collector stall now and then
-	for yy := 0; yy < rh; yy++ {
-		o := ((Y0+yy-c.OY)*c.W + X0 - c.OX) * 4
-		for xx := 0; xx < rw; xx++ {
-			i := (yy*rw + xx) * 3
-			sharp[i], sharp[i+1], sharp[i+2] = float32(c.Pix[o+2]), float32(c.Pix[o+1]), float32(c.Pix[o])
-			o += 4
+	var sharp []float32
+	if style != stFloat {
+		sharp = scratchF(&scrSharp, rw*rh*3) // reused buffers: a fresh few MB every frame made the collector stall now and then
+		for yy := 0; yy < rh; yy++ {
+			o := ((Y0+yy-c.OY)*c.W + X0 - c.OX) * 4
+			for xx := 0; xx < rw; xx++ {
+				i := (yy*rw + xx) * 3
+				sharp[i], sharp[i+1], sharp[i+2] = float32(c.Pix[o+2]), float32(c.Pix[o+1]), float32(c.Pix[o])
+				o += 4
+			}
 		}
 	}
 	t0 := time.Now()
@@ -371,38 +361,67 @@ func (u *UI) drawGlass(c *mCanvas, x, y, w, h, r float64, tint mCol, style int, 
 	f := float64(fi)
 	fw, fh := max(1, (rw+fi-1)/fi), max(1, (rh+fi-1)/fi)
 	frost := scratchF(&scrFrost, fw*fh*3)
-	for yy := 0; yy < fh; yy++ {
-		for xx := 0; xx < fw; xx++ {
-			var a [3]float32
-			n := float32(0)
-			for dy := 0; dy < fi; dy++ {
-				sy := yy*fi + dy
-				if sy >= rh {
-					break
-				}
-				for dx := 0; dx < fi; dx++ {
-					sx := xx*fi + dx
-					if sx >= rw {
-						break
-					}
-					i := (sy*rw + sx) * 3
-					a[0] += sharp[i]
-					a[1] += sharp[i+1]
-					a[2] += sharp[i+2]
-					n++
+	gather := func(start, end int) {
+		for yy := start; yy < end; yy++ {
+			xx := 0
+			// Full 2x2 cells are the common case at normal DPI. Integer sums
+			// through 1020 are exact in float32. Partial edge cells use the loop below.
+			if fi == 2 && style == stFloat && yy*2+1 < rh {
+				offset := ((Y0+yy*2-c.OY)*c.W + X0 - c.OX) * 4
+				a, b := c.Pix[offset:offset+rw*4], c.Pix[offset+c.W*4:offset+c.W*4+rw*4]
+				for ; xx < rw/2; xx++ {
+					i, o := xx*8, (yy*fw+xx)*3
+					frost[o] = float32(int(a[i+2])+int(a[i+6])+int(b[i+2])+int(b[i+6])) * .25
+					frost[o+1] = float32(int(a[i+1])+int(a[i+5])+int(b[i+1])+int(b[i+5])) * .25
+					frost[o+2] = float32(int(a[i])+int(a[i+4])+int(b[i])+int(b[i+4])) * .25
 				}
 			}
-			j := (yy*fw + xx) * 3
-			frost[j], frost[j+1], frost[j+2] = a[0]/n, a[1]/n, a[2]/n
+			for ; xx < fw; xx++ {
+				var a [3]float32
+				n := float32(0)
+				for dy := 0; dy < fi; dy++ {
+					sy := yy*fi + dy
+					if sy >= rh {
+						break
+					}
+					for dx := 0; dx < fi; dx++ {
+						sx := xx*fi + dx
+						if sx >= rw {
+							break
+						}
+						if style == stFloat {
+							// Floating glass has no sharp component. Read its source directly.
+							o := ((Y0+sy-c.OY)*c.W + X0 + sx - c.OX) * 4
+							a[0] += float32(c.Pix[o+2])
+							a[1] += float32(c.Pix[o+1])
+							a[2] += float32(c.Pix[o])
+							n++
+							continue
+						}
+						i := (sy*rw + sx) * 3
+						a[0] += sharp[i]
+						a[1] += sharp[i+1]
+						a[2] += sharp[i+2]
+						n++
+					}
+				}
+				j := (yy*fw + xx) * 3
+				frost[j], frost[j+1], frost[j+2] = a[0]/n, a[1]/n, a[2]/n
+			}
 		}
+	}
+	if rw*rh > 100000 {
+		parallelRows(0, fh, gather)
+	} else {
+		gather(0, fh)
 	}
 	crisp := gv.blur < 0.05
 	if sigma >= .3 {
 		gauss13(frost, fw, fh, sigma/f)
 	}
 	pickB := func(px, py float64, ch int) float32 { // bilinear in the frost
-		fx := clampF((px-float64(X0))/f-.5, 0, float64(fw-1))
-		fy := clampF((py-float64(Y0))/f-.5, 0, float64(fh-1))
+		fx := min(max((px-float64(X0))/f-.5, 0), float64(fw-1))
+		fy := min(max((py-float64(Y0))/f-.5, 0), float64(fh-1))
 		x0, y0 := int(fx), int(fy)
 		x1, y1 := min(x0+1, fw-1), min(y0+1, fh-1)
 		tx, ty := float32(fx-float64(x0)), float32(fy-float64(y0))
@@ -417,7 +436,13 @@ func (u *UI) drawGlass(c *mCanvas, x, y, w, h, r float64, tint mCol, style int, 
 	}
 	bx0, by0 := int(math.Floor(x)), int(math.Floor(y))
 	bw, bh := int(math.Ceil(x+w))-bx0, int(math.Ceil(y+h))-by0
-	piece := &glassPiece{bx0, by0, bw, bh, make([]byte, bw*bh*4)}
+	var px []byte
+	if u.reuseGlass != nil && u.grab && u.reuseGlass.w == bw && u.reuseGlass.h == bh {
+		px = u.reuseGlass.px
+	} else {
+		px = make([]byte, bw*bh*4)
+	}
+	piece := &glassPiece{bx0, by0, bw, bh, px}
 	cx, cy := x+w/2, y+h/2
 	hbx, hby := w/2, h/2
 	rad := math.Min(r, math.Min(hbx, hby))
@@ -540,33 +565,75 @@ func (u *UI) drawGlass(c *mCanvas, x, y, w, h, r float64, tint mCol, style int, 
 				}
 			}
 		}
+		// Cache uniform, opaque spans only when every material coefficient
+		// and every offset matches. Textured glass keeps the general shader.
+		if style == stFloat && bw >= 64 {
+			pg.flat = make([][2]int, bh)
+			for y := 0; y < bh; y++ {
+				mid := y*bw + bw/2
+				same := func(x int) bool {
+					i := y*bw + x
+					return pg.cov[i] == 1 && pg.ox[i] == 0 && pg.oy[i] == 0 && pg.mm[i] == 0 &&
+						pg.A[i] == pg.A[mid] && pg.B[i*3] == pg.B[mid*3] && pg.B[i*3+1] == pg.B[mid*3+1] && pg.B[i*3+2] == pg.B[mid*3+2]
+				}
+				lo, hi := bw/2, bw/2
+				for lo > 0 && same(lo-1) {
+					lo--
+				}
+				for hi < bw && same(hi) {
+					hi++
+				}
+				if hi-lo >= 32 {
+					pg.flat[y] = [2]int{lo, hi}
+				}
+			}
+		}
 		glassProgs[pkey] = pg
 	}
+	// Unbent pixels in each column use identical source texels and fractions.
+	if cap(scrCols) < bw {
+		scrCols = make([]sampleX, bw)
+	}
+	cols := scrCols[:bw]
+	for x := range cols {
+		fx := min(max((float64(bx0+x-X0)+.5)/f-.5, 0), float64(fw-1))
+		ix := int(fx)
+		cols[x] = sampleX{3 * ix, 3 * min(ix+1, fw-1), float32(fx - float64(ix))}
+	}
 	ca := float32(gv.ca)
-	parallelRows(0, bh, func(pya, pyb int) {
+	shadeRows := func(pya, pyb int) {
 		for py := pya; py < pyb; py++ {
 			Y := float64(by0+py) + .5
+			fy := min(max((Y-float64(Y0))/f-.5, 0), float64(fh-1))
+			y0 := int(fy)
+			top, bottom := 3*fw*y0, 3*fw*min(y0+1, fh-1)
+			ty := float32(fy - float64(y0))
+			var span [2]int
+			if pg.flat != nil && style == stFloat {
+				span = pg.flat[py]
+			}
 			for pxi := 0; pxi < bw; pxi++ {
 				i := py*bw + pxi
+				if pxi == span[0] && span[1] > pxi {
+					shadeFlat(piece.px[i*4:(py*bw+span[1])*4], cols[pxi:span[1]], frost[top:], frost[bottom:], ty, pg.A[i], pg.B[3*i:])
+					pxi = span[1] - 1
+					continue
+				}
 				cov := pg.cov[i]
 				if cov <= 0 {
+					clear(piece.px[i*4 : i*4+4])
 					continue
 				}
 				X := float64(bx0+pxi) + .5
 				ox, oy, mm := pg.ox[i], pg.oy[i], pg.mm[i]
 				var col [3]float32
 				if ox == 0 && oy == 0 && mm <= 0.001 { // nothing bends here: one bilinear read for all three
-					fx := clampF((X-float64(X0))/f-.5, 0, float64(fw-1))
-					fy := clampF((Y-float64(Y0))/f-.5, 0, float64(fh-1))
-					x0, y0 := int(fx), int(fy)
-					x1, y1 := min(x0+1, fw-1), min(y0+1, fh-1)
-					tx, ty := float32(fx-float64(x0)), float32(fy-float64(y0))
-					i00, i01, i10, i11 := (y0*fw+x0)*3, (y0*fw+x1)*3, (y1*fw+x0)*3, (y1*fw+x1)*3
-					for ch := 0; ch < 3; ch++ {
-						a := frost[i00+ch]*(1-tx) + frost[i01+ch]*tx
-						b := frost[i10+ch]*(1-tx) + frost[i11+ch]*tx
-						col[ch] = a*(1-ty) + b*ty
-					}
+					cx := cols[pxi]
+					tx := cx.frac
+					a, b, c, d := frost[top+cx.left:][:3], frost[top+cx.right:][:3], frost[bottom+cx.left:][:3], frost[bottom+cx.right:][:3]
+					col[0] = (a[0]*(1-tx)+b[0]*tx)*(1-ty) + (c[0]*(1-tx)+d[0]*tx)*ty
+					col[1] = (a[1]*(1-tx)+b[1]*tx)*(1-ty) + (c[1]*(1-tx)+d[1]*tx)*ty
+					col[2] = (a[2]*(1-tx)+b[2]*tx)*(1-ty) + (c[2]*(1-tx)+d[2]*tx)*ty
 				} else {
 					for ch := 0; ch < 3; ch++ { // red, green, blue bent slightly apart
 						kk := float32(1)
@@ -589,13 +656,34 @@ func (u *UI) drawGlass(c *mCanvas, x, y, w, h, r float64, tint mCol, style int, 
 				g0 := (l+(col[1]-l)*sat)*A + pg.B[i*3+1]
 				b0 := (l+(col[2]-l)*sat)*A + pg.B[i*3+2]
 				o := i * 4
+				if style == stFloat && cov == 1 && r0 >= 0 && g0 >= 0 && b0 >= 0 && r0 < 256 && g0 < 256 && b0 < 256 {
+					dst := piece.px[o : o+4]
+					dst[0], dst[1], dst[2], dst[3] = byte(b0), byte(g0), byte(r0), 255
+					continue
+				}
 				piece.px[o] = byte(min(max(b0, 0), 255) * cov)
 				piece.px[o+1] = byte(min(max(g0, 0), 255) * cov)
 				piece.px[o+2] = byte(min(max(r0, 0), 255) * cov)
 				piece.px[o+3] = byte(cov * 255)
 			}
 		}
-	})
+	}
+	// Refraction near the top and bottom is much more expensive than the
+	// middle. Let workers take another small strip as soon as they finish.
+	if bw*bh >= 100000 {
+		var next atomic.Int32
+		parallelRows(0, bh, func(_, _ int) {
+			for {
+				y := int(next.Add(8)) - 8
+				if y >= bh {
+					return
+				}
+				shadeRows(y, min(y+8, bh))
+			}
+		})
+	} else {
+		parallelRows(0, bh, shadeRows)
+	}
 	if !clamped && style != stFloat { // (floating glass is never read back from the cache: keeping it only filled memory)
 		if len(glassCache) > 900 { // over the limit: half go (any half), never all at once
 			n := 0
@@ -935,7 +1023,27 @@ type progKey struct {
 	gen         uint64
 	s           float64
 }
+
+// Keep the same bilinear and luminance rounding as the general shader.
+func shadeFlat(dst []byte, cols []sampleX, top, bottom []float32, ty, A float32, B []float32) {
+	br, bg, bb := B[0], B[1], B[2]
+	for x, s := range cols {
+		tx := s.frac
+		a, b, c, d := top[s.left:][:3], top[s.right:][:3], bottom[s.left:][:3], bottom[s.right:][:3]
+		r := (a[0]*(1-tx)+b[0]*tx)*(1-ty) + (c[0]*(1-tx)+d[0]*tx)*ty
+		g := (a[1]*(1-tx)+b[1]*tx)*(1-ty) + (c[1]*(1-tx)+d[1]*tx)*ty
+		blue := (a[2]*(1-tx)+b[2]*tx)*(1-ty) + (c[2]*(1-tx)+d[2]*tx)*ty
+		l := r*.2126 + g*.7152 + blue*.0722
+		pixel := dst[x*4:][:4]
+		pixel[0] = byte(clampI(int((l+(blue-l))*A+bb), 0, 255))
+		pixel[1] = byte(clampI(int((l+(g-l))*A+bg), 0, 255))
+		pixel[2] = byte(clampI(int((l+(r-l))*A+br), 0, 255))
+		pixel[3] = 255
+	}
+}
+
 type glassProg struct {
+	flat                  [][2]int
 	cov, ox, oy, mm, A, B []float32
 }
 

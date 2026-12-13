@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type Frame struct {
@@ -20,13 +21,14 @@ type Frame struct {
 }
 
 type Engine struct {
-	st     *EngineState
-	out    chan string
-	wake   func() // nudges the UI loop (a new state or picture)
-	fmu    sync.Mutex
-	frames [3]*Frame
-	want   [3]atomic.Uint64 // target view size per slot (w<<32 | h)
-	quit   atomic.Bool
+	st             *EngineState
+	out            chan string
+	wake           func() // nudges the UI loop (a new state or picture)
+	fmu            sync.Mutex
+	frames         [3]*Frame
+	want           [3]atomic.Uint64 // target view size per slot (w<<32 | h)
+	quit           atomic.Bool
+	sendErrorUntil atomic.Int64
 	// platform: the shared memory reader (engine_windows.go) or a stand-in (engine_other.go)
 	plat      enginePlat
 	frameHook func(slot, w, h int) *Frame // stand-in pictures (the off-Windows preview)
@@ -40,9 +42,17 @@ func newEngine(wake func()) *Engine {
 func (e *Engine) Send(f ...string) {
 	select {
 	case e.out <- cmdLine(f...):
-	default: // full (the engine is stuck): drop rather than ever block the UI
+	default:
+		e.deliveryError()
 	}
 }
+func (e *Engine) deliveryError() {
+	e.sendErrorUntil.Store(time.Now().Add(10 * time.Second).UnixMilli())
+	if e.wake != nil {
+		e.wake()
+	}
+}
+
 // allowFgHook: lets a window the engine opens (Explorer for Show in folder) come to the front - only this process, which the
 // user just clicked, may hand that right on (set on Windows)
 var allowFgHook = func() {}
@@ -84,7 +94,7 @@ func (e *Engine) putFrame(slot int, f *Frame) {
 
 // scaleNV12: NV12 -> BGRA fitted inside (tw, th), aspect kept (bilinear luma, nearest chroma pairs)
 func scaleNV12(px []byte, sw, sh, tw, th int, seq uint32) *Frame {
-	if sw < 2 || sh < 2 || tw <= 0 || th <= 0 || tw > 8192 || th > 8192 || len(px) < sw*sh*3/2 {
+	if sw < 2 || sh < 2 || sw%2 != 0 || sh%2 != 0 || tw <= 0 || th <= 0 || tw > 8192 || th > 8192 || len(px) < sw*sh*3/2 {
 		return nil
 	}
 	k := math.Min(float64(tw)/float64(sw), float64(th)/float64(sh))
@@ -97,7 +107,7 @@ func scaleNV12(px []byte, sw, sh, tw, th int, seq uint32) *Frame {
 		fx := (float64(x)+.5)/k - .5
 		x0 := clampI(int(fx), 0, sw-2)
 		xs[x] = int32(x0)
-		xf[x] = int32(clampF(fx-float64(x0), 0, 1) * 256)
+		xf[x] = int32(min(max(fx-float64(x0), 0), 1) * 256)
 	}
 	var wg sync.WaitGroup
 	strips := max(2, min(8, runtime.NumCPU()))
@@ -110,7 +120,7 @@ func scaleNV12(px []byte, sw, sh, tw, th int, seq uint32) *Frame {
 			for y := y0; y < y1; y++ {
 				fy := (float64(y)+.5)/k - .5
 				r0 := clampI(int(fy), 0, sh-2)
-				ty := int32(clampF(fy-float64(r0), 0, 1) * 256)
+				ty := int32(min(max(fy-float64(r0), 0), 1) * 256)
 				a, b := yP[r0*sw:], yP[(r0+1)*sw:]
 				cr := uvP[((r0+int(ty>>7))/2)*sw:]
 				o := y * dw * 4

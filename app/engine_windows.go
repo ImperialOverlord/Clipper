@@ -8,9 +8,12 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"crypto/rand"
 	"crypto/sha256"
 	_ "embed"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -20,13 +23,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime/debug"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
 )
 
-//go:embed engine/ClipperEngine.exe
+//go:embed engine/ClipperEngine.gz
 var engineExe []byte
 
 var (
@@ -35,10 +39,12 @@ var (
 )
 
 type enginePlat struct {
-	token string
-	shm   uintptr
-	alive atomic.Bool
-	pid   atomic.Int32
+	token      string
+	viewMu     sync.Mutex
+	generation uint64
+	shm        uintptr
+	alive      atomic.Bool
+	pid        atomic.Int32
 }
 
 var slotBytes = [3]int{4 << 20, 4 << 20, 24 << 20}
@@ -57,15 +63,40 @@ func extractEngine() (string, error) {
 		return "", err
 	}
 	p := filepath.Join(dir, "ClipperEngine-"+hex.EncodeToString(sum[:6])+".exe")
-	if st, err := os.Stat(p); err == nil && st.Size() == int64(len(engineExe)) {
+	// Gzip ISIZE is the original byte count modulo 4 GiB. The engine is a single small member.
+	if len(engineExe) < 18 {
+		return "", io.ErrUnexpectedEOF
+	}
+	size := int64(binary.LittleEndian.Uint32(engineExe[len(engineExe)-4:]))
+	if st, err := os.Stat(p); err == nil && st.Size() == size {
 		return p, nil
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, engineExe, 0o755); err != nil {
+	z, err := gzip.NewReader(bytes.NewReader(engineExe))
+	if err != nil {
 		return "", err
 	}
-	if err := os.Rename(tmp, p); err != nil {
+	defer z.Close()
+	tmp, err := os.CreateTemp(dir, "engine-*.tmp")
+	if err != nil {
 		return "", err
+	}
+	defer os.Remove(tmp.Name())
+	n, err := io.Copy(tmp, z) // Reading to EOF verifies the embedded CRC.
+	closeErr := tmp.Close()
+	if err != nil {
+		return "", err
+	}
+	if closeErr != nil {
+		return "", closeErr
+	}
+	if n != size {
+		return "", io.ErrUnexpectedEOF
+	}
+	if err = os.Rename(tmp.Name(), p); err != nil {
+		// Another instance may have published its copy first.
+		if st, e := os.Stat(p); e != nil || st.Size() != size {
+			return "", err
+		}
 	}
 	// older versions go
 	if l, _ := filepath.Glob(filepath.Join(dir, "ClipperEngine-*.exe")); l != nil {
@@ -95,7 +126,9 @@ func (e *Engine) writer() {
 			time.Sleep(50 * time.Millisecond) // the engine is (re)starting: hold the command
 		}
 		if w != nil {
-			w.Write([]byte(line))
+			if n, err := w.Write([]byte(line)); err != nil || n != len(line) {
+				e.deliveryError()
+			}
 		}
 	}
 }
@@ -124,6 +157,9 @@ func (e *Engine) supervise() {
 		rand.Read(tok)
 		e.plat.token = hex.EncodeToString(tok)
 		cmd := exec.Command(path, "--engine", e.plat.token)
+		if loadSettings().ClipOnly {
+			cmd.Args = append(cmd.Args, "--clip-only")
+		}
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 		in, _ := cmd.StdinPipe()
 		out, _ := cmd.StdoutPipe()
@@ -169,7 +205,7 @@ func (e *Engine) supervise() {
 		}
 		curStdin.Store(nil)
 		e.plat.alive.Store(false)
-		e.plat.shm = 0
+		e.replaceView(0)
 		if e.quit.Load() {
 			return
 		}
@@ -224,7 +260,27 @@ func (e *Engine) openShm() {
 		return
 	}
 	p, _, _ := pMapViewOfFile.Call(h, 0x0006, 0, 0, uintptr(total))
+	syscall.CloseHandle(syscall.Handle(h))
+	if p != 0 {
+		e.replaceView(p)
+	}
+}
+
+// The reader holds viewMu while using the mapping. A restarted engine may
+// reuse both the same virtual address and the same frame sequence numbers.
+func (e *Engine) replaceView(p uintptr) {
+	e.plat.viewMu.Lock()
+	defer e.plat.viewMu.Unlock()
+	if old := e.plat.shm; old != 0 {
+		if err := syscall.UnmapViewOfFile(old); err != nil {
+			log.Printf("release preview mapping: %v", err)
+		}
+	}
+	e.plat.generation++
 	e.plat.shm = p
+	for i := range slotBytes {
+		e.putFrame(i, nil)
+	}
 }
 
 // frameReader: watches the three slots, copies a finished frame, scales it for its view on other cores
@@ -240,21 +296,35 @@ func (e *Engine) frameReader() {
 	var lastSize [3]uint64
 	var raw [3][]byte
 	var rw, rh [3]int
-	for !e.quit.Load() {
+	var generation uint64
+	idle := 0
+	poll := func() bool {
+		e.plat.viewMu.Lock()
+		defer e.plat.viewMu.Unlock()
 		base := e.plat.shm
+		if generation != e.plat.generation {
+			generation = e.plat.generation
+			last = [3]uint32{}
+			lastSize = [3]uint64{}
+			rw, rh = [3]int{}, [3]int{}
+			raw = [3][]byte{}
+			idle = 0
+		}
 		if base == 0 {
-			time.Sleep(50 * time.Millisecond)
-			continue
+			return false
 		}
 		off := uintptr(0)
 		for i := 0; i < 3; i++ {
 			hdr := (*[16]int32)(unsafe.Pointer(base + off))
 			seq := uint32(atomic.LoadInt32(&hdr[0]))
 			want := e.want[i].Load()
+			if seq != last[i] || (rw[i] > 0 && want != lastSize[i]) {
+				idle = 0
+			}
 			if seq&1 == 0 && seq != last[i] {
 				w, h := int(hdr[2]), int(hdr[3])
 				n := w * h * 3 / 2
-				if w > 0 && h > 0 && n <= slotBytes[i]-64 {
+				if w >= 2 && h >= 2 && w%2 == 0 && h%2 == 0 && n <= slotBytes[i]-64 {
 					if cap(raw[i]) < n {
 						raw[i] = make([]byte, n)
 					}
@@ -266,6 +336,9 @@ func (e *Engine) frameReader() {
 							atomic.StoreInt32(&hdr[1], int32(seq)) // taken: the engine may send the next
 						}
 						lastSize[i] = 0 // rescale
+					} else {
+						// The writer interrupted the copy. Never rescale this partial frame.
+						rw[i], rh[i] = 0, 0
 					}
 				} else if w == 0 { // cleared
 					last[i] = seq
@@ -282,6 +355,19 @@ func (e *Engine) frameReader() {
 			}
 			off += uintptr(slotBytes[i])
 		}
-		time.Sleep(time.Millisecond) // (a 360 fps clip has a new frame every 2.8 ms)
+		return true
+	}
+	for !e.quit.Load() {
+		if !poll() {
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		// Keep active playback responsive. Back off only after sustained silence.
+		if idle < 250 {
+			idle++
+			time.Sleep(time.Millisecond)
+		} else {
+			time.Sleep(8 * time.Millisecond)
+		}
 	}
 }
