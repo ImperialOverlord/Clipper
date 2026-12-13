@@ -105,14 +105,21 @@ static void ptrPath(const std::vector<PtrAnchor>& fr, int64_t v0, int64_t tFrom,
         }
         rep.swap(fx);
     }
+    // each frame's offset between the live pointer and the captured one; a frame without its own (the capture reports the
+    // pointer only when it changed - most frames at a high fps) takes the last known one. Skipping those frames threw away
+    // most of a 1000 Hz mouse's path, leaving ~125 points a second
+    std::vector<double> offX(fr.size(), 0), offY(fr.size(), 0);
+    { double cx = 0, cy = 0; bool any = false;
+      for (size_t k = 0; k < fr.size(); k++) { if (fr[k].lx != INT32_MIN) { cx = fr[k].lx - fr[k].sx; cy = fr[k].ly - fr[k].sy; any = true; } offX[k] = cx; offY[k] = cy; }
+      if (any) { size_t k0 = 0; while (fr[k0].lx == INT32_MIN) k0++; for (size_t k = 0; k < k0; k++) { offX[k] = offX[k0]; offY[k] = offY[k0]; } } }
     size_t i = 0;
     for (auto& r : rep) {
         while (i + 2 < fr.size() && fr[i + 1].t <= r.t) i++;
         const PtrAnchor& a = fr[i]; const PtrAnchor& b = fr[i + 1];
-        if (r.t < a.t || r.t > b.t || b.t <= a.t || a.lx == INT32_MIN || b.lx == INT32_MIN) continue;
+        if (r.t < a.t || r.t > b.t || b.t <= a.t) continue;
         const double f = (double)(r.t - a.t) / (double)(b.t - a.t);
         const double pos = (double)(a.n - v0) + f * (double)(b.n - a.n);
-        const double ox = (a.lx - a.sx) + f * ((b.lx - b.sx) - (a.lx - a.sx)), oy = (a.ly - a.sy) + f * ((b.ly - b.sy) - (a.ly - a.sy));
+        const double ox = offX[i] + f * (offX[i + 1] - offX[i]), oy = offY[i] + f * (offY[i + 1] - offY[i]);
         out.push_back({(int64_t)std::llround(pos * 1e6), (int)std::lround(r.x + ox), (int)std::lround(r.y + oy)});
         tLast = r.t;
     }
@@ -1895,6 +1902,7 @@ static void rescueBuffer() {
     auto j = std::make_shared<MkvJob>(); std::shared_ptr<DiskRing> rg; auto pin = std::make_shared<RingPin>(g_rec.ring);
     if (g_rec.snapshot(*j, rg) && !j->video.empty()) { g_rescue.job = j; g_rescue.rg = rg; g_rescue.pin = pin; g_rescue.t = GetTickCount64(); }
 }
+static bool g_forceRestart = false;                                   // the watchdog: restart even though capture claims to run
 static bool g_recPending = false;                                     // Record pressed while capture was (re)starting: starts once it runs
 static void recStart();
 static void recWatch() {
@@ -1904,19 +1912,24 @@ static void recWatch() {
     if (g_recPending) { g_recPending = false; recStart(); }
     const int64_t n = g_rec.newestIdx(); const ULONGLONG now = GetTickCount64();
     if (n != g_watchIdx) { g_watchIdx = n; g_watchT = now; return; }
-    if (now - g_watchT > 3000 && !g_saving) {                         // (3 s without a new frame: capture has stopped)
+    if (now - g_watchT > 3000 && !g_saving && !recOn()) {             // (never while recording: a still screen can be quiet for a while)                         // (3 s without a new frame: capture has stopped)
         g_restarts++; g_lastRestart = L"no new frames for 3 s"; g_lastRestartT = now;
         rescueBuffer();
         status(L"Capture had stopped delivering frames - restarted it (what was buffered is kept for the next Save clip).");
-        startRecorder(true);
+        g_forceRestart = true; startRecorder(true);
     }
 }
 static void startRecorder(bool autoRetry) {
     if (!g_set.clipping) { stopRecorder(); return; }      // clipping turned off: stay off (display changes, retries, Apply)
     const Settings& s = g_set;
+    // a retry (a timer left from an earlier failed start - e.g. right after switching the capture method) never restarts a capture
+    // that's running fine: that stopped a recording a moment after it began
+    if (autoRetry && g_rec.run && !g_forceRestart) return;
+    g_forceRestart = false;
     if (recOn()) recStop(L"the recording settings / display changed");   // finished and saved before capture restarts
     rescueBuffer();                                                   // (whatever was buffered survives the restart: see RescueBuf)
     g_rec.stop();
+    g_watchIdx = -1; g_watchT = GetTickCount64();                      // the watchdog starts counting from now (a stale count stopped a fresh capture - and its recording - at once)
     UnregisterHotKey(g_wnd, 1); UnregisterHotKey(g_wnd, 2);
     if (LOBYTE(s.recordKey)) {
         BYTE m2 = HIBYTE(s.recordKey); UINT mods2 = MOD_NOREPEAT;
@@ -4055,7 +4068,7 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_RESTART: {
         std::wstring* p = (std::wstring*)lp; status(*p);
         g_restarts++; g_lastRestart = *p; g_lastRestartT = GetTickCount64(); delete p;
-        startRecorder(true);
+        g_forceRestart = true; startRecorder(true);
         return 0;
     }
     case WM_RECYCLE: return recycleNow(*(const std::wstring*)lp) ? 1 : 0;

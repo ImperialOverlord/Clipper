@@ -1484,7 +1484,8 @@ IC_HD void ic_ovl_mask_px(ic_u8* C, ic_u8* M, int w, int h, int x, int y) {
     float prev = (float)P[o] * ((C[2 * N + o] & 4 ? 1.f : (AI[o] ? 0.7f : 0.f)) / 255.f), m = m1; int src = 0;   // solid: no carry-over
     // the crosshair's spot: a game draws its crosshair on top of everything, every frame - once found it is held (fading slowly),
     // through a colour change on a target or a player running behind it, and pasted from the nearest real frame
-    if (ic_ovl_xhair(w, h, x, y) && !AI[o] && P[o] >= 128) { const float hp = (float)P[o] * (0.97f / 255.f); prev = prev > hp ? prev : hp; }
+    // (off: a held mask at the centre kept stale copies of a desktop pointer)
+    if (0 && ic_ovl_xhair(w, h, x, y) && !AI[o] && P[o] >= 128) { const float hp = (float)P[o] * (0.97f / 255.f); prev = prev > hp ? prev : hp; }
     // a solid overlay pixel that changed this pair: something passed through it (a cone coming into a patch of flat sky the
     // detection had taken for HUD) - not carried over, else that thing was drawn as cut-out sharp pieces
     //  (except right at the screen centre: the crosshair lives there, and it changes colour on a hit or has noisy edges over busy

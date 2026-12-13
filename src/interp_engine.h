@@ -102,7 +102,7 @@ struct InterpSettings {
 };
 
 #ifndef IC_DRAG_PTR_WARP
-#define IC_DRAG_PTR_WARP 0
+#define IC_DRAG_PTR_WARP 1
 #endif
 struct InterpEngine {
     ICBackend* be = nullptr; int W = 0, H = 0, P = 0; InterpSettings st; int r = 0;
@@ -420,6 +420,9 @@ struct InterpEngine {
         fpPos = std::move(pos); fpX = std::move(x); fpY = std::move(y); hasFine = false;
         const size_t n = curDrawn.size();
         if (fpPos.size() < 8 || n < 3) return;
+        // only a path finer than the frames helps: a pointer polled slower than the recording's fps (here ~125 Hz at 360 fps)
+        // has fewer points than the frames themselves, and laying the streak along it broke it into lumps and gaps
+        { const double span = fpPos.back() - fpPos.front(); if (span <= 0 || (double)fpPos.size() < span * 1.5) return; }
         // the lag: the shift that lays the path best over where the frames show the cursor, while it moves
         double best = 1e30, bestLag = 0.5;
         for (int li = -50; li <= 200; li++) {
@@ -1611,7 +1614,7 @@ struct InterpEngine {
     // so each frame gets amount = 1 - g / M for the fastest motion around it (anything moving in the picture, the pointer) - fast
     // motion the full frame time, slow motion sharp, never a gap at any output rate or speed. It rises at once and falls
     // gently (no pumping), and never below the floor.
-    double dynLast = -1; std::map<int, std::vector<double>> dynW;
+    double dynLast = -1; std::map<int, std::vector<double>> dynW; std::map<const std::vector<double>*, std::vector<double>> trapW;
     double dynAmount(double s) {
         const double sf = st.srcFps / st.outFps;               // source frames per output frame
         double v = 0;
@@ -1632,6 +1635,9 @@ struct InterpEngine {
         const double M = v * sf, g = std::max(1.0, W / 1000.0);
         double amt = M > g ? 1.0 - g / M : 0.0;
         amt = std::min(1.0, std::max(st.dynFloor, amt));
+        // fast motion takes the whole frame time, exactly: just under it the window lost a whole sub-frame (1/36 of the step:
+        // ~5 px of a pointer moving 180 px a frame) - a gap between every two frames, seen as dashes in playback
+        if (amt > 0.9) amt = 1.0;
         if (dynLast >= 0 && amt < dynLast - 0.06) amt = dynLast - 0.06;
         dynLast = amt; return amt;
     }
@@ -1642,6 +1648,15 @@ struct InterpEngine {
             int n = (int)((double)st.weights.size() * a + 0.5); if (n < 1) n = 1; if (n % 2 == 0) n++; if (n > (int)st.weights.size()) n = (int)st.weights.size();
             auto it = dynW.find(n); if (it == dynW.end()) { std::vector<double> w; st.weightsFor(n, w); if ((int)w.size() != n) w.assign((size_t)n, 1.0 / n); it = dynW.emplace(n, std::move(w)).first; }
             wv = &it->second; r = n / 2;
+        }
+        // the full window, one sub-frame more than the frame time (made odd: 37 for 36): its two end sub-frames are shared with
+        // the frames before and after, so they count half here - each frame covers exactly its own time, the streaks of two
+        // frames meet end to end (a full end sub-frame in both drew a brighter overlap at every join)
+        if (wv->size() >= 3 && (int)wv->size() == (int)(st.interpFps / st.outFps + 1e-6) + 1) {
+            auto it = trapW.find(wv); if (it == trapW.end()) {
+                std::vector<double> w = *wv; w.front() *= 0.5; w.back() *= 0.5; double t = 0; for (double x : w) t += x; for (double& x : w) x /= t;
+                it = trapW.emplace(wv, std::move(w)).first; }
+            wv = &it->second;
         }
         if (!be->zero(accY, (size_t)W * H * 4) || !be->zero(accUV, (size_t)W * (H / 2) * 4)) return fail("clear failed");
         int64_t mmax = ended ? interpCount() - 1 : INT64_MAX;
