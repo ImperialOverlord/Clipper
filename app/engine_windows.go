@@ -15,6 +15,7 @@ import (
 	_ "embed"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -42,7 +43,7 @@ type enginePlat struct {
 	token      string
 	viewMu     sync.Mutex
 	generation uint64
-	shm        uintptr
+	shm        unsafe.Pointer
 	alive      atomic.Bool
 	pid        atomic.Int32
 }
@@ -184,6 +185,15 @@ func (e *Engine) supervise() {
 		sc.Buffer(make([]byte, 1<<20), 64<<20)
 		for sc.Scan() {
 			b := sc.Bytes()
+			if bytes.HasPrefix(b, []byte("{\"completedExport\":")) {
+				var event struct {
+					Path string `json:"completedExport"`
+				}
+				if json.Unmarshal(b, &event) == nil {
+					e.share(event.Path, true)
+				}
+				continue
+			}
 			if len(b) > 9 && string(b[:9]) == `{"hello":` {
 				e.openShm()
 			}
@@ -205,7 +215,7 @@ func (e *Engine) supervise() {
 		}
 		curStdin.Store(nil)
 		e.plat.alive.Store(false)
-		e.replaceView(0)
+		e.replaceView(nil)
 		if e.quit.Load() {
 			return
 		}
@@ -262,17 +272,58 @@ func (e *Engine) openShm() {
 	p, _, _ := pMapViewOfFile.Call(h, 0x0006, 0, 0, uintptr(total))
 	syscall.CloseHandle(syscall.Handle(h))
 	if p != 0 {
-		e.replaceView(p)
+		base := previewBase(p)
+		if base == nil {
+			syscall.UnmapViewOfFile(p)
+			log.Print("Invalid preview mapping")
+			return
+		}
+		e.replaceView(base)
 	}
+}
+
+// VirtualQuery supplies a native pointer and verifies that each header is
+// committed in the same mapping. Pixel pages are committed by the producer.
+// This runs only on attachment, never in the polling loop.
+func previewBase(p uintptr) unsafe.Pointer {
+	var info struct {
+		base, allocation     unsafe.Pointer
+		allocationProtect    uint32
+		size                 uintptr
+		state, protect, kind uint32
+	}
+	query := kernel32.NewProc("VirtualQuery")
+	var base unsafe.Pointer
+	for _, size := range slotBytes {
+		n, _, _ := query.Call(p, uintptr(unsafe.Pointer(&info)), unsafe.Sizeof(info))
+		if n < unsafe.Sizeof(info) || info.state != 0x1000 || info.protect&0x104 != 4 || info.kind != 0x40000 {
+			return nil
+		}
+		if base == nil {
+			base = info.base
+		}
+		if info.allocation != base || p < uintptr(info.base) || p+64 > uintptr(info.base)+info.size {
+			return nil
+		}
+		p += uintptr(size)
+	}
+	return base
+}
+
+func nv12Size(w, h, capacity int) int {
+	if w < 2 || h < 2 || w%2 != 0 || h%2 != 0 || int64(w)*int64(h) > int64(capacity)*2/3 {
+		return 0
+	}
+	return w * h * 3 / 2
 }
 
 // The reader holds viewMu while using the mapping. A restarted engine may
 // reuse both the same virtual address and the same frame sequence numbers.
-func (e *Engine) replaceView(p uintptr) {
+func (e *Engine) replaceView(p unsafe.Pointer) {
 	e.plat.viewMu.Lock()
 	defer e.plat.viewMu.Unlock()
-	if old := e.plat.shm; old != 0 {
-		if err := syscall.UnmapViewOfFile(old); err != nil {
+	if old := e.plat.shm; old != nil {
+		if err := syscall.UnmapViewOfFile(uintptr(old)); err != nil {
 			log.Printf("release preview mapping: %v", err)
 		}
 	}
@@ -310,12 +361,12 @@ func (e *Engine) frameReader() {
 			raw = [3][]byte{}
 			idle = 0
 		}
-		if base == 0 {
+		if base == nil {
 			return false
 		}
 		off := uintptr(0)
 		for i := 0; i < 3; i++ {
-			hdr := (*[16]int32)(unsafe.Pointer(base + off))
+			hdr := (*[16]int32)(unsafe.Add(base, off))
 			seq := uint32(atomic.LoadInt32(&hdr[0]))
 			want := e.want[i].Load()
 			if seq != last[i] || (rw[i] > 0 && want != lastSize[i]) {
@@ -323,13 +374,12 @@ func (e *Engine) frameReader() {
 			}
 			if seq&1 == 0 && seq != last[i] {
 				w, h := int(hdr[2]), int(hdr[3])
-				n := w * h * 3 / 2
-				if w >= 2 && h >= 2 && w%2 == 0 && h%2 == 0 && n <= slotBytes[i]-64 {
+				if n := nv12Size(w, h, slotBytes[i]-64); n > 0 {
 					if cap(raw[i]) < n {
 						raw[i] = make([]byte, n)
 					}
 					raw[i] = raw[i][:n]
-					copy(raw[i], unsafe.Slice((*byte)(unsafe.Pointer(base+off+64)), n))
+					copy(raw[i], unsafe.Slice((*byte)(unsafe.Add(base, off+64)), n))
 					if uint32(atomic.LoadInt32(&hdr[0])) == seq { // not rewritten while copying
 						last[i], rw[i], rh[i] = seq, w, h
 						if i == 2 {
@@ -340,7 +390,7 @@ func (e *Engine) frameReader() {
 						// The writer interrupted the copy. Never rescale this partial frame.
 						rw[i], rh[i] = 0, 0
 					}
-				} else if w == 0 { // cleared
+				} else if w == 0 && h == 0 && uint32(atomic.LoadInt32(&hdr[0])) == seq { // cleared
 					last[i] = seq
 					rw[i], rh[i] = 0, 0
 					e.putFrame(i, nil)

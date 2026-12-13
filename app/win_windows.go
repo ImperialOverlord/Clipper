@@ -76,6 +76,8 @@ var (
 	pDeleteDC            = gdi32.NewProc("DeleteDC")
 	pGetModuleHandleW    = kernel32.NewProc("GetModuleHandleW")
 	pCreateMutexW        = kernel32.NewProc("CreateMutexW")
+	pMoveMemory          = kernel32.NewProc("RtlMoveMemory")
+	pGlobalSize          = kernel32.NewProc("GlobalSize")
 	pGlobalLock          = kernel32.NewProc("GlobalLock")
 	pGlobalUnlock        = kernel32.NewProc("GlobalUnlock")
 	pDragAcceptFiles     = shell32.NewProc("DragAcceptFiles")
@@ -134,6 +136,9 @@ type win struct {
 var theWin *win
 
 func newDIB(width, height int) (dc, bmp, old uintptr, bits []byte) {
+	if width <= 0 || height <= 0 || width > 1<<30-1 || height > 1<<30-1 || width > int(^uint(0)>>1)/4/height {
+		return 0, 0, 0, nil
+	}
 	var bi [44]byte
 	*(*uint32)(unsafe.Pointer(&bi[0])) = 40
 	*(*int32)(unsafe.Pointer(&bi[4])) = int32(width)
@@ -141,14 +146,25 @@ func newDIB(width, height int) (dc, bmp, old uintptr, bits []byte) {
 	*(*uint16)(unsafe.Pointer(&bi[12])) = 1
 	*(*uint16)(unsafe.Pointer(&bi[14])) = 32
 	dc, _, _ = pCreateCompatibleDC.Call(0)
-	var p uintptr
+	if dc == 0 {
+		return 0, 0, 0, nil
+	}
+	var p *byte
 	bmp, _, _ = pCreateDIBSection.Call(dc, uintptr(unsafe.Pointer(&bi[0])), 0, uintptr(unsafe.Pointer(&p)), 0, 0)
-	if bmp == 0 || p == 0 {
+	if bmp == 0 || p == nil {
+		if bmp != 0 {
+			pDeleteObject.Call(bmp)
+		}
 		pDeleteDC.Call(dc)
 		return 0, 0, 0, nil
 	}
 	old, _, _ = pSelectObject.Call(dc, bmp)
-	return dc, bmp, old, unsafe.Slice((*byte)(unsafe.Pointer(p)), width*height*4)
+	if old == 0 || old == ^uintptr(0) {
+		pDeleteObject.Call(bmp)
+		pDeleteDC.Call(dc)
+		return 0, 0, 0, nil
+	}
+	return dc, bmp, old, unsafe.Slice(p, width*height*4)
 }
 
 func loadFonts(u *UI) {
@@ -222,6 +238,7 @@ func runWindow(u *UI, e *Engine) {
 		}
 	}
 	theWin = w
+	e.links.hwnd.Store(h)
 	go startupUpdateCheck(w.ui) // every start: a newer release asks to update
 	loadFonts(u)
 	u.onTheme = w.applyDWM
@@ -311,9 +328,9 @@ func runWindow(u *UI, e *Engine) {
 		if hidden := ic != 0 || vis == 0; hidden != w.hidden {
 			w.hidden = hidden
 			if hidden { // minimized or in the tray: only the engine's own work goes on (recording, the buffer, exports)
-				u.eng.Send("live", "-1")    // no live frames
+				u.eng.Send("live", "-1")   // no live frames
 				u.eng.Send("capview", "0") // no screen view (Home): back on when the window is
-				u.eng.Send("page", "0")  // no library thumbnails
+				u.eng.Send("page", "0")    // no library thumbnails
 				u.closePopup()
 				go func() { debug.FreeOSMemory() }() // hand back what the drawing used (its caches stay, so coming back is instant)
 			} else {
@@ -492,11 +509,18 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		if dpi == 0 {
 			dpi = 96
 		}
-		mi := (*[10]int32)(unsafe.Pointer(lp))
-		mi[6], mi[7] = int32(900*dpi/96), int32(600*dpi/96)
+		// Only ptMinTrackSize belongs to us in MINMAXINFO.
+		if lp != 0 {
+			pt := [2]int32{int32(900 * dpi / 96), int32(600 * dpi / 96)}
+			pMoveMemory.Call(lp+24, uintptr(unsafe.Pointer(&pt)), unsafe.Sizeof(pt))
+		}
 		return 0
 	case 0x02E0: // WM_DPICHANGED
-		r := (*[4]int32)(unsafe.Pointer(lp))
+		if lp == 0 {
+			return 0
+		}
+		var r [4]int32
+		pMoveMemory.Call(uintptr(unsafe.Pointer(&r)), lp, unsafe.Sizeof(r))
 		pSetWindowPos.Call(hwnd, 0, uintptr(r[0]), uintptr(r[1]), uintptr(r[2]-r[0]), uintptr(r[3]-r[1]), 0x0004|0x0010)
 		return 0
 	case 0x0005: // WM_SIZE: repaint at once, so resizing (and Windows' own resize loop) stays live
@@ -522,11 +546,16 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 				fx, _, _ := pGetSysMetricsDpi.Call(32, dpi) // SM_CXFRAME
 				fy, _, _ := pGetSysMetricsDpi.Call(33, dpi)
 				pb, _, _ := pGetSysMetricsDpi.Call(92, dpi) // SM_CXPADDEDBORDER
-				rc := (*[4]int32)(unsafe.Pointer(lp))
+				if lp == 0 {
+					return 0
+				}
+				var rc [4]int32
+				pMoveMemory.Call(uintptr(unsafe.Pointer(&rc)), lp, unsafe.Sizeof(rc))
 				rc[0] += int32(fx + pb)
 				rc[1] += int32(fy + pb)
 				rc[2] -= int32(fx + pb)
 				rc[3] -= int32(fy + pb)
+				pMoveMemory.Call(lp, uintptr(unsafe.Pointer(&rc)), unsafe.Sizeof(rc))
 			}
 			return 0
 		}
@@ -664,12 +693,22 @@ func clipboardText() string {
 	if h == 0 {
 		return ""
 	}
+	return globalText(h)
+}
+func globalText(h uintptr) string {
+	n, _, _ := pGlobalSize.Call(h)
+	if n < 2 {
+		return ""
+	}
 	p, _, _ := pGlobalLock.Call(h)
 	if p == 0 {
 		return ""
 	}
 	defer pGlobalUnlock.Call(h)
-	return syscall.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(p)), 1<<16))
+	// Copy while locked. Ignore odd padding and cap a paste at 64K UTF-16 units.
+	buf := make([]uint16, min(n/2, 1<<16))
+	pMoveMemory.Call(uintptr(unsafe.Pointer(&buf[0])), p, uintptr(len(buf))*2)
+	return syscall.UTF16ToString(buf)
 }
 
 func bringToFront() { // (from the engine's goroutine: handed to the window's own thread)
@@ -686,7 +725,14 @@ func msgBox(text string) {
 func pickImageFile() string {
 	ole := syscall.NewLazyDLL("ole32.dll")
 	coInit, coCreate, coFree := ole.NewProc("CoInitializeEx"), ole.NewProc("CoCreateInstance"), ole.NewProc("CoTaskMemFree")
-	coInit.Call(0, 2) // apartment-threaded (already set up: fine)
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	hr, _, _ := coInit.Call(0, 2)
+	if hr == 0 || hr == 1 {
+		defer ole.NewProc("CoUninitialize").Call()
+	} else if uint32(hr) != 0x80010106 {
+		return ""
+	}
 	type guid struct {
 		a    uint32
 		b, c uint16
@@ -694,40 +740,34 @@ func pickImageFile() string {
 	}
 	clsid := guid{0xDC1C5A9C, 0xE88A, 0x4DDE, [8]byte{0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7}}
 	iid := guid{0xD57C7288, 0xD4AD, 0x4768, [8]byte{0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60}}
-	var dlg uintptr
-	if hr, _, _ := coCreate.Call(uintptr(unsafe.Pointer(&clsid)), 0, 1 /* CLSCTX_INPROC_SERVER */, uintptr(unsafe.Pointer(&iid)), uintptr(unsafe.Pointer(&dlg))); hr != 0 || dlg == 0 {
+	var dlg *struct{ vt *[21]uintptr }
+	if hr, _, _ := coCreate.Call(uintptr(unsafe.Pointer(&clsid)), 0, 1 /* CLSCTX_INPROC_SERVER */, uintptr(unsafe.Pointer(&iid)), uintptr(unsafe.Pointer(&dlg))); hr != 0 || dlg == nil || dlg.vt == nil {
 		return ""
 	}
-	call := func(obj uintptr, idx int, args ...uintptr) uintptr {
-		vt := *(*uintptr)(unsafe.Pointer(obj))
-		fn := *(*uintptr)(unsafe.Pointer(vt + uintptr(idx)*unsafe.Sizeof(uintptr(0))))
-		r, _, _ := syscall.SyscallN(fn, append([]uintptr{obj}, args...)...)
-		return r
-	}
-	defer call(dlg, 2) // Release
+	defer syscall.SyscallN(dlg.vt[2], uintptr(unsafe.Pointer(dlg)))
 	n1, _ := syscall.UTF16PtrFromString("Pictures (PNG, JPG, GIF)")
 	p1, _ := syscall.UTF16PtrFromString("*.png;*.jpg;*.jpeg;*.jfif;*.gif")
 	n2, _ := syscall.UTF16PtrFromString("All files")
 	p2, _ := syscall.UTF16PtrFromString("*.*")
 	spec := [2][2]*uint16{{n1, p1}, {n2, p2}}
-	call(dlg, 4, 2, uintptr(unsafe.Pointer(&spec[0]))) // SetFileTypes
-	call(dlg, 5, 1)                                    // SetFileTypeIndex (1-based)
+	syscall.SyscallN(dlg.vt[4], uintptr(unsafe.Pointer(dlg)), 2, uintptr(unsafe.Pointer(&spec[0]))) // SetFileTypes
+	syscall.SyscallN(dlg.vt[5], uintptr(unsafe.Pointer(dlg)), 1)                                    // SetFileTypeIndex (1-based)
 	t, _ := syscall.UTF16PtrFromString("Choose a wallpaper")
-	call(dlg, 17, uintptr(unsafe.Pointer(t))) // SetTitle
+	syscall.SyscallN(dlg.vt[17], uintptr(unsafe.Pointer(dlg)), uintptr(unsafe.Pointer(t))) // SetTitle
 	var owner uintptr
 	if theWin != nil {
 		owner = theWin.hwnd
 	}
-	if hr := call(dlg, 3, owner); hr != 0 { // Show (cancelled or failed)
+	if hr, _, _ := syscall.SyscallN(dlg.vt[3], uintptr(unsafe.Pointer(dlg)), owner); hr != 0 { // Show (cancelled or failed)
 		return ""
 	}
-	var item uintptr
-	if hr := call(dlg, 20, uintptr(unsafe.Pointer(&item))); hr != 0 || item == 0 { // GetResult
+	var item *struct{ vt *[6]uintptr }
+	if hr, _, _ := syscall.SyscallN(dlg.vt[20], uintptr(unsafe.Pointer(dlg)), uintptr(unsafe.Pointer(&item))); hr != 0 || item == nil || item.vt == nil { // GetResult
 		return ""
 	}
-	defer call(item, 2)
+	defer syscall.SyscallN(item.vt[2], uintptr(unsafe.Pointer(item)))
 	var ps *uint16
-	if hr := call(item, 5, 0x80058000 /* SIGDN_FILESYSPATH */, uintptr(unsafe.Pointer(&ps))); hr != 0 || ps == nil { // GetDisplayName
+	if hr, _, _ := syscall.SyscallN(item.vt[5], uintptr(unsafe.Pointer(item)), 0x80058000 /* SIGDN_FILESYSPATH */, uintptr(unsafe.Pointer(&ps))); hr != 0 || ps == nil { // GetDisplayName
 		return ""
 	}
 	defer coFree.Call(uintptr(unsafe.Pointer(ps)))

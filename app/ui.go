@@ -120,15 +120,17 @@ type popup struct {
 }
 
 type textEdit struct {
-	id      string
-	text    []rune
-	caret   int
-	numeric bool
-	commit  func(string)
-	blink   float64
+	id            string
+	text          []rune
+	caret, anchor int
+	numeric       bool
+	commit        func(string)
+	blink         float64
 }
 
 type UI struct {
+	questions    chan *question
+	dialog       *question
 	s            float64
 	W, H         int
 	fontR, fontB *ttFont
@@ -231,8 +233,11 @@ type UI struct {
 }
 
 func newUI(e *Engine, set Settings) *UI {
-	u := &UI{s: 1, eng: e, set: set, anim: map[string]float64{}, animF: map[string]uint64{}, scroll: map[string]*scroller{}, prevItems: map[string]item{}, full: true,
+	u := &UI{questions: make(chan *question, 1), s: 1, eng: e, set: set, anim: map[string]float64{}, animF: map[string]uint64{}, scroll: map[string]*scroller{}, prevItems: map[string]item{}, full: true,
 		twCache: map[twKey]float64{}, fitCache: map[fitKey]string{}, tweens: map[string]*tween{}, ripples: map[string][]ripple{}, fxs: map[string]*clickFx{}, strs: map[string]string{}}
+	e.links.auto.Store(set.AutoLink)
+	e.links.pomfAll.Store(set.PomfAll)
+	e.links.legacy.Store(set.LegacyLinks)
 	u.page = set.Page
 	if u.page < 0 || u.page >= numPages {
 		u.page = pageClips
@@ -282,7 +287,8 @@ func (u *UI) applyTheme() {
 	}
 }
 
-func (u *UI) save() {
+func (u *UI) save() { saveSettings(u.settingsSnapshot()) }
+func (u *UI) settingsSnapshot() Settings {
 	u.stashGlass() // (the glass being edited belongs to this theme, or to every theme)
 	s := u.set
 	s.Custom = append([]CustomTheme(nil), u.set.Custom...)
@@ -290,12 +296,18 @@ func (u *UI) save() {
 	for k, v := range u.set.ThemeGlass {
 		s.ThemeGlass[k] = v
 	}
-	saveSettings(s)
+	return s
 }
 
 // ---- the frame
 // frame: input -> layout -> repaint what changed. Returns the parts of the window to show (nil: nothing changed).
 func (u *UI) frame(c *mCanvas, dt float64) []rect {
+	u.eng.links.mu.Lock()
+	if msg := u.eng.links.notice; msg != "" {
+		u.say(msg)
+		u.eng.links.notice = ""
+	}
+	u.eng.links.mu.Unlock()
 	u.dt = dt
 	u.t += dt
 	u.busy = false
@@ -667,6 +679,16 @@ func (u *UI) hitAt(x, y float64) *hit {
 
 // ---- input
 func (u *UI) handle(e event) {
+	if (u.ui.askLive || u.dialog != nil) && (e.k == evKey || e.k == evChar || e.k == evWheel) {
+		if e.k == evKey && e.vk == 0x1B {
+			if u.dialog != nil {
+				u.finishQuestion(false)
+			} else {
+				u.chooseLive("no")
+			}
+		}
+		return
+	}
 	u.ev = &e
 	u.lastInput = time.Now()
 	switch e.k {
@@ -678,6 +700,9 @@ func (u *UI) handle(e event) {
 			u.hot = ""
 		}
 	case evLeave:
+		if u.down {
+			return
+		}
 		u.hot = ""
 		u.mx, u.my = -1e4, -1e4
 	case evDown, evDbl:
@@ -1455,7 +1480,7 @@ func (u *UI) textBox(c *mCanvas, id string, r rect, val string, numeric, enabled
 	ph := u.placeholder
 	editing := u.edit != nil && u.edit.id == id
 	if enabled && u.clicked == id && !editing {
-		u.edit = &textEdit{id: id, text: []rune(val), caret: utf8.RuneCountInString(val), numeric: numeric, commit: commit}
+		u.edit = &textEdit{id: id, text: []rune(val), anchor: utf8.RuneCountInString(val), caret: utf8.RuneCountInString(val), numeric: numeric, commit: commit}
 		editing = true
 		u.changed = true
 	}
@@ -1469,9 +1494,13 @@ func (u *UI) textBox(c *mCanvas, id string, r rect, val string, numeric, enabled
 		}
 		u.busy = true
 	}
+	lo, hi := 0, 0
+	if editing {
+		lo, hi = u.edit.bounds()
+	}
 	hv := u.ease(id+"#h", b2f(enabled && u.hovered(id)), 18)
 	f := u.ease(id+"#f", b2f(editing), 16)
-	u.mark(id, r, newH().s(shown).f(hv, f, float64(caret), r.w, b2f(enabled)).h)
+	u.mark(id, r, newH().s(shown, ph).f(float64(lo), float64(hi)).f(hv, f, float64(caret), r.w, b2f(enabled)).h)
 	u.addHit(id, r, enabled, tip)
 	if !c.NoDraw {
 		old := c.Alpha
@@ -1484,15 +1513,24 @@ func (u *UI) textBox(c *mCanvas, id string, r rect, val string, numeric, enabled
 		tx := r.x + 10*u.s
 		disp := u.fit(shown, 13, r.w-20*u.s, false)
 		if shown == "" && ph != "" && !editing {
-			u.textAt(c, tx, r.cy(), ph, 13, faint(), false)
+			u.textAt(c, tx, r.cy(), u.fit(ph, 13, r.w-20*u.s, false), 13, faint(), false)
 		}
-		u.textAt(c, tx, r.cy(), disp, 13, textC(), false)
-		if caret >= 0 {
-			pre := string([]rune(shown)[:min(caret, utf8.RuneCountInString(shown))])
-			cx := tx + u.tw(pre, 13, false)
-			if cx < r.x+r.w-6*u.s {
-				c.fill([][]mPt{{{cx, r.cy() - 8*u.s}, {cx + 1.4*u.s, r.cy() - 8*u.s}, {cx + 1.4*u.s, r.cy() + 8*u.s}, {cx, r.cy() + 8*u.s}}}, solid(u.accent))
+		if editing {
+			oc := c.clip
+			c.setClip(math.Max(tx, float64(oc[0])), float64(oc[1]), math.Min(r.x+r.w-8*u.s, float64(oc[2])), float64(oc[3]))
+			width := func(i int) float64 { return u.tw(string(u.edit.text[:i]), 13, false) }
+			cx := width(u.edit.caret)
+			tx -= math.Max(0, cx-r.w+23*u.s)
+			if lo < hi {
+				rrFill(c, tx+width(lo), r.cy()-9*u.s, width(hi)-width(lo), 18*u.s, 0, withA(u.accent, .45), nil, 0)
 			}
+			u.textAt(c, tx, r.cy(), shown, 13, textC(), false)
+			if caret >= 0 {
+				rrFill(c, tx+cx, r.cy()-8*u.s, 1.4*u.s, 16*u.s, 0, u.accent, nil, 0)
+			}
+			c.clip = oc
+		} else {
+			u.textAt(c, tx, r.cy(), disp, 13, textC(), false)
 		}
 		c.Alpha = old
 	}
@@ -1510,57 +1548,88 @@ func (u *UI) commitEdit() {
 	}
 }
 
+func (t *textEdit) bounds() (int, int) { return min(t.anchor, t.caret), max(t.anchor, t.caret) }
+func (t *textEdit) replaceSelection(v []rune) {
+	lo, hi := t.bounds()
+	t.text = append(t.text[:lo], append(v, t.text[hi:]...)...)
+	t.caret = lo + len(v)
+	t.anchor = t.caret
+	t.blink = 0
+}
+func (t *textEdit) accept(r rune) bool {
+	return r >= 32 && r != 127 && (!t.numeric || r >= '0' && r <= '9' || r == '.' || r == '-')
+}
 func (u *UI) editKey(e event) {
 	t := u.edit
+	lo, hi := t.bounds()
+	ctrl, shift := e.mods&1 != 0, e.mods&2 != 0
+	t.blink = 0
 	switch e.vk {
-	case 0x0D:
+	case 13:
 		u.commitEdit()
-	case 0x1B:
+	case 27:
 		u.edit = nil
-	case 0x08:
-		if t.caret > 0 {
-			t.text = append(t.text[:t.caret-1], t.text[t.caret:]...)
-			t.caret--
+	case 8, 46:
+		if lo == hi {
+			if e.vk == 8 {
+				t.anchor = max(0, lo-1)
+			} else {
+				t.anchor = min(len(t.text), hi+1)
+			}
 		}
-	case 0x2E:
-		if t.caret < len(t.text) {
-			t.text = append(t.text[:t.caret], t.text[t.caret+1:]...)
+		t.replaceSelection(nil)
+	case 37, 39, 36, 35:
+		switch e.vk {
+		case 36:
+			t.caret = 0
+		case 35:
+			t.caret = len(t.text)
+		case 37:
+			if lo != hi && !shift {
+				t.caret = lo
+			} else {
+				t.caret = max(0, t.caret-1)
+			}
+		case 39:
+			if lo != hi && !shift {
+				t.caret = hi
+			} else {
+				t.caret = min(len(t.text), t.caret+1)
+			}
 		}
-	case 0x25:
-		t.caret = max(0, t.caret-1)
-	case 0x27:
-		t.caret = min(len(t.text), t.caret+1)
-	case 0x24:
-		t.caret = 0
-	case 0x23:
-		t.caret = len(t.text)
-	case 0x41: // Ctrl+A: select all = clear on next type (simple: caret to end)
-		if e.mods&1 != 0 {
+		if !shift {
+			t.anchor = t.caret
+		}
+	case 'A':
+		if ctrl {
+			t.anchor = 0
 			t.caret = len(t.text)
 		}
-	case 0x56: // Ctrl+V
-		if e.mods&1 != 0 {
-			if s := clipboardText(); s != "" {
-				r := []rune(strings.ReplaceAll(s, "\r\n", " "))
-				t.text = append(t.text[:t.caret], append(r, t.text[t.caret:]...)...)
-				t.caret += len(r)
+	case 'C', 'X':
+		if ctrl && lo < hi && copyShareLink(u.eng.links.hwnd.Load(), string(t.text[lo:hi])) && e.vk == 'X' {
+			t.replaceSelection(nil)
+		}
+	case 'V':
+		if ctrl {
+			var v []rune
+			for _, r := range clipboardText() {
+				if t.accept(r) {
+					v = append(v, r)
+				}
+			}
+			if len(v) > 0 {
+				t.replaceSelection(v)
 			}
 		}
 	}
-	t.blink = 0
 }
 
 func (u *UI) editChar(r rune) {
 	t := u.edit
-	if r < 32 || r == 127 {
-		return
+	if t.accept(r) {
+		t.replaceSelection([]rune{r})
 	}
-	if t.numeric && !(r >= '0' && r <= '9' || r == '.' || r == '-') {
-		return
-	}
-	t.text = append(t.text[:t.caret], append([]rune{r}, t.text[t.caret:]...)...)
-	t.caret++
-	t.blink = 0
+
 }
 
 // hotkeyBox: click, then press the keys (the classic window's hotkey control format: vk | modifiers << 8)
@@ -1737,6 +1806,17 @@ func (u *UI) drawOverlays(c *mCanvas) {
 	u.ui.drawConfig(c)
 	u.drawPopup(c)
 	u.drawPicker(c)
+	if u.rec && !u.warming && u.dialog == nil && !u.ui.askLive && !u.ui.cfgOpen() && u.edit == nil && u.pop == nil && u.picker == nil && !u.down {
+		select {
+		case u.dialog = <-u.questions:
+			u.changed = true
+		default:
+		}
+	}
+	if u.ui.askLive || u.dialog != nil {
+		u.liveQuestion(c)
+		return
+	}
 	// tooltip after 600 ms still
 	if u.tipID != "" && time.Since(u.tipStart) > 600*time.Millisecond && u.tipText != "" {
 		lines := u.wrap(u.tipText, 12, 320*u.s, false)

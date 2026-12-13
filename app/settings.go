@@ -10,6 +10,10 @@ import (
 )
 
 type Settings struct {
+	LegacyLinks  bool                     `json:"legacyLinks"`
+	PomfAll      bool                     `json:"pomfAll"`
+	InlineLive   string                   `json:"inlineLive"` // empty until the user chooses yes or no
+	AutoLink     bool                     `json:"autoLink"`
 	Theme        string                   `json:"theme"`
 	Glass        GlassSettings            `json:"glass"`
 	LiveMs       int                      `json:"liveMs"`          // live view: -1 off, 0 every newest frame, else every N ms
@@ -71,23 +75,46 @@ func loadSettings() Settings {
 }
 
 // saveSettings writes in the background: a slider dragged at full frame rate never waits on the disk
-var saveCh = make(chan Settings, 1)
+type saveRequest struct {
+	settings Settings
+	done     chan error
+}
+
+var saveCh = make(chan saveRequest, 1)
+
+func writeSettings(s Settings) error {
+	b, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	p := settingsPath()
+	if err = os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+		return err
+	}
+	if err = os.WriteFile(p+".tmp", b, 0644); err != nil {
+		return err
+	}
+	return os.Rename(p+".tmp", p)
+}
+func (u *UI) saveForUpdate() error {
+	done := make(chan error, 1)
+	saveCh <- saveRequest{u.settingsSnapshot(), done}
+	return <-done
+}
 
 func init() {
 	go func() {
-		for s := range saveCh {
-			b, _ := json.MarshalIndent(s, "", "  ")
-			p := settingsPath()
-			os.MkdirAll(filepath.Dir(p), 0o755)
-			tmp := p + ".tmp"
-			if os.WriteFile(tmp, b, 0o644) == nil {
-				os.Rename(tmp, p)
+		for req := range saveCh {
+			err := writeSettings(req.settings)
+			if req.done != nil {
+				req.done <- err
 			}
 		}
 	}()
 }
 
-func saveSettings(s Settings) {
+func saveSettings(snapshot Settings) {
+	s := saveRequest{settings: snapshot}
 	select {
 	case saveCh <- s:
 	default: // a save is pending: replace it with the newest

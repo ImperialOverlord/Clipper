@@ -40,7 +40,7 @@ func TestPreviewRestart(t *testing.T) {
 	e := newEngine(nil)
 	e.Frame(0, 8, 8)
 	go e.frameReader()
-	defer func() { e.quit.Store(true); e.replaceView(0) }()
+	defer func() { e.quit.Store(true); e.replaceView(nil) }()
 	for _, level := range []byte{16, 235} {
 		h, err := syscall.CreateFileMapping(syscall.InvalidHandle, nil, syscall.PAGE_READWRITE, 0, 32<<20, nil)
 		if err != nil {
@@ -51,9 +51,14 @@ func TestPreviewRestart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		hdr := (*[16]int32)(unsafe.Pointer(p))
+		base := previewBase(p)
+		if base == nil {
+			syscall.UnmapViewOfFile(p)
+			t.Fatal("mapping validation")
+		}
+		hdr := (*[16]int32)(base)
 		hdr[2], hdr[3] = 8, 8
-		px := unsafe.Slice((*byte)(unsafe.Pointer(p+64)), 96)
+		px := unsafe.Slice((*byte)(unsafe.Add(base, 64)), 96)
 		for j := range px {
 			px[j] = 128
 			if j < 64 {
@@ -61,7 +66,7 @@ func TestPreviewRestart(t *testing.T) {
 			}
 		}
 		atomic.StoreInt32(&hdr[0], 2)
-		e.replaceView(p)
+		e.replaceView(base)
 		deadline := time.Now().Add(2 * time.Second)
 		for {
 			if f := e.Frame(0, 8, 8); f != nil {
@@ -75,7 +80,7 @@ func TestPreviewRestart(t *testing.T) {
 			}
 			time.Sleep(2 * time.Millisecond)
 		}
-		e.replaceView(0)
+		e.replaceView(nil)
 		if e.Frame(0, 8, 8) != nil {
 			t.Fatal("detached preview retained")
 		}

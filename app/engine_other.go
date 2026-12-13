@@ -9,3 +9,5 @@ func (e *Engine) start()        {}
 func clipboardText() string     { return "" }
 
 func pickImageFile() string { return "" }
+
+func copyShareLink(hwnd uintptr, link string) bool { return false }

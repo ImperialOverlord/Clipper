@@ -369,49 +369,51 @@ func cfgMod(i, n int) int {
 // ---- the window
 
 type cfgWin struct {
-	sf            []byte // cfgStandIn's picture at full size, tinted
-	sfKey         uint64
-	dimU          []byte // the page behind, darkened (cfgCompose)
-	dimKey        uint64
-	dimLR         rect
-	lastComposeOK bool
-	half          []byte // what's behind at half size (dragging: cfgFrost)
-	halfW, halfH  int
-	halfGen       uint64
-	frHalf        bool
-	open, closing bool
-	t0, ct0       float64
-	file          *cfgFile
-	idx           int // the config (0..2)
-	switchT       float64
-	sel           string // the open row
-	selT          float64
-	scrollTo      string
-	wheels        map[string]*cfgWheel
-	preview       bool
-	full          bool
-	cur, vel      rect // the box as drawn (it springs to where it should be)
-	curOK         bool
-	lastW, lastH  int
-	grabbing      string // "move" or the edges being resized ("rs:<flags>")
-	grab          rect
-	gx, gy        float64
-	h             *hasher
-	hash          uint64
-	layer         []byte
-	layerHash     uint64
-	layerBox      rect
-	glass         *glassPiece
-	glassKey      string
-	lastWrite     float64
-	savedT        float64
-	checkT        float64
-	changeT       float64
-	pending       bool // a setting changed with the preview open: it renders again once things are still
-	sentPreview   float64
-	vr            rect // the preview's picture
-	vrShow        bool
-	moving        bool
+	sf                     []byte // cfgStandIn's picture at full size, tinted
+	sfKey                  uint64
+	dimU                   []byte // the page behind, darkened (cfgCompose)
+	dimKey                 uint64
+	pageGen                uint64
+	dimDirty, presentDirty rect
+	dimLR                  rect
+	lastComposeOK          bool
+	half                   []byte // what's behind at half size (dragging: cfgFrost)
+	halfW, halfH           int
+	halfGen                uint64
+	frHalf                 bool
+	open, closing          bool
+	t0, ct0                float64
+	file                   *cfgFile
+	idx                    int // the config (0..2)
+	switchT                float64
+	sel                    string // the open row
+	selT                   float64
+	scrollTo               string
+	wheels                 map[string]*cfgWheel
+	preview                bool
+	full                   bool
+	cur, vel               rect // the box as drawn (it springs to where it should be)
+	curOK                  bool
+	lastW, lastH           int
+	grabbing               string // "move" or the edges being resized ("rs:<flags>")
+	grab                   rect
+	gx, gy                 float64
+	h                      *hasher
+	hash                   uint64
+	layer                  []byte
+	layerHash              uint64
+	layerBox               rect
+	glass                  *glassPiece
+	glassKey               string
+	lastWrite              float64
+	savedT                 float64
+	checkT                 float64
+	changeT                float64
+	pending                bool // a setting changed with the preview open: it renders again once things are still
+	sentPreview            float64
+	vr                     rect // the preview's picture
+	vrShow                 bool
+	moving                 bool
 	// drawing
 	op, sc, dy          float64 // the entrance / exit now
 	compose             bool    // composed over the kept page (opening, closing, moving, resizing)
@@ -784,13 +786,16 @@ func (a *appUI) cfgKeepUnder(c *mCanvas) {
 		w.underOK = true
 	}
 	x0, x1 := c.clip[0], c.clip[2]
-	changed := false
+	changed, pageChanged := false, false
 	b := w.box() // (only a change behind the window, or near enough to show in its frost, counts)
 	m := 60 * u.s
 	cx0, cx1 := max(x0, int(b.x-m)), min(x1, int(b.x+b.w+m))
 	cy0, cy1 := int(b.y-m), int(b.y+b.h+m)
 	for y := c.clip[1]; y < c.clip[3]; y++ {
 		o := (y*u.W + x0) * 4
+		if !pageChanged && !bytes.Equal(w.under[o:o+(x1-x0)*4], c.Pix[o:o+(x1-x0)*4]) {
+			pageChanged = true
+		}
 		if !changed && y >= cy0 && y < cy1 && cx1 > cx0 {
 			oc := (y*u.W + cx0) * 4
 			if !bytes.Equal(w.under[oc:oc+(cx1-cx0)*4], c.Pix[oc:oc+(cx1-cx0)*4]) {
@@ -798,6 +803,10 @@ func (a *appUI) cfgKeepUnder(c *mCanvas) {
 			}
 		}
 		copy(w.under[o:o+(x1-x0)*4], c.Pix[o:o+(x1-x0)*4])
+	}
+	if pageChanged {
+		w.pageGen++
+		w.dimDirty = w.dimDirty.union(rect{float64(x0), float64(c.clip[1]), float64(x1 - x0), float64(c.clip[3] - c.clip[1])})
 	}
 	if changed { // (the frost is worked out again only when what's under the window really changed)
 		w.underGen++
@@ -827,8 +836,8 @@ func (a *appUI) cfgFrost(dst *mCanvas, box, at rect, alpha float64) {
 	// (off: the half-size glass looked low quality while dragging - the full glass is made for every position instead)
 	dragging := halfGlassDrag && w.grabbing == "cfg:hdr" && !sizing
 	if dragging && key != w.frKey {
-		if len(w.half) == 0 || w.halfGen != w.underGen || w.halfW != u.W/2 || w.halfH != u.H/2 {
-			w.halfW, w.halfH, w.halfGen = u.W/2, u.H/2, w.underGen
+		if len(w.half) == 0 || w.halfGen != w.pageGen || w.halfW != u.W/2 || w.halfH != u.H/2 {
+			w.halfW, w.halfH, w.halfGen = u.W/2, u.H/2, w.pageGen
 			w.half = halfDown(w.under, u.W, u.H, w.half)
 		}
 		full := [4]int{0, 0, w.halfW, w.halfH}
@@ -1018,10 +1027,11 @@ func (a *appUI) cfgCompose(win *mCanvas) (region rect) {
 	cur := rect{lr.x - pad, lr.y - pad + math.Min(0, w.dy), lr.w + 2*pad, lr.h + 2*pad + math.Abs(w.dy)}
 	if prev := w.dimLR; u.cfgComp && w.grabbing == "cfg:hdr" && prev.w > 0 && w.lastComposeOK && math.Abs(w.sc-1) < .002 && w.op == 1 {
 		// A held title bar can receive many events at the same physical pixel.
-		if prev == cur && oldHash == w.fullHash && !w.seekShow && !w.vrShow && w.dy == 0 && w.sc == 1 && !w.moving {
+		if w.presentDirty.w == 0 && prev == cur && oldHash == w.fullHash && !w.seekShow && !w.vrShow && w.dy == 0 && w.sc == 1 && !w.moving {
 			return rect{w: -1}
 		}
 		// Restore overlapping pixels once, and present only the area affected.
+		prev = prev.union(w.presentDirty)
 		x0, y0 := max(0, int(min(prev.x, cur.x))), max(0, int(min(prev.y, cur.y)))
 		x1, y1 := min(u.W, int(math.Ceil(max(prev.x+prev.w, cur.x+cur.w)))), min(u.H, int(math.Ceil(max(prev.y+prev.h, cur.y+cur.h))))
 		if x1 > x0 && y1 > y0 {
@@ -1068,7 +1078,8 @@ func (a *appUI) cfgCompose(win *mCanvas) (region rect) {
 // cfgDimmed: the page behind, darkened by dim - made once per change and kept (copying it is far cheaper than darkening)
 func (a *appUI) cfgDimmed(dim float64) []byte {
 	u, w := a.u, a.cfg
-	dk := newH().f(dim, float64(w.underGen), float64(u.W), float64(u.H)).h
+	w.presentDirty = rect{}
+	dk := newH().f(dim, float64(u.W), float64(u.H)).h
 	if dk != w.dimKey || len(w.dimU) != len(w.under) {
 		if cap(w.dimU) < len(w.under) {
 			w.dimU = make([]byte, len(w.under))
@@ -1077,25 +1088,34 @@ func (a *appUI) cfgDimmed(dim float64) []byte {
 		dimCopy(w.dimU, w.under, u.W, u.H, dim)
 		w.dimKey = dk
 		w.dimLR = rect{}
+	} else if r := w.dimDirty; r.w > 0 {
+		w.presentDirty = r
+		for y := int(r.y); y < int(r.y+r.h); y++ {
+			start := (y*u.W + int(r.x)) * 4
+			end := start + int(r.w)*4
+			dimSpan(w.dimU[start:end], w.under[start:end], dim)
+		}
 	}
+	w.dimDirty = rect{}
 	return w.dimU
 }
 
 // dimCopy: dst = src darkened by a
 func dimCopy(dst, src []byte, W, H int, a float64) {
+	parallelRows(0, H, func(y0, y1 int) { dimSpan(dst[y0*W*4:y1*W*4], src[y0*W*4:y1*W*4], a) })
+}
+func dimSpan(d, sp []byte, a float64) {
 	k := uint32(clampF(1-a, 0, 1)*256 + .5)
-	parallelRows(0, H, func(y0, y1 int) {
-		d, sp := dst[y0*W*4:y1*W*4], src[y0*W*4:y1*W*4]
-		if k >= 256 {
-			copy(d, sp)
-			return
-		}
-		for i := 0; i+3 < len(d); i += 4 {
-			d[i] = byte(uint32(sp[i]) * k >> 8)
-			d[i+1] = byte(uint32(sp[i+1]) * k >> 8)
-			d[i+2] = byte(uint32(sp[i+2]) * k >> 8)
-		}
-	})
+	if k >= 256 {
+		copy(d, sp)
+		return
+	}
+	for i := 0; i+3 < len(d); i += 4 {
+		d[i] = byte(uint32(sp[i]) * k >> 8)
+		d[i+1] = byte(uint32(sp[i+1]) * k >> 8)
+		d[i+2] = byte(uint32(sp[i+2]) * k >> 8)
+		d[i+3] = sp[i+3]
+	}
 }
 
 // blitScaledFast: a premultiplied piece drawn into (x, y, w, h), bilinear in fixed point, faded by ga, over the cores
@@ -1771,14 +1791,10 @@ func (a *appUI) cfgPreviewPane(c *mCanvas, r rect, pk float64, live bool, ed EdS
 	// rendering: a thin bar along the picture's foot
 	pp, pon := a.smoothProg("cfgrend", float64(ed.PP)/100, ed.Rend == 1)
 	if u.rec {
-		w.h.f(pp)
+		w.h.f(pp, b2f(pon)*u.t)
 	}
 	if !c.NoDraw && pon {
-		bw := (vr.w - 28*s) * pp
-		c.fill([][]mPt{roundRect(vr.x+14*s, vr.y+vr.h-12*s, vr.w-28*s, 4*s, 2*s)}, solid(withA(c8(255, 255, 255, 255), .18)))
-		if bw > 1 {
-			c.fill([][]mPt{roundRect(vr.x+14*s, vr.y+vr.h-12*s, bw, 4*s, 2*s)}, linear(mPt{vr.x, 0}, mPt{vr.x + vr.w, 0}, accA(0, 1), accA(1, 1)))
-		}
+		u.progressTrack(c, rect{vr.x + 14*s, vr.y + vr.h - 12*s, vr.w - 28*s, 4 * s}, pp, true)
 	}
 	// the controls
 	// its own playback bar, under the picture
@@ -2214,7 +2230,7 @@ func (a *appUI) cfgStandIn(dst *mCanvas, box rect) {
 		f = max(3, int(math.Ceil(sigma/3)))
 	}
 	fw, fh := (u.W+f-1)/f, (u.H+f-1)/f
-	key := newH().f(float64(f), sigma, float64(w.underGen), float64(u.W), float64(u.H)).h
+	key := newH().f(float64(f), sigma, float64(w.pageGen), float64(u.W), float64(u.H)).h
 	every := .05 // (a page changing behind: 20 a second is plenty for a stand-in; while the window animates, a few - each costs a frame)
 	if w.moving {
 		every = .4

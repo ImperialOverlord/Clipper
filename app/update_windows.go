@@ -17,7 +17,6 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
-	"unsafe"
 )
 
 // ---- Settings > Check for updates: the newest release's .exe from GitHub. Already the same file: "up to date". Else it's
@@ -66,20 +65,35 @@ func fileSHA(p string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func askYesNo(text string) bool {
-	const mbYesNo, mbIconQ, mbTopmost, mbSetFg = 0x4, 0x20, 0x40000, 0x10000
-	r, _, _ := pMessageBoxW.Call(0, uintptr(unsafe.Pointer(u16(text))), uintptr(unsafe.Pointer(u16("Clipper update"))), mbYesNo|mbIconQ|mbTopmost|mbSetFg)
-	return r == 6 // IDYES
+func unusedUpdatePath(path, tag string) string {
+	stem := strings.TrimSuffix(path, filepath.Ext(path))
+	for n := 1; ; n++ {
+		label := tag
+		if n > 1 {
+			label += fmt.Sprintf(" %d", n)
+		}
+		candidate := stem + " (" + label + ").exe"
+		if _, err := os.Lstat(candidate); err != nil {
+			return candidate
+		}
+	}
 }
 
 func psQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 
-func checkUpdate(u *UI) {
+func checkUpdate(u *UI)        { runUpdate(u, false) }
+func startupUpdateCheck(u *UI) { time.Sleep(4 * time.Second); runUpdate(u, true) }
+func runUpdate(u *UI, startup bool) {
 	if !updBusy.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {
-		defer updBusy.Store(false)
+		defer func() {
+			updBusy.Store(false)
+			if u.eng.wake != nil {
+				u.eng.wake()
+			}
+		}()
 		fail := func(f string, a ...any) { setUpd(u, "Update: "+fmt.Sprintf(f, a...)) }
 		setUpd(u, "Checking for the newest release...")
 		self, err := os.Executable()
@@ -130,6 +144,19 @@ func checkUpdate(u *UI) {
 		}
 		if d := strings.TrimPrefix(strings.ToLower(as.Digest), "sha256:"); d != "" && d == cur {
 			setUpd(u, "Clipper is up to date ("+relName+").")
+			return
+		}
+		if startup && as.Digest == "" {
+			if st, err := os.Stat(self); err != nil || as.Size <= 0 || st.Size() == as.Size {
+				return
+			}
+		}
+		if !u.askUpdate(question{id: "update", title: "Update Clipper?", body: uReleaseLabel(relName) + " is available on GitHub. Clipper will download it and restart. Your theme and Liquid Glass settings will carry over.", no: "Not now", yes: "Download update"}) {
+			setUpd(u, "Update postponed.")
+			return
+		}
+		if filepath.Base(as.Name) != as.Name || !filepath.IsLocal(as.Name) {
+			fail("invalid release filename")
 			return
 		}
 		// download next to this file (same drive: the swap is a rename), checking it arrived whole
@@ -214,16 +241,14 @@ func checkUpdate(u *UI) {
 		target := filepath.Join(dir, as.Name)
 		old := self
 		if strings.EqualFold(target, self) {
-			old = strings.TrimSuffix(self, filepath.Ext(self)) + " (old).exe"
-			os.Remove(old)
+			old = unusedUpdatePath(self, "old")
 			if err := os.Rename(self, old); err != nil {
 				os.Remove(part)
 				fail("can't replace Clipper.exe (%v).", err)
 				return
 			}
 		} else if _, e := os.Stat(target); e == nil {
-			target = strings.TrimSuffix(target, filepath.Ext(target)) + " (new).exe"
-			os.Remove(target)
+			target = unusedUpdatePath(target, "new")
 		}
 		if err := os.Rename(part, target); err != nil {
 			if old != self {
@@ -233,11 +258,11 @@ func checkUpdate(u *UI) {
 			fail("can't place the new version (%v).", err)
 			return
 		}
-		del := askYesNo("Clipper " + relName + " is downloaded:\n" + target + "\n\nClipper will close and open the new version.\n\nDelete the old version?\n" + old)
+		del := u.askUpdate(question{id: "old", title: "Delete the old version?", body: filepath.Base(target) + " is ready. Clipper will restart either way.\nOld file: " + filepath.Base(old), no: "Keep old file", yes: "Delete old file"})
 		// once this Clipper has fully closed: open the new one, then (if asked) delete the old one
-		ps := "Wait-Process -Id " + fmt.Sprint(os.Getpid()) + " -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 400; Start-Process -FilePath " + psQuote(target)
+		ps := "Wait-Process -Id " + fmt.Sprint(os.Getpid()) + " -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 400; $new = Start-Process -PassThru -ErrorAction Stop -FilePath " + psQuote(target)
 		if del {
-			ps += "; Start-Sleep -Seconds 2; Remove-Item -LiteralPath " + psQuote(old) + " -Force -ErrorAction SilentlyContinue"
+			ps += "; Start-Sleep -Seconds 2; if (!$new.HasExited) { Remove-Item -LiteralPath " + psQuote(old) + " -Force -ErrorAction SilentlyContinue }"
 		}
 		cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps)
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000} // CREATE_NO_WINDOW
@@ -247,7 +272,6 @@ func checkUpdate(u *UI) {
 		}
 		setUpd(u, "Closing to open the new version...")
 		if w := theWin; w != nil {
-			w.saveRect()
 			trayRemove(w.hwnd)
 			pShowWindow.Call(w.hwnd, 0)
 		}
@@ -260,50 +284,9 @@ func checkUpdate(u *UI) {
 	}()
 }
 
-// startupUpdateCheck: once each time Clipper opens - a newer release asks whether to update (nothing is downloaded unless yes)
-func startupUpdateCheck(u *UI) {
-	time.Sleep(4 * time.Second) // (after the window is up and the engine started)
-	self, err := os.Executable()
-	if err != nil {
-		return
+func uReleaseLabel(s string) string {
+	if s = strings.Join(strings.Fields(s), " "); s == "" || len(s) > 80 {
+		return "A new Clipper release"
 	}
-	if p, e := filepath.EvalSymlinks(self); e == nil {
-		self = p
-	}
-	cli := &http.Client{Timeout: 15 * time.Second}
-	req, _ := http.NewRequest("GET", "https://api.github.com/repos/"+updRepo+"/releases/latest", nil)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "Clipper-updater")
-	resp, err := cli.Do(req)
-	if err != nil {
-		return // offline: quietly nothing
-	}
-	var rel ghRelease
-	err = json.NewDecoder(resp.Body).Decode(&rel)
-	resp.Body.Close()
-	if resp.StatusCode != 200 || err != nil {
-		return
-	}
-	for _, a := range rel.Assets {
-		if !strings.HasSuffix(strings.ToLower(a.Name), ".exe") {
-			continue
-		}
-		newer := false
-		if d := strings.TrimPrefix(strings.ToLower(a.Digest), "sha256:"); d != "" {
-			cur, e := fileSHA(self)
-			newer = e == nil && d != cur
-		} else if st, e := os.Stat(self); e == nil {
-			newer = a.Size > 0 && a.Size != st.Size() // (no checksum on the release: a different size is a different file)
-		}
-		if newer {
-			name := rel.Name
-			if name == "" {
-				name = rel.TagName
-			}
-			if askYesNo("A newer Clipper is available (" + name + ").\n\nUpdate now? Clipper downloads it, closes and opens the new version.") {
-				checkUpdate(u)
-			}
-		}
-		return
-	}
+	return s
 }

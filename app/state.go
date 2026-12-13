@@ -55,31 +55,32 @@ type Track struct {
 }
 
 type EdState struct {
-	A    int     `json:"a"`
-	ID   int     `json:"id"`
-	Path string  `json:"p"`
-	Dur  float64 `json:"d"`
-	R    float64 `json:"r"`
-	FPS  int     `json:"fps"`
-	Pos  int     `json:"pos"`
-	N    int     `json:"n"`
-	In   float64 `json:"in"`
-	Out  float64 `json:"out"`
-	Play int     `json:"pl"`
-	Q    int     `json:"q"`
-	Rend int     `json:"rn"`
-	PP   int     `json:"pp"`
-	Load int     `json:"ld"`
-	GD   int     `json:"gd"`
-	GT   int     `json:"gt"`
-	WL   int     `json:"wl"`
-	TS   int     `json:"ts"`
-	PV0  float64 `json:"pv0"`
-	PV1  float64 `json:"pv1"`
-	Tr   []Track `json:"tr"`
-	Msg  string  `json:"msg"`
-	H0   string  `json:"h0"`
-	H1   string  `json:"h1"`
+	CustomName, Suggested string
+	A                     int     `json:"a"`
+	ID                    int     `json:"id"`
+	Path                  string  `json:"p"`
+	Dur                   float64 `json:"d"`
+	R                     float64 `json:"r"`
+	FPS                   int     `json:"fps"`
+	Pos                   int     `json:"pos"`
+	N                     int     `json:"n"`
+	In                    float64 `json:"in"`
+	Out                   float64 `json:"out"`
+	Play                  int     `json:"pl"`
+	Q                     int     `json:"q"`
+	Rend                  int     `json:"rn"`
+	PP                    int     `json:"pp"`
+	Load                  int     `json:"ld"`
+	GD                    int     `json:"gd"`
+	GT                    int     `json:"gt"`
+	WL                    int     `json:"wl"`
+	TS                    int     `json:"ts"`
+	PV0                   float64 `json:"pv0"`
+	PV1                   float64 `json:"pv1"`
+	Tr                    []Track `json:"tr"`
+	Msg                   string  `json:"msg"`
+	H0                    string  `json:"h0"`
+	H1                    string  `json:"h1"`
 }
 
 type LibItem struct {

@@ -21,6 +21,7 @@ type Frame struct {
 }
 
 type Engine struct {
+	links          sharing
 	st             *EngineState
 	out            chan string
 	wake           func() // nudges the UI loop (a new state or picture)
@@ -36,6 +37,8 @@ type Engine struct {
 
 func newEngine(wake func()) *Engine {
 	e := &Engine{st: newEngineState(), out: make(chan string, 4096), wake: wake}
+	e.links.send = e.links.uploadClip
+	e.links.copy = copyShareLink
 	return e
 }
 
