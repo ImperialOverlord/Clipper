@@ -824,7 +824,8 @@ func (a *appUI) cfgFrost(dst *mCanvas, box, at rect, alpha float64) {
 	_ = moving
 	// dragged by its title: the glass made at half size from a half-size copy of what's behind (a quarter of the work, every
 	// frame), laid on twice as big; the full glass again once it's let go
-	dragging := w.grabbing == "cfg:hdr" && !sizing
+	// (off: the half-size glass looked low quality while dragging - the full glass is made for every position instead)
+	dragging := halfGlassDrag && w.grabbing == "cfg:hdr" && !sizing
 	if dragging && key != w.frKey {
 		if len(w.half) == 0 || w.halfGen != w.underGen || w.halfW != u.W/2 || w.halfH != u.H/2 {
 			w.halfW, w.halfH, w.halfGen = u.W/2, u.H/2, w.underGen
@@ -1162,6 +1163,7 @@ func (a *appUI) cfgInput() {
 	u := a.u
 	w := a.cfg
 	s := u.s
+	u.overlayGrab = w.grabbing != "" && u.down
 	if u.ev == nil || w.closing {
 		return
 	}
@@ -2390,3 +2392,6 @@ func (a *appUI) cfgReset(i int) {
 	w.checkT = -10 // (look for the new file at once)
 	a.u.changed = true
 }
+
+// halfGlassDrag: the floating config's glass at half size while it's dragged (cheaper, but visibly softer)
+const halfGlassDrag = false

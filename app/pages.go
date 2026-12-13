@@ -856,7 +856,7 @@ func (a *appUI) inspector(c *mCanvas, r rect, ed EdState) {
 			a.openConfig()
 		}
 		y += 42 * s
-		// the switches (Auto blur covers dynamic blur, the camera model, never showing blocks, frame timing and the sharp HUD
+		// the switches (Auto config covers Dynamic config; Auto blur covers the camera model, never showing blocks, frame timing and the sharp HUD
 		// in their automatic modes: no switches of their own)
 		for _, id := range []int{IDC_AUTOCFG, IDC_AUTO} {   // (drag lock and the pixel debug view: in the config; AV1: under Export)
 			a.cToggle(c, id, rect{x, y, w, 32 * s}, "")
@@ -1030,12 +1030,10 @@ func (a *appUI) live(c *mCanvas, r rect) {
 	if hint != "" && run && f != nil && u.set.LiveMs >= 0 {
 		hint = ""
 	}
-	a.liveView(c, vr, f, name, hint)
-	if run && strings.HasPrefix(it.Note, "Blur done") && !c.NoDraw { // the blur is finished, the file is being written: say so over the picture
-		tr := rect{vr.x + vr.w/2 - 150*s, vr.y + vr.h/2 - 22*s, 300 * s, 44 * s}
-		c.fill([][]mPt{roundRect(tr.x, tr.y, tr.w, tr.h, 12*s)}, solid(rgb(0, 0, 0, .66)))
-		u.textC(c, tr, "Blur done - exporting...", 16, textC(), true)
+	if run && strings.HasPrefix(it.Note, "Blur done") { // the blur is finished, the file is being written: the view goes blank and says so
+		f, hint = nil, "Blur done - exporting..."
 	}
+	a.liveView(c, vr, f, name, hint)
 	// the bar (or the numbers, as the classic window shows them)
 	p := 0.0
 	if run {
@@ -1387,6 +1385,9 @@ func (a *appUI) library(c *mCanvas, r rect) {
 		}
 		return float64((len(lib.Items)+cols-1)/cols) * (ch + 14*s)
 	})
+	if mq.on && mq.moved { // the whole grid repaints while the box changes (else only the cards whose selection changed did)
+		u.mark("lib:mq", inner, math.Float64bits(box.x)^math.Float64bits(box.y)*3^math.Float64bits(box.w)*7^math.Float64bits(box.h)*13)
+	}
 	if mq.on && mq.moved && !c.NoDraw { // the box: the theme's glass, tinted with the accent
 		b := rect{math.Max(box.x, inner.x), math.Max(box.y, inner.y), 0, 0}
 		b.w = math.Min(box.x+box.w, inner.x+inner.w) - b.x

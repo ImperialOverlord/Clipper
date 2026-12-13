@@ -43,7 +43,11 @@ func (e *Engine) Send(f ...string) {
 	default: // full (the engine is stuck): drop rather than ever block the UI
 	}
 }
-func (e *Engine) Click(id int) { e.Send("click", strconv.Itoa(id)) }
+// allowFgHook: lets a window the engine opens (Explorer for Show in folder) come to the front - only this process, which the
+// user just clicked, may hand that right on (set on Windows)
+var allowFgHook = func() {}
+
+func (e *Engine) Click(id int) { allowFgHook(); e.Send("click", strconv.Itoa(id)) }
 func (e *Engine) Set(id int, v string) {
 	e.st.setPending(id, v)
 	e.Send("set", strconv.Itoa(id), v)

@@ -427,6 +427,9 @@ func (a *appUI) customEditor(c *mCanvas, r rect, ct *CustomTheme) float64 {
 	h := 34 * s
 	lw := 90 * s
 	u.mark("ce:lbl", rect{r.x, y, r.w, h}, newH().s(ct.Name, ct.Base).h)
+	u.piece(c, rect{r.x, y, r.w, h}) // the whole row rises as one piece of the page intro (its labels showed before it came in)
+	u.noPiece++
+	defer func() { u.noPiece-- }()
 	if !c.NoDraw {
 		u.textAt(c, r.x+4*s, y+h/2, "Name", 13, muted(), false)
 	}

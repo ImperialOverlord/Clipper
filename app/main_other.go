@@ -634,7 +634,7 @@ func sample(e *Engine) {
 	ctl(IDC_CLIP, "b", "Save clip now")
 	ctl(IDC_CFGSEL, "c", "", "s", 0, "o", []string{"Config 1: 180 fps, 50% shutter", "Config 2", "Config 3"})
 	ctl(IDC_AUTO, "k", "Auto blur (best quality, slow)", "k", 0)
-	ctl(IDC_DYNBLUR, "k", "Dynamic blur", "k", 1)
+	ctl(IDC_DYNBLUR, "k", "Dynamic config", "k", 1)
 	ctl(IDC_NOWDATE, "k", "Date exports now", "k", 1)
 	ctl(IDC_CAMAUTO, "c", "", "s", 2, "o", []string{"Off", "On", "Auto"})
 	ctl(IDC_NOBLOCKS, "c", "", "s", 0, "o", []string{"Auto", "On", "Off"})

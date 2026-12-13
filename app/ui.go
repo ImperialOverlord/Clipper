@@ -164,6 +164,7 @@ type UI struct {
 	anim                     map[string]float64
 	animF                    map[string]uint64 // the frame each eased value last moved in (several layout passes per frame move it once)
 	frameNo                  uint64
+	overlayGrab              bool // the floating config is being dragged or resized: nothing under it presses
 	ambient                  bool // only slow ambient motion (the recording light): a lower frame rate is plenty
 	resizing                 bool // the window is being resized: glass in its quick form until it stops
 	frameStart               time.Time
@@ -909,11 +910,11 @@ func (u *UI) btn(c *mCanvas, id string, r rect, label string, style int, enabled
 	// glass button: a press squishes it (110 ms in, 520 ms OutBack 2.6 back) and sends a ripple from the
 	// pointer; it glows for a moment after
 	fx := u.fxOf(id, 950)
-	if enabled && u.pressedNow(id) {
+	if enabled && u.pressedNow(id) && !u.overlayGrab {
 		fx.trigger(u.mx, u.my, u.t)
 	}
 	sq := 0.0
-	if enabled && u.pressed(id) {
+	if enabled && u.pressed(id) && !u.overlayGrab {
 		sq = u.tween(id+"#sq", 1, 110, curveCubic)
 	} else {
 		sq = u.tween(id+"#sq", 0, 520, curveBack26)
@@ -1836,6 +1837,7 @@ func fmtF(v float64, prec int) string {
 type tween struct {
 	from, to, t0, dur float64
 	curve             int
+	seen              uint64 // the last frame it was asked for
 }
 
 const (
@@ -1885,6 +1887,16 @@ func (u *UI) tween(key string, target, ms float64, curve int) float64 {
 	}
 	if u.warming { // an idle pre-draw of another page never moves anything (it made the tab pill wander)
 		return cur
+	}
+	if u.rec {
+		// a thing that wasn't on screen last frame (another page, before a theme change) shows its value at once: it never
+		// springs from a stale one when its page comes back (switches bounced after a theme change)
+		gone := tw.seen+2 < u.frameNo
+		tw.seen = u.frameNo
+		if gone && target != tw.to {
+			tw.from, tw.to, tw.dur = target, target, 0
+			return target
+		}
 	}
 	if target != tw.to {
 		k := speedOf(u.set.Glass.Motion)

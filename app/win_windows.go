@@ -756,3 +756,5 @@ func utf16From(s string) []uint16 {
 	}
 	return r
 }
+
+func init() { allowFgHook = func() { pAllowSetFg.Call(uintptr(0xFFFFFFFF)) } } // ASFW_ANY
