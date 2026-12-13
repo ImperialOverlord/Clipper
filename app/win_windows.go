@@ -222,6 +222,7 @@ func runWindow(u *UI, e *Engine) {
 		}
 	}
 	theWin = w
+	go startupUpdateCheck(w.ui) // every start: a newer release asks to update
 	loadFonts(u)
 	u.onTheme = w.applyDWM
 	w.applyDWM()

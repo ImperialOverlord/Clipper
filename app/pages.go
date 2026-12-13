@@ -1898,6 +1898,13 @@ func (a *appUI) settings(c *mCanvas, r rect) {
 				u.openFolder(filepath.Dir(settingsPath()))
 			}
 			y += 46 * s
+			if u.btn(c, "set:update", rect{x, y, w, 36 * s}, "Check for updates", stGlass, !updBusy.Load(), "Gets the newest Clipper release from GitHub. If it's newer, it's downloaded next to this one, Clipper closes and opens it, and you can have the old version deleted.") {
+				checkUpdate(u)
+			}
+			y += 46 * s
+			if m := updMsg(); m != "" {
+				y += a.hintLine(c, "set:updmsg", x, y, w, m)
+			}
 			y += a.hintLine(c, "set:about", x, y, w, "Everything Clipper records, blends and exports runs in its engine, which restarts by itself if it ever stops. Settings are kept in "+settingsPath())
 			return y - y0
 		})
