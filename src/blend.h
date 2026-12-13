@@ -2185,6 +2185,14 @@ struct BlendRun {
                   const auto& sm = curd.samples[(size_t)sampleAt[f]];
                   int si = -1; for (size_t q = 0; q < curd.shapes.size(); q++) if (curd.shapes[q].id == sm.shape) { si = (int)q; break; }
                   if (!sm.vis || si < 0 || !spriteBufs[(size_t)si]) continue;
+                  // a pointer "found" far from where Windows says the mouse is (a game that hid it - Minecraft - leaves Windows
+                  // reporting it shown; the search for its picture then matched flowers and leaves): not the pointer, nothing drawn
+                  if (sm.lx != INT32_MIN) {
+                      const int d = std::abs(sm.x - sm.lx) + std::abs(sm.y - sm.ly);
+                      // (the mouse held still by the game - at the screen's centre - while a "pointer" wanders: the same)
+                      bool still = false; if (f && sampleAt[f - 1] >= 0) { const auto& pm = curd.samples[(size_t)sampleAt[f - 1]]; still = pm.lx == sm.lx && pm.ly == sm.ly; }
+                      if (d > 160 || (still && d > 24)) continue;
+                  }
                   ic_cursor& c = drawn[f]; c.vis = 1;
                   c.x = (float)std::floor(curd.dstX + sm.x * (double)curd.dstW / curd.srcW + 0.5);
                   c.y = (float)std::floor(curd.dstY + sm.y * (double)curd.dstH / curd.srcH + 0.5);
