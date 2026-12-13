@@ -1,7 +1,22 @@
-Copyright (c) 2026 imperialoverlordofficial. All rights reserved.
+Clipper - Copyright (c) 2026 imperialoverlordofficial. All rights reserved.
 
-This source code is published for viewing only. No permission is granted to copy,
-modify, distribute, sublicense or sell this software or any part of it, or to use
-it in other projects, without prior written permission from the author.
+This is proprietary software. It is not open source. The source code is published for viewing only.
 
-Downloading and running the official release of Clipper for personal use is allowed.
+What you may do:
+  - View the source code and documentation.
+  - Download and run the official release of Clipper for your own personal use.
+
+What you may NOT do without prior written permission from the copyright holder:
+  1. Copy, modify, build, distribute, sublicense, sell or publish Clipper, its source code, or any part or modified
+     version of it, or use any of it in other projects.
+  2. Use Clipper's source code, its README, or any of its documentation or explanations of how Clipper works
+     (including its descriptions of the motion search, artifact handling, blur, HUD, pointer, recording and user
+     interface methods) to build, train, document or market another application, service or product, or a clone of
+     Clipper, whether or not any code is copied.
+  3. Remove or change this notice or the credits.
+
+The parts made by others keep their own licences, listed in README.md under "Licenses and credits"
+(NVIDIA's MIT-licensed NVENC headers; the Blur config format by f0e).
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING FROM THE SOFTWARE OR ITS USE.

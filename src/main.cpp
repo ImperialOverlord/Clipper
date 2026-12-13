@@ -152,14 +152,15 @@ struct Settings {
     bool audioPcm = false; // false = FLAC (lossless, small), true = PCM (lossless, plays everywhere)   // keep the video buffer in a temp file instead of process RAM
     int blurCfg = 1;       // which of the 3 Blur configs frame blending uses
     bool fpsMode = false;  // FPS game: camera model always on (first-person turns)
-    bool autoBlur = false; // auto blur: best quality settings, slow
-    bool dynBlur = true;   // dynamic blur: each output frame only as much blur as its motion needs (no gap)
+    bool autoBlur = true;  // auto blur: best quality settings, slow (on by default)
+    int rev = 0;           // which settings upgrade has run
+    bool dynBlur = true;   // dynamic config: each output frame only as much blur as its motion needs (no gap)
     int camMode = 1;      // camera model: 0 off, 1 auto, 2 on
     int noBlocks = 1;     // "Never show blocks": 0 off, 1 auto, 2 on (InterpEngine::smoothK)
     double customMb = 25; // the Custom size (MB)
     bool nowDate = true;  // exports dated when they were made (off: the original's dates, stampLikeOriginal)
     bool dragLock = true, evenTiming = true, hudSharp = true, linLight = false;   // the Clipper switches (second page under Blur)
-    bool autoConfig = false; // auto config: blur amount, interpolated fps, dedup worked out from each clip
+    bool autoConfig = true;  // auto config: blur amount, interpolated fps, dedup worked out from each clip
     bool pathDebug = false;  // debug view: tint every pixel by how it was drawn
     bool av1 = false;        // blended clips as AV1 (RTX 40+), else HEVC
     bool h264 = false;       // record H.264 instead of HEVC (older AMD / Intel encoders keep up better at high fps)
@@ -189,10 +190,14 @@ static void loadSettings(Settings& s) {
     s.audioPcm = I(L"audio_pcm", 0) != 0;
     s.deleteOriginals = I(L"delete_originals", 0) != 0;
     s.blurCfg = std::min(3, std::max(1, I(L"blur_config", 1)));
-    s.fpsMode = I(L"fps_mode", 0) != 0; s.autoBlur = I(L"auto_blur", 0) != 0; s.dynBlur = I(L"dynamic_blur", 1) != 0; s.camMode = std::max(0, std::min(2, I(L"cam_model", 1))); s.noBlocks = std::max(0, std::min(2, I(L"no_blocks", 1))); s.nowDate = I(L"export_now_date", 1) != 0; s.dragLock = I(L"drag_lock", 1) != 0; s.evenTiming = I(L"even_timing", 1) != 0; s.hudSharp = I(L"hud_sharp", 1) != 0; s.linLight = I(L"linear_light", 0) != 0; s.autoConfig = I(L"auto_config", 0) != 0; s.pathDebug = I(L"path_debug", 0) != 0; s.av1 = I(L"av1_output", 0) != 0; s.h264 = I(L"rec_h264", 0) != 0; s.watchOn = I(L"watch_on", 0) != 0; s.outPreset = I(L"out_preset2", -1);
+    s.fpsMode = I(L"fps_mode", 0) != 0; s.autoBlur = I(L"auto_blur", 1) != 0; s.dynBlur = I(L"dynamic_blur", 1) != 0; s.camMode = std::max(0, std::min(2, I(L"cam_model", 1))); s.noBlocks = std::max(0, std::min(2, I(L"no_blocks", 1))); s.nowDate = I(L"export_now_date", 1) != 0; s.dragLock = I(L"drag_lock", 1) != 0; s.evenTiming = I(L"even_timing", 1) != 0; s.hudSharp = I(L"hud_sharp", 1) != 0; s.linLight = I(L"linear_light", 0) != 0; s.autoConfig = I(L"auto_config", 1) != 0; s.pathDebug = I(L"path_debug", 0) != 0; s.av1 = I(L"av1_output", 0) != 0; s.h264 = I(L"rec_h264", 0) != 0; s.watchOn = I(L"watch_on", 0) != 0; s.outPreset = I(L"out_preset2", -1);
     if (s.outPreset < 0) { const int o = I(L"out_preset", 0); s.outPreset = o == 3 ? 4 : o == 4 ? 3 : o; }   // (older order: 500 MB came before 100 MB)
     { const int cm = I(L"custom_mb", 25); s.customMb = std::max(1, std::min(4000, cm)); } s.copyDone = I(L"copy_when_done", 0) != 0; s.export4k = I(L"export_4k", 0) != 0; s.ftypeOn = I(L"file_type_on", 0) != 0; s.ftype = std::max(0, std::min(4, I(L"file_type", 0))); s.trackWavs = I(L"track_wavs", 0) != 0; s.resolveKey = (WORD)I(L"resolve_key", 0); s.recordKey = (WORD)I(L"record_key", 0);
     s.clipping = I(L"clipping", 1) != 0;
+    // upgrading from a build before Auto blur really worked (its switch was ignored, so whatever it was set to meant nothing):
+    // once, Auto blur and Auto config are switched on - every install blurs the same way from here on
+    s.rev = I(L"settings_rev", 0);
+    if (s.rev < 2) { s.autoBlur = true; s.autoConfig = true; s.rev = 2; }
     s.capMethod = I(L"capture_method", 0) == 1 ? 1 : 0;
     PWSTR vid = nullptr; std::wstring def;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Videos, 0, nullptr, &vid))) { def = std::wstring(vid) + L"\\Clips"; CoTaskMemFree(vid); }
@@ -211,7 +216,7 @@ static void saveSettings(const Settings& s) {
     W(L"clip_seconds", fmt(L"%d", s.clipSec)); W(L"hotkey", fmt(L"%d", s.hotkey)); W(L"save_dir", s.dir);
     W(L"show_cursor", s.cursor ? L"1" : L"0"); W(L"rate_control", fmt(L"%d", s.rc)); W(L"cq", fmt(L"%d", s.cq)); W(L"buffer_temp_file", s.diskBuf ? L"1" : L"0"); W(L"audio_pcm", s.audioPcm ? L"1" : L"0"); W(L"delete_originals", s.deleteOriginals ? L"1" : L"0");
     W(L"blur_config", fmt(L"%d", s.blurCfg));
-    W(L"fps_mode", s.fpsMode ? L"1" : L"0"); W(L"auto_blur", s.autoBlur ? L"1" : L"0"); W(L"dynamic_blur", s.dynBlur ? L"1" : L"0"); W(L"cam_model", fmt(L"%d", s.camMode)); W(L"no_blocks", fmt(L"%d", s.noBlocks)); W(L"export_now_date", s.nowDate ? L"1" : L"0"); W(L"drag_lock", s.dragLock ? L"1" : L"0"); W(L"even_timing", s.evenTiming ? L"1" : L"0"); W(L"hud_sharp", s.hudSharp ? L"1" : L"0"); W(L"linear_light", s.linLight ? L"1" : L"0"); W(L"auto_config", s.autoConfig ? L"1" : L"0"); W(L"path_debug", s.pathDebug ? L"1" : L"0"); W(L"av1_output", s.av1 ? L"1" : L"0"); W(L"rec_h264", s.h264 ? L"1" : L"0"); W(L"watch_on", s.watchOn ? L"1" : L"0"); W(L"out_preset2", fmt(L"%d", s.outPreset)); W(L"custom_mb", fmt(L"%d", (int)std::lround(s.customMb))); W(L"copy_when_done", s.copyDone ? L"1" : L"0"); W(L"export_4k", s.export4k ? L"1" : L"0"); W(L"file_type_on", s.ftypeOn ? L"1" : L"0"); W(L"file_type", fmt(L"%d", s.ftype)); W(L"track_wavs", s.trackWavs ? L"1" : L"0"); W(L"resolve_key", fmt(L"%d", s.resolveKey)); W(L"record_key", fmt(L"%d", s.recordKey)); W(L"watch_dir", s.watchDir); W(L"capture_method", s.capMethod ? L"1" : L"0");
+    W(L"fps_mode", s.fpsMode ? L"1" : L"0"); W(L"auto_blur", s.autoBlur ? L"1" : L"0"); W(L"settings_rev", fmt(L"%d", s.rev)); W(L"dynamic_blur", s.dynBlur ? L"1" : L"0"); W(L"cam_model", fmt(L"%d", s.camMode)); W(L"no_blocks", fmt(L"%d", s.noBlocks)); W(L"export_now_date", s.nowDate ? L"1" : L"0"); W(L"drag_lock", s.dragLock ? L"1" : L"0"); W(L"even_timing", s.evenTiming ? L"1" : L"0"); W(L"hud_sharp", s.hudSharp ? L"1" : L"0"); W(L"linear_light", s.linLight ? L"1" : L"0"); W(L"auto_config", s.autoConfig ? L"1" : L"0"); W(L"path_debug", s.pathDebug ? L"1" : L"0"); W(L"av1_output", s.av1 ? L"1" : L"0"); W(L"rec_h264", s.h264 ? L"1" : L"0"); W(L"watch_on", s.watchOn ? L"1" : L"0"); W(L"out_preset2", fmt(L"%d", s.outPreset)); W(L"custom_mb", fmt(L"%d", (int)std::lround(s.customMb))); W(L"copy_when_done", s.copyDone ? L"1" : L"0"); W(L"export_4k", s.export4k ? L"1" : L"0"); W(L"file_type_on", s.ftypeOn ? L"1" : L"0"); W(L"file_type", fmt(L"%d", s.ftype)); W(L"track_wavs", s.trackWavs ? L"1" : L"0"); W(L"resolve_key", fmt(L"%d", s.resolveKey)); W(L"record_key", fmt(L"%d", s.recordKey)); W(L"watch_dir", s.watchDir); W(L"capture_method", s.capMethod ? L"1" : L"0");
     W(L"clipping", s.clipping ? L"1" : L"0");
     W(L"track_count", fmt(L"%d", (int)s.tracks.size()));
     for (size_t i = 0; i < s.tracks.size(); i++) { W(fmt(L"track%d", (int)i).c_str(), s.tracks[i]); if (i < s.trackMono.size() && s.trackMono[i]) W(fmt(L"track%d_mono", (int)i).c_str(), L"1"); }
@@ -2504,6 +2509,9 @@ static void showInFolderAsync(const std::vector<std::wstring>& files) {
         AllowSetForegroundWindow(ASFW_ANY);
         if (!showInFolderNow(files) && !files.empty())
             ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + files[0] + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+        // the shell finishes the job through this thread's apartment (it starts Explorer's window first when none is open):
+        // pump its messages a few seconds before letting go, or the first press after starting got lost
+        for (DWORD t0 = GetTickCount(); GetTickCount() - t0 < 4000;) { MSG m; while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); } Sleep(15); }
         if (SUCCEEDED(ci)) CoUninitialize();
     }).detach();
 }
@@ -2680,10 +2688,11 @@ static bool makeBlendCfg(const BlendOpts& o, bool trimmed, BlendCfg& c, std::wst
     c.autoBlur = o.autoBlur;
     c.fps = false;                                                   // the camera model stays on Auto (it decides from the clip: a desktop
                                                                      // recording's mouse is not a camera - forced on, it turned window drags into layered copies)
-    // Auto blur decides these itself, each in its own automatic mode (no switches): dynamic blur, the camera model on Auto,
+    // Auto blur decides these itself, each in its own automatic mode (no switches): the camera model on Auto,
     // "Never show blocks" on Auto, frame timing from the motion (it only acts where it helps), sharp HUD. Without Auto blur:
     // plain Blur-style blending (camera model still on Auto, even timing, blended HUD, one blur amount, detailed motion)
-    c.dynamicBlur = o.autoBlur; c.camMode = 1; c.noBlocks = o.autoBlur ? 1 : 0; c.dragLock = bset.dragLock; c.evenTiming = !o.autoBlur; c.hudSharp = true; c.linLight = bset.linearLight > 0; c.autoConfig = o.autoConfig; c.pathDebug = bset.pathDebug; c.av1 = o.av1;   // (drag lock and the pixel debug view: config keys now, no switches)
+    c.dynamicBlur = o.autoConfig;   // Dynamic config: part of Auto config (it picks each frame's blur amount - a config setting), so Auto blur works with your own config too
+    c.camMode = 1; c.noBlocks = o.autoBlur ? 1 : 0; c.dragLock = bset.dragLock; c.evenTiming = !o.autoBlur; c.hudSharp = true; c.linLight = bset.linearLight > 0; c.autoConfig = o.autoConfig; c.pathDebug = bset.pathDebug; c.av1 = o.av1;   // (drag lock and the pixel debug view: config keys now, no switches)
     std::vector<std::wstring> parts;
     if (o.autoBlur) parts.push_back(L"auto blur");
     if (o.autoConfig) parts.push_back(L"auto config");
@@ -4115,9 +4124,9 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             g_set.fpsMode = SendMessageW(H(IDC_HQ), BM_GETCHECK, 0, 0) == BST_CHECKED;
             g_set.autoBlur = SendMessageW(H(IDC_AUTO), BM_GETCHECK, 0, 0) == BST_CHECKED;
             g_set.autoConfig = SendMessageW(H(IDC_AUTOCFG), BM_GETCHECK, 0, 0) == BST_CHECKED; saveSettings(g_set); syncOpts();
-            if (LOWORD(wp) == IDC_AUTOCFG) status(g_set.autoConfig ? L"Auto config on: each clip is analyzed first (frame rate, size, how fast things move, repeated frames, UI), and the blur amount, interpolated fps and deduplication are set from that. Output fps, weighting, HUD and encoder stay as your Blur config says. The settings used are shown when it's done. Output: \"... (auto config).mkv\"."
+            if (LOWORD(wp) == IDC_AUTOCFG) status(g_set.autoConfig ? L"Auto config on: each clip is analyzed first (frame rate, size, how fast things move, repeated frames, UI), and the blur amount, interpolated fps and deduplication are set from that, plus Dynamic config (each output frame gets just the blur its motion needs - never a gap). Output fps, weighting, HUD and encoder stay as your Blur config says. The settings used are shown when it's done. Output: \"... (auto config).mkv\"."
                                                            : L"Auto config off: blur amount and interpolated fps from your Blur config.");
-            else if (LOWORD(wp) == IDC_AUTO) status(g_set.autoBlur ? L"Auto blur on: best quality, everything automatic - dynamic blur, per-pixel motion, camera turns from the picture and the recorded mouse, no blocks in fast moments, motion-based frame timing, sharp HUD. Slower. Output: \"... (auto blur).mkv\"."
+            else if (LOWORD(wp) == IDC_AUTO) status(g_set.autoBlur ? L"Auto blur on: best quality, everything automatic - per-pixel motion, camera turns from the picture and the recorded mouse, no blocks in fast moments, motion-based frame timing, sharp HUD. Slower. Output: \"... (auto blur).mkv\"."
                                                        : L"Auto blur off: normal blending speed.");
             else status(g_set.fpsMode ? L"FPS game on: first-person camera turns are modelled (the edges move faster than the middle), at every frame rate, using the recorded mouse too."
                                       : L"FPS game off: camera model only for 60 fps-ish clips.");
@@ -4142,7 +4151,7 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case IDC_DYNBLUR:
             g_set.dynBlur = SendMessageW(H(IDC_DYNBLUR), BM_GETCHECK, 0, 0) == BST_CHECKED; saveSettings(g_set); syncOpts();
-            status(g_set.dynBlur ? L"Dynamic blur on: each output frame gets just the blur its motion needs - fast motion the full frame time (never a gap at any output fps or speed), slow motion stays sharp." : L"Dynamic blur off: every frame gets the config's blur amount.");
+            status(g_set.dynBlur ? L"Dynamic config on: each output frame gets just the blur its motion needs - fast motion the full frame time (never a gap at any output fps or speed), slow motion stays sharp." : L"Dynamic blur off: every frame gets the config's blur amount.");
             break;
         case IDC_PATHDBG:
             g_set.pathDebug = SendMessageW(H(IDC_PATHDBG), BM_GETCHECK, 0, 0) == BST_CHECKED; saveSettings(g_set); syncOpts();
@@ -4428,9 +4437,9 @@ static void buildUI() {
     tip(cs, L"Which of your 3 Blur configs is used (blur amount, output fps, weighting, interpolation, encoder quality...). Keep different setups in each, e.g. one per game.");
     tip(ctl(L"BUTTON", L"Edit config...", B, bx + 114, GY + 20, 110, 26, IDC_BLURCFG), L"Opens the selected Blur config file (Blur's own format) in Notepad. Save it, then press Preview blur (P) to see the change.");
     int cy = GY + 54;
-    tip(ctl(L"BUTTON", L"Auto config", C, bx + 12, cy, 212, 22, IDC_AUTOCFG), L"Analyzes each clip first (how fast things move, repeated frames, UI, mouse data) and sets the blur amount, interpolated fps and deduplication from that. Output fps, weighting, HUD and encoder stay as your config says."); cy += 24;
-    tip(ctl(L"BUTTON", L"Auto blur (best quality, slow)", C, bx + 12, cy, 212, 22, IDC_AUTO), L"Best quality, slower. Everything automatic: dynamic blur (each frame just the blur its motion needs, never a gap), per-pixel motion, the camera model wherever the picture or your mouse shows a turn, never showing blocks in fast moments, frame timing from the motion, a sharp HUD, more candidate motions at every edge, twice the samples and sharp detail."); cy += 24;
-    tip(ctl(L"BUTTON", L"Dynamic blur", C, bx + 12, cy, 212, 22, IDC_DYNBLUR), L"Each output frame gets just the blur its motion needs: fast motion the full frame time, so there's never a gap between frames at any output fps or speed; slow motion stays sharp."); cy += 24;
+    tip(ctl(L"BUTTON", L"Auto config", C, bx + 12, cy, 212, 22, IDC_AUTOCFG), L"Analyzes each clip first (how fast things move, repeated frames, UI, mouse data) and sets the blur amount, interpolated fps and deduplication from that, plus Dynamic config (each frame just the blur its motion needs, never a gap). Output fps, weighting, HUD and encoder stay as your config says."); cy += 24;
+    tip(ctl(L"BUTTON", L"Auto blur (best quality, slow)", C, bx + 12, cy, 212, 22, IDC_AUTO), L"Best quality, slower. Everything automatic: per-pixel motion, the camera model wherever the picture or your mouse shows a turn, never showing blocks in fast moments, frame timing from the motion, a sharp HUD, more candidate motions at every edge, twice the samples and sharp detail."); cy += 24;
+    tip(ctl(L"BUTTON", L"Dynamic config", C, bx + 12, cy, 212, 22, IDC_DYNBLUR), L"Each output frame gets just the blur its motion needs: fast motion the full frame time, so there's never a gap between frames at any output fps or speed; slow motion stays sharp."); cy += 24;
     tip(ctl(L"BUTTON", L"FPS game (camera turns)", C, bx + 12, cy, 212, 22, IDC_HQ), L"First-person games: models camera turns (the edges move faster than the middle) at every frame rate, and uses the recorded mouse movement. Off: the model still runs on its own for clips at 100 fps or below."); cy += 24;
     tip(ctl(L"BUTTON", L"AV1 (smaller files)", C, bx + 12, cy, 212, 22, IDC_AV1), L"Encodes full-quality exports as AV1 instead of HEVC: noticeably smaller at the same quality. Needs an NVIDIA RTX 40-series or newer (other GPUs use HEVC). Discord sizes are always H.264 MP4."); cy += 24;
     // the Clipper switches (the app shows them on a second page under Blur; here off-screen, the app draws its own)

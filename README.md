@@ -106,7 +106,7 @@ of its file at once.
 - **Audio tracks:** keep or leave out each track, and make it mono in the export.
 - **Export:** size (with a Custom size slider), file type, 4K, AV1 (smaller files, RTX 40-series and newer), copy when done,
   date exports now, delete original after export.
-- **Blur now**, **Add to queue** and **Export only** (export without blur). Once the blur is done and the export runs, the live view says so.
+- **Blur now**, **Add to queue** and **Export only** (export without blur). Once the blur is done and the export runs, the live view goes blank and says "Blur done - exporting...".
 
 **Keys:**
 
@@ -239,7 +239,7 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
     round the playhead on the right, which renders again by itself a moment after a setting changes. *Export
     preview* blurs and exports just that part.
   - Right-click 1 / 2 / 3 for *Copy to Config N* and *Reset to default...* (asked again before it's done).
-  - Drag the title to move it, any edge or corner to resize it; the full-size button (or a double click on the title,
+  - Drag the title to move it (the glass stays full quality while it moves), any edge or corner to resize it; the full-size button (or a double click on the title,
     or F11) fills the app with it. Esc closes it.
 - **The steps for each clip:**
   1. Optional deduplication.
@@ -257,10 +257,9 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
   - Where the pointer holds a window, what's under it is never visible in any frame; it's filled from the pixels around it
     instead of an old view of that spot.
 - **Modes:**
-  - *Auto blur*: the best quality, slower, and everything automatic (no switches of its own). Output: `(auto blur).mkv`.
+  - *Auto blur* (on by default): the best quality, slower, and everything automatic (no switches of its own). Output:
+    `(auto blur).mkv`. Turned off, the plain mode is faster and simpler.
     It turns on:
-    - **Dynamic blur:** each output frame gets just the exposure its motion needs - the fastest thing in the picture and
-      the pointer decide - so there's never a gap between frames at any output fps or speed, and slow motion stays sharp.
     - **Per-pixel motion:** each pixel follows the block motion that looks like it (an edge-aware filter of the motion
       field), so motion edges follow the picture's outlines, not the 8x8 grid - in calm moments; it fades out in fast turns
       where the smooth streak matters more.
@@ -268,26 +267,48 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
       picture follows the turn (never switched on and off spot by spot).
     - **Never show blocks (Auto):** in fast moments (the fastest motion over 1.5-3% of the width per frame) the motion is
       smoothed so it can't jump from one block to the next - no blocks, a soft streak instead.
-    - **Frame timing from the motion** (where the capture's pacing was uneven), **sharp HUD**, more candidate motions at
-      every edge, twice the samples and sharp detail.
-  - *Auto config*: the blur amount, interpolated fps and deduplication are chosen from each clip.
+    - **Frame timing from the motion** (where the capture's pacing was uneven), more candidate motions at every edge,
+      twice the samples and sharp detail. (Sharp HUD is on in both modes.)
+  - *Auto config* (on by default): the blur amount, interpolated fps and deduplication are chosen from each clip, and it
+    turns on **Dynamic config**: each output frame gets just the blur amount its motion needs - the fastest thing in the
+    picture and the pointer decide - so there's never a gap between frames at any output fps or speed, and slow motion stays
+    sharp. (It's a config setting - the blur amount - so it belongs to Auto config: Auto blur with your own config keeps
+    your config's blur amount.)
+  - *Upgrading from an older build:* Auto blur and Auto config are switched on once (before this build the Auto blur
+    switch was ignored, so its old setting meant nothing). Everyone gets the same blur from then on.
   - *Drag lock* (config key `drag lock`, on by default): a dragged window moves as one piece. *Blend as light* (config key
     `blend as light`): highlights stay bright in the blur.
   - *Pixel debug view* (config key `pixel debug view: true`): tints each pixel by how it was drawn.
-- **Fast motion, how artifacts are kept out:** every pair of frames' motion is cleaned before it's used - repeating
-  textures (a block matching a copy of the pattern further on), the screen's edges (they follow the camera), blocks whose
-  forward and backward motion disagree, blocks that disagree with every block round them, and blocks whose motion swings
-  about from one pair to the next while the area round them moves steadily (they take the area's motion). Where nothing
-  can tell the motion, the in-between picture is smeared along the motion instead of showing two copies or a square. Small things moving on their own
-  (a casing flying out, the marker over a running teammate, a particle) are tracked too: their motion is found by jumping
-  between the places where each frame has pixels the background's motion can't explain (up to 240 px a frame; in a fast turn too, for things that move a lot - a cone the view flies past - while things standing still on screen are left to the HUD logic). The crosshair's spot at the very centre of the screen, once found, is always pasted from the nearest real frame - through a colour change on a target or a player running behind it, spread over the whole thing, given to both directions, and
-  drawn as its own layer: at every instant its pixels from A are carried along its path and its pixels from B
-  the rest of the way, over the background taken from whichever frame shows it there - one streak from its place in A to its place in B,
-  even when it turns on the way, never two fading copies. The path is a curve, not a straight line: the thing's motion in the
-  pairs before and after sets its direction at each end (a thrown casing's arc, a hand's ease-in and out). Its motion also counts for Dynamic blur, so the exposure covers
-  the whole step (no gap between frames). In fast moments nothing but the HUD
-  is held still or left unmoved, so a changing effect in a flick (spikes, sparks) streaks with the turn instead of leaving dark
-  specks.
+- **How Clipper gets a better blur** (everything below is on with Auto blur and Auto config, both on by default):
+  - **Motion between every pair of frames:** each 8x8 block's motion is searched both ways (A to B and B to A), coarse
+    to fine, with extra candidates at every edge (the neighbours', the camera's, the last pair's). Each block keeps a short
+    list of good candidates, and each pixel picks the one that fits it best - motion edges follow the picture's outlines,
+    not the block grid.
+  - **Cleaning the motion before it's used:** repeating textures (a block matching a copy of the pattern further on), the
+    screen's edges, blocks whose forward and backward motion disagree, blocks that disagree with every block round them,
+    and blocks whose motion swings about from pair to pair while the area round them moves steadily all take their area's
+    motion. Flat areas with no texture take their textured neighbours' motion when those agree.
+  - **The camera model:** in a turn the whole picture moves together; the camera's motion is worked out from the picture
+    (and the recorded mouse, when there is one) and blended in where the picture follows it - never switched on and off
+    spot by spot. A desktop recording isn't treated as a camera.
+  - **Things moving on their own:** a casing flying out, the marker over a running teammate, a cone the view flies past.
+    Their motion is found by jumping between the places where each frame has pixels the background's motion can't explain
+    (up to 240 px a frame, in fast turns too - things standing still on screen are left to the HUD logic), confirmed in
+    both frames, and drawn as their own layer along a curved path set by their motion in the pairs before and after (a
+    thrown casing's arc, a hand's ease in and out): one streak, never two fading copies.
+  - **Never show blocks:** where nothing can tell the motion, the in-between picture is smeared along the motion instead
+    of showing two copies or a square; in fast moments the motion is smoothed so it can't jump from block to block.
+  - **Dynamic config** (with Auto config): each output frame gets just the exposure its motion needs (the fastest thing in the picture and the
+    pointer decide), so there's never a gap between frames at any output fps or speed, and slow motion stays sharp.
+  - **Sharp HUD (always on):** still HUD parts (crosshair, ammo, minimap) are found from how they stay put while the
+    picture moves behind them, and pasted sharp from the nearest real frame. The crosshair's spot at the very centre is
+    held once found - through a colour change on a target or a player running behind it.
+  - **Pointer and drags:** the recorded pointer is lifted out of the frames and drawn again from its exact recorded path
+    (smoothed over the uneven steps Windows records it at), as one continuous streak - also while something is dragged. A
+    dragged window moves as one piece, its step measured to the pixel.
+  - **Timing:** duplicate frames are dropped, and where the capture's pacing was uneven the frames are placed by their real
+    content time, so the motion stays even.
+  - **Twice the samples and sharp detail:** more in-between frames per output frame than plain mode, sampled at full detail.
 - **First blur after an update:** the NVIDIA driver compiles the blur for your GPU once. Clipper does that in the
   background a few seconds after it starts; if a blur starts first, the status line says "Preparing the GPU blur...".
 - **Output:** next to the original, e.g. `Clip_... (blur).mkv` or `(blur, trimmed).mkv`.
@@ -369,7 +390,7 @@ The title bar takes each theme's colours on Windows 11.
 - Animation speed
 - Progress bar inside the live view 
 
-The defaults: Clear ↔ Tinted -90, a 2 px glass blur, highlights and refraction 1.00×, 20% panels, wallpaper blur 40 px, and backdrop dim, tint and grain at zero so each theme looks as designed.
+The defaults: Clear ↔ Tinted -90, a 2 px glass blur, highlights 0.00×, refraction 1.00×, 0% panels, wallpaper blur 0 px, normal animation speed, and backdrop dim, tint and grain at zero; specular rim light, page intros, the progress bar inside the live view and the accent from the theme or wallpaper are on.
 *Reset glass* restores them.
 
 **Your own themes:** the **+** after the last theme makes a new theme from what's showing: its look, every liquid
@@ -456,6 +477,8 @@ picker are floating glass: frosted all through, bent only at the rim.
 - **Dialogs** (folder pickers, confirmations) are the engine's own Windows dialogs. They aren't themed.
 
 ## Building from source
+*For the author and people with written permission only - see [LICENSE](LICENSE).*
+
 **Engine** (`src/`, C++17):
 - Linux: `sh build.sh` with [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on the `PATH`. It builds the engine, `ClipperEngine.exe`,
   and then the app, `Clipper.exe`.
@@ -481,6 +504,9 @@ cd app && GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -H window
 memory `Local\ClipperEngine-<token>`; see `src/engine_ipc.h`. Started on its own, `ClipperEngine.exe` is still the classic window.
 
 ## Licenses and credits
+- **Clipper itself:** proprietary - see [LICENSE](LICENSE). The source and this README are published for viewing only;
+  running the official release for personal use is allowed. Copying, modifying or building it, or using the code or the
+  explanations of how Clipper works to make another app, needs written permission.
 - **NVENC header:** `src/nvEncodeAPI.h` and the `ffnvcodec` headers are NVIDIA's MIT-licensed headers from
   FFmpeg/nv-codec-headers.
 - **Blur configs:** the format follows Blur by f0e.
