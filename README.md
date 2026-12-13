@@ -206,6 +206,11 @@ See [Themes and liquid glass](#themes-and-liquid-glass).
     aside. Saving a clip in the next clip-length + 10 s saves that part too, as `<name>_before_restart.mkv` next to the
     clip (or on its own if the new buffer is still empty).
   - **Record while capture isn't running:** capture is started and the recording begins the moment it runs.
+  - **A Save clip that finds nothing is never forgotten:** it saves by itself as soon as there's something - what was kept
+    from before a restart at once, otherwise the new buffer once it holds a few seconds (up to 2 minutes after the press).
+  - **A recording carries on** through a capture restart, in a new file.
+  - **A capture method that keeps failing** (no frames after two restarts in a row, or it won't start): the other one -
+    Windows Graphics Capture or Desktop Duplication - is used for the rest of the session.
 - **Clips:**
   - Saved as `Clip_YYYY-MM-DD_HH-MM-SS.mkv`. If that name exists, `_2`, `_3` and so on are added; nothing is overwritten.
   - The start snaps to a keyframe. Clipper records one every 2 s.
@@ -502,6 +507,11 @@ cd app && GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -H window
 
 **Engine mode:** run `ClipperEngine.exe --engine <token>`. It runs hidden and talks to the app through stdin/stdout and the shared
 memory `Local\ClipperEngine-<token>`; see `src/engine_ipc.h`. Started on its own, `ClipperEngine.exe` is still the classic window.
+
+## Updating
+- **Settings > Engine and files > Check for updates** looks at the newest release on GitHub (ImperialOverlord/Clipper). If its
+  .exe is a different file from the one you're running (compared by checksum), it's downloaded next to it and checked, Clipper
+  closes (the engine saves anything in flight first) and opens the new version, and - if you say yes - the old one is deleted.
 
 ## Licenses and credits
 - **Clipper itself:** proprietary - see [LICENSE](LICENSE). The source and this README are published for viewing only;

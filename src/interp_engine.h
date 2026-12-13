@@ -351,6 +351,12 @@ struct InterpEngine {
             while (a > 0 && curPath[a - 1].vis && curSpr[a - 1] && curPath[a - 1].x == curPath[a].x && curPath[a - 1].y == curPath[a].y && k - a < 4) a--;   // a hold just before
             size_t b = k; while (b < n && (!curPath[b].vis || !curSpr[b])) b++;
             if (b >= n || b - k > 4) { k = b; continue; }
+            // only a pointer that kept moving the same way through it: one a game hid (Minecraft taking the mouse, a menu
+            // closing) comes back somewhere else or not moving alike - drawing it there showed a mouse the recording never had
+            {   const float sx = (curPath[b].x - curPath[a].x) / (float)(b - a), sy = (curPath[b].y - curPath[a].y) / (float)(b - a);
+                float px = 0, py = 0; if (a > 0 && curPath[a - 1].vis && curSpr[a - 1]) { px = curPath[a].x - curPath[a - 1].x; py = curPath[a].y - curPath[a - 1].y; }
+                const float st = std::hypot(sx, sy), pv = std::hypot(px, py);
+                if (st > 3.f * pv + 6.f || curSpr[a] != curSpr[b]) { k = b; continue; } }
             for (size_t m = a + 1; m < b; m++) {
                 const float f = (float)(m - a) / (float)(b - a); const size_t src = f < 0.5f ? a : b;
                 curPath[m] = curPath[src]; curSpr[m] = curSpr[src];

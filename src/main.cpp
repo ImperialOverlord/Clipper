@@ -1902,6 +1902,11 @@ static void rescueBuffer() {
     auto j = std::make_shared<MkvJob>(); std::shared_ptr<DiskRing> rg; auto pin = std::make_shared<RingPin>(g_rec.ring);
     if (g_rec.snapshot(*j, rg) && !j->video.empty()) { g_rescue.job = j; g_rescue.rg = rg; g_rescue.pin = pin; g_rescue.t = GetTickCount64(); }
 }
+static ULONGLONG g_clipWant = 0;                                      // Save clip pressed but nothing could be saved yet: saved as soon as capture delivers
+static int g_deadRestarts = 0;
+static ULONGLONG g_liveSince = 0;                                     // when the current capture's frames started coming                                        // watchdog restarts in a row that brought no frames back
+static bool g_capFlip = false;                                        // this session uses the other capture method (the chosen one kept failing)
+static void saveClip();
 static bool g_forceRestart = false;                                   // the watchdog: restart even though capture claims to run
 static bool g_recPending = false;                                     // Record pressed while capture was (re)starting: starts once it runs
 static void recStart();
@@ -1909,14 +1914,27 @@ static void recWatch() {
     if (!g_set.clipping) return;
     if (g_rescue.job && GetTickCount64() - g_rescue.t > (ULONGLONG)(g_set.clipSec + 10) * 1000) g_rescue = RescueBuf();
     if (!g_rec.run) { if (!g_saving) startRecorder(true); return; }
-    if (g_recPending) { g_recPending = false; recStart(); }
     const int64_t n = g_rec.newestIdx(); const ULONGLONG now = GetTickCount64();
-    if (n != g_watchIdx) { g_watchIdx = n; g_watchT = now; return; }
-    if (now - g_watchT > 3000 && !g_saving && !recOn()) {             // (never while recording: a still screen can be quiet for a while)                         // (3 s without a new frame: capture has stopped)
+    if (g_recPending && n >= 0) { g_recPending = false; recStart(); }   // (a recording waits for frames, not just for capture to claim it runs)
+    // a Save clip that found nothing: saved the moment there's something - the part kept from before a restart, or the new buffer
+    if (g_clipWant) {
+        if (now - g_clipWant > 120000) { g_clipWant = 0; status(L"Gave up on the clip you asked for 2 minutes ago - capture never delivered. " + g_rec.diag()); }
+        // (what was kept from before: at once; only a new buffer: once it holds a few seconds - the time right after the press)
+        else if (g_saving <= 2 && (g_rescue.job || (n >= 0 && g_liveSince && now - g_liveSince > 5000))) saveClip();
+    }
+    if (n != g_watchIdx) { if (n >= 0) { g_deadRestarts = 0; if (g_watchIdx < 0 || !g_liveSince) g_liveSince = now; } else g_liveSince = 0; g_watchIdx = n; g_watchT = now; return; }
+    if (now - g_watchT > 3000 && !g_saving) {                         // 3 s without a new frame (the encoder repeats the last one on a still screen): capture has stopped
         g_restarts++; g_lastRestart = L"no new frames for 3 s"; g_lastRestartT = now;
         rescueBuffer();
-        status(L"Capture had stopped delivering frames - restarted it (what was buffered is kept for the next Save clip).");
+        const bool wasRec = recOn();
+        // the same method failing twice in a row: the other one for this session (Graphics Capture <-> Desktop Duplication)
+        if (++g_deadRestarts >= 2) { g_capFlip = !g_capFlip; g_deadRestarts = 0; }
+        g_liveSince = 0;
+        status(std::wstring(L"Capture had stopped delivering frames - restarted it") +
+               (g_deadRestarts == 0 ? (((g_set.capMethod == 1) != g_capFlip) ? L" with Windows Graphics Capture" : L" with Desktop Duplication") : L"") +
+               L" (what was buffered is kept for the next Save clip" + (wasRec ? L"; the recording carries on in a new file)." : L")."));
         g_forceRestart = true; startRecorder(true);
+        if (wasRec) g_recPending = true;
     }
 }
 static void startRecorder(bool autoRetry) {
@@ -1929,7 +1947,7 @@ static void startRecorder(bool autoRetry) {
     if (recOn()) recStop(L"the recording settings / display changed");   // finished and saved before capture restarts
     rescueBuffer();                                                   // (whatever was buffered survives the restart: see RescueBuf)
     g_rec.stop();
-    g_watchIdx = -1; g_watchT = GetTickCount64();                      // the watchdog starts counting from now (a stale count stopped a fresh capture - and its recording - at once)
+    g_watchIdx = -1; g_watchT = GetTickCount64(); g_liveSince = 0;                      // the watchdog starts counting from now (a stale count stopped a fresh capture - and its recording - at once)
     UnregisterHotKey(g_wnd, 1); UnregisterHotKey(g_wnd, 2);
     if (LOBYTE(s.recordKey)) {
         BYTE m2 = HIBYTE(s.recordKey); UINT mods2 = MOD_NOREPEAT;
@@ -1942,7 +1960,9 @@ static void startRecorder(bool autoRetry) {
         if (m & HOTKEYF_ALT) mods |= MOD_ALT; if (m & HOTKEYF_CONTROL) mods |= MOD_CONTROL; if (m & HOTKEYF_SHIFT) mods |= MOD_SHIFT;
         if (!RegisterHotKey(g_wnd, 1, mods, LOBYTE(s.hotkey))) hkMsg = L"  [hotkey is taken by another app]";
     } else hkMsg = L"  [no hotkey set]";
-    if (!g_rec.start(s)) {
+    Settings sc = s; if (g_capFlip) sc.capMethod ^= 1;                // (the other method when the chosen one kept failing - see recWatch)
+    if (!g_rec.start(sc)) {
+        if (!autoRetry || ++g_deadRestarts >= 2) { g_capFlip = !g_capFlip; g_deadRestarts = 0; }   // won't start: the other method next try
         status(L"ERROR: " + g_rec.err + (autoRetry ? L" (retrying...)" : L""));
         g_rec.stop();
         SetTimer(g_wnd, 3, autoRetry ? 5000 : 2000, nullptr);   // clipping is on: it keeps trying until capture runs (never left off)
@@ -2061,15 +2081,16 @@ static void saveClip() {
     auto pin = std::make_shared<RingPin>(g_rec.ring);    // nothing this save reads can be freed until it's done
     if (!g_rec.snapshot(*job, rg)) {
         if (g_rescue.job) {                                           // nothing new yet, but what was buffered before a restart is kept
+            g_clipWant = 0;
             SYSTEMTIME t0; GetLocalTime(&t0);
             saveRescue(g_set.dir, fmt(L"Clip_%04d-%02d-%02d_%02d-%02d-%02d", t0.wYear, t0.wMonth, t0.wDay, t0.wHour, t0.wMinute, t0.wSecond));
             if (!g_rec.run) { g_watchIdx = -3; g_watchT = 0; recWatch(); }
             return;
         }
-        // capture isn't delivering (or just restarted): make sure it runs now, so the next press has a buffer
-        const bool justStarted = g_rec.run && GetTickCount64() - g_watchT < 3000;
-        if (!g_rec.run || !justStarted) { g_watchIdx = -3; g_watchT = 0; recWatch(); }
-        status(justStarted ? L"Capture just (re)started - the buffer is filling, press again in a moment." : L"Nothing buffered - capture was restarted. " + g_rec.diag());
+        // nothing to save yet: the press is remembered and the clip saved by itself as soon as capture delivers (recWatch)
+        if (!g_clipWant) g_clipWant = GetTickCount64();
+        if (!g_rec.run) { g_watchIdx = -3; g_watchT = 0; recWatch(); }
+        status(L"Nothing buffered yet - the clip will save by itself as soon as capture delivers. " + g_rec.diag());
         return;
     }
     std::wstring dir = g_set.dir;
@@ -2081,6 +2102,7 @@ static void saveClip() {
         const double want = std::min<double>(g_set.clipSec, ran);
         if (want > 5 && have < want * 0.7) dropNote += fmt(L" - SHORT: %.0f s of %.0f s. ", have, want) + g_rec.diag() + L" - please send me this line.";
     }
+    g_clipWant = 0;
     if (g_rescue.job) saveRescue(dir, base);                          // (a capture restart since: the part before it too)
     g_saving++;
     const int clipFps = job->fps;
