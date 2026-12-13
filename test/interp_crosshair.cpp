@@ -3,7 +3,7 @@
 // ideal: the scene's continuous motion blur with the crosshair and HUD drawn sharp on top.
 // Reports: whole frame, around the crosshair (48x48), and the crosshair dot itself.
 #include "../src/interp_engine.h"
-#include "../src/blend.h"
+
 #include <cstdio>
 #include <cmath>
 #include <vector>
@@ -95,6 +95,7 @@ int main(int argc, char** argv) {
     double SFPS = getenv("SRCFPS") ? atof(getenv("SRCFPS")) : 240.0;
     CpuBackend be; InterpSettings s; s.srcFps = SFPS; s.interpFps = 1920; s.outFps = 60; s.weights.assign(33, 1.0 / 33);
     s.linear = false;                                // references average in gamma space
+    if (getenv("AUTO30")) { s.hq=s.accurate=s.sharp=s.hudSharp=true; s.sampleStep=.5f; s.noBlocks=1; }
     if (getenv("NOOVL")) s.overlay = false;
     if (getenv("NORETIME")) s.retime = false;
     if (getenv("NOCONF")) s.confFallback = false;

@@ -153,6 +153,16 @@ static int g_engWaveSent = -1;
 static std::string engEditor() {
     std::string o = "{\"a\":" + std::to_string(g_ed.active ? 1 : 0);
     if (g_ed.active) {
+        BlendOpts opt; std::wstring custom;
+        { std::lock_guard<std::mutex> l(g_qMtx); opt=g_opts;
+          for(auto& q:g_queue) if(q.id==g_ed.itemId){custom=q.customName;break;} }
+        auto stem=baseName(g_ed.path); stem=stem.substr(0,stem.find_last_of(L'.'));
+        std::wstring extra=g_ed.mute.empty()?L"":L"muted";
+        if(presetMb(opt.preset)>0) extra+=(extra.empty()?L"":L", ")+presetTag(opt.preset);
+        if(opt.k4) extra+=(extra.empty()?L"":L", ")+std::wstring(L"4K");
+        const int format=opt.ftype>=0?kFileTypes[opt.ftype].fmt:presetMb(opt.preset)>0?FMT_MP4:FMT_MKV;
+        const auto suggested=stem+blurSuffix(opt,g_ed.tIn>0||g_ed.tOut>0,opt.pathDebug,extra.c_str())+fmtExt(format);
+        o += ",\"customName\":"+jS(custom)+",\"suggested\":"+jS(suggested);
         o += ",\"id\":" + std::to_string(g_ed.itemId) + ",\"p\":" + jS(g_ed.path) + ",\"d\":" + jD(g_ed.dur) + ",\"r\":" + jD(g_ed.R) + ",\"fps\":" + std::to_string(g_ed.fps) +
              ",\"pos\":" + std::to_string(g_ed.pos) + ",\"n\":" + std::to_string((int)g_ed.thumbs.size()) + ",\"in\":" + jD(g_ed.tIn) + ",\"out\":" + jD(g_ed.tOut) +
              ",\"pl\":" + std::to_string(g_ed.play) + ",\"q\":" + std::to_string(g_ed.quarter ? 1 : 0) + ",\"rn\":" + std::to_string(g_ed.rendering ? 1 : 0) + ",\"pp\":" + std::to_string(g_ed.prevPct) +
@@ -409,6 +419,12 @@ static void engCommand(const std::string& line) {
         }
     }
     else if (op == L"page") { setPage(I(1)); }
+    else if (op == L"filename" && a.size()==3 && a[2].size() && a[2][0]==L'=') {
+        const auto leaf=a[2].substr(1);
+        if (leaf.size()>200 || leaf.find_first_of(L"\\/:*?\"<>|\r\n\t")!=std::wstring::npos) return;
+        std::lock_guard<std::mutex> l(g_qMtx);
+        for(auto& q:g_queue) if(q.id==I(1) && q.state!=Q_RUN) q.customName=leaf;
+    }
     else if (op == L"qsel") {
         std::set<int> want; for (size_t k = 1; k < a.size(); k++) if (!a[k].empty()) want.insert(_wtoi(a[k].c_str()));
         HWND lb = H(IDC_QUEUE); SendMessageW(lb, LB_SETSEL, FALSE, -1);

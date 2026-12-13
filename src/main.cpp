@@ -2539,7 +2539,7 @@ static bool recycleFile(const std::wstring& path) {
 // uses the settings as they are when its turn comes (Blur config file and checkboxes).
 enum { Q_WAIT = 0, Q_RUN, Q_DONE, Q_FAIL, Q_CANCEL, Q_IDLE };   // Q_WAIT: in the queue; Q_IDLE: in the list, not queued
 struct QItem {
-    int id = 0; std::wstring path; int fps = 0; double tIn = -1, tOut = -1; int state = Q_IDLE; double prog = 0; std::wstring note, out;
+    int id = 0; std::wstring path; int fps = 0; double tIn = -1, tOut = -1; int state = Q_IDLE; double prog = 0; std::wstring note, out, customName;
     int64_t clipTime = 0;                                    // when it was clipped (UTC, 100 ns): the list stays in this order
     bool now = false;                                        // "Blur now" / Explorer menu / watch folder: done right away, without the rest of the queue
     bool delAfter = false;                                   // recycle the original once the result is checked
@@ -2838,6 +2838,17 @@ static std::wstring resolveSource(const QItem& q) {
     return exists(q.out) ? q.out : q.path;
 }
 // the Blur config + checkboxes -> settings for one clip; suffix: "Clip (blur).mkv", "(auto blur, auto config 2)", "(blur, trimmed)"...
+static std::wstring blurSuffix(const BlendOpts& o,bool trimmed,bool debug,const wchar_t* extraTag) {
+    std::vector<std::wstring> parts;
+    if (o.autoBlur) parts.push_back(L"auto blur");
+    if (o.autoConfig) parts.push_back(L"auto config");
+    if (parts.empty()) parts.push_back(L"blur");
+    if (debug) parts.push_back(L"pixel debug");
+    if (trimmed) parts.push_back(L"trimmed");
+    if (extraTag && *extraTag) parts.push_back(extraTag);
+    std::wstring tag; for (size_t i = 0; i < parts.size(); i++) tag += (i ? L", " : L"") + parts[i];
+    return o.cfgN == 1 ? L" (" + tag + L")" : fmt(L" (%s %d)", tag.c_str(), o.cfgN);
+}
 static bool makeBlendCfg(const BlendOpts& o, bool trimmed, BlendCfg& c, std::wstring& err, const wchar_t* extraTag = nullptr) {
     BlurSettings bset = parseBlurConfig(readFileA(ensureBlurConfig(o.cfgN)));
     { std::vector<double> w; std::string e; if (!blurWeights(bset, 3, w, e)) { err = L"Blur settings error: " + std::wstring(e.begin(), e.end()); return false; } }
@@ -2851,16 +2862,8 @@ static bool makeBlendCfg(const BlendOpts& o, bool trimmed, BlendCfg& c, std::wst
     // "Never show blocks" on Auto, frame timing from the motion (it only acts where it helps), sharp HUD. Without Auto blur:
     // plain Blur-style blending (camera model still on Auto, even timing, blended HUD, one blur amount, detailed motion)
     c.dynamicBlur = o.autoConfig;   // Dynamic config: part of Auto config (it picks each frame's blur amount - a config setting), so Auto blur works with your own config too
-    c.camMode = 1; c.noBlocks = o.autoBlur ? 1 : 0; c.dragLock = bset.dragLock; c.evenTiming = !o.autoBlur; c.hudSharp = true; c.linLight = bset.linearLight > 0; c.autoConfig = o.autoConfig; c.pathDebug = bset.pathDebug; c.av1 = o.av1;   // (drag lock and the pixel debug view: config keys now, no switches)
-    std::vector<std::wstring> parts;
-    if (o.autoBlur) parts.push_back(L"auto blur");
-    if (o.autoConfig) parts.push_back(L"auto config");
-    if (parts.empty()) parts.push_back(L"blur");
-    if (c.pathDebug) parts.push_back(L"pixel debug");
-    if (trimmed) parts.push_back(L"trimmed");
-    if (extraTag && *extraTag) parts.push_back(extraTag);
-    std::wstring tag; for (size_t i = 0; i < parts.size(); i++) tag += (i ? L", " : L"") + parts[i];
-    c.suffix = o.cfgN == 1 ? L" (" + tag + L")" : fmt(L" (%s %d)", tag.c_str(), o.cfgN);
+    c.camMode = 1; c.noBlocks = o.autoBlur ? 1 : 0; c.dragLock = bset.dragLock; c.evenTiming = !o.autoBlur; c.hudSharp = o.autoBlur || o.autoConfig; c.linLight = bset.linearLight > 0; c.autoConfig = o.autoConfig; c.pathDebug = bset.pathDebug; c.av1 = o.av1;   // (drag lock and the pixel debug view: config keys now, no switches)
+    c.suffix = blurSuffix(o,trimmed,c.pathDebug,extraTag);
     return true;
 }
 static void setItem(int id, int state, const std::wstring& note, const std::wstring& out = L"") {
@@ -3066,6 +3069,7 @@ static void sendToResolve(std::vector<std::wstring> clips) {
                    + (err.empty() ? L"" : L" Problem: " + err));
     }).detach();
 }
+static void completedExport(const std::wstring& path);
 static void blendWorker() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);   // (the app's window and the recorder come first)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -3091,8 +3095,30 @@ static void blendWorker() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORIT
         bool mixedOut = sp.mb > 0;                                      // the audio ends up as one mixed track
         auto stemOf = [](const std::wstring& p2) { size_t sl = p2.find_last_of(L"\\/"), dot = p2.find_last_of(L'.'); return dot != std::wstring::npos && (sl == std::wstring::npos || dot > sl) ? p2.substr(0, dot) : p2; };
         auto setProg = [&](double p) { { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.id == it.id) q.prog = p; } postQueueRefresh(false); };
+        const int outputFmt = cont >= 0 ? cont : sp.mb > 0 ? FMT_MP4 : FMT_MKV;
+        std::wstring custom;
+        if (!it.customName.empty()) {
+            auto leaf = it.customName;
+            const std::wstring ext = fmtExt(outputFmt);
+            if (leaf.size()>ext.size() && !_wcsicmp(leaf.c_str()+leaf.size()-ext.size(),ext.c_str())) leaf.resize(leaf.size()-ext.size());
+            const auto root = it.path.substr(0,it.path.find_last_of(L"\\/")+1) + leaf;
+            for (int n=1;n<=9999;n++) {
+                auto candidate = root + (n==1 ? L"" : fmt(L" (%d)",n));
+                auto available = [&](const std::wstring& suffix) {
+                    const auto p=candidate+suffix;
+                    return GetFileAttributesW(p.c_str())==INVALID_FILE_ATTRIBUTES && GetLastError()==ERROR_FILE_NOT_FOUND;
+                };
+                if (available(ext) && available(ext+L".part") && available(ext+L".trim.part") &&
+                    (!it.blur || (available(L".mkv") && available(L".mkv.part") && available(L".blend.mkv") && available(L".blend.mkv.part") && available(L" (partial)"+ext)))) {
+                    custom=candidate; break;
+                }
+                if (candidate.size()>=MAX_PATH-16) break;
+            }
+            if (custom.empty()) {setItem(it.id,Q_FAIL,L"Choose a shorter or different output filename");failed++;postQueueRefresh(true);continue;}
+        }
+        const DWORD publishFlags = MOVEFILE_WRITE_THROUGH | (custom.empty()?MOVEFILE_REPLACE_EXISTING:0);
         if (it.blur) {
-            BlendCfg c;
+            BlendCfg c; c.customBase=custom;
             std::wstring extra = it.mute.empty() ? L"" : L"muted"; if (sp.mb > 0) extra += (extra.empty() ? L"" : L", ") + std::wstring(sp.tag); if (k4) extra += (extra.empty() ? L"" : L", ") + std::wstring(L"4K");
             if (!makeBlendCfg(o, trimmed, c, err, extra.c_str())) { setItem(it.id, Q_FAIL, err); failed++; fails += L"  [" + name + L": " + err + L"]"; postQueueRefresh(true); continue; }
             c.tIn = it.tIn; c.tOut = it.tOut; c.mute = it.mute; c.mono = it.mono;
@@ -3101,6 +3127,7 @@ static void blendWorker() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORIT
             postStatus(fmt(L"%s: %s (%d fps)...", cl.c_str(), name.c_str(), it.fps));
             const bool conv = sp.mb > 0 || k4 || (cont >= 0 && cont != FMT_MKV);   // a second step after the blend
             const double share = conv ? 0.8 : 1.0;                      // blending is ~80% of the work, the export the rest
+            if (conv && !custom.empty()) c.customBase += L".blend";
             out = blendClip(it.path, c, g_blendCancel, [&](double p, double speed) {
                 setProg(speed < 0 ? 0 : p * share);
                 if (speed < 0) { postStatus(fmt(L"%s  -  analyzing the clip %d%%  -  %s (%d fps)  -  %d more waiting", cl.c_str(), (int)(p * 100), name.c_str(), it.fps, waitingAfter)); return; }
@@ -3109,7 +3136,7 @@ static void blendWorker() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORIT
             }, err, &info);
             if (!out.empty() && conv) {                                 // blurred .mkv -> the size limit / 4K / file type, then the .mkv goes
                 const int fmtD = cont >= 0 ? cont : sp.mb > 0 ? FMT_MP4 : FMT_MKV;
-                const std::wstring dst = stemOf(out) + fmtExt(fmtD), part = dst + L".part";
+                const std::wstring dst = (custom.empty()?stemOf(out):custom) + fmtExt(fmtD), part = dst + L".part";
                 std::wstring e2; std::string i2; auto pr = [&](double p) { setProg(share + (1 - share) * p); }; bool ok2;
                 { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.id == it.id) q.note = L"Blur done - exporting"; } postQueueRefresh(false);   // (the live view says so)
                 if (sp.mb > 0) {
@@ -3122,7 +3149,7 @@ static void blendWorker() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORIT
                     postStatus(fmt(L"Saving %s as %s...", name.c_str(), kFileTypes[ft].name));
                     ok2 = remuxFile(out, part, fmtD, &g_blendCancel, pr, e2, i2); mixedOut = true;
                 }
-                if (ok2) { if (MoveFileExW(part.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { if (_wcsicmp(out.c_str(), dst.c_str())) DeleteFileW(out.c_str()); out = dst; info += "; exported: " + i2; }
+                if (ok2) { if (MoveFileExW(part.c_str(), dst.c_str(), publishFlags)) { if (_wcsicmp(out.c_str(), dst.c_str())) DeleteFileW(out.c_str()); out = dst; info += "; exported: " + i2; }
                            else { err = L"Export rename failed. Kept " + part + L" and " + out; out.clear(); } }
                 else { err = e2 == L"cancelled" ? e2 : L"blurred, but the export after it failed: " + e2 + L" (the blurred .mkv is kept)"; if (e2 == L"cancelled") DeleteFileW(out.c_str()); out.clear(); }
             }
@@ -3134,8 +3161,8 @@ static void blendWorker() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORIT
             const int srcCodec = fileVideoCodec(it.path);
             const int fmtD = cont >= 0 ? cont : sp.mb > 0 ? FMT_MP4 : FMT_MKV;
             const bool reenc = sp.mb > 0 || k4 || (needAv1 && srcCodec != 2);
-            const std::wstring o2 = base + (tag.empty() ? (reenc ? L" (export)" : L"") : L" (" + tag + L")") + fmtExt(fmtD), part = o2 + L".part";
-            auto finishPart = [&](bool okp) { if (okp) { if (MoveFileExW(part.c_str(), o2.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) out = o2; else { DeleteFileW(part.c_str()); err = L"Couldn't rename the output file."; } } else DeleteFileW(part.c_str()); };
+            const std::wstring o2 = (custom.empty() ? base + (tag.empty() ? (reenc ? L" (export)" : L"") : L" (" + tag + L")") : custom) + fmtExt(fmtD), part = o2 + L".part";
+            auto finishPart = [&](bool okp) { if (okp) { if (MoveFileExW(part.c_str(), o2.c_str(), publishFlags)) out = o2; else { err = L"Could not rename output. Finished file retained at " + part; } } else DeleteFileW(part.c_str()); };
             if ((parts.empty() && cont < 0) || (!_wcsicmp(o2.c_str(), it.path.c_str()) && !reenc)) err = L"nothing to do (no trim, no muted or mono tracks, original quality, same file type)";
             else if (sp.mb > 0) {
                 postStatus(fmt(L"Exporting %s for %s...", name.c_str(), sp.name));
@@ -3173,7 +3200,7 @@ static void blendWorker() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORIT
             if (kept) {
                 const size_t dot = out.find_last_of(L'.');
                 const std::wstring pn = (dot == std::wstring::npos ? out : out.substr(0, dot)) + L" (partial)" + (dot == std::wstring::npos ? L"" : out.substr(dot));
-                if (MoveFileExW(out.c_str(), pn.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) out = pn;
+                if (MoveFileExW(out.c_str(), pn.c_str(), publishFlags)) out = pn;
                 note = L"stopped early, kept as it was (" + note + L")";
             }
             if ((it.delAfter || o.delOrig) && !kept && _wcsicmp(out.c_str(),it.path.c_str())) {
@@ -3181,6 +3208,7 @@ static void blendWorker() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORIT
                 else note += L"; original kept (couldn't verify the new copy)";
             }
             setItem(it.id, Q_DONE, note, out);
+            if (!kept && !out.empty()) completedExport(out);
             if (it.copyAfter || o.copy) { std::wstring* p2 = new std::wstring(out); if (!PostMessageW(g_wnd, WM_COPYFILE, 0, (LPARAM)p2)) delete p2; }
             if (kept) { cancelled = true; postQueueRefresh(true); break; }   // (the rest of the queue waits, as with Cancel)
         } else if (err == L"cancelled") { setItem(it.id, Q_CANCEL, L"cancelled"); cancelled = true; postQueueRefresh(true); break; }
@@ -4173,6 +4201,9 @@ static void unpark() {
 }
 
 #include "engine_ipc.h"
+static void completedExport(const std::wstring& path) {
+    if (g_engine) engWrite("{\"completedExport\":" + jS(path) + "}");
+}
 static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_HWINFO: updateHwInfo(); return 0;

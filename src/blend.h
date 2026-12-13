@@ -722,6 +722,7 @@ static inline bool blurWeights(const BlurSettings& s, int n, std::vector<double>
         for (double idx : bl_scale_range(n, 0, cw.size() - 0.1)) w.push_back(cw[(size_t)idx]);
         w = bl_normalize(w);
     }
+    for (double value : w) if (!std::isfinite(value)) { err="Invalid blur weights or zero sum"; return false; }
     out = w; return true;
 }
 
@@ -974,7 +975,7 @@ struct PreviewSink {
     std::string info;
 };
 struct BlendCfg {
-    BlurSettings blur; std::wstring suffix = L" (blur)";
+    BlurSettings blur; std::wstring customBase; std::wstring suffix = L" (blur)";
     bool fps = false;                                                // first-person game: camera model always on
     bool autoBlur = false;                                           // best quality, slow (also: sharp detail - bicubic luma)
     bool dynamicBlur = true;                                         // per output frame exposure (InterpEngine::dynAmount)
@@ -2162,6 +2163,16 @@ struct BlendRun {
         is.bright = (float)(b.brightness - 1); is.cont = (float)b.contrast; is.sat = (float)b.saturation;
         is.sharp = c.autoBlur;                                         // Auto blur: sharp detail (bicubic luma)
         is.pathDebug = c.pathDebug;
+        // Manual Blur uses one discrete instant per weight, including both full endpoints.
+        if (!c.autoConfig && !c.autoBlur) {
+            is.manualBlend=true;
+            is.continuous=is.retime=is.dynamic=is.overlay=is.hudSharp=is.dragLock=is.linear=false;
+            is.camModel=is.noBlocks=0;
+            is.sampleStep=0.f;
+            is.overlayDebug=is.pathDebug=false;
+            if (!std::isfinite(b.gamma) || b.gamma<=0) {err=L"Blur gamma must be positive.";return false;}
+            if (bf>1 && !gpuHip) is.rgbGamma=b.gamma;
+        }
 
         if (prev) {                                                    // preview: two GPU frames to render into, copied out right away
             npool = 2;
@@ -2172,7 +2183,7 @@ struct BlendRun {
         std::vector<ic_cursor> drawn; std::vector<uint64_t> spr;
         // exact cursor data recorded with the clip: keep the cursor out of the interpolation and redraw it on its real path
         { std::vector<uint8_t> blob;
-          if (rd.readAtt("clipper-cursor.bin", blob) && curd.parse(blob) && curd.encW == W && curd.encH == H) {
+          if (!is.manualBlend && rd.readAtt("clipper-cursor.bin", blob) && curd.parse(blob) && curd.encW == W && curd.encH == H) {
               hasCur = true;
               int64_t maxF = 0; for (auto& sm : curd.samples) maxF = std::max(maxF, sm.frame);
               sampleAt.assign((size_t)std::min<int64_t>(maxF + 1, 10000000), -1);
@@ -2839,11 +2850,11 @@ struct ClipScanner {
 // Blur one clip with Blur-compatible settings. Writes "<name> (blur).mkv" next to it via a .part file. Returns output path or empty + err.
 static std::wstring blendClip(const std::wstring& in, const BlendCfg& c, std::atomic<bool>& cancel, std::function<void(double, double)> progress, std::wstring& err, std::string* info = nullptr) {
     std::wstring base = in; { size_t sl = base.find_last_of(L"\\/"), dot = base.find_last_of(L'.'); if (dot != std::wstring::npos && (sl == std::wstring::npos || dot > sl)) base = base.substr(0, dot); }
-    std::wstring out = base + c.suffix + L".mkv", part = out + L".part";
+    std::wstring out = (c.customBase.empty() ? base + c.suffix : c.customBase) + L".mkv", part = out + L".part";
     bool ok;
     { BlendRun r; r.cancel = &cancel; ok = r.run(in, part, c, progress); err = r.err; if (info) *info = r.info; }   // destructor closes everything first
     if (!ok) { DeleteFileW(part.c_str()); return {}; }
-    if (!MoveFileExW(part.c_str(), out.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { err = L"Rename failed. Finished blend retained at " + part; return {}; }
+    if (!MoveFileExW(part.c_str(), out.c_str(), (c.customBase.empty() ? MOVEFILE_REPLACE_EXISTING : 0) | MOVEFILE_WRITE_THROUGH)) { err = L"Rename failed. Finished blend retained at " + part; return {}; }
     return out;
 }
 // Render c.tIn .. c.tOut of a clip into c.preview (small frames in memory), with the same settings a blend would use.

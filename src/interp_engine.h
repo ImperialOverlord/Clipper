@@ -70,6 +70,8 @@ struct ICBackend {
 #define IC_COARSE_R 8
 #endif
 struct InterpSettings {
+    bool manualBlend = false;
+    double rgbGamma = 1.0;
     double srcFps = 240, interpFps = 240, outFps = 60;  // interpFps == srcFps -> plain Blur blending of real frames
     std::vector<double> weights;                        // Blur weights over the window (odd count)
     int noBlocks = 1;                                   // "Never show blocks": 0 off, 1 auto (fast moments), 2 on (see smoothK)
@@ -128,6 +130,8 @@ struct InterpEngine {
     bool sideDiff = false;                              // frames arrive on the backend's side queue (decoder input)
     int L = 0; int lw[5], lh[5], bw[5], bh[5]; uint64_t tmpF[2][5] = {{0}}; uint64_t tmpW[2] = {0, 0};   // per-level temp fields, 2 directions
     uint64_t accY = 0, accUV = 0;
+    std::vector<float> gammaTables;
+    size_t colourBytes() const { return (size_t)W*H*(st.rgbGamma==1.0 ? 2 : 8); }
     uint64_t edgeTmp = 0, edgeTmp2 = 0, objTmp = 0, stillA = 0, stillB = 0;                // scratch fields for the edge / repeating-texture fixes
     // the moving part of the picture: the frame less still bars along its sides (taskbar, title bar, the surroundings of a
     // windowed game), found from the motion: the rows / columns at each side where nearly every block holds still while the
@@ -255,12 +259,21 @@ struct InterpEngine {
         lw[0] = W; lh[0] = H; L = 0;
         // pyramid down to 1/8 (a 1/16 level was tested: too coarse, its wrong guesses spread down and cost time)
         // low frame-rate sources (60 fps: 4x the motion per frame of 240) get one level more: the same search, relative to the motion
-        const int maxL = st.srcFps <= IC_LOWFPS ? 4 : 3, minW = maxL > 3 ? 32 : 64, minH = maxL > 3 ? 18 : 36;
+        const int maxL = st.manualBlend && !st.dedup && st.interpFps==st.srcFps ? 0 : st.srcFps <= IC_LOWFPS ? 4 : 3, minW = maxL > 3 ? 32 : 64, minH = maxL > 3 ? 18 : 36;
         while (L < maxL && lw[L] / 2 >= minW && lh[L] / 2 >= minH) { lw[L + 1] = (lw[L] + 1) / 2; lh[L + 1] = (lh[L] + 1) / 2; L++; }
         for (int i = 0; i <= L; i++) { bw[i] = (lw[i] + 7) / 8; bh[i] = (lh[i] + 7) / 8; }
         for (int d = 0; d < 2; d++) for (int i = 0; i <= L; i++) if (!be->alloc(tmpF[d][i], (size_t)bw[i] * bh[i] * 4)) return fail("out of GPU memory");
         for (int d = 0; d < 2; d++) if (!be->alloc(tmpW[d], (size_t)bw[L] * bh[L] * 4)) return fail("out of GPU memory");
-        if (!be->alloc(accY, (size_t)W * H * 4) || !be->alloc(accUV, (size_t)W * (H / 2) * 4)) return fail("out of GPU memory");
+        if (!be->alloc(accY, (size_t)W * H * 4) || !be->alloc(accUV, colourBytes() + (st.rgbGamma==1.0 ? 0 : 2*IC_GAMMA_SIZE*sizeof(float)))) return fail("out of GPU memory");
+        if(st.rgbGamma!=1.0) {
+            gammaTables.resize(2*IC_GAMMA_SIZE);
+            for(int i=0;i<IC_GAMMA_SIZE;i++){
+                double x=(double)i/(IC_GAMMA_SIZE-1);
+                gammaTables[i]=(float)std::pow(x,st.rgbGamma);
+                gammaTables[i+IC_GAMMA_SIZE]=(float)std::pow(x,1.0/st.rgbGamma);
+            }
+            if(!be->upload(accUV+colourBytes(),gammaTables.data(),gammaTables.size()*sizeof(float))) return fail("gamma table upload failed");
+        }
         if (st.overlay && (!be->alloc(ovlC, (size_t)ic_ovl_state_bytes(W, H)) || !be->zero(ovlC, (size_t)ic_ovl_state_bytes(W, H)))) return fail("out of GPU memory");
         return true;
     }
@@ -522,7 +535,7 @@ struct InterpEngine {
     bool pushFrame(uint64_t buf, int64_t pos) {
         if (pos <= lastIn) { recycle(buf); return true; }
         lastIn = pos; srcCount = pos + 1;
-        if (frames.empty() && pend.empty()) return commit(buf, pos, false);
+        if ((frames.empty() && pend.empty()) || (st.manualBlend && !st.dedup && st.interpFps==st.srcFps)) return commit(buf, pos, false);
         Pd prev = pend.empty() ? Pd{frames.back().buf, frames.back().pos} : pend.back();
         double md = 0;
         if (!be->meanDiff(prev.buf, buf, P, W, H, cursorRects(prev.pos, pos), md, sideDiff)) return fail("diff failed");
@@ -1676,16 +1689,16 @@ struct InterpEngine {
         // the full window, one sub-frame more than the frame time (made odd: 37 for 36): its two end sub-frames are shared with
         // the frames before and after, so they count half here - each frame covers exactly its own time, the streaks of two
         // frames meet end to end (a full end sub-frame in both drew a brighter overlap at every join)
-        if (wv->size() >= 3 && (int)wv->size() == (int)(st.interpFps / st.outFps + 1e-6) + 1) {
+        if (!st.manualBlend && wv->size() >= 3 && (int)wv->size() == (int)(st.interpFps / st.outFps + 1e-6) + 1) {
             auto it = trapW.find(wv); if (it == trapW.end()) {
                 std::vector<double> w = *wv; w.front() *= 0.5; w.back() *= 0.5; double t = 0; for (double x : w) t += x; if (!(t > 0)) return fail("invalid exposure weights"); for (double& x : w) x /= t;
                 it = trapW.emplace(wv, std::move(w)).first; }
             wv = &it->second;
         }
-        if (!be->zero(accY, (size_t)W * H * 4) || !be->zero(accUV, (size_t)W * (H / 2) * 4)) return fail("clear failed");
+        if (!be->zero(accY, (size_t)W * H * 4) || !be->zero(accUV, colourBytes())) return fail("clear failed");
         int64_t mmax = ended ? interpCount() - 1 : INT64_MAX;
         // group sub-frames by the frame pair they fall in
-        const Fr* gA = nullptr; const Fr* gB = nullptr; const Pr* gP = nullptr; ic_sublist sl{}; sl.n = 0; sl.smk = 0.f; sl.fP = sl.fN = 0; sl.gvx = sl.gvy = 0.f; sl.drag = 0; sl.confA = sl.confB = sl.smA = sl.smB = 0; sl.cam = 0; sl.step = st.sampleStep; sl.hq = st.hq ? 1 : 0; sl.lin = st.linear ? st.linearMode : 0; sl.ovl = st.overlay ? 1 : 0; sl.dbg = st.overlayDebug ? 1 : 0; sl.sharp = st.sharp ? 1 : 0; sl.pathDbg = st.pathDebug ? 1 : 0;
+        const Fr* gA = nullptr; const Fr* gB = nullptr; const Pr* gP = nullptr; ic_sublist sl{}; sl.n = 0; sl.smk = 0.f; sl.fP = sl.fN = 0; sl.gvx = sl.gvy = 0.f; sl.drag = 0; sl.confA = sl.confB = sl.smA = sl.smB = 0; sl.cam = 0; sl.rgbGamma = st.rgbGamma != 1.0; sl.step = st.sampleStep; sl.hq = st.hq ? 1 : 0; sl.lin = st.linear ? st.linearMode : 0; sl.ovl = st.overlay ? 1 : 0; sl.dbg = st.overlayDebug ? 1 : 0; sl.sharp = st.sharp ? 1 : 0; sl.pathDbg = st.pathDebug ? 1 : 0;
         auto flush = [&]() -> bool {
             if (!sl.n) return true;
             ic_curpair cp; cp.a = gA->cur; cp.b = gB->cur;
@@ -1716,7 +1729,7 @@ struct InterpEngine {
         // All cells in a shutter must belong to the scene at its centre. A nearest
         // endpoint per cell still made a dissolve across a hard edit.
         const Fr *sceneFirst=nullptr, *sceneLast=nullptr;
-        if (cuts) for (size_t i=1; i<frames.size(); ++i) {
+        if (cuts && !st.manualBlend) for (size_t i=1; i<frames.size(); ++i) {
             auto& a=frames[i-1]; auto& b=frames[i];
             const Pr* pair=findPair(&a,&b);
             if (!pair || !pair->cut) continue;
@@ -1813,7 +1826,7 @@ struct InterpEngine {
         }
         uint64_t ob = outBuf(k);
         if (!ob) return fail("no output buffer");
-        if (!be->finalq(accY, accUV, ob, P, W, H, (st.filt ? 1 : 0) | ((st.linear ? st.linearMode : 0) << 1), st.bright, st.cont, st.sat)) return fail("finalize failed");
+        if (!be->finalq(accY, accUV, ob, P, W, H, (st.filt ? 1 : 0) | (st.rgbGamma!=1.0 ? 8 : 0) | ((st.linear ? st.linearMode : 0) << 1), st.bright, st.cont, st.sat)) return fail("finalize failed");
         return emit(ob, k) || (err.empty() ? fail("output failed") : false);
     }
 };
@@ -1830,7 +1843,7 @@ struct InterpPipeline {
               const std::vector<ic_cursor>* drawn = nullptr, const std::vector<uint64_t>* spr = nullptr) {
         bool cur = drawn && spr && !drawn->empty();
         if (preFps > s.srcFps + 0.5) {
-            InterpSettings a = s; a.interpFps = preFps; a.outFps = preFps; a.weights = {1.0}; a.dynamic = false; a.filt = 0; a.accurate = true; a.continuous = false;   // stage 1 makes sharp frames for stage 2, not blur
+            InterpSettings a = s; a.rgbGamma=1.0; a.interpFps = preFps; a.outFps = preFps; a.weights = {1.0}; a.dynamic = false; a.filt = 0; a.accurate = true; a.continuous = false;   // stage 1 makes sharp frames for stage 2, not blur
             pre.reset(new InterpEngine());
             if (!pre->init(be, W, H, P, a)) return fail(pre->err);
             InterpSettings b = s; b.srcFps = preFps; b.interpFps = std::max(s.interpFps, preFps); b.dedup = false;

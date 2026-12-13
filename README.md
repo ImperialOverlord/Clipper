@@ -1,8 +1,10 @@
 # Clipper
 
+[Version 31 sharing, rendering and verification](RELEASE-31.md)
+
 A replay-buffer clipper, recorder, frame blender (motion blur) and clip editor for Windows 10/11.
 
-Clipper is one exe, `Clipper.exe`, about 19 MB for the version 29 x64 build, with no installer or runtime. It's two parts:
+Clipper is one exe, `Clipper.exe`, about 19 MB for the version 31 x64 build, with no installer or runtime. It's two parts:
 
 - **The app** draws the window. It's written in Go with no cgo and no third-party modules.
 - **The engine** does everything Clipper does: capture, encoding, the replay buffer, hotkeys, blending, exports, the editor
