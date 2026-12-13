@@ -2,12 +2,14 @@
 
 A replay-buffer clipper, recorder, frame blender (motion blur) and clip editor for Windows 10/11.
 
-Clipper is one exe, `Clipper.exe`, about 22 MB, with no installer or runtime. It's two parts:
+Clipper is one exe, `Clipper.exe`, about 19 MB for the version 29 x64 build, with no installer or runtime. It's two parts:
 
 - **The app** draws the window. It's written in Go with no cgo and no third-party modules.
 - **The engine** does everything Clipper does: capture, encoding, the replay buffer, hotkeys, blending, exports, the editor
-  and the library. It's Clipper's own C++ engine (about 19 MB, most of it the GPU kernels), carried inside the app and run
+  and the library. It's Clipper's own C++ engine (about 26 MB, most of it the GPU kernels), carried inside the app and run
   hidden.
+
+See [Version 29 performance and verification](PERFORMANCE-29.md) for build measurements and limitations.
 
 ## Contents
 - [Quick start](#quick-start)
@@ -133,12 +135,16 @@ The output of the blur that's running, nearly full window, with a progress bar u
   - *Every 1 s* and *Every 0.5 s* cost nothing measurable.
   - *Every frame* copies at most about 60 frames a second, roughly 1-2% of a blur's speed (an estimate, not measured).
 
-### Home (Clipping only)
-With **Clipping only** on (Settings), Clipper is just the clipper: no blur anywhere, the Live page goes and the Clips page
-becomes Home - the buffer's state in one line, big **Save clip**, **Record** and **Show screen** buttons, and a live view of
-the screen as it's captured (copied from the recording itself, about 30 times a second, only while Home is open with the
-view on - minimized or in the tray it's off and costs nothing). The Library's Open plays the clip, and the watch folder
-never blurs anything.
+### Home and simple controls
+
+Enable **Noob mode (simple Home)** in Settings to open Home with the replay buffer, Save last clip, Start recording,
+Recording FPS, clip length and Audio Devices. Use + to add speakers or headphones for game sound and your microphone
+for voice. With no devices selected Clipper saves silent video. Apply changes before starting the next recording.
+Applying changes restarts an enabled replay buffer. Turn Noob mode off to restore advanced Recording controls.
+
+**Clipping only** hides Clips and Live, pauses folder monitoring and makes Library play videos in your player.
+Jobs already submitted may finish. With Noob mode off, Home also offers an optional live screen view.
+With Clipping only off, Noob mode keeps Clips and Live available separately.
 
 ### Library
 Every clip in your save folder and watch folder, newest first, each with a picture.
@@ -473,6 +479,14 @@ picker are floating glass: frosted all through, bent only at the rim.
 | The unpacked engine | `%LOCALAPPDATA%\Clipper\engine\ClipperEngine-<version>.exe` (older versions are removed) |
 | Track WAVs for Resolve | `%TEMP%\Clipper\Audio tracks` |
 
+## Interrupted saves in version 28
+
+Leave files ending in .cp28.recording in the save folder. Free enough space for another copy of the recording,
+then restart Clipper. It checks that folder and Videos\Clips for recoverable packets. A recovered MKV ends
+in _recovered.mkv. Damaged tails can leave a .damaged file. Preserve it until you have checked playback.
+A .mkv.ready file is a finished clip awaiting publication. A .part file may be incomplete.
+See [the audit](AUDIT-28.md) for limits, test results and the file map.
+
 ## Troubleshooting
 - **"The classic Clipper window is open":** the engine and the classic `ClipperEngine.exe` window can't run at the same time,
   because they share hotkeys and the capture. Close the classic window and the app takes over within 2 s.
@@ -482,6 +496,8 @@ picker are floating glass: frosted all through, bent only at the rim.
 - **Dialogs** (folder pickers, confirmations) are the engine's own Windows dialogs. They aren't themed.
 
 ## Building from source
+
+For the tested Windows x64 build, put LLVM-MinGW and Go on PATH and run ./build-windows.ps1 in PowerShell. It writes Clipper.exe in this directory.
 *For the author and people with written permission only - see [LICENSE](LICENSE).*
 
 **Engine** (`src/`, C++17):
@@ -495,10 +511,10 @@ picker are floating glass: frosted all through, bent only at the rim.
 - `python3 gen_hip.py` regenerates `src/kernels.hipfb`. It needs clang 18+ with the AMDGPU target.
 - Run both after changing `kernels.cu` or `interp_core.h`. Both outputs are checked in.
 
-**App** (`app/`, Go 1.24+, pure Go):
+**App** (`app/`, Go 1.24+, with an amd64 assembly fast path):
 ```
 cp ClipperEngine.exe app/engine/ClipperEngine.exe
-cd app && GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -H windowsgui" -o ../Clipper.exe .
+cd app && go run ./cmd/pack && GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -H windowsgui" -o ../Clipper.exe .
 ```
 - **Icon and manifest:** `app/rsrc_windows_amd64.syso`, made from `app/app.rc` with `windres`.
 - **Control ids:** `app/ids.go` has the engine's control ids, generated from `src/main.cpp`.

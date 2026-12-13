@@ -12,5 +12,5 @@ if command -v go >/dev/null 2>&1; then
   cd ..
   mkdir -p app/engine && cp ClipperEngine.exe app/engine/ClipperEngine.exe
   (cd app && x86_64-w64-mingw32-windres app.rc -O coff -o rsrc_windows_amd64.syso && \
-   GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -H windowsgui" -o ../Clipper.exe .)
+   go run ./cmd/pack && GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -H windowsgui" -o ../Clipper.exe .)
 fi

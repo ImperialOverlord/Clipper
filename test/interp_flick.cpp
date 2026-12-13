@@ -29,10 +29,11 @@ static float texAt(double u, double v) {
 static bool inGun(int x, int y) { double dx = x - 520, dy = y - 330; return (dx * dx / (150.0 * 150) + dy * dy / (95.0 * 95) < 1.0) && y > 250; }
 static bool inPanel(int x, int y) { return x >= 12 && x < 150 && y >= H - 50 && y < H - 14; }
 static void render(double t, std::vector<uint8_t>& f) {
+    static const char* smoke = getenv("SMOKE");
     f.assign(W * H * 3 / 2, 128); double ya = yaw(t) * M_PI / 180.0, R = TW / (2 * M_PI);
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
         size_t i = (size_t)y * W + x; float v = texAt((ya + dth[i]) * R, tv[i]);
-        if (getenv("SMOKE")) v = 128 + (v - 128) * (float)atof(getenv("SMOKE"));           // haze: 20% contrast, the picture fit can't tell
+        if (smoke) v = 128 + (v - 128) * (float)atof(smoke);           // haze: 20% contrast, the picture fit can't tell
         if (inGun(x, y)) { double dx = x - 520, dy = y - 330; v = (float)(60 + 25 * sin(dx * 0.08) + 0.3 * dy + ((hsh(x / 6, y / 6) % 3) ? 0 : 30)); }
         if (inPanel(x, y)) { bool on = (y - (H - 50)) % 12 < 7 && (x - 12) % 7 < 5 && hsh((x - 12) / 7, (y - (H - 50)) / 12) % 3; v = on ? 240 : 30; }
         f[i] = (uint8_t)std::min(255.f, std::max(0.f, v + 0.5f));
@@ -75,6 +76,11 @@ int main(int argc, char** argv) {
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { double X = x - W / 2 + 0.5, Y = y - H / 2 + 0.5; dth[y * W + x] = atan2(X, f); tv[y * W + x] = TH / 2 + R * Y / sqrt(X * X + f * f); }
     InterpSettings s; s.srcFps = SRC; s.interpFps = IFPS; s.outFps = OUT; s.weights.assign(RR + 1, 1.0 / (RR + 1)); if (getenv("NOINTERP")) { s.interpFps = SRC; s.weights.assign((int)std::lround(SRC / OUT) + 1, 1.0 / (std::lround(SRC / OUT) + 1)); } s.linear = false;
     if (getenv("NORETIME")) s.retime = false; if (getenv("NOCAM")) s.camModel = 0; if (getenv("NOCONF")) s.confFallback = false; if (getenv("NOCAMDRAW")) s.camDraw = false; if (getenv("PATHDBG")) s.pathDebug = true; if (getenv("SHARP")) s.sharp = true; if (getenv("CAMON")) s.camModel = 2; if (getenv("NOOF")) s.occFill = false; if (getenv("NOOVL")) s.overlay = false; if (getenv("HQ")) s.hq = true;
+    if (getenv("AUTO28")) {
+        s.hq = s.sharp = s.hudSharp = s.accurate = s.dynamic = true;
+        s.sampleStep = 0.5f;
+        s.weightsFor = [](int n,std::vector<double>& w){ w.assign(n,1.0/n); };
+    }
     CpuBackend be; InterpEngine e; e.init(&be, W, H, W, s);
     if (getenv("ORACLE")) {                                          // the true turn (pure yaw), to tell motion errors from drawing errors
         e.camOracle = [](int64_t p0, int64_t p1, double* R, double& f) { double th = -(yaw(p1 / SRC) - yaw(p0 / SRC)) * M_PI / 180.0, c = cos(th), s2 = sin(th);
@@ -94,10 +100,11 @@ int main(int argc, char** argv) {
     if (getenv("DUMPC") && atoi(getenv("DUMPC")) < (int)outs.size()) { FILE* fo = fopen("/tmp/flick_full.yuv", "wb"); fwrite(outs[atoi(getenv("DUMPC"))].data(), 1, W * H * 3 / 2, fo); fclose(fo); }
     if (getenv("NOREF")) return 0;
     double tot = 0, cen = 0, pan = 0, gun = 0, cmp = 0, cas = 0, blk = 0; int n = 0, ncas = 0, nblk = 0; std::vector<double> acc(W * H);
+    double smokeScale = getenv("SMOKE") ? atof(getenv("SMOKE")) : 1.;
     int DK = getenv("DUMP") ? atoi(getenv("DUMP")) : -1;
     for (size_t k = 2; k + 3 < outs.size() && (k + 1.0) / OUT < DUR - 2 / SRC; k++) {
         std::fill(acc.begin(), acc.end(), 0.0); const int per = 8;
-        char cn[128]; snprintf(cn, sizeof cn, "/tmp/flickref_%g_%g_%d_%g_%zu.bin", SRC, PEAK, getenv("CASES") ? 1 : 0, OUT, k);   // ideal blur cache
+        char cn[128]; snprintf(cn, sizeof cn, "flickref_%g_%g_%d_%g_%g_%g_%zu.bin", SRC, PEAK, getenv("CASES") ? 1 : 0, OUT, IFPS, smokeScale, k);   // ideal blur cache
         FILE* cf = fopen(cn, "rb"); bool have = cf && fread(acc.data(), sizeof(double), acc.size(), cf) == acc.size(); if (cf) fclose(cf);
         if (!have) { for (int i = 0; i < 33 * per; i++) { double t = k / OUT + (((i + 0.5) / per) / 33.0 - 0.5) * (RR + 1) / IFPS; render(std::max(0.0, t), fr); for (int q = 0; q < W * H; q++) acc[q] += fr[q]; }
             cf = fopen(cn, "wb"); if (cf) { fwrite(acc.data(), sizeof(double), acc.size(), cf); fclose(cf); } }

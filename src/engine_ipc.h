@@ -185,7 +185,7 @@ static std::string engLibrary() {
     return o + "]}";
 }
 static std::string engMisc() {
-    return "{\"rec\":" + std::to_string(recOn() ? 1 : 0) + ",\"clip\":" + std::to_string(g_set.clipping ? 1 : 0) + ",\"page\":" + std::to_string(g_page) +
+    return "{\"rec\":" + std::to_string(recOn() ? 1 : 0) + ",\"pending\":" + std::to_string(g_recPending ? 1 : 0) + ",\"clip\":" + std::to_string(g_set.clipping ? 1 : 0) + ",\"starting\":" + std::to_string(g_set.clipping && !g_rec.run ? 1 : 0) + ",\"page\":" + std::to_string(g_page) +
            ",\"status\":" + jS(winText(H(IDC_STATUS))) + ",\"live\":" + std::to_string(g_liveTap.intervalMs.load()) + "}";
 }
 static void engTips() {
@@ -431,7 +431,14 @@ static void engCommand(const std::string& line) {
     else if (op == L"preview") { if (g_ed.active) edPreview(a.size() > 1 && D(1) > 0 ? D(1) : 2.5); }
     else if (op == L"pvexport") edExportPreview();
     else if (op == L"capview") g_capView = I(1) != 0;               // the app's Home shows the screen (Recorder::capPreview)
-    else if (op == L"cliponly") g_clipOnly = I(1) != 0;             // Clipping only: no blur, library Open plays
+    else if (op == L"cliponly") {
+        bool only = I(1) != 0;
+        if (g_clipOnly != only) {
+            g_clipOnly = only;
+            if (only) edStop();
+            watchStart(); updateClipButton(); updateHwInfo();
+        }
+    }             // Clipping only: no blur, library Open plays
     else if (op == L"cfgreset") {                                   // the config window: config n back to the default (for this PC's GPU)
         const int n = I(1);
         if (n >= 1 && n <= 3) { std::wstring p = ensureBlurConfig(n); if (FILE* f = _wfopen(p.c_str(), L"wb")) { fputs(defaultBlurCfg().c_str(), f); fclose(f); } }

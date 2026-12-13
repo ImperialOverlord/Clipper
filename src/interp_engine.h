@@ -135,7 +135,7 @@ struct InterpEngine {
     float vpFast = 0.f, smkLast = 0.f;   // the last pair's fastest motion, and the smoothing it got (smoothK)
     int vp[6] = {0, 0, 0, 0, 0, 0};   // viewport l,t,r,b + the picture's overall motion (median, last pair) for ic_alias_fix_block
     int vpPar = 0; bool vpPend = false; std::vector<short> vpF;
-    void viewport(uint64_t fab) {
+    void viewport() {
         if (!vp[2]) { vp[0] = 0; vp[1] = 0; vp[2] = W; vp[3] = H; }
         const int BW = bw[0], BH = bh[0]; const size_t nb = (size_t)BW * BH;
         if (vpPend && (vpF.resize(nb * 2), be->fieldRead(9000 + (vpPar ^ 1), vpF.data(), nb * 4))) {
@@ -164,7 +164,7 @@ struct InterpEngine {
                 vp[0] = l * 8; vp[1] = t * 8; vp[2] = std::min(W, r * 8); vp[3] = std::min(H, b * 8);
             }
         }
-        vpPend = be->fieldCopy(9000 + vpPar, fab, nb * 4); vpPar ^= 1;
+        vpPend = false;
     }
     // ---- the whole picture's motion, found directly. A fast flick moves everything further than the block search reaches; the
     // field then comes out smoothly wrong (no jumps to catch) and the in-between frames break into blocks. The shift that lays
@@ -222,7 +222,7 @@ struct InterpEngine {
         if (getenv("GSDBG")) fprintf(stderr, "global shift %d %d (level %d)\n", vp[4], vp[5], lf >= 1 ? lf : l);
     }
     // "Never show blocks" for this pair: On 1, Off 0; Auto from the clip's own motion - the fastest things in the picture (last
-    // pair's 99.5th percentile, full-resolution px per frame) against what the block search follows cleanly. Up to 1.5% of the
+    // pair's 90th percentile, full-resolution px per frame) against what the block search follows cleanly. Up to 1.5% of the
     // width per frame (29 px at 1080p) the detailed field is kept; from 3% it's fully smoothed; between, partly. So a slow
     // stretch keeps every edge, a flick never shows blocks - decided moment by moment, from this clip's own frame rate and
     // speed (a 360 fps clip almost never gets there, a 60 fps one in every fast turn). Eases off over a few pairs.
@@ -533,6 +533,8 @@ struct InterpEngine {
             if ((int)pend.size() > range) { Pd d = pend.front(); pend.pop_front(); stillPos.push_back(d.pos); return commit(d.buf, d.pos, false); }   // no: keep it
             return true;
         }
+        // A cut cannot interpolate the preceding hold. Keep its real duration.
+        if (md > 48.0 && !pend.empty() && !flushPend()) return false;
         for (auto& d : pend) { recycle(d.buf); dupDropped++; dupPos.push_back(d.pos); }
         pend.clear();
         return commit(buf, pos, md > 48.0);                            // big jump: scene cut, don't morph
@@ -555,18 +557,19 @@ struct InterpEngine {
             else if (!be->alloc(f.pyr[i - 1], (size_t)lw[i] * lh[i])) return fail("out of GPU memory");
             if (!be->down(lvl(f, i - 1), lp(i - 1), lw[i - 1], lh[i - 1], f.pyr[i - 1], lw[i], lw[i], lh[i])) return fail("downsample failed");
         }
-        if (cont()) for (int i = 0; i < 10; i++) {                 // streak copies (fast sampling of long smears, see ic_box_px): 2..32 px, x then y
+        // Both synthesis paths require !sl.lin before sampling streak copies.
+        if (cont() && !(st.linear && st.linearMode)) for (int i = 0; i < 10; i++) {                 // streak copies (fast sampling of long smears, see ic_box_px): 2..32 px, x then y
             if (!freeSb.empty()) { f.sb[i] = freeSb.back(); freeSb.pop_back(); }
             else if (!be->alloc(f.sb[i], frameBytes())) return fail("out of GPU memory");
             if (!be->box(buf, (i % 5) ? f.sb[i - 1] : 0, f.sb[i], P, W, H, 2 << (i % 5), i >= 5)) return fail("streak copy failed");
         }
         if (!frames.empty() && (st.interpFps > st.srcFps + 1e-6 || st.dedup)) {
-            Pr pr; pr.p0 = frames.back().pos; pr.p1 = pos; pr.cut = cut; if (cut) cuts++;
+            Pr pr; pr.p0 = frames.back().pos; pr.p1 = pos; pr.cut = cut; if (cut) { cuts++; smkLast = vpFast = 0; vpPend = false; std::fill(vp, vp + 6, 0); }
             const Pr* tp = (!pairs.empty() && pairs.back().p1 == pr.p0 && !pairs.back().cut) ? &pairs.back() : nullptr;
             float ts = tp ? (float)(pr.p1 - pr.p0) / (float)(tp->p1 - tp->p0) : 0.f;
             pr.fab = getField(); pr.fba = getField();
             if (!pr.fab || !pr.fba) return fail("out of GPU memory");
-            if (cut) { be->zero(pr.fab, fieldBytes()); be->zero(pr.fba, fieldBytes()); }
+            if (cut) { if (!be->zero(pr.fab, fieldBytes()) || !be->zero(pr.fba, fieldBytes())) return fail("cut reset failed"); }
             else if (!motion(frames.back(), f, pr.fab, 0, tp ? tp->fab : 0, ts) || !motion(f, frames.back(), pr.fba, 1, tp ? tp->fba : 0, ts)) return false;
             else {
                 // neighbourhood motion candidates, then the cleanup pass on both fields (fixes repeating content), then the
@@ -583,6 +586,11 @@ struct InterpEngine {
                     if ((!edgeTmp && !be->alloc(edgeTmp, fb))) return fail("out of GPU memory");
                     if (!be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 11, vp) || !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fab, bw[0], bh[0], 1, vp) ||
                         !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, edgeTmp, bw[0], bh[0], 11, vp) || !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fba, bw[0], bh[0], 1, vp)) return fail("motion cleanup failed");
+                }
+                // Copy this pair before the object/overlay passes so the transfer can overlap host submission.
+                if (!getenv("NOEDGEFIX")) {
+                    vpPend = be->fieldCopy(9000 + vpPar, pr.fab, (size_t)bw[0] * bh[0] * 4);
+                    vpPar ^= 1;
                 }
                 // things flying fast on their own (ic_obj_search_block): where each frame's motion leaves pixels unexplained, then
                 // the jumps between those places. Before the candidates, so the quads get the thing's motion to try
@@ -614,7 +622,7 @@ struct InterpEngine {
                 if (!be->edgeFix(0, 0, P, W, H, pr.fab, stillA, bw[0], bh[0], 1, vp) || !be->edgeFix(0, 0, P, W, H, pr.fba, stillB, bw[0], bh[0], 1, vp)) return fail("motion cleanup failed");                         // the picture's edges: the motion just inside carried on (ic_edge_fix_block)
                 if (!edgeTmp && !be->alloc(edgeTmp, (size_t)bw[0] * bh[0] * 4)) return fail("out of GPU memory");
                 const Fr& fa = frames.back();
-                viewport(pr.fab);
+                vpFast = 0; vp[4] = vp[5] = 0; viewport();
                 pr.gx = (float)vp[4]; pr.gy = (float)vp[5];             // the picture's overall motion (for ic_cf_init where nothing matches)
                 // repeating textures first (ic_alias_fix_block): each field decided again with the other one's help. Both read
                 // the fields as they were: the forward one into the scratch, the backward one into the forward's old place is
@@ -631,7 +639,9 @@ struct InterpEngine {
                         !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, edgeTmp2, bw[0], bh[0], 2, vq, pr.fab) ||
                         !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fab, bw[0], bh[0], 1, vp) || !be->edgeFix(0, 0, P, W, H, edgeTmp2, pr.fba, bw[0], bh[0], 1, vp)) return fail("motion cleanup failed");
                 }
-                if (!getenv("NOEDGECAM")) {                              // the screen's edges follow the camera (ic_edge_cam_block)
+                // The coarse outer 10% band replaces individual blocks with a single
+                // interior translation. HQ already fits perspective and protects the HUD.
+                if (!(st.hq && camActive() && st.srcFps<=IC_LOWFPS) && !getenv("NOEDGECAM")) {                              // the screen's edges follow the camera (ic_edge_cam_block)
                     if (!edgeTmp2 && !be->alloc(edgeTmp2, (size_t)bw[0] * bh[0] * 4)) return fail("out of GPU memory");
                     if (!be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 4, vp) ||
                         !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, edgeTmp2, bw[0], bh[0], 4, vp) ||
@@ -673,7 +683,7 @@ struct InterpEngine {
                 be->fieldCopy(9100, pr.fab, nb * 4); be->fieldRead(9100, fa2.data(), nb * 4); be->fieldCopy(9100, pr.fba, nb * 4); be->fieldRead(9100, fb2.data(), nb * 4);
                 char fn[64]; snprintf(fn, sizeof fn, "/tmp/fd_%lld.bin", (long long)pr.p0); if (FILE* q = fopen(fn, "wb")) { fwrite(fa2.data(), 4, nb, q); fwrite(fb2.data(), 4, nb, q); fclose(q); }
             }
-            if (!cut && tp && camActive()) camFinish(pairs.back());    // the previous pair's camera model (its field was read back meanwhile)
+            if (tp && camActive()) camFinish(pairs.back());    // the previous pair's camera model (its field was read back meanwhile)
             // occlusion fill (see ic_occ_fill_block): this pair's covered blocks from the previous pair, the previous pair's
             // uncovered blocks from this one; then the neighbourhood candidate lists again
             if (!cut && tp && st.occFill) {
@@ -1584,7 +1594,7 @@ struct InterpEngine {
 
     // number of interpolated frames / outputs (known once the clip has ended)
     int64_t interpCount() const { return (int64_t)std::floor(srcCount * st.interpFps / st.srcFps + 1e-9); }
-    int64_t outCount() const { return (int64_t)std::floor(interpCount() * st.outFps / st.interpFps + 1e-9); }
+    int64_t outCount() const { return srcCount ? std::max<int64_t>(1,(int64_t)std::floor(srcCount * st.outFps / st.srcFps + 1e-9)) : 0; }
     double posOf(int64_t m) const { return m * st.srcFps / st.interpFps; }
     bool cont() const { return st.continuous && st.interpFps > st.srcFps + 1e-6 && st.sampleStep > 0.f; }
     double halfCell() const { return cont() ? 0.5 * st.srcFps / st.interpFps : 0.0; }   // in source frames
@@ -1628,16 +1638,24 @@ struct InterpEngine {
         // ran dry, every output frame (the GPU then idled while the next frame was set up). A pair not back yet counts as the
         // newest one that is (motion carries on).
         double newest = -1; bool waiting = false;
+        double left = -1, right = 1e30;
+        for (const auto& q : pairs) if (q.cut) {
+            const double mid = 0.5 * (q.p0 + q.p1);
+            if (mid <= s) left = mid; else { right = mid; break; }
+        }
+        if (left >= 0 && s - left < sf) dynLast = -1;
         for (auto& q : pairs) {
-            if (q.cut || (double)q.p1 < s - sf - 1 || (double)q.p0 > s + sf + 1) continue;
+            if (q.cut || q.p0 < left || q.p1 > right || (double)q.p1 < s - sf - 1 || (double)q.p0 > s + sf + 1) continue;
             if (q.m < 0 && q.slot >= 0 && !be->fieldReady(q.slot)) { if (newest >= 0) v = std::max(v, newest); else waiting = true; continue; }
-            pairMotion(q); v = std::max(v, q.mf); newest = q.mf;
+            pairMotion(q);
+            newest = q.mf / std::max(1.0, double(q.p1 - q.p0));
+            v = std::max(v, newest);
         }
         if (hasCursor) {
             ic_cursor a, b; uint64_t pa, pb; cursorAt(s - 0.5 * sf, a, pa); cursorAt(s + 0.5 * sf, b, pb);
             if (a.vis && b.vis) v = std::max(v, std::hypot((double)(b.x - a.x), (double)(b.y - a.y)) / sf);
         }
-        if (waiting && newest < 0) { const double keep = dynLast >= 0 ? dynLast : 1.0; dynLast = keep; return keep; }   // nothing back yet: as the last frame
+        if (waiting && newest < 0 && v == 0) { const double keep = dynLast >= 0 ? dynLast : 1.0; dynLast = keep; return keep; }   // nothing back yet: as the last frame
         const double M = v * sf, g = std::max(1.0, W / 1000.0);
         double amt = M > g ? 1.0 - g / M : 0.0;
         amt = std::min(1.0, std::max(st.dynFloor, amt));
@@ -1660,14 +1678,14 @@ struct InterpEngine {
         // frames meet end to end (a full end sub-frame in both drew a brighter overlap at every join)
         if (wv->size() >= 3 && (int)wv->size() == (int)(st.interpFps / st.outFps + 1e-6) + 1) {
             auto it = trapW.find(wv); if (it == trapW.end()) {
-                std::vector<double> w = *wv; w.front() *= 0.5; w.back() *= 0.5; double t = 0; for (double x : w) t += x; for (double& x : w) x /= t;
+                std::vector<double> w = *wv; w.front() *= 0.5; w.back() *= 0.5; double t = 0; for (double x : w) t += x; if (!(t > 0)) return fail("invalid exposure weights"); for (double& x : w) x /= t;
                 it = trapW.emplace(wv, std::move(w)).first; }
             wv = &it->second;
         }
         if (!be->zero(accY, (size_t)W * H * 4) || !be->zero(accUV, (size_t)W * (H / 2) * 4)) return fail("clear failed");
         int64_t mmax = ended ? interpCount() - 1 : INT64_MAX;
         // group sub-frames by the frame pair they fall in
-        const Fr* gA = nullptr; const Fr* gB = nullptr; const Pr* gP = nullptr; ic_sublist sl; sl.n = 0; sl.smk = 0.f; sl.fP = sl.fN = 0; sl.gvx = sl.gvy = 0.f; sl.drag = 0; sl.confA = sl.confB = sl.smA = sl.smB = 0; sl.cam = 0; sl.step = st.sampleStep; sl.hq = st.hq ? 1 : 0; sl.lin = st.linear ? st.linearMode : 0; sl.ovl = st.overlay ? 1 : 0; sl.dbg = st.overlayDebug ? 1 : 0; sl.sharp = st.sharp ? 1 : 0; sl.pathDbg = st.pathDebug ? 1 : 0;
+        const Fr* gA = nullptr; const Fr* gB = nullptr; const Pr* gP = nullptr; ic_sublist sl{}; sl.n = 0; sl.smk = 0.f; sl.fP = sl.fN = 0; sl.gvx = sl.gvy = 0.f; sl.drag = 0; sl.confA = sl.confB = sl.smA = sl.smB = 0; sl.cam = 0; sl.step = st.sampleStep; sl.hq = st.hq ? 1 : 0; sl.lin = st.linear ? st.linearMode : 0; sl.ovl = st.overlay ? 1 : 0; sl.dbg = st.overlayDebug ? 1 : 0; sl.sharp = st.sharp ? 1 : 0; sl.pathDbg = st.pathDebug ? 1 : 0;
         auto flush = [&]() -> bool {
             if (!sl.n) return true;
             ic_curpair cp; cp.a = gA->cur; cp.b = gB->cur;
@@ -1695,8 +1713,23 @@ struct InterpEngine {
             sl.n = 0; return ok || fail("synthesis failed");
         };
         auto findPair = [&](const Fr* A, const Fr* B) -> const Pr* { for (auto& q : pairs) if (q.p0 == A->pos && q.p1 == B->pos) return &q; return nullptr; };
+        // All cells in a shutter must belong to the scene at its centre. A nearest
+        // endpoint per cell still made a dissolve across a hard edit.
+        const Fr *sceneFirst=nullptr, *sceneLast=nullptr;
+        if (cuts) for (size_t i=1; i<frames.size(); ++i) {
+            auto& a=frames[i-1]; auto& b=frames[i];
+            const Pr* pair=findPair(&a,&b);
+            if (!pair || !pair->cut) continue;
+            if (posOf(c) >= 0.5*(a.tau+b.tau)) sceneFirst=&b;
+            else { sceneLast=&a; break; }
+        }
         // keepB: no interpolation between A and B, B only given so A's painted cursor can be lifted using it
         auto add = [&](const Fr* A, const Fr* B, const Pr* pr, float t0, float t1, float wt, double sa, double sb, bool keepB = false) -> bool {
+            const Fr* hold=sceneFirst && A->pos<sceneFirst->pos ? sceneFirst :
+                sceneLast && B->pos>sceneLast->pos ? sceneLast : nullptr;
+            if (hold) {
+                A=B=hold; pr=nullptr; t0=t1=0; sa=sb=hold->tau;
+            }
             if (!pr && !keepB) B = A;
             if (A != gA || B != gB || pr != gP || sl.n == IC_MAXSUB) { if (!flush()) return false; gA = A; gB = B; gP = pr; }
             int n = sl.n;
@@ -1850,14 +1883,74 @@ struct InterpPipeline {
 struct CpuProf { double t[8] = {}; ~CpuProf() { if (getenv("CPUPROF")) printf("prof: down %.2f me %.2f median %.2f refine %.2f overlay %.2f tiles %.2f synth %.2f final %.2f s\n", t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]); } };
 static CpuProf g_cpuProf;
 struct CpuProfT { int i; std::chrono::steady_clock::time_point s = std::chrono::steady_clock::now(); ~CpuProfT() { g_cpuProf.t[i] += std::chrono::duration<double>(std::chrono::steady_clock::now() - s).count(); } };
+#include <condition_variable>
+#include <mutex>
 struct CpuBackend : ICBackend {
     int threads = 1;
     CpuBackend() { unsigned hc = std::thread::hardware_concurrency(); threads = (int)std::max(1u, std::min(8u, hc)); }
+    // Each backend has a single submitting render thread. Reuse its helpers across
+    // passes, and let faster cores claim more rows on motion-heavy sections.
+    std::mutex gate;
+    std::condition_variable ready, done;
+    std::vector<std::thread> workers;
+    std::atomic<int> nextRow{0};
+    int rows = 0, pending = 0;
+    uint64_t epoch = 0;
+    bool stopping = false;
+    void* task = nullptr;
+    void (*runRows)(void*, int, int) = nullptr;
+    void share() {
+        for (;;) {
+            int first = nextRow.fetch_add(4, std::memory_order_relaxed);
+            if (first >= rows) return;
+            runRows(task, first, std::min(rows, first + 4));
+        }
+    }
+    void worker() {
+        uint64_t seen = 0;
+        std::unique_lock<std::mutex> lock(gate);
+        for (;;) {
+            ready.wait(lock, [&]{ return stopping || seen != epoch; });
+            if (stopping) return;
+            seen = epoch;
+            lock.unlock();
+            share();
+            lock.lock();
+            if (--pending == 0) done.notify_one();
+        }
+    }
+    void shutdownWorkers() {
+        { std::lock_guard<std::mutex> lock(gate); stopping = true; }
+        ready.notify_all();
+        for (auto& t : workers) t.join();
+        workers.clear();
+    }
     template <class F> void par(int n, F f) {
+        if (threads > 1 && n >= 64 && workers.empty()) {
+            try {
+                for (int i = 1; i < threads; ++i) workers.emplace_back([this]{ worker(); });
+            } catch (...) {
+                shutdownWorkers();
+                threads = 1;
+            }
+        }
         if (threads <= 1 || n < 64) { for (int i = 0; i < n; i++) f(i); return; }
-        std::vector<std::thread> th; int k = std::min(threads, n);
-        for (int t = 0; t < k; t++) th.emplace_back([&, t] { for (int i = n * t / k; i < n * (t + 1) / k; i++) f(i); });
-        for (auto& x : th) x.join();
+        std::unique_lock<std::mutex> lock(gate);
+        rows = n;
+        nextRow.store(0, std::memory_order_relaxed);
+        task = &f;
+        runRows = [](void* p, int a, int b) {
+            auto& fn = *static_cast<F*>(p);
+            for (int y = a; y < b; ++y) fn(y);
+        };
+        pending = (int)workers.size();
+        ++epoch;
+        lock.unlock();
+        ready.notify_all();
+        share();
+        lock.lock();
+        done.wait(lock, [&]{ return pending == 0; });
+        task = nullptr;
     }
     long long nAlloc = 0, liveBytes = 0;   // (counts, for the harness)
     bool alloc(uint64_t& h, size_t bytes) override { void* p = calloc(1, bytes ? bytes : 1); h = (uint64_t)(uintptr_t)p; if (p) { nAlloc++; liveBytes += (long long)bytes; } return p != nullptr; }
@@ -1865,8 +1958,9 @@ struct CpuBackend : ICBackend {
     void release(uint64_t h) override { if (h) nFree++; free((void*)(uintptr_t)h); }
     bool zero(uint64_t h, size_t bytes) override { memset((void*)(uintptr_t)h, 0, bytes); return true; }
     std::atomic<long long> lstat[5] = {};                             // pixel paths (as the GPU's statistics): LEANSTAT=1 prints them
-    int leanCount(int r) { lstat[r < 5 ? r : 0]++; return r; }
-    ~CpuBackend() { if (getenv("LEANSTAT")) { long long t = 0; for (auto& v : lstat) t += v; if (t) printf("pixels: lean %.1f%% | edges %.1f%% settings %.1f%% cursor %.1f%% drag %.1f%%\n", 100.0 * lstat[1] / t, 100.0 * lstat[0] / t, 100.0 * lstat[2] / t, 100.0 * lstat[3] / t, 100.0 * lstat[4] / t); } }
+    const bool countPaths = getenv("LEANSTAT") != nullptr;
+    int leanCount(int r) { if (countPaths) lstat[r < 5 ? r : 0].fetch_add(1, std::memory_order_relaxed); return r; }
+    ~CpuBackend() { shutdownWorkers(); if (countPaths) { long long t = 0; for (auto& v : lstat) t += v; if (t) printf("pixels: lean %.1f%% | edges %.1f%% settings %.1f%% cursor %.1f%% drag %.1f%%\n", 100.0 * lstat[1] / t, 100.0 * lstat[0] / t, 100.0 * lstat[2] / t, 100.0 * lstat[3] / t, 100.0 * lstat[4] / t); } }
     std::vector<std::vector<uint8_t>> fslots;
     bool fieldCopy(int slot, uint64_t fab, size_t bytes) override {
         if ((int)fslots.size() <= slot) fslots.resize(slot + 1);

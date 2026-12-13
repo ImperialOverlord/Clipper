@@ -389,7 +389,7 @@ struct MkvStreamWriter {
         if (clT < 0) return true;
         int64_t endp = MKV_FTELL(fp); uint64_t sz = (uint64_t)(endp - clSizePos - 8);
         uint8_t v[8]; v[0] = 1; for (int i = 1; i < 8; i++) v[i] = uint8_t(sz >> (8 * (7 - i)));
-        MKV_FSEEK(fp, clSizePos, SEEK_SET); fwrite(v, 1, 8, fp); MKV_FSEEK(fp, endp, SEEK_SET);
+        if (MKV_FSEEK(fp, clSizePos, SEEK_SET) != 0) return false; fwrite(v, 1, 8, fp); if (MKV_FSEEK(fp, endp, SEEK_SET) != 0) return false;
         clT = -1; return !ferror(fp);
     }
     bool block(uint32_t track, int64_t t, bool key, bool videoKey, const uint8_t* d, size_t n) {
@@ -418,16 +418,16 @@ struct MkvStreamWriter {
           o.el(0x1C53BB6B, c); fwrite(o.b.data(), 1, o.b.size(), fp); }
         const int64_t end = MKV_FTELL(fp);
         { uint64_t sz = end - segData; uint8_t v[8]; v[0] = 1; for (int i = 1; i < 8; i++) v[i] = uint8_t(sz >> (8 * (7 - i)));
-          MKV_FSEEK(fp, segSizeOffAbs, SEEK_SET); fwrite(v, 1, 8, fp); }
+          if (MKV_FSEEK(fp, segSizeOffAbs, SEEK_SET) != 0) return false; fwrite(v, 1, 8, fp); }
         { uint64_t x; memcpy(&x, &durMs, 8); uint8_t v[8]; for (int i = 0; i < 8; i++) v[i] = uint8_t(x >> (8 * (7 - i)));
-          MKV_FSEEK(fp, durPos, SEEK_SET); fwrite(v, 1, 8, fp); }
+          if (MKV_FSEEK(fp, durPos, SEEK_SET) != 0) return false; fwrite(v, 1, 8, fp); }
         { EB sh, o;
           auto seek = [&](uint32_t idv, int64_t pos) { EB s, idb; idb.id(idv); s.bin(0x53AB, idb.b); s.u(0x53AC, pos); sh.el(0x4DBB, s); };
           seek(0x1549A966, infoPos); seek(0x1654AE6B, tracksPos); seek(0x1C53BB6B, cuesPos);
           o.el(0x114D9B74, sh);
           size_t rem = 128 - o.b.size(); o.b.push_back(0xEC); o.b.push_back(uint8_t(0x80 | (rem - 2))); o.b.resize(128, 0);
-          MKV_FSEEK(fp, seekPos, SEEK_SET); fwrite(o.b.data(), 1, 128, fp); }
-        MKV_FSEEK(fp, end, SEEK_SET);
+          if (MKV_FSEEK(fp, seekPos, SEEK_SET) != 0) return false; fwrite(o.b.data(), 1, 128, fp); }
+        if (MKV_FSEEK(fp, end, SEEK_SET) != 0) return false;
         return !ferror(fp);
     }
 };
@@ -1122,9 +1122,9 @@ struct CudaBackend : ICBackend {
     bool fieldCopy(int slot, uint64_t fab, size_t bytes) override {
         if ((int)fHost.size() <= slot) { fHost.resize(slot + 1, nullptr); fEv.resize(slot + 1, nullptr); fSize.resize(slot + 1, 0); }
         if (!allocHost) return false;
+        if (fEv[slot] && cu->cuEventSynchronize(fEv[slot]) != CUDA_SUCCESS) return false;
         if (fSize[slot] < bytes) { if (fHost[slot] && freeHost) freeHost(fHost[slot]); fHost[slot] = nullptr; if (allocHost((void**)&fHost[slot], bytes) != CUDA_SUCCESS) { fHost[slot] = nullptr; fSize[slot] = 0; return false; } fSize[slot] = bytes; }
         if (!fEv[slot] && cu->cuEventCreate(&fEv[slot], CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS) { fEv[slot] = nullptr; return false; }
-        if (fEv[slot]) cu->cuEventSynchronize(fEv[slot]);             // the slot's previous copy (long done) is no longer needed
         return cu->cuMemcpyDtoHAsync(fHost[slot], (CUdeviceptr)fab, bytes, 0) == CUDA_SUCCESS && cu->cuEventRecord(fEv[slot], 0) == CUDA_SUCCESS;
     }
     bool fieldReady(int slot) override { return slot >= 0 && slot < (int)fEv.size() && fEv[slot] && cu->cuEventQuery(fEv[slot]) == CUDA_SUCCESS; }
@@ -1441,7 +1441,16 @@ struct AutoAnalysis {
             peak = std::max(peak, pairs[i].v);
             if (pairs[i].mov >= 0.5 && pairs[i].tex >= 20) hud.push_back(pairs[i].stat);   // camera moving: what stays put is UI
         }
-        if (nv < 6 || even.empty()) { rep = "auto config: too little of the clip could be measured - Blur config used as it is"; return false; }
+        if (nv < 6 || even.empty()) {
+            if (src<=65 || src<1.5*out) {
+                b.blur=true; b.amount=1; b.interpolate=true; b.preInterpolate=false;
+                b.interpolatedFps=std::to_string((int)std::ceil(std::max(32*out,2*src)));
+                b.deduplicate=false;
+                rep="auto config: short or low-information clip, adaptive exposure without dropping repeats";
+                return true;
+            }
+            rep="auto config: too little motion data, using manual settings"; return false;
+        }
         // the fast motion the settings must handle: a gap shows in exactly the fast moments, and costs far more than a little extra
         // blur in the slow ones (a slow streak is short anyway) - so the 97th percentile of the steps, at least the middle of the
         // fastest mouse turns, at least the recorded pointer's fast moves (it gets the same exposure on its own path)
@@ -1462,7 +1471,8 @@ struct AutoAnalysis {
         double amt = 1.0; (void)Mout;
         // interpolation: needed unless real frames are already closer than the gap (and there are enough of them)
         const double stepReal = vFast, stepPeak = std::max(peak, pct(curMov, 0.995));   // px between consecutive real frames
-        bool interp = stepReal > g || stepPeak > 2 * g || (src < 1.5 * out && vFast > 0.5);
+        // Sparse windows cannot rule out an unsampled flick at low capture rates.
+        bool interp = src < 1.5 * out || src <= 65.0 || stepReal > g || stepPeak > 2 * g;
         double ifps = src;
         if (interp) {
             long long o = std::max(1LL, std::llround(out)), s = std::llround(src), L = o;
@@ -2373,7 +2383,7 @@ struct BlendRun {
         }
         if (!drainEnc()) return false;
         if (!writeAudioUpTo(stoppedEarly ? std::llround((double)nOut * 1000.0 / outFps) : INT64_MAX) || !mw.finish((double)nOut * 1000.0 / outFps)) { err = L"Couldn't finish the output file."; return false; }
-        bool ok = fclose(of) == 0; of = nullptr;
+        bool ok = !fflush(of) && !ferror(of) && !_commit(_fileno(of)); ok = fclose(of) == 0 && ok; of = nullptr;
         if (!ok) err = L"Couldn't finish the output file.";
         char pb[48] = ""; if (preFps > 0) snprintf(pb, sizeof pb, "pre-interpolated %.0f -> ", preFps);
         char ib[200]; snprintf(ib, sizeof ib, "%.0f fps -> %s%s%.0f -> %d fps, %d-frame window, %s", srcFps, pb,
@@ -2833,7 +2843,7 @@ static std::wstring blendClip(const std::wstring& in, const BlendCfg& c, std::at
     bool ok;
     { BlendRun r; r.cancel = &cancel; ok = r.run(in, part, c, progress); err = r.err; if (info) *info = r.info; }   // destructor closes everything first
     if (!ok) { DeleteFileW(part.c_str()); return {}; }
-    if (!MoveFileExW(part.c_str(), out.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { DeleteFileW(part.c_str()); err = L"Couldn't rename the output file."; return {}; }
+    if (!MoveFileExW(part.c_str(), out.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { err = L"Rename failed. Finished blend retained at " + part; return {}; }
     return out;
 }
 // Render c.tIn .. c.tOut of a clip into c.preview (small frames in memory), with the same settings a blend would use.

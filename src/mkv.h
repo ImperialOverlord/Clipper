@@ -113,6 +113,7 @@ struct MkvJob {
     bool avc = false;                           // H.264 instead of HEVC
     std::vector<std::shared_ptr<VPkt>> video;   // must start with a keyframe
     std::vector<MkvAudioTrack> audio;
+    std::string comment;
     std::vector<uint8_t> cursorBlob;            // exact mouse cursor positions/images (for frame blending); stored as an attachment
     // If set, packet data lives outside RAM (disk ring): load(off, size, dst) must fill dst and return false if unavailable.
     std::function<bool(uint64_t, uint32_t, void*)> load;
@@ -120,7 +121,7 @@ struct MkvJob {
 
 // Writes the clip. Returns true on success. Memory use is one packet / one audio frame regardless of clip length.
 static inline bool mkv_write(const MkvJob& j, FILE* fp) {
-    if (j.video.empty() || !fp) return false;
+    if (j.video.empty() || !j.video.front()->key || j.fps <= 0 || !fp) return false;
     const int64_t v0 = j.video.front()->idx; // first packet is the keyframe (decode order)
     int64_t v1 = v0 + 1;
     for (auto& v : j.video) v1 = std::max(v1, v->idx + 1); // frame range [v0, v1)
@@ -219,7 +220,7 @@ static inline bool mkv_write(const MkvJob& j, FILE* fp) {
         if (clT < 0) return true;
         int64_t endp = MKV_FTELL(fp); uint64_t sz = (uint64_t)(endp - clSizePos - 8);
         uint8_t v[8]; v[0] = 1; for (int i = 1; i < 8; i++) v[i] = uint8_t(sz >> (8 * (7 - i)));
-        MKV_FSEEK(fp, clSizePos, SEEK_SET); fwrite(v, 1, 8, fp); MKV_FSEEK(fp, endp, SEEK_SET);
+        if (MKV_FSEEK(fp, clSizePos, SEEK_SET) != 0) return false; fwrite(v, 1, 8, fp); if (MKV_FSEEK(fp, endp, SEEK_SET) != 0) return false;
         clT = -1; return !ferror(fp);
     };
     for (auto& b : blk) {
@@ -267,23 +268,31 @@ static inline bool mkv_write(const MkvJob& j, FILE* fp) {
         if (fwrite(o.b.data(), 1, o.b.size(), fp) != o.b.size()) return false;
     }
     // Cues
+    int64_t tagsPos = -1;
+    if (!j.comment.empty()) {
+        tagsPos = MKV_FTELL(fp) - segData;
+        EB tg, t, tgt, st, o; tgt.u(0x68CA, 50); t.el(0x63C0, tgt);
+        st.s(0x45A3, "COMMENT"); st.s(0x4487, j.comment.c_str()); t.el(0x67C8, st);
+        tg.el(0x7373, t); o.el(0x1254C367, tg);
+        if (fwrite(o.b.data(),1,o.b.size(),fp)!=o.b.size()) return false;
+    }
     const int64_t cuesPos = MKV_FTELL(fp) - segData;
     { EB c, o;
       for (auto& q : cues) { EB cp, tp; cp.u(0xB3, q.first); tp.u(0xF7, 1); tp.u(0xF1, q.second); cp.el(0xB7, tp); c.el(0xBB, cp); }
       o.el(0x1C53BB6B, c); fwrite(o.b.data(), 1, o.b.size(), fp); }
 
-    const int64_t end = MKV_FTELL(fp);
+    const int64_t end = MKV_FTELL(fp); if (end < segData || ferror(fp)) return false;
     // patch Segment size
     { uint64_t sz = end - segData; uint8_t v[8]; v[0] = 1; for (int i = 1; i < 8; i++) v[i] = uint8_t(sz >> (8 * (7 - i)));
-      MKV_FSEEK(fp, base + segSizeOff, SEEK_SET); fwrite(v, 1, 8, fp); }
+      if (MKV_FSEEK(fp, base + segSizeOff, SEEK_SET) != 0) return false; fwrite(v, 1, 8, fp); }
     // SeekHead into reserved space
     { EB sh, o;
       auto seek = [&](uint32_t idv, int64_t pos) { EB s, idb; idb.id(idv); s.bin(0x53AB, idb.b); s.u(0x53AC, pos); sh.el(0x4DBB, s); };
-      seek(0x1549A966, infoPos); seek(0x1654AE6B, tracksPos); seek(0x1C53BB6B, cuesPos);
+      seek(0x1549A966, infoPos); seek(0x1654AE6B, tracksPos); seek(0x1C53BB6B, cuesPos); if (tagsPos >= 0) seek(0x1254C367, tagsPos);
       o.el(0x114D9B74, sh);
       size_t rem = 128 - o.b.size(); o.b.push_back(0xEC); o.b.push_back(uint8_t(0x80 | (rem - 2))); o.b.resize(128, 0);
-      MKV_FSEEK(fp, seekPos, SEEK_SET); fwrite(o.b.data(), 1, 128, fp); }
-    MKV_FSEEK(fp, end, SEEK_SET);
+      if (MKV_FSEEK(fp, seekPos, SEEK_SET) != 0) return false; fwrite(o.b.data(), 1, 128, fp); }
+    if (MKV_FSEEK(fp, end, SEEK_SET) != 0) return false;
     return !ferror(fp);
 }
 
