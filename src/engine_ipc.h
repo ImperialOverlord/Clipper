@@ -406,7 +406,7 @@ static void engCommand(const std::string& line) {
     AllowSetForegroundWindow(ASFW_ANY);   // what a command opens (Explorer, a player, a question) may come to the front
     if(op==L"confirm"){
         if(a.size()==3&&pendingAction&&a[1]==confirmToken){
-            auto action=std::move(pendingAction); pendingAction=nullptr;
+            auto action=std::move(pendingAction); pendingAction=nullptr; confirmToken.clear();
             if(a[2]==L"yes")action();
         }
         return;

@@ -4059,7 +4059,10 @@ static void libScan() {                                              // the fold
         FindClose(fh);
     }
     std::sort(g_lib.all.begin(), g_lib.all.end(), [](const LibItem& a, const LibItem& b) { return CompareFileTime(&a.mt, &b.mt) > 0; });
-    if (g_lib.il) { ImageList_Destroy(g_lib.il); g_lib.il = nullptr; }
+    if (g_lib.il) {
+        ListView_SetImageList(H(IDL_LIST), nullptr, LVSIL_NORMAL);
+        ImageList_Destroy(g_lib.il); g_lib.il = nullptr;
+    }
     g_lib.tw = S(160); g_lib.th = S(90);
     g_lib.il = ImageList_Create(g_lib.tw, g_lib.th, ILC_COLOR24, 16, 16);
     {   HDC sdc = GetDC(g_wnd); HDC dc = CreateCompatibleDC(sdc); HBITMAP bm = CreateCompatibleBitmap(sdc, g_lib.tw, g_lib.th); HGDIOBJ ob = SelectObject(dc, bm);
@@ -4210,7 +4213,9 @@ static void captureSignal(int kind){
     if(g_engine)engWrite("{\"captureEvent\":"+std::to_string(kind)+"}");
 }
 static void requestConfirmation(const std::wstring& text,const wchar_t* action,std::function<void()> accept){
-    if(!g_engine||pendingAction)return;
+    if(!g_engine)return;
+    // A lost reply must not lock every later Library action. A retry
+    // supersedes the old selection and receives a new, single-use token.
     static unsigned long long serial=0;
     confirmToken=g_engToken+L"-"+std::to_wstring(++serial);
     pendingAction=std::move(accept);
