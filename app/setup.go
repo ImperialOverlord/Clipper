@@ -29,10 +29,10 @@ func (e *Engine) captureMessage(b []byte) {
 	if m.Confirm != "" {
 		q := &question{id: "files", token: m.Confirm, title: m.Action + "?", body: m.Message, no: "Cancel", yes: m.Action}
 		select {
-		case e.confirmations <- q:
+		case <-e.confirmations: // Only the engine's latest token is valid.
 		default:
-			e.Send("confirm", m.Confirm, "no")
 		}
+		e.confirmations <- q
 	} else if m.CaptureEvent >= 1 && m.CaptureEvent <= 3 {
 		select {
 		case e.signals <- m.CaptureEvent:

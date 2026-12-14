@@ -98,32 +98,34 @@ type scroller struct {
 
 // popup: the glass menu (dropdown lists and the right-click menu)
 type popup struct {
-	id           string
-	r            rect // the dropdown button (zero for a right-click menu)
-	at           mPt  // a right-click menu: where
-	opts         []string
-	sel          int // the ticked choice (-1: none)
-	pick         func(i int)
-	speed        float64 // 2.2 for dropdowns (GlassDropdown), 1 for menus
-	t0           float64
-	closing      bool
-	ct0, cop     float64
-	fire         int // the chosen item: the menu waits, fades, then acts
-	ft0          float64
-	hov          map[int]float64
-	intro        clickFx
-	click        clickFx
-	clickRow     int
-	started      bool
-	scroll       float64
-	thumbGrab    float64
-	box          rect // the body, as last drawn
-	layer        []byte
-	canvas       mCanvas
-	surface      []byte
-	surfaceBox   rect
-	surfaceGen   uint64
-	surfaceScale float64
+	id                                string
+	r                                 rect // the dropdown button (zero for a right-click menu)
+	at                                mPt  // a right-click menu: where
+	opts                              []string
+	sel                               int // the ticked choice (-1: none)
+	pick                              func(i int)
+	speed                             float64 // 2.2 for dropdowns (GlassDropdown), 1 for menus
+	t0                                float64
+	closing                           bool
+	ct0, cop                          float64
+	fire                              int // the chosen item: the menu waits, fades, then acts
+	ft0                               float64
+	hov                               map[int]float64
+	intro                             clickFx
+	click                             clickFx
+	clickRow                          int
+	started                           bool
+	scroll                            float64 // target, in rows
+	scrollPos, scrollFrom, scrollTime float64
+	dragThumb                         bool
+	thumbGrab                         float64
+	box                               rect // the body, as last drawn
+	layer                             []byte
+	canvas                            mCanvas
+	surface                           []byte
+	surfaceBox                        rect
+	surfaceGen                        uint64
+	surfaceScale                      float64
 	sampledBackdrop
 	shadow []byte
 	lens   *glassPiece
@@ -763,6 +765,10 @@ func (u *UI) handle(e event) {
 		u.mx, u.my = e.x, e.y
 		h := u.hitAt(e.x, e.y)
 		if e.btn == 0 {
+			if u.act == "pop:scroll" && u.pop != nil && u.pop.dragThumb {
+				u.pop.dragThumb = false
+				u.pop.scrollFrom, u.pop.scrollTime, u.pop.scroll = u.pop.scrollPos, u.t, math.Round(u.pop.scrollPos)
+			}
 			if h != nil && h.id == u.act && u.act != "" {
 				u.clicked = u.act
 			}
@@ -777,7 +783,10 @@ func (u *UI) handle(e event) {
 		// including short lists with no scroll range.
 		if p := u.pop; p != nil && (p.box.has(e.x, e.y) || p.r.has(e.x, e.y)) {
 			if !p.closing && p.fire < 0 && !u.pressed("pop:scroll") {
+				p.advanceScroll(u)
+				p.scrollFrom, p.scrollTime = p.scrollPos, u.t
 				p.scroll -= e.d * 3
+				u.mx, u.my = e.x, e.y
 			}
 			return
 		}
@@ -1327,6 +1336,21 @@ func (p *sampledBackdrop) backdropChanged(c *mCanvas, box rect, pad int) bool {
 	return changed
 }
 
+// Retarget from the current eased position, even when a precision
+// wheel sends deltas on every frame.
+func (p *popup) advanceScroll(u *UI) {
+	if p.scrollPos == p.scroll || p.dragThumb {
+		return
+	}
+	k := speedOf(u.set.Glass.Motion)
+	if k <= .001 || u.t-p.scrollTime >= .20*k {
+		p.scrollPos = p.scroll
+		return
+	}
+	p.scrollPos = p.scrollFrom + (p.scroll-p.scrollFrom)*easeOutCubic((u.t-p.scrollTime)/(.20*k))
+	u.busy = true
+}
+
 // drawPopup: the menu, drawn above everything
 func (u *UI) drawPopup(c *mCanvas) {
 	p := u.pop
@@ -1411,6 +1435,8 @@ func (u *UI) drawPopup(c *mCanvas) {
 	p.box.y += dy
 	if !p.started { // the entrance ripple, from the pointer (kept inside the menu)
 		p.started = true
+		p.scrollPos = clampF(p.scroll, 0, float64(n-vis))
+		p.scrollFrom = p.scrollPos
 		p.intro.trigger(clampF(u.mx, x, x+w), clampF(u.my, y, y+h), u.t)
 	}
 	p.scroll = clampF(p.scroll, 0, float64(n-vis))
@@ -1427,25 +1453,40 @@ func (u *UI) drawPopup(c *mCanvas) {
 			pointer := u.my - dy - rail.y
 			down := u.pressedNow("pop:scroll")
 			if down {
-				p.thumbGrab = pointer - travel*p.scroll/limit
-				if p.thumbGrab < 0 || p.thumbGrab > length {
+				p.thumbGrab = pointer - travel*p.scrollPos/limit
+				p.dragThumb = p.thumbGrab >= 0 && p.thumbGrab <= length
+				if !p.dragThumb {
 					p.thumbGrab = length / 2
 				}
 			}
 			if down || (u.rec && u.pressed("pop:scroll") && u.ev != nil && u.ev.k == evMove) {
 				p.scroll = clampF((pointer-p.thumbGrab)/travel, 0, 1) * limit
+				p.dragThumb = p.dragThumb || !down
+				if p.dragThumb {
+					p.scrollPos, p.scrollFrom = p.scroll, p.scroll
+				} else {
+					p.scrollFrom, p.scrollTime = p.scrollPos, u.t
+				}
 			}
 		}
+		if interactive && (!strings.HasPrefix(u.act, "pop:") || u.pressed("pop:scroll")) {
+			p.advanceScroll(u)
+		}
 		width := (5 + 2*barHeat) * s
-		thumb = rect{rail.cx() - width/2, rail.y + travel*p.scroll/limit, width, length}
+		thumb = rect{rail.cx() - width/2, rail.y + travel*p.scrollPos/limit, width, length}
 	}
-	start := int(math.Round(p.scroll))
+	start := int(math.Floor(p.scrollPos))
+	end := min(n, int(math.Ceil(p.scrollPos))+vis)
+	viewport := rect{x + 6*s, y + 6*s, w - 12*s - gutter, rowH * float64(vis)}
+	rowR := func(i int) rect {
+		return rect{viewport.x, viewport.y + (float64(i)-p.scrollPos)*rowH, viewport.w, rowH}
+	}
 	// hover: each row eases toward the pointer (exp, 18/s)
 	if u.rec && u.animF["pop#hov"] != u.frameNo {
 		u.animF["pop#hov"] = u.frameNo
 		a := 1 - math.Exp(-math.Min(.05, u.dt)*18)
-		for i := start; i < min(n, start+vis); i++ {
-			tg := b2f(interactive && u.hot == "pop:"+itoa(i))
+		for i := start; i < end; i++ {
+			tg := b2f(interactive && !u.pressed("pop:scroll") && viewport.has(u.mx, u.my-dy) && rowR(i).has(u.mx, u.my-dy))
 			v := p.hov[i] + (tg-p.hov[i])*a
 			if math.Abs(tg-v) < .004 {
 				v = tg
@@ -1457,8 +1498,8 @@ func (u *UI) drawPopup(c *mCanvas) {
 		}
 	}
 	m := 10 * s
-	hh := newH().f(op, dy, p.scroll, float64(n), w, barHeat)
-	for i := start; i < min(n, start+vis); i++ {
+	hh := newH().f(op, dy, p.scrollPos*rowH, float64(n), w, barHeat)
+	for i := start; i < end; i++ {
 		hh.f(p.hov[i] * 100)
 	}
 	p.intro.hash(u, hh)
@@ -1476,14 +1517,15 @@ func (u *UI) drawPopup(c *mCanvas) {
 		hit.y += dy
 		u.addHit("pop:scroll", hit, true, "")
 	}
-	rowR := func(i int) rect { return rect{x + 6*s, y + 6*s + float64(i-start)*rowH, w - 12*s - gutter, rowH} }
+
 	if interactive {
-		for i := start; i < min(n, start+vis); i++ {
+		for i := start; i < end; i++ {
 			id := "pop:" + itoa(i)
-			rr := rowR(i)
+			rr := clipRect(rowR(i), viewport)
 			rr.y += dy
 			u.addHit(id, rr, true, "")
 			if u.pressedNow(id) {
+				p.scroll, p.scrollFrom = p.scrollPos, p.scrollPos
 				p.clickRow = i
 				p.click.trigger(u.mx, u.my, u.t)
 			}
@@ -1547,21 +1589,24 @@ func (u *UI) drawPopup(c *mCanvas) {
 	} else {
 		copy(p.layer, p.surface)
 	}
-	for i := start; i < min(n, start+vis); i++ {
+	lc.setClip(viewport.x, viewport.y, viewport.x+viewport.w, viewport.y+viewport.h)
+	for i := start; i < end; i++ {
 		if a := p.hov[i]; a > .004 {
 			rr := rowR(i)
 			lc.fill([][]mPt{roundRect(rr.x+4*s, rr.y, rr.w-8*s, rr.h, 10*s)}, solid(ink(34*a)))
 		}
 	}
+	lc.resetClip()
 	if len(p.intro.rs) > 0 {
 		p.intro.paint(u, lc, [][]mPt{body}, box, accFx())
 	}
-	if len(p.click.rs) > 0 && p.clickRow >= start {
+	lc.setClip(viewport.x, viewport.y, viewport.x+viewport.w, viewport.y+viewport.h)
+	if len(p.click.rs) > 0 && p.clickRow >= start && p.clickRow < end {
 		rr := rowR(p.clickRow)
 		cr := rect{rr.x + 4*s, rr.y, rr.w - 8*s, rr.h}
 		p.click.paint(u, lc, [][]mPt{roundRect(cr.x, cr.y, cr.w, cr.h, 10*s)}, cr, accFx())
 	}
-	for i := start; i < min(n, start+vis); i++ {
+	for i := start; i < end; i++ {
 		rr := rowR(i)
 		tx := rr.x + 14*s
 		if check {
@@ -1573,6 +1618,7 @@ func (u *UI) drawPopup(c *mCanvas) {
 		}
 		u.textFit(lc, tx, rr.cy(), rr.x+rr.w-tx-10*s, p.opts[i], 13, textC(), false)
 	}
+	lc.resetClip()
 	if n > vis {
 		rrFill(lc, rail.cx()-2*s, rail.y, 4*s, rail.h, 2*s, ink(35), nil, 0)
 		rrFill(lc, thumb.x, thumb.y, thumb.w, thumb.h, thumb.w/2, withA(textC(), .55+.3*barHeat), nil, 0)
@@ -1951,15 +1997,29 @@ func (u *UI) drawOverlays(c *mCanvas) {
 	}
 	u.drawPopup(c)
 	u.drawPicker(c)
-	if u.rec && !u.warming && u.setup == 0 && u.dialog == nil && !u.ui.askLive && !u.ui.cfgOpen() && u.edit == nil && u.pop == nil && u.picker == nil && !u.down {
-		select {
-		case u.dialog = <-u.questions:
-			u.changed = true
-		case u.dialog = <-u.eng.confirmations:
-			u.changed = true
-		default:
-			if u.offerSetup() {
+	if u.rec && !u.warming && u.setup == 0 && !u.ui.askLive && !u.down && u.picker == nil && u.pop == nil && !u.ui.cfgOpen() {
+		// A file action already has a selection. An editor that took focus
+		// while the engine was responding must not strand its confirmation.
+		if u.dialog == nil || u.dialog.token != "" {
+			select {
+			case q := <-u.eng.confirmations:
+				u.commitEdit()
+				u.dialog = q
 				u.changed = true
+				u.full = true
+				// Never use a release from the preceding dialog as consent.
+				u.clicked = ""
+			default:
+			}
+		}
+		if u.dialog == nil && u.edit == nil {
+			select {
+			case u.dialog = <-u.questions:
+				u.changed = true
+			default:
+				if u.offerSetup() {
+					u.changed = true
+				}
 			}
 		}
 	}
