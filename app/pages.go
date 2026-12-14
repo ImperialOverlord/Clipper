@@ -170,6 +170,9 @@ func (a *appUI) section(c *mCanvas, id string, x, y, w float64, title string) fl
 // ---- the whole window
 func (a *appUI) draw(c *mCanvas) {
 	u := a.u
+	if u.setup > 0 && u.rec && !u.warming {
+		return
+	}
 	s := u.s
 	W, H := float64(u.W), float64(u.H)
 	if u.set.ClipOnly && (u.page == pageLive || u.page == pageClips && u.set.Noob) {
@@ -178,7 +181,7 @@ func (a *appUI) draw(c *mCanvas) {
 			u.page = pageRecording
 		}
 	}
-	if u.rec && u.dialog == nil && !u.warming && u.set.InlineLive == "" && !u.set.ClipOnly && !a.cfgOpen() {
+	if u.rec && u.setup == 0 && u.dialog == nil && !u.warming && u.set.InlineLive == "" && !u.set.ClipOnly && !a.cfgOpen() {
 		if _, ok := a.running(); ok {
 			a.askLive = true
 		}
@@ -270,16 +273,27 @@ func (a *appUI) header(c *mCanvas, r rect) {
 	if u.set.Noob && u.page == pageRecording {
 		return
 	}
-	if u.set.ClipOnly && u.page == pageClips { // Home has its own big Save clip / Record: the header keeps only the buffer switch
-		bufR := rect{rx - 150*s, r.cy() - 15*s, 150 * s, 30 * s}
-		if rx-150*s > bar.x+bar.w+8*s {
-			if u.toggle(c, "hdr:buf", bufR, "Replay buffer", misc.Clip == 1, true, u.eng.st.Tip(IDC_CLIPONOFF)) {
-				u.eng.Click(IDC_CLIPONOFF)
-			}
+	buffer := func() {
+		width := math.Min(150*s, rx-bar.x-bar.w-8*s)
+		label := "Replay buffer"
+		if width < 145*s {
+			label = "Buffer"
 		}
+		if width < 106*s {
+			label = ""
+		}
+		if u.toggle(c, "hdr:buf", rect{rx - width, r.cy() - 15*s, width, 30 * s}, label, misc.Clip == 1, true, "Replay buffer · "+u.eng.st.Tip(IDC_CLIPONOFF)) {
+			u.eng.Click(IDC_CLIPONOFF)
+		}
+	}
+	if u.set.ClipOnly && u.page == pageClips {
+		buffer()
 		return
 	}
-	recW := 104 * s
+	recW, clipW := 104*s, 112*s
+	if rx-bar.x-bar.w < 396*s {
+		recW, clipW = 76*s, 90*s
+	}
 	recR := rect{rx - recW, r.cy() - 17*s, recW, 34 * s}
 	recLbl := "Record"
 	if misc.Pending == 1 {
@@ -293,17 +307,12 @@ func (a *appUI) header(c *mCanvas, r rect) {
 		u.eng.Click(IDC_RECORD)
 	}
 	rx -= recW + 8*s
-	clipR := rect{rx - 112*s, r.cy() - 17*s, 112 * s, 34 * s}
+	clipR := rect{rx - clipW, r.cy() - 17*s, clipW, 34 * s}
 	if u.btn(c, "hdr:clip", clipR, "Save clip", stPrimary, a.ctl(IDC_CLIP).E != 0, u.eng.st.Tip(IDC_CLIP)) {
 		u.eng.Click(IDC_CLIP)
 	}
-	rx -= 112*s + 14*s
-	bufR := rect{rx - 150*s, r.cy() - 15*s, 150 * s, 30 * s}
-	if rx-150*s > bar.x+bar.w+8*s {
-		if u.toggle(c, "hdr:buf", bufR, "Replay buffer", misc.Clip == 1, true, u.eng.st.Tip(IDC_CLIPONOFF)) {
-			u.eng.Click(IDC_CLIPONOFF)
-		}
-	}
+	rx -= clipW + 14*s
+	buffer()
 }
 
 // the recording light: a slow red pulse while recording, a steady soft green while the replay buffer runs, dim otherwise
@@ -437,6 +446,7 @@ func (a *appUI) clipList(c *mCanvas, r rect, q QState) {
 	}
 	listR := rect{r.x + 8*s, r.y + 50*s, r.w - 16*s, r.h - 50*s - 168*s}
 	rowH := 56 * s
+	u.capturePanel(c, listR)
 	u.scrollArea(c, "clips", listR, func(c *mCanvas, oy float64) float64 {
 		if len(q.Items) == 0 {
 			u.mark("clips:empty", listR, newH().h)
@@ -1406,6 +1416,7 @@ func (a *appUI) library(c *mCanvas, r rect) {
 			sel[it.X] = true
 		}
 	}
+	u.capturePanel(c, inner)
 	u.scrollArea(c, "lib", inner, func(c *mCanvas, oy float64) float64 {
 		card := func(i int) (int, rect) {
 			return lib.Items[i].X, rect{inner.x + float64(i%cols)*(cw+14*s), inner.y + oy + float64(i/cols)*(ch+14*s), cw, ch}
@@ -1847,6 +1858,11 @@ func (a *appUI) settings(c *mCanvas, r rect) {
 	}
 	u.scrollArea(c, "settings", r, func(c *mCanvas, oy float64) float64 {
 		y := r.y + oy
+		if u.btn(c, "set:guide", rect{cr.x, y, w, 40 * s}, "Run simple setup", stGlass, u.eng.st.Misc().Rec == 0, "Walk through capture, audio, shortcuts and save alerts.") {
+			u.openSetup()
+		}
+		y += 52 * s
+		y += a.recCard(c, "set:feedback", rect{cr.x, y, w, 0}, 13, "Sounds and save alerts", func(c *mCanvas, x, y, w float64) float64 { return u.feedbackControls(c, x, y, w) }) + 14*s
 		// Clipper itself: starting, closing, the tray
 		h := a.recCard(c, "set:app", rect{cr.x, y, w, 0}, 13, "Clipper", func(c *mCanvas, x, y, w float64) float64 {
 			y0 := y
@@ -1909,7 +1925,7 @@ func (a *appUI) settings(c *mCanvas, r rect) {
 			y += 42 * s
 			a.cCombo(c, IDC_RES, a.field(c, "fres", x, y, w, "Resolution", lw))
 			y += 44 * s
-			a.cBtn(c, IDC_APPLY, rect{x + w - 200*s, y, 200 * s, 34 * s}, stPrimary, "Apply & restart")
+			a.cBtn(c, IDC_APPLY, rect{x + w - 200*s, y, 200 * s, 34 * s}, stPrimary, "Apply")
 			y += 42 * s
 			return y - y0
 		})
@@ -2565,7 +2581,7 @@ func (a *appUI) easyHome(c *mCanvas, r rect) {
 			if rec {
 				y += a.hintLine(c, "easy:stop", x, y, w, "Stop recording before applying changes.")
 			} else {
-				a.cBtn(c, IDC_APPLY, rect{x, y, w, 38 * s}, stPrimary, map[bool]string{true: "Apply settings and restart buffer", false: "Save settings"}[m.Clip == 1])
+				a.cBtn(c, IDC_APPLY, rect{x, y, w, 38 * s}, stPrimary, "Apply")
 				y += 46 * s
 			}
 			return y - start + 6*s

@@ -16,6 +16,7 @@ func (u *UI) chooseLive(choice string) {
 }
 
 type question struct {
+	token                    string
 	id, title, body, no, yes string
 	answer                   chan bool
 }
@@ -44,7 +45,22 @@ func (u *UI) finishQuestion(yes bool) {
 	}
 	u.dialog = nil
 	u.changed = true
-	q.answer <- yes
+	switch {
+	case q.id == "setup":
+		u.set.SetupPending = false
+		u.save()
+		if yes {
+			u.openSetup()
+		}
+	case q.token != "":
+		reply := "no"
+		if yes {
+			reply = "yes"
+		}
+		u.eng.Send("confirm", q.token, reply)
+	default:
+		q.answer <- yes
+	}
 }
 func (u *UI) liveQuestion(c *mCanvas) {
 	q := question{id: "live", title: "Show live renders in Clips?", body: "Watch the blur in the player while it renders.\nYou can change this in Settings under Views.", no: "No, keep the editor", yes: "Yes, show preview"}
@@ -72,7 +88,7 @@ func (u *UI) liveQuestion(c *mCanvas) {
 	}
 	bw := (w - 52*s) / 2
 	style := stPrimary
-	if q.id == "old" {
+	if q.id == "old" || q.token != "" {
 		style = stDanger
 	}
 	no := u.btn(c, q.id+":no", rect{x + 20*s, y + h - 58*s, bw, 38 * s}, q.no, stGlass, true, "")

@@ -179,7 +179,7 @@ func (f *clickFx) glow(u *UI) float64 {
 // hash: for the dirty tracking (changes every frame while a ripple plays)
 func (f *clickFx) hash(u *UI, h *hasher) {
 	for _, r := range f.rs {
-		h.f(math.Round(f.progress(u, r)*240), r.x, r.y)
+		h.f(f.progress(u, r)*1000, r.x, r.y)
 	}
 }
 
@@ -190,10 +190,10 @@ func (f *clickFx) paint(u *UI, c *mCanvas, shape [][]mPt, b rect, col mCol) {
 	}
 	s := u.s
 	type rp struct {
-		ox, oy, t, e, env, rad, ringR, pw float64
-		t2, env2, r2                      float64
-		tf, fr                            float64
-		f150, f235, f110, fFlash, f0      mCol
+		ox, oy, t, e, env, rad, ringR, pw, reach2 float64
+		t2, env2, r2                              float64
+		tf, fr                                    float64
+		f150, f235, f110, fFlash, f0              mCol
 	}
 	var ps []rp
 	for _, r := range f.rs {
@@ -220,6 +220,11 @@ func (f *clickFx) paint(u *UI, c *mCanvas, shape [][]mPt, b rect, col mCol) {
 		q.fr = 5*s + q.tf*18*s
 		q.f150, q.f235, q.f110 = flashC(150*q.env), flashC(235*q.env), flashC(110*q.env)
 		q.fFlash, q.f0 = flashC(230*(1-q.tf)*(1-q.tf)), flashC(0)
+		extent := math.Max(q.rad, q.ringR+q.pw)
+		if q.t2 > 0 {
+			extent = math.Max(extent, q.r2+2*s)
+		}
+		q.reach2 = extent * extent
 		ps = append(ps, q)
 	}
 	if len(ps) == 0 {
@@ -228,9 +233,10 @@ func (f *clickFx) paint(u *UI, c *mCanvas, shape [][]mPt, b rect, col mCol) {
 	lav := tc(205, 188, 255, 255)
 	c.fill(shape, fnPaint(func(x, y float64) mCol {
 		var acc pm
-		for _, q := range ps {
+		for i := range ps {
+			q := &ps[i]
 			dx, dy := x-q.ox, y-q.oy
-			if rr := math.Max(q.rad, q.ringR+q.pw); dx*dx+dy*dy > rr*rr && (q.t2 <= 0 || dx*dx+dy*dy > (q.r2+2*s)*(q.r2+2*s)) {
+			if dx*dx+dy*dy > q.reach2 {
 				continue
 			}
 			d := math.Sqrt(dx*dx + dy*dy)
@@ -386,7 +392,28 @@ type piece struct {
 	r     rect
 	order int
 }
+
+// Capture the empty list panel before any row paints. Its tint and
+// texture must remain behind delayed rows throughout the page cascade.
+func (u *UI) capturePanel(c *mCanvas, r rect) {
+	if !u.pieceRec || u.warming || u.pfx == nil || c.NoDraw {
+		return
+	}
+	x, y := max(0, int(r.x)), max(0, int(r.y))
+	w, h := min(c.W, int(math.Ceil(r.x+r.w)))-x, min(c.H, int(math.Ceil(r.y+r.h)))-y
+	if w <= 0 || h <= 0 {
+		return
+	}
+	b := &glassPiece{x, y, w, h, make([]byte, w*h*4)}
+	for row := 0; row < h; row++ {
+		off := ((y+row)*c.W + x) * 4
+		copy(b.px[row*w*4:], c.Pix[off:off+w*4])
+	}
+	u.pfx.panel = b
+}
+
 type pageIntro struct {
+	panel   *glassPiece
 	t0      float64
 	stagger float64 // ms
 	pieces  []piece
@@ -485,6 +512,15 @@ func (u *UI) composePage(win *mCanvas) {
 			d := unsafe.Slice((*uint32)(unsafe.Pointer(&out[o*4])), W)
 			m := p.mask[o : o+W]
 			copy(d, bk)
+			if b := p.panel; b != nil && y >= b.y0 && y < b.y0+b.h {
+				pix := unsafe.Slice((*uint32)(unsafe.Pointer(&b.px[(y-b.y0)*b.w*4])), b.w)
+				for j, v := range pix {
+					x := b.x0 + j
+					if m[x] != 0 {
+						d[x] = mix32(bk[x], v, kr)
+					}
+				}
+			}
 			for x := 0; x < W; x++ {
 				if m[x] == 0 {
 					d[x] = mix32(bk[x], src[x], kr)
@@ -508,6 +544,9 @@ func (u *UI) composePage(win *mCanvas) {
 		}
 		for sy := sy0; sy < sy1; sy++ {
 			y := sy + dy
+			if b := p.panel; b != nil && x0 >= b.x0 && x1 <= b.x0+b.w && sy0 >= b.y0 && sy1 <= b.y0+b.h && y >= b.y0+b.h {
+				break
+			}
 			if y < p.top || y >= p.bt {
 				continue
 			}

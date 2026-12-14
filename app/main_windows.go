@@ -31,6 +31,10 @@ func main() {
 		return
 	}
 	set := loadSettings()
+	if freshSetup() {
+		set.SetupPending = true
+		saveSettings(set)
+	}
 	e := newEngine(nil)
 	u := newUI(e, set)
 	e.st.onFront = bringToFront

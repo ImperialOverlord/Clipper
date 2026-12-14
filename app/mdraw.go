@@ -228,51 +228,57 @@ func (c *mCanvas) fill(polys [][]mPt, p mPaint) {
 	acc := c.accumulate(polys, x0, y0, w, h)
 	stride := w + 2
 	ga := float32(c.Alpha)
-	sc := p.c0
-
 	vert := p.kind == 1 && p.p0.X == p.p1.X // colour only depends on y
-	cb, cg, cr, ca := int32(sc.B), int32(sc.G), int32(sc.R), float32(sc.A)*ga*256
-	for y := 0; y < h; y++ {
-		var sum float32
-		row := acc[y*stride : y*stride+stride]
-		off := ((y0+y-c.OY)*c.W + x0 - c.OX) * 4
-		xs, xe := int(c.rmin[y]), min(int(c.rmax[y]), w)
-		if xe <= xs {
-			continue
-		}
-		if vert {
-			sc = p.at(0, float64(y0+y)+.5)
-			cb, cg, cr, ca = int32(sc.B), int32(sc.G), int32(sc.R), float32(sc.A)*ga*256
-		}
-		for x := xs; x < xe; x++ {
-			sum += row[x]
-			cov := sum
-			if cov < 0 {
-				cov = -cov
-			}
-			if cov < 0.003 {
+	paintRows := func(start, end int) {
+		sc := p.c0
+		cb, cg, cr, ca := int32(sc.B), int32(sc.G), int32(sc.R), float32(sc.A)*ga*256
+		for y := start; y < end; y++ {
+			var sum float32
+			row := acc[y*stride : y*stride+stride]
+			off := ((y0+y-c.OY)*c.W + x0 - c.OX) * 4
+			xs, xe := int(c.rmin[y]), min(int(c.rmax[y]), w)
+			if xe <= xs {
 				continue
 			}
-			if cov > 1 {
-				cov = 1
-			}
-			if p.kind != 0 && !vert {
-				sc = p.at(float64(x0+x)+.5, float64(y0+y)+.5)
+			if vert {
+				sc = p.at(0, float64(y0+y)+.5)
 				cb, cg, cr, ca = int32(sc.B), int32(sc.G), int32(sc.R), float32(sc.A)*ga*256
 			}
-			ai := int32(cov * ca)
-			i := off + x*4
-			px := c.Pix[i : i+4 : i+4]
-			if ai >= 255 {
-				px[0], px[1], px[2], px[3] = byte(cb), byte(cg), byte(cr), 255
-			} else {
-				b, g, r, al := int32(px[0]), int32(px[1]), int32(px[2]), int32(px[3])
-				px[0] = byte(b + (cb-b)*ai>>8)
-				px[1] = byte(g + (cg-g)*ai>>8)
-				px[2] = byte(r + (cr-r)*ai>>8)
-				px[3] = byte(al + (255-al)*ai>>8)
+			for x := xs; x < xe; x++ {
+				sum += row[x]
+				cov := sum
+				if cov < 0 {
+					cov = -cov
+				}
+				if cov < 0.003 {
+					continue
+				}
+				if cov > 1 {
+					cov = 1
+				}
+				if p.kind != 0 && !vert {
+					sc = p.at(float64(x0+x)+.5, float64(y0+y)+.5)
+					cb, cg, cr, ca = int32(sc.B), int32(sc.G), int32(sc.R), float32(sc.A)*ga*256
+				}
+				ai := int32(cov * ca)
+				i := off + x*4
+				px := c.Pix[i : i+4 : i+4]
+				if ai >= 255 {
+					px[0], px[1], px[2], px[3] = byte(cb), byte(cg), byte(cr), 255
+				} else {
+					b, g, r, al := int32(px[0]), int32(px[1]), int32(px[2]), int32(px[3])
+					px[0] = byte(b + (cb-b)*ai>>8)
+					px[1] = byte(g + (cg-g)*ai>>8)
+					px[2] = byte(r + (cr-r)*ai>>8)
+					px[3] = byte(al + (255-al)*ai>>8)
+				}
 			}
 		}
+	}
+	if p.kind == 3 && w*h >= 32000 {
+		parallelRows(0, h, paintRows)
+	} else {
+		paintRows(0, h)
 	}
 }
 

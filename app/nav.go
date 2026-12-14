@@ -4,7 +4,7 @@ package main
 // travels (its leading edge goes first, 250 ms, the trailing one follows 60 ms later, 330 ms; both OutCubic, and the
 // pill thins a little while it's stretched); labels turn white exactly where the pill covers them. Hovering
 // lifts a label 1 px and tints it, pressing shrinks it; a page opens when the press is let go on it. Holding Ctrl
-// shows each page's number. Settings is an icon of its own after a divider, its gear turning as you point at it.
+// shows each page's number. Settings is an icon of its own after a divider, its gear turning when selected.
 
 import "math"
 
@@ -95,43 +95,8 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 		}
 	}
 	// the pill's travel
-	k := math.Max(speedOf(u.set.Glass.Motion), 1e-6)
-	if !d.ready || speedOf(u.set.Glass.Motion) <= .001 {
-		t := slots[curPos]
-		d.page, d.l, d.r, d.anim, d.ready = curPos, t.x, t.x+t.w, false, true
-	}
 	now := u.t
-	cur := func() (float64, float64) {
-		if !d.anim {
-			return d.l, d.r
-		}
-		el := (now - d.animT0) * 1000 / k
-		lead := easeOutCubic(el / navLeadMs)
-		trail := easeOutCubic((el - navTrailDelayMs) / navTrailMs)
-		kl, kr := lead, trail
-		if d.right {
-			kl, kr = trail, lead
-		}
-		return d.l0 + (d.l1-d.l0)*kl, d.r0 + (d.r1-d.r0)*kr
-	}
-	if d.page != curPos && !u.warming {
-		l, rr := cur()
-		t := slots[curPos]
-		d.right = t.x+t.w/2 > (l+rr)/2
-		d.l0, d.r0, d.l1, d.r1, d.animT0, d.anim, d.page = l, rr, t.x, t.x+t.w, now, true, curPos
-	}
-	if d.anim && (now-d.animT0)*1000/k >= navTrailDelayMs+navTrailMs && !u.warming {
-		d.anim, d.l, d.r = false, d.l1, d.r1
-	}
-	if d.anim {
-		u.busy = true
-	}
-	l, rr := cur()
-	if !d.anim {
-		t := slots[curPos] // (the window may have been resized)
-		l, rr = t.x, t.x+t.w
-		d.l, d.r = l, rr
-	}
+	l, rr := d.travel(u, curPos, slots[curPos])
 	base := slots[curPos]
 	stretch := math.Max(0, (rr-l)/math.Max(1, base.w)-1)
 	squash := math.Min(3*s, 1.6*stretch*s)
@@ -152,7 +117,8 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 	if d.ctrlT0 != 0 {
 		u.ambient = true
 	}
-	hh := newH().f(l, rr, dock.x, dock.w, hk)
+	gear := u.ease("nav#gear", b2f(u.page == pageSettings), 12)
+	hh := newH().f(l, rr, dock.x, dock.w, hk, gear)
 	u.markGlass("tabs", rect{dock.x + inL, dock.y + inT, dock.w - inL - inR, dock.h - inT - inB}, hh.h)
 	// hover, press and the click (on the release, as dock)
 	type st struct{ hov, press float64 }
@@ -214,8 +180,8 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 			}
 			sc := 1 - .06*prs
 			lift := -1 * hv * s
-			if i == n-1 { // Settings: its gear, turning a little as you point at it
-				navRot = math.Pi / 4 * hv
+			if i == n-1 { // Settings: its gear, turning a little when selected
+				navRot = math.Pi / 4 * gear
 				drawGlyph(c, "gear", sl.cx(), sl.cy()+lift, icon*sc, col, s)
 				navRot = 0
 				continue
@@ -262,7 +228,7 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 	return dock
 }
 
-var navRot float64 // the gear's turn (Settings, hovered)
+var navRot float64 // the gear's turn (Settings, selected)
 
 // slideSeg: a small row of choices with the page dock's pill (navDock): it slides to the picked one with the same
 // leading-edge-first stretch, the labels turn white only where it covers them, hover lifts and tints a label and a press
@@ -284,42 +250,7 @@ func (a *appUI) slideSeg(c *mCanvas, id string, r rect, opts []string, sel int, 
 	pad := 3 * s
 	cw := (r.w - 2*pad) / float64(n)
 	slot := func(i int) rect { return rect{r.x + pad + float64(i)*cw, r.y + pad, cw, r.h - 2*pad} }
-	k := math.Max(speedOf(u.set.Glass.Motion), 1e-6)
-	if !d.ready || speedOf(u.set.Glass.Motion) <= .001 {
-		t := slot(sel)
-		d.page, d.l, d.r, d.anim, d.ready = sel, t.x, t.x+t.w, false, true
-	}
-	now := u.t
-	cur := func() (float64, float64) {
-		if !d.anim {
-			return d.l, d.r
-		}
-		el := (now - d.animT0) * 1000 / k
-		lead, trail := easeOutCubic(el/navLeadMs), easeOutCubic((el-navTrailDelayMs)/navTrailMs)
-		kl, kr := lead, trail
-		if d.right {
-			kl, kr = trail, lead
-		}
-		return d.l0 + (d.l1-d.l0)*kl, d.r0 + (d.r1-d.r0)*kr
-	}
-	if d.page != sel && !u.warming {
-		l, rr := cur()
-		t := slot(sel)
-		d.right = t.x+t.w/2 > (l+rr)/2
-		d.l0, d.r0, d.l1, d.r1, d.animT0, d.anim, d.page = l, rr, t.x, t.x+t.w, now, true, sel
-	}
-	if d.anim && (now-d.animT0)*1000/k >= navTrailDelayMs+navTrailMs && !u.warming {
-		d.anim, d.l, d.r = false, d.l1, d.r1
-	}
-	if d.anim {
-		u.busy = true
-	}
-	l, rr := cur()
-	if !d.anim {
-		t := slot(sel)
-		l, rr = t.x, t.x+t.w
-		d.l, d.r = l, rr
-	}
+	l, rr := d.travel(u, sel, slot(sel))
 	base := slot(sel)
 	stretch := math.Max(0, (rr-l)/math.Max(1, base.w)-1)
 	squash := math.Min(2.5*s, 1.6*stretch*s)
@@ -411,4 +342,45 @@ func (a *appUI) navPages() (ids []int, names, glyphs, tips []string) {
 		ids, names, glyphs, tips = append(ids, i), append(names, name), append(glyphs, navGlyphs[i]), append(tips, tip)
 	}
 	return
+}
+
+func (d *navDock) travel(u *UI, curPos int, target rect) (float64, float64) {
+	k := math.Max(speedOf(u.set.Glass.Motion), 1e-6)
+	if !d.ready || (d.anim && d.page == curPos && (d.l1 != target.x || d.r1 != target.x+target.w)) || speedOf(u.set.Glass.Motion) <= .001 {
+		t := target
+		d.page, d.l, d.r, d.anim, d.ready = curPos, t.x, t.x+t.w, false, true
+	}
+	now := u.t
+	cur := func() (float64, float64) {
+		if !d.anim {
+			return d.l, d.r
+		}
+		el := (now - d.animT0) * 1000 / k
+		lead := easeOutCubic(el / navLeadMs)
+		trail := easeOutCubic((el - navTrailDelayMs) / navTrailMs)
+		kl, kr := lead, trail
+		if d.right {
+			kl, kr = trail, lead
+		}
+		return d.l0 + (d.l1-d.l0)*kl, d.r0 + (d.r1-d.r0)*kr
+	}
+	if d.page != curPos && !u.warming {
+		l, rr := cur()
+		t := target
+		d.right = t.x+t.w/2 > (l+rr)/2
+		d.l0, d.r0, d.l1, d.r1, d.animT0, d.anim, d.page = l, rr, t.x, t.x+t.w, now, true, curPos
+	}
+	if d.anim && (now-d.animT0)*1000/k >= navTrailDelayMs+navTrailMs && !u.warming {
+		d.anim, d.l, d.r = false, d.l1, d.r1
+	}
+	if d.anim {
+		u.busy = true
+	}
+	l, rr := cur()
+	if !d.anim {
+		t := target // (the window may have been resized)
+		l, rr = t.x, t.x+t.w
+		d.l, d.r = l, rr
+	}
+	return l, rr
 }

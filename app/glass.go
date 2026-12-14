@@ -227,9 +227,27 @@ func blur3(img []float32, w, h int, r int) {
 	}
 }
 
+// Include the lens displacement and blur kernel in the pixels a glass
+// surface depends on, including changes just outside its visible rim.
+func glassReadPad(pull, blurPx float64) int {
+	return int(math.Ceil(pull+2+1.2*blurPx)) + 2
+}
+
+// A scrolling field moves relative to the page backdrop. Keep one
+// sample per field instead of caching each position it travels through.
+type fieldGlass struct {
+	sampledBackdrop
+	box   rect
+	key   glassKey
+	piece *glassPiece
+}
+
 // drawGlass: liquid glass over (x, y, w, h) with corner radius r. tint: the element's own fill colour and alpha
 // (white .09 for a plain button, the accent for a primary one); hov / prs 0..1; (lx, ly) the pointer inside it.
 func (u *UI) drawGlass(c *mCanvas, x, y, w, h, r float64, tint mCol, style int, hov, prs, lx, ly float64) {
+	u.drawGlassSource(c, nil, x, y, w, h, r, tint, style, hov, prs, lx, ly)
+}
+func (u *UI) drawGlassSource(c *mCanvas, live *fieldGlass, x, y, w, h, r float64, tint mCol, style int, hov, prs, lx, ly float64) {
 	if c.NoDraw || w < 4 || h < 4 {
 		return
 	}
@@ -284,7 +302,21 @@ func (u *UI) drawGlass(c *mCanvas, x, y, w, h, r float64, tint mCol, style int, 
 			return
 		}
 	}
-	if pc, ok := glassCache[key]; ok && style != stFloat { // (floating glass is always made afresh: what's behind it shows through live)
+	pcached := glassCache[key]
+	if live != nil {
+		if x+w+24*s < float64(c.clip[0]) || y+h+24*s < float64(c.clip[1]) || x-24*s >= float64(c.clip[2]) || y-24*s >= float64(c.clip[3]) {
+			return
+		}
+		box := rect{x, y, w, h}
+		band := math.Max(1.5*s, math.Min(44*s, math.Min(w, h)*.46))
+		changed := live.backdropChanged(c, box, glassReadPad(band*1.15*gv.lensK, gv.blur*s))
+		pcached = live.piece
+		if changed || live.key != key || live.box != box {
+			pcached = nil
+		}
+		live.key, live.box = key, box
+	}
+	if pc := pcached; pc != nil && style != stFloat { // (floating glass is always made afresh: what's behind it shows through live)
 		q := *pc // in a scroll area the same piece follows the content
 		q.x0, q.y0 = int(math.Floor(x)), int(math.Floor(y))
 		if u.grab {
@@ -298,7 +330,7 @@ func (u *UI) drawGlass(c *mCanvas, x, y, w, h, r float64, tint mCol, style int, 
 	}
 	// over this frame's time budget for new glass (a resize, a theme change): a quick stand-in now, the real glass in
 	// the next frames, a few pieces at a time, so the window never stalls
-	if !u.grab && u.noBudget == 0 && (u.resizing || u.glassSpent > 6*time.Millisecond) {
+	if live == nil && !u.grab && u.noBudget == 0 && (u.resizing || u.glassSpent > 6*time.Millisecond) {
 		shadows()
 		u.quickGlass(c, x, y, w, h, r, tint)
 		light()
@@ -312,7 +344,7 @@ func (u *UI) drawGlass(c *mCanvas, x, y, w, h, r float64, tint mCol, style int, 
 		band = math.Min(band, 14*s)
 	}
 	pull := band * 1.15 * gv.lensK
-	m := int(math.Ceil(pull+2+1.2*gv.blur*s)) + 2 // (and room for the frost to gather what's round the edge)
+	m := glassReadPad(pull, gv.blur*s) // (and room for the frost to gather what's round the edge)
 	X0, Y0 := int(math.Floor(x))-m, int(math.Floor(y))-m
 	X1, Y1 := int(math.Ceil(x+w))+m, int(math.Ceil(y+h))+m
 	// only what this pass has painted is read (never last frame's pixels, which hold the glass's own label):
@@ -437,7 +469,9 @@ func (u *UI) drawGlass(c *mCanvas, x, y, w, h, r float64, tint mCol, style int, 
 	bx0, by0 := int(math.Floor(x)), int(math.Floor(y))
 	bw, bh := int(math.Ceil(x+w))-bx0, int(math.Ceil(y+h))-by0
 	var px []byte
-	if u.reuseGlass != nil && u.grab && u.reuseGlass.w == bw && u.reuseGlass.h == bh {
+	if live != nil && live.piece != nil && live.piece.w == bw && live.piece.h == bh {
+		px = live.piece.px
+	} else if u.reuseGlass != nil && u.grab && u.reuseGlass.w == bw && u.reuseGlass.h == bh {
 		px = u.reuseGlass.px
 	} else {
 		px = make([]byte, bw*bh*4)
@@ -684,7 +718,12 @@ func (u *UI) drawGlass(c *mCanvas, x, y, w, h, r float64, tint mCol, style int, 
 	} else {
 		parallelRows(0, bh, shadeRows)
 	}
-	if !clamped && style != stFloat { // (floating glass is never read back from the cache: keeping it only filled memory)
+	if live != nil {
+		live.piece = piece
+		if clamped {
+			live.piece = nil
+		}
+	} else if !clamped && style != stFloat { // (floating glass is never read back from the cache: keeping it only filled memory)
 		if len(glassCache) > 900 { // over the limit: half go (any half), never all at once
 			n := 0
 			for k := range glassCache {
@@ -748,7 +787,11 @@ func (u *UI) blitPieceScaled(c *mCanvas, p *glassPiece, x, y, w, h float64) {
 }
 
 // blitPiece: premultiplied over, inside the clip (two channels at a time; big pieces split over the cores)
-func (u *UI) blitPiece(c *mCanvas, p *glassPiece) {
+func (u *UI) blitPiece(c *mCanvas, p *glassPiece) { blitPieceY(c, p, 0) }
+
+// Vertical subpixel movement for the dropdown. A settled layer uses its
+// original pixels, with no resampling.
+func blitPieceY(c *mCanvas, p *glassPiece, frac uint32) {
 	x0, y0 := max(p.x0, c.clip[0]), max(p.y0, c.clip[1])
 	x1, y1 := min(p.x0+p.w, c.clip[2]), min(p.y0+p.h, c.clip[3])
 	if x1 <= x0 || y1 <= y0 {
@@ -762,7 +805,14 @@ func (u *UI) blitPiece(c *mCanvas, p *glassPiece) {
 			do := ((y-c.OY)*c.W + x0 - c.OX) * 4
 			src := unsafe.Slice((*uint32)(unsafe.Pointer(&p.px[so])), n)
 			dst := unsafe.Slice((*uint32)(unsafe.Pointer(&c.Pix[do])), n)
+			var prev []uint32
+			if frac != 0 && y > p.y0 {
+				prev = unsafe.Slice((*uint32)(unsafe.Pointer(&p.px[so-4*p.w])), n)
+			}
 			for i, sv := range src {
+				if prev != nil {
+					sv = mix32(sv, prev[i], frac)
+				}
 				if sv>>24 == 0 && sv == 0 {
 					continue
 				}
@@ -801,7 +851,7 @@ func (u *UI) blitPiece(c *mCanvas, p *glassPiece) {
 			}
 		}
 	}
-	if (y1-y0)*n > 160000 {
+	if (y1-y0)*n > 60000 {
 		parallelRows(y0, y1, rows)
 	} else {
 		rows(y0, y1)

@@ -10,6 +10,10 @@ import (
 )
 
 type Settings struct {
+	SetupPending bool                     `json:"setupPending,omitempty"`
+	Sounds       [3]int                   `json:"sounds"`
+	ShowSave     bool                     `json:"showSave"`
+	SavePosition int                      `json:"savePosition"`
 	LegacyLinks  bool                     `json:"legacyLinks"`
 	PomfAll      bool                     `json:"pomfAll"`
 	InlineLive   string                   `json:"inlineLive"` // empty until the user chooses yes or no

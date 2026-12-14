@@ -478,7 +478,7 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 		return y - y0 + 10*s
 	})
 	// footer: apply
-	a.cBtn(c, IDC_APPLY, rect{r.x + r.w - 220*s, r.y + r.h - 46*s, 220 * s, 40 * s}, stPrimary, "Apply & restart")
+	a.cBtn(c, IDC_APPLY, rect{r.x + r.w - 220*s, r.y + r.h - 46*s, 220 * s, 40 * s}, stPrimary, "Apply")
 	st := amp(a.ctl(IDC_RECSTATE).T)
 	u.mark("recst", rect{r.x, r.y + r.h - 46*s, r.w - 240*s, 40 * s}, newH().s(st).h)
 	if !c.NoDraw {

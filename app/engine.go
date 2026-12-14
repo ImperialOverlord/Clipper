@@ -21,6 +21,8 @@ type Frame struct {
 }
 
 type Engine struct {
+	signals        chan int
+	confirmations  chan *question
 	links          sharing
 	st             *EngineState
 	out            chan string
@@ -36,7 +38,7 @@ type Engine struct {
 }
 
 func newEngine(wake func()) *Engine {
-	e := &Engine{st: newEngineState(), out: make(chan string, 4096), wake: wake}
+	e := &Engine{signals: make(chan int, 64), confirmations: make(chan *question, 1), st: newEngineState(), out: make(chan string, 4096), wake: wake}
 	e.links.send = e.links.uploadClip
 	e.links.copy = copyShareLink
 	return e

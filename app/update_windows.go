@@ -85,10 +85,16 @@ func checkUpdate(u *UI)        { runUpdate(u, false) }
 func startupUpdateCheck(u *UI) { time.Sleep(4 * time.Second); runUpdate(u, true) }
 func runUpdate(u *UI, startup bool) {
 	if !updBusy.CompareAndSwap(false, true) {
+		if startup {
+			u.startupDone.Store(true)
+		}
 		return
 	}
 	go func() {
 		defer func() {
+			if startup {
+				u.startupDone.Store(true)
+			}
 			updBusy.Store(false)
 			if u.eng.wake != nil {
 				u.eng.wake()

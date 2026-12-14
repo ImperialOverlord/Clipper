@@ -158,7 +158,8 @@ func (e *Engine) supervise() {
 		rand.Read(tok)
 		e.plat.token = hex.EncodeToString(tok)
 		cmd := exec.Command(path, "--engine", e.plat.token)
-		if loadSettings().ClipOnly {
+		cfg := loadSettings()
+		if cfg.ClipOnly {
 			cmd.Args = append(cmd.Args, "--clip-only")
 		}
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
@@ -185,6 +186,10 @@ func (e *Engine) supervise() {
 		sc.Buffer(make([]byte, 1<<20), 64<<20)
 		for sc.Scan() {
 			b := sc.Bytes()
+			if bytes.HasPrefix(b, []byte(`{"captureEvent":`)) || bytes.HasPrefix(b, []byte(`{"confirm":`)) {
+				e.captureMessage(b)
+				continue
+			}
 			if bytes.HasPrefix(b, []byte("{\"completedExport\":")) {
 				var event struct {
 					Path string `json:"completedExport"`

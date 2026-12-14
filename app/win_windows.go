@@ -60,33 +60,33 @@ var (
 	pTrackMouseEvent     = user32.NewProc("TrackMouseEvent")
 	pMsgWaitForMultiple  = user32.NewProc("MsgWaitForMultipleObjectsEx")
 	pFindWindowW         = user32.NewProc("FindWindowW")
-	pMessageBoxW         = user32.NewProc("MessageBoxW")
-	pSetThreadDpiCtx     = user32.NewProc("SetThreadDpiAwarenessContext")
-	pGetWindowRect       = user32.NewProc("GetWindowRect")
-	pOpenClipboard       = user32.NewProc("OpenClipboard")
-	pCloseClipboard      = user32.NewProc("CloseClipboard")
-	pGetClipboardData    = user32.NewProc("GetClipboardData")
-	pAllowSetFg          = user32.NewProc("AllowSetForegroundWindow")
-	pGetWindowPlacement  = user32.NewProc("GetWindowPlacement")
-	pBitBlt              = gdi32.NewProc("BitBlt")
-	pCreateCompatibleDC  = gdi32.NewProc("CreateCompatibleDC")
-	pCreateDIBSection    = gdi32.NewProc("CreateDIBSection")
-	pSelectObject        = gdi32.NewProc("SelectObject")
-	pDeleteObject        = gdi32.NewProc("DeleteObject")
-	pDeleteDC            = gdi32.NewProc("DeleteDC")
-	pGetModuleHandleW    = kernel32.NewProc("GetModuleHandleW")
-	pCreateMutexW        = kernel32.NewProc("CreateMutexW")
-	pMoveMemory          = kernel32.NewProc("RtlMoveMemory")
-	pGlobalSize          = kernel32.NewProc("GlobalSize")
-	pGlobalLock          = kernel32.NewProc("GlobalLock")
-	pGlobalUnlock        = kernel32.NewProc("GlobalUnlock")
-	pDragAcceptFiles     = shell32.NewProc("DragAcceptFiles")
-	pDragQueryFileW      = shell32.NewProc("DragQueryFileW")
-	pDragFinish          = shell32.NewProc("DragFinish")
-	pDwmFlush            = dwmapi.NewProc("DwmFlush")
-	pDwmSetAttr          = dwmapi.NewProc("DwmSetWindowAttribute")
-	pDwmExtendFrame      = dwmapi.NewProc("DwmExtendFrameIntoClientArea")
-	pGetSysMetricsDpi    = user32.NewProc("GetSystemMetricsForDpi")
+
+	pSetThreadDpiCtx    = user32.NewProc("SetThreadDpiAwarenessContext")
+	pGetWindowRect      = user32.NewProc("GetWindowRect")
+	pOpenClipboard      = user32.NewProc("OpenClipboard")
+	pCloseClipboard     = user32.NewProc("CloseClipboard")
+	pGetClipboardData   = user32.NewProc("GetClipboardData")
+	pAllowSetFg         = user32.NewProc("AllowSetForegroundWindow")
+	pGetWindowPlacement = user32.NewProc("GetWindowPlacement")
+	pBitBlt             = gdi32.NewProc("BitBlt")
+	pCreateCompatibleDC = gdi32.NewProc("CreateCompatibleDC")
+	pCreateDIBSection   = gdi32.NewProc("CreateDIBSection")
+	pSelectObject       = gdi32.NewProc("SelectObject")
+	pDeleteObject       = gdi32.NewProc("DeleteObject")
+	pDeleteDC           = gdi32.NewProc("DeleteDC")
+	pGetModuleHandleW   = kernel32.NewProc("GetModuleHandleW")
+	pCreateMutexW       = kernel32.NewProc("CreateMutexW")
+	pMoveMemory         = kernel32.NewProc("RtlMoveMemory")
+	pGlobalSize         = kernel32.NewProc("GlobalSize")
+	pGlobalLock         = kernel32.NewProc("GlobalLock")
+	pGlobalUnlock       = kernel32.NewProc("GlobalUnlock")
+	pDragAcceptFiles    = shell32.NewProc("DragAcceptFiles")
+	pDragQueryFileW     = shell32.NewProc("DragQueryFileW")
+	pDragFinish         = shell32.NewProc("DragFinish")
+	pDwmFlush           = dwmapi.NewProc("DwmFlush")
+	pDwmSetAttr         = dwmapi.NewProc("DwmSetWindowAttribute")
+	pDwmExtendFrame     = dwmapi.NewProc("DwmExtendFrameIntoClientArea")
+	pGetSysMetricsDpi   = user32.NewProc("GetSystemMetricsForDpi")
 )
 
 const wmWake = 0x8000 + 1
@@ -239,6 +239,14 @@ func runWindow(u *UI, e *Engine) {
 	}
 	theWin = w
 	e.links.hwnd.Store(h)
+	var alerts saveAlerts
+	go func(picks [3]int) {
+		for i, v := range picks {
+			cachedCue(i+1, v)
+		}
+	}(u.set.Sounds)
+	u.previewEffect = func(kind int, demo bool) { alerts.trigger(u, kind, demo) }
+	defer alerts.close()
 	go startupUpdateCheck(w.ui) // every start: a newer release asks to update
 	loadFonts(u)
 	u.onTheme = w.applyDWM
@@ -323,6 +331,19 @@ func runWindow(u *UI, e *Engine) {
 			pDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 		}
 		menu := trayTick()
+		select {
+		case kind := <-e.signals:
+			alerts.trigger(u, kind, false)
+		default:
+		}
+		quietWait := uintptr(500)
+		if alerts.tick(u) {
+			if alerts.still {
+				quietWait = uintptr(clampF(1820-float64(time.Since(alerts.since).Milliseconds()), 1, 500))
+			} else {
+				menu = true
+			}
+		}
 		ic, _, _ := pIsIconic.Call(h)
 		vis, _, _ := pIsWindowVisible.Call(h)
 		if hidden := ic != 0 || vis == 0; hidden != w.hidden {
@@ -343,7 +364,7 @@ func runWindow(u *UI, e *Engine) {
 					pMsgWaitForMultiple.Call(0, 0, 1, 0x04FF, 0x0004)
 				}
 			} else {
-				pMsgWaitForMultiple.Call(0, 0, 500, 0x04FF, 0x0004)
+				pMsgWaitForMultiple.Call(0, 0, quietWait, 0x04FF, 0x0004)
 			}
 			continue
 		}
@@ -360,7 +381,7 @@ func runWindow(u *UI, e *Engine) {
 			pMsgWaitForMultiple.Call(0, 0, 12, 0x04FF, 0x0004)
 			pDwmFlush.Call()
 		} else {
-			pMsgWaitForMultiple.Call(0, 0, 250, 0x04FF, 0x0004) // QS_ALLINPUT, MWMO_INPUTAVAILABLE
+			pMsgWaitForMultiple.Call(0, 0, min(quietWait, 250), 0x04FF, 0x0004) // QS_ALLINPUT, MWMO_INPUTAVAILABLE
 		}
 	}
 }
@@ -715,10 +736,6 @@ func bringToFront() { // (from the engine's goroutine: handed to the window's ow
 	if theWin != nil {
 		pPostMessageW.Call(theWin.hwnd, wmTray, 0, 0x0203)
 	}
-}
-
-func msgBox(text string) {
-	pMessageBoxW.Call(0, uintptr(unsafe.Pointer(u16(text))), uintptr(unsafe.Pointer(u16("Clipper"))), 0x30)
 }
 
 // pickImageFile: Windows' own file picker (the Vista one, as Explorer's), showing pictures, starting in Pictures
