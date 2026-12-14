@@ -31,7 +31,7 @@ See [Version 29 performance and verification](PERFORMANCE-29.md) for build measu
 
 ## Quick start
 1. Run `Clipper.exe`. The first start unpacks the engine to `%LOCALAPPDATA%\Clipper\engine\`, which takes a moment once.
-2. Open **Recording**. Pick the monitor, the frame rate and the clip length, set a hotkey, then press **Apply & restart**.
+2. Open **Recording**. Pick the monitor, the frame rate and the clip length, set a hotkey, then press **Apply**.
 3. Play. Press the clip hotkey (default **Alt+F10**) or **Save clip** at the top. The last *clip length* seconds are saved
    to your save folder as `Clip_YYYY-MM-DD_HH-MM-SS.mkv`.
 4. Open **Clips**. Pick a clip, trim it, and press **Blur now**, or **Add to queue** and then **Blend queue**.
@@ -142,6 +142,10 @@ The output of the blur that's running, nearly full window, with a progress bar u
 Enable **Noob mode (simple Home)** in Settings to open Home with the replay buffer, Save last clip, Start recording,
 Recording FPS, clip length and Audio Devices. Use + to add speakers or headphones for game sound and your microphone
 for voice. With no devices selected Clipper saves silent video. Apply changes before starting the next recording.
+In Settings → Sounds and save alerts, choose from 20 clip sounds and 10 sounds each for recording start and save.
+Sounds play on the Windows default playback device and may be recorded with desktop audio.
+The notification is hidden if Windows cannot confirm capture exclusion.
+
 Applying changes restarts an enabled replay buffer. Turn Noob mode off to restore advanced Recording controls.
 
 **Clipping only** hides Clips and Live, pauses folder monitoring and makes Library play videos in your player.
@@ -164,7 +168,7 @@ description and, where it has switches, how many are on. Press a folder's head t
 
 Together they hold the monitor, capture method, resolution, fps, clip length, cursor, buffer mode, codec, rate control,
 bitrate or quality, preset, audio format, hotkeys, save folder, watch folder, the Explorer menu and the recorded audio
-devices. Changes take effect with **Apply & restart**.
+devices. Changes take effect with **Apply**.
 
 **Audio tracks** starts empty. The **+** opens a list of your audio devices; each one you pick becomes a track, and the
 **+** moves below it. Drag a track by its handle to reorder; each has a Mono switch and a **×** to remove it.

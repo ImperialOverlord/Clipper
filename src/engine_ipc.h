@@ -404,6 +404,13 @@ static void engCommand(const std::string& line) {
     auto I = [&](size_t k) { return k < a.size() ? _wtoi(a[k].c_str()) : 0; };
     auto D = [&](size_t k) { return k < a.size() ? _wtof(a[k].c_str()) : 0.0; };
     AllowSetForegroundWindow(ASFW_ANY);   // what a command opens (Explorer, a player, a question) may come to the front
+    if(op==L"confirm"){
+        if(a.size()==3&&pendingAction&&a[1]==confirmToken){
+            auto action=std::move(pendingAction); pendingAction=nullptr;
+            if(a[2]==L"yes")action();
+        }
+        return;
+    }
     if (op == L"click" && I(1) == IDL_DELNOW) { libCommand(IDL_DELNOW); return; }   // (no control of its own: the library's right-click menu)
     if (op == L"click") { const int id = I(1); HWND c = H(id); if (c && IsWindowEnabled(c)) engNotify(id, BN_CLICKED); }
     else if (op == L"set" && a.size() >= 3) {
@@ -483,7 +490,7 @@ static void engCommand(const std::string& line) {
             g_trackSpecs.erase(g_trackSpecs.begin() + i); g_trackMono.erase(g_trackMono.begin() + i);
             g_trackSpecs.insert(g_trackSpecs.begin() + j, sp); g_trackMono.insert(g_trackMono.begin() + j, mo);
             refreshTracks(); SendMessageW(H(IDC_TRACKS), LB_SETCURSEL, j, 0);
-            status(fmt(L"Track %d is now track %d - press Apply & restart.", i + 1, j + 1));
+            status(fmt(L"Track %d is now track %d - press Apply.", i + 1, j + 1));
         }
     }
     else if (op == L"trkadd") { SendMessageW(H(IDC_DEVS), CB_SETCURSEL, I(1), 0); engNotify(IDC_ADD, BN_CLICKED); }

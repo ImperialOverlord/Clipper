@@ -175,7 +175,7 @@ struct Settings {
     bool pathDebug = false;  // debug view: tint every pixel by how it was drawn
     bool av1 = false;        // blended clips as AV1 (RTX 40+), else HEVC
     bool h264 = false;       // record H.264 instead of HEVC (older AMD / Intel encoders keep up better at high fps)
-    int capMethod = 0;       // 0 Desktop Duplication, 1 Windows Graphics Capture (wgc.h: queues every update, none lost)
+    int capMethod = 1;       // 0 Desktop Duplication, 1 Windows Graphics Capture (wgc.h: queues every update, none lost)
     bool watchOn = false; std::wstring watchDir;   // auto-blend new video files that appear in this folder
     int outPreset = 0;       // output size for list blends (kSizePresets: original quality / Discord limits)
     bool copyDone = false;   // editor exports: copy the result to the clipboard when done
@@ -209,7 +209,7 @@ static void loadSettings(Settings& s) {
     // once, Auto blur and Auto config are switched on - every install blurs the same way from here on
     s.rev = I(L"settings_rev", 0);
     if (s.rev < 2) { s.autoBlur = true; s.autoConfig = true; s.rev = 2; }
-    s.capMethod = I(L"capture_method", 0) == 1 ? 1 : 0;
+    s.capMethod = I(L"capture_method", 1) == 1 ? 1 : 0;
     PWSTR vid = nullptr; std::wstring def;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Videos, 0, nullptr, &vid))) { def = std::wstring(vid) + L"\\Clips"; CoTaskMemFree(vid); }
     g_defaultDir = def;
@@ -1370,7 +1370,7 @@ static IMMDevice* openAudioDevice(IMMDeviceEnumerator* en, const std::wstring& s
     else if (spec == L"in:default") { en->GetDefaultAudioEndpoint(eCapture, eConsole, &d); loopback = false; }
     else if (spec.rfind(L"id:", 0) == 0 && SUCCEEDED(en->GetDevice(spec.c_str() + 3, &d))) {
         CP<IMMEndpoint> ep; EDataFlow fl = eCapture;
-        if (SUCCEEDED(d->QueryInterface(__uuidof(IMMEndpoint), (void**)&ep))) ep->GetDataFlow(&fl);
+        if (FAILED(d->QueryInterface(__uuidof(IMMEndpoint), (void**)&ep)) || FAILED(ep->GetDataFlow(&fl))) { d->Release(); return nullptr; }
         loopback = fl == eRender;
     }
     if (d) {
@@ -1636,7 +1636,8 @@ static std::vector<DevItem> g_devs;
 static std::vector<std::wstring> g_trackSpecs;
 static std::vector<int> g_trackMono;          // parallel to g_trackSpecs
 static std::atomic<int> g_saving{0};
-struct ClipDone { std::wstring msg, path; int fps = 0; };
+static void captureSignal(int kind);
+struct ClipDone { std::wstring msg, path; int fps = 0; bool recording=false; };
 static std::atomic<bool> g_blendCancel{false};
 static std::thread g_blendThread;
 
@@ -2314,6 +2315,7 @@ static void recStart() {
     });
     SetTimer(g_wnd, 10, 1000, nullptr);
     updateClipButton();
+    captureSignal(2);
     status(L"Recording to " + joinPath(g_rs.dir, g_rs.base + L".mkv") + L" - press Stop recording" + (g_recordKeyOK ? L" or " + hotkeyText(g_set.recordKey) : std::wstring()) + L" to finish. Clips still save as usual.");
 }
 // stops and saves; the poll thread is joined right here (capture may be stopped right after), the .mkv is written in the background
@@ -2370,7 +2372,7 @@ static void recStop(const wchar_t* why, bool endingCapture) {
             if (!dst.empty() && ioErr) msg += L" (the drive stopped taking data partway - it ends early: disk full?)";
             
         }
-        ClipDone* cd = new ClipDone{msg, dst, 0};
+        ClipDone* cd = new ClipDone{msg, dst, 0, true};
         if (!dst.empty()) { double f = 0, sc = 0; clipFpsLen(dst, f, sc); cd->fps = (int)std::lround(f); }
         if (!PostMessageW(g_wnd, WM_CLIPDONE, 0, (LPARAM)cd)) delete cd;
         g_saving--;
@@ -2649,12 +2651,15 @@ static std::vector<std::wstring> selFiles(bool both = false, int onlyId = 0) {
 }
 static void updateOpenButton() { SetWindowTextW(H(IDC_OPEN), queueSelIds().empty() ? L"Open folder" : L"Show in folder"); }
 // Explorer at the files' folder with them selected (Windows' own "Show in folder")
-// engAsk: a question in front of everything. The engine's own window is hidden behind the app, so a box owned by it
-// opened behind the app; this one has no owner, comes to the front and stays on top (the app lets the engine take the
-// foreground when it's clicked: AllowSetForegroundWindow)
-static int engAsk(const std::wstring& text, const wchar_t* title, UINT flags) {
-    AllowSetForegroundWindow(ASFW_ANY);
-    return MessageBoxW(nullptr, text.c_str(), title, flags | MB_SETFOREGROUND | MB_TOPMOST);
+// Retain the actual selection while the UI asks. Never block the capture message loop.
+static std::function<void()> pendingAction;
+static std::wstring confirmToken;
+static void requestConfirmation(const std::wstring& text,const wchar_t* action,std::function<void()> accept);
+static bool filesIdle(const std::vector<std::wstring>& paths) {
+    std::lock_guard<std::mutex> lock(g_qMtx);
+    for(auto& q:g_queue) if(q.state==Q_RUN) for(auto& p:paths)
+        if(!_wcsicmp(q.path.c_str(),p.c_str())) return false;
+    return true;
 }
 // Explorer windows opened or reused for the user: the engine runs hidden behind the app, so Windows wouldn't let Explorer come to
 // the front (an Explorer window already open just blinked in the taskbar - "it didn't open"). Its own COM apartment on a thread
@@ -4138,12 +4143,12 @@ static void libCommand(int id) {
         std::wstring q = tn ? fmt(L"Delete the %d WAV file%s (%.1f MB) To DaVinci made in %%TEMP%%\\Clipper?", tn, tn == 1 ? L"" : L"s", tb / 1048576.0) : std::wstring();
         if (!files.empty()) q += (q.empty() ? L"" : L"\n\nAlso m") + std::wstring(q.empty() ? L"M" : L"") + fmt(L"ove %d older WAV file%s (%.1f MB) from \"Audio tracks\" folders next to clips to the Recycle Bin?", (int)files.size(), files.size() == 1 ? L"" : L"s", bytes / 1048576.0);
         q += L"\n\nYour clips aren't touched. To DaVinci makes the WAVs again when needed (a Resolve project that uses them will show them as offline until you send the clip again).";
-        if (engAsk(q, L"Clear track WAVs", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) break;
+        requestConfirmation(q,L"Clear WAVs",[tdirs,troot,files,subs,tn]{
         for (auto& d : tdirs) deleteTree(d);
         int tleft = 0; { std::function<void(const std::wstring&)> cnt = [&](const std::wstring& d) { WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((d + L"\\*").c_str(), &fd); if (fh == INVALID_HANDLE_VALUE) return;
               do { std::wstring n = fd.cFileName; if (n == L"." || n == L"..") continue; if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) cnt(d + L"\\" + n); else tleft++; } while (FindNextFileW(fh, &fd)); FindClose(fh); };
           cnt(troot); }
-        if (files.empty()) { status(!tleft ? fmt(L"Deleted %d WAV file%s.", tn, tn == 1 ? L"" : L"s") : fmt(L"Deleted %d of %d WAVs (%d are open in DaVinci Resolve - close that project and press it again).", tn - tleft, tn, tleft)); break; }
+        if (files.empty()) { status(!tleft ? fmt(L"Deleted %d WAV file%s.", tn, tn == 1 ? L"" : L"s") : fmt(L"Deleted %d of %d WAVs (%d are open in DaVinci Resolve - close that project and press it again).", tn - tleft, tn, tleft)); return; }
         std::wstring from; for (auto& f2 : files) { from += f2; from.push_back(0); } from.push_back(0);
         SHFILEOPSTRUCTW op{}; op.hwnd = g_wnd; op.wFunc = FO_DELETE; op.pFrom = from.c_str(); op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_SILENT;
         const bool ok = SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
@@ -4153,7 +4158,7 @@ static void libCommand(int id) {
                + (ok && !left ? fmt(L"Moved %d older WAV file%s to the Recycle Bin.", (int)files.size(), files.size() == 1 ? L"" : L"s")
                               : fmt(L"Moved %d of %d older WAVs to the Recycle Bin.", (int)files.size() - left, (int)files.size()))
                + (left || tleft ? L" Some are open in DaVinci Resolve - close that project and press it again." : L""));
-        break;
+        }); break;
     }
     case IDL_OPEN: if (need()) { if (g_clipOnly) openInPlayer(sel[0]); else addPaths({sel[0]}, false, false, true); } break;   // (Clipping only: no editor - it plays)   // into the clip list and the editor (the Clips page)
     case IDL_ADD: if (need()) addPaths(sel, false, false); break;
@@ -4167,18 +4172,18 @@ static void libCommand(int id) {
         bool busy = false; { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.state == Q_RUN) for (auto& p : sel) if (!_wcsicmp(p.c_str(), q.path.c_str())) busy = true; }
         if (busy) { status(L"One of these clips is being blended right now - cancel that first."); break; }
         std::wstring q = sel.size() == 1 ? L"Move " + baseName(sel[0]) + L" to the Recycle Bin?" : fmt(L"Move these %d clips to the Recycle Bin?", (int)sel.size());
-        if (engAsk(q, L"Clipper", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) break;
+        requestConfirmation(q,L"Recycle",[sel]{if(!filesIdle(sel)){status(L"A selected clip is now busy.");return;}
         int n = 0; for (auto& p : sel) n += recycleFile(p);
-        status(fmt(L"Moved %d clip%s to the Recycle Bin.", n, n == 1 ? L"" : L"s")); libScan(); break;
+        status(fmt(L"Moved %d clip%s to the Recycle Bin.", n, n == 1 ? L"" : L"s")); libScan(); }); break;
     }
     case IDL_DELNOW: {                                                 // the library's right-click menu: delete for good (asks first)
         if (!need()) break;
         bool busy = false; { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.state == Q_RUN) for (auto& p : sel) if (!_wcsicmp(p.c_str(), q.path.c_str())) busy = true; }
         if (busy) { status(L"One of these clips is being blended right now - cancel that first."); break; }
         std::wstring q = sel.size() == 1 ? L"Delete " + baseName(sel[0]) + L" permanently? It won't go to the Recycle Bin and can't be undone." : fmt(L"Delete these %d clips permanently? They won't go to the Recycle Bin and it can't be undone.", (int)sel.size());
-        if (engAsk(q, L"Clipper", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) break;
+        requestConfirmation(q,L"Delete permanently",[sel]{if(!filesIdle(sel)){status(L"A selected clip is now busy.");return;}
         int n = 0; for (auto& p : sel) { SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL); n += DeleteFileW(p.c_str()) ? 1 : 0; }
-        status(fmt(L"Deleted %d clip%s permanently.", n, n == 1 ? L"" : L"s")); libScan(); break;
+        status(fmt(L"Deleted %d clip%s permanently.", n, n == 1 ? L"" : L"s")); libScan(); }); break;
     }
     }
 }
@@ -4201,6 +4206,16 @@ static void unpark() {
 }
 
 #include "engine_ipc.h"
+static void captureSignal(int kind){
+    if(g_engine)engWrite("{\"captureEvent\":"+std::to_string(kind)+"}");
+}
+static void requestConfirmation(const std::wstring& text,const wchar_t* action,std::function<void()> accept){
+    if(!g_engine||pendingAction)return;
+    static unsigned long long serial=0;
+    confirmToken=g_engToken+L"-"+std::to_wstring(++serial);
+    pendingAction=std::move(accept);
+    engWrite("{\"confirm\":"+jS(confirmToken)+",\"message\":"+jS(text)+",\"action\":"+jS(action)+"}");
+}
 static void completedExport(const std::wstring& path) {
     if (g_engine) engWrite("{\"completedExport\":" + jS(path) + "}");
 }
@@ -4278,6 +4293,7 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CLIPDONE: {
         ClipDone* p = (ClipDone*)lp;
         status(p->msg);
+        if (!p->path.empty()) captureSignal(p->recording?3:1);
         if (!g_clipOnly && !p->path.empty()) { queueAdd(p->path, p->fps, false); refreshQueue(); }   // every saved clip shows in the Clips list (trim, export, blur, To DaVinci)
         SetTimer(hw, 1, 2000, nullptr);
         delete p; return 0;
@@ -4476,17 +4492,17 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             if (i < 0 || i >= (int)g_trackSpecs.size()) { SendMessageW(H(IDC_TRKMONO), BM_SETCHECK, BST_UNCHECKED, 0); status(L"Pick a track in the list first."); break; }
             g_trackMono.resize(g_trackSpecs.size(), 0); g_trackMono[i] = SendMessageW(H(IDC_TRKMONO), BM_GETCHECK, 0, 0) == BST_CHECKED;
             refreshTracks(); SendMessageW(H(IDC_TRACKS), LB_SETCURSEL, i, 0);
-            status(fmt(L"Track %d will be recorded %s - press Apply & restart.", i + 1, g_trackMono[i] ? L"in mono (same sound in both ears)" : L"in stereo"));
+            status(fmt(L"Track %d will be recorded %s - press Apply.", i + 1, g_trackMono[i] ? L"in mono (same sound in both ears)" : L"in stereo"));
             break;
         }
         case IDC_ADD: {
             int i = (int)SendMessageW(H(IDC_DEVS), CB_GETCURSEL, 0, 0);
-            if (i >= 0 && i < (int)g_devs.size()) { g_trackSpecs.push_back(g_devs[i].spec); g_trackMono.resize(g_trackSpecs.size() - 1, 0); g_trackMono.push_back(0); refreshTracks(); status(L"Track added - press Apply & restart."); }
+            if (i >= 0 && i < (int)g_devs.size()) { g_trackSpecs.push_back(g_devs[i].spec); g_trackMono.resize(g_trackSpecs.size() - 1, 0); g_trackMono.push_back(0); refreshTracks(); status(L"Track added - press Apply."); }
             break;
         }
         case IDC_REM: {
             int i = (int)SendMessageW(H(IDC_TRACKS), LB_GETCURSEL, 0, 0);
-            if (i >= 0 && i < (int)g_trackSpecs.size()) { g_trackSpecs.erase(g_trackSpecs.begin() + i); g_trackMono.resize(g_trackSpecs.size() + 1, 0); g_trackMono.erase(g_trackMono.begin() + i); refreshTracks(); status(L"Track removed - press Apply & restart."); }
+            if (i >= 0 && i < (int)g_trackSpecs.size()) { g_trackSpecs.erase(g_trackSpecs.begin() + i); g_trackMono.resize(g_trackSpecs.size() + 1, 0); g_trackMono.erase(g_trackMono.begin() + i); refreshTracks(); status(L"Track removed - press Apply."); }
             break;
         }
         }
@@ -4734,12 +4750,12 @@ static void buildUI() {
       tip(rk, L"Shortcut for the \"To DaVinci\" button (Clips or Library page). It only works while the Clipper window is in front - it's not a global hotkey, so games and other apps never trigger it. Only while Clipper is the active window. Click here and press the keys; Backspace clears it. Saved right away."); }
     ctl(L"STATIC", L"Record key", L, f2l, ry, 76, 24, -1);
     { HWND rk2 = ctl(HOTKEY_CLASSW, L"", WS_BORDER | WS_TABSTOP, f2x, ry + 1, c1 + c1w - 14 - f2x, 22, IDC_RECKEY); SendMessageW(rk2, HKM_SETRULES, 0, 0);
-      tip(rk2, L"Starts / stops a recording (the Record button at the top), also while a game has the focus - like the clip hotkey. Click here and press the keys; Backspace clears it. Takes effect with Apply & restart."); }
+      tip(rk2, L"Starts / stops a recording (the Record button at the top), also while a game has the focus - like the clip hotkey. Click here and press the keys; Backspace clears it. Takes effect with Apply."); }
     ry += 32;
     ctl(L"STATIC", L"Capture method", L, lx, ry, 100, 24, -1);
     { HWND cm = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, fx, ry, c1 + c1w - 14 - fx, 200, IDC_CAPMETHOD);
       for (auto s2 : {L"Desktop Duplication (DXGI)", L"Windows Graphics Capture (keeps every update)"}) SendMessageW(cm, CB_ADDSTRING, 0, (LPARAM)s2);
-      tip(cm, L"How the screen is captured (the same two methods OBS offers). Desktop Duplication hands over only the newest image: an update that comes while Clipper is busy with the previous one is lost. Windows Graphics Capture queues every update with the time Windows made it, so none are lost even when Clipper is a moment late - pick it for recording at your monitor's full refresh rate. The pointer is then found in the image itself (as with custom cursors). Windows 10 may show a yellow border around the screen while it records; Windows 11 doesn't. Takes effect with Apply & restart."); }
+      tip(cm, L"How the screen is captured (the same two methods OBS offers). Desktop Duplication hands over only the newest image: an update that comes while Clipper is busy with the previous one is lost. Windows Graphics Capture queues every update with the time Windows made it, so none are lost even when Clipper is a moment late - pick it for recording at your monitor's full refresh rate. The pointer is then found in the image itself (as with custom cursors). Windows 10 may show a yellow border around the screen while it records; Windows 11 doesn't. Takes effect with Apply."); }
     group(L"Automation", c1, 374, c1w, 158);
     tip(ctl(L"BUTTON", L"Auto-blur new clips in this folder:", C, lx, 392, 300, 22, IDC_WATCH), L"Watches the folder below: every new video file that appears there (once it's finished writing) is added and blurred automatically with the Clips page's settings. Files already there and finished exports are left alone.");
     tip(ctl(L"EDIT", L"", E, lx, 416, c1w - 28 - 40, 22, IDC_WATCHDIR), L"The folder watched for new clips (by default your save folder, so every saved clip is blurred automatically).");
@@ -4754,13 +4770,13 @@ static void buildUI() {
     HWND af = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, c2 + 80, 80, c2w - 94, 200, IDC_AFMT);
     for (auto s2 : {L"FLAC (lossless, smaller)", L"PCM (lossless, plays anywhere)"}) SendMessageW(af, CB_ADDSTRING, 0, (LPARAM)s2);
     tip(af, L"How audio is stored in clips: FLAC is lossless and about half the size, PCM is lossless and plays in every editor.");
-    tip(ctl(L"BUTTON", L"Record the selected track as mono (same sound in both ears)", C, c2 + 14, 462, c2w - 28, 22, IDC_TRKMONO), L"Pick a track above, then tick this to record it in mono: both ears get the same sound. For a mic that only comes in on one side (like input 1 of an audio interface) it keeps the full level. It's baked into the clip, so blurs and exports get it too. Takes effect with Apply & restart.");
+    tip(ctl(L"BUTTON", L"Record the selected track as mono (same sound in both ears)", C, c2 + 14, 462, c2w - 28, 22, IDC_TRKMONO), L"Pick a track above, then tick this to record it in mono: both ears get the same sound. For a mic that only comes in on one side (like input 1 of an audio interface) it keeps the full level. It's baked into the clip, so blurs and exports get it too. Takes effect with Apply.");
     tip(ctl(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY, c2 + 14, 114, c2w - 28, 342, IDC_TRACKS), L"The audio devices recorded, each as its own track (game/desktop sound, microphone...). Shows what each device really delivers.");
     tip(ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, c2 + 14, 492, c2w - 28 - 148, 300, IDC_DEVS), L"Audio devices you can add as a track: outputs record what plays through them, inputs record the microphone.");
-    tip(ctl(L"BUTTON", L"Add", B, c2 + c2w - 14 - 140, 491, 68, 26, IDC_ADD), L"Adds the device on the left as a new audio track (after Apply & restart).");
-    tip(ctl(L"BUTTON", L"Remove", B, c2 + c2w - 14 - 68, 491, 68, 26, IDC_REM), L"Removes the track selected above (after Apply & restart).");
-    tip(boldCtl(ctl(L"BUTTON", L"Apply && restart", B, 12, 542, 150, 32, IDC_APPLY)), L"Saves the recording settings on this page and restarts recording with them (the replay buffer starts empty).");
-    ctl(L"STATIC", L"Changes on this page take effect when you press Apply & restart.", L, 172, 542, 500, 32, -1);
+    tip(ctl(L"BUTTON", L"Add", B, c2 + c2w - 14 - 140, 491, 68, 26, IDC_ADD), L"Adds the device on the left as a new audio track (after Apply).");
+    tip(ctl(L"BUTTON", L"Remove", B, c2 + c2w - 14 - 68, 491, 68, 26, IDC_REM), L"Removes the track selected above (after Apply).");
+    tip(boldCtl(ctl(L"BUTTON", L"Apply", B, 12, 542, 150, 32, IDC_APPLY)), L"Saves the recording settings on this page and restarts recording with them (the replay buffer starts empty).");
+    ctl(L"STATIC", L"Changes on this page take effect when you press Apply.", L, 172, 542, 500, 32, -1);
 
     // ================= status line (every page)
     g_ctlGroup = nullptr;
