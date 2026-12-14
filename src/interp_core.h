@@ -2582,7 +2582,10 @@ IC_HD bool ic_warp_cam(const ic_sublist* sl, const ic_u8* A, const ic_u8* B, con
 #ifndef IC_X_LOST
 #define IC_X_LOST 1
 #endif
-                if (stillA || stillB || !IC_X_LOST) return false;
+                // Both fields can disagree with the camera yet agree with one another:
+                // an independently moving foreground, not a failed pan estimate.
+                bool reciprocal = ic_cam_agree(gx,gy,-hx2,-hy2);
+                if (stillA || stillB || reciprocal || !IC_X_LOST) return false;
                 fa = fb = true;
             }
             okA = fa; okB = fb;
@@ -2591,7 +2594,17 @@ IC_HD bool ic_warp_cam(const ic_sublist* sl, const ic_u8* A, const ic_u8* B, con
     else if (okA != okB) {                                            // one side only (the other off the picture or by an overlay):
         if (okA) ic_vec(fab, bw, bh, pax, pay, &fx, &fy); else ic_vec(fba, bw, bh, pbx, pby, &fx, &fy);   // not if its spot holds
         float hx = okA ? ex : -ex, hy = okA ? ey : -ey;                // still (the gun, a HUD panel: it covers the background there)
-        if (!ic_cam_agree(fx, fy, hx, hy) && ic_absf(fx) <= 2.f && ic_absf(fy) <= 2.f) return false;
+        if (!ic_cam_agree(fx, fy, hx, hy)) {
+            if (ic_absf(fx) <= 2.f && ic_absf(fy) <= 2.f) return false;
+            // A one-sided edge vector with a real, matching endpoint inside
+            // the other image is evidence for a foreground occluder.
+            float tx=(okA?pax:pbx)+fx, ty=(okA?pay:pby)+fy;
+            if (tx>=1.f && ty>=1.f && tx<w-2 && ty<h-2) {
+                float rx,ry;
+                ic_vec(okA?fba:fab,bw,bh,tx,ty,&rx,&ry);
+                if (ic_cam_agree(rx,ry,-fx,-fy)) return false;
+            }
+        }
     }
     if (!okA && !okB) return false;
     float wa = okA ? (1.f - t) * kA : 0.f, wb = okB ? t * kB : 0.f, wn = wa + wb; if (wn <= 1e-6f) { wa = okA ? 1.f : 0.f; wb = okB ? 1.f : 0.f; wn = 1.f; }
@@ -3049,6 +3062,13 @@ IC_HD void ic_obj_paths(ic_objl* o,int qx,int qy,const ic_sublist* sl,int w,int 
         // The dominant pan can become the minority vector inside HUD tiles.
         // Neither screen-fixed pixels nor the camera itself is a foreground track.
         if (ic_maxf(ic_absf(vx),ic_absf(vy))<5.f) continue;
+        // At the edges, projective motion can differ significantly from
+        // the centre pan. Reject local camera paths before foreground voting.
+        if (sl->cam) {
+            float x=2.f*qx+.5f,y=2.f*qy+.5f,ax,ay,bx,by;
+            if (ic_cam_pt(sl,x,y,-.5f,&ax,&ay) && ic_cam_pt(sl,x,y,.5f,&bx,&by)
+                && ic_cam_agree(vx,vy,bx-ax,by-ay)) continue;
+        }
         if (ic_maxf(ic_absf(vx-sl->gvx),ic_absf(vy-sl->gvy)) <
             ic_maxf(8.f,ic_mv_tol(vx,vy,sl->gvx,sl->gvy))) continue;
         int steps=ic_clampi((int)(ic_maxf(ic_absf(vx),ic_absf(vy))*.125f)+1,2,20);
@@ -3822,13 +3842,16 @@ IC_HD void ic_final_quad(const float* accY, const float* accUV, ic_u8* out, int 
 
 // ---- mean-abs-difference of one sampled row (dedup / cut detection). Pixels under the cursor (in either frame) are
 // skipped, so a moving cursor over a frozen picture still counts as a duplicate (the cursor is redrawn from its own track).
-IC_HD unsigned ic_rowdiff(const ic_u8* A, const ic_u8* B, int p, int w, int row, const ic_rect2* ex) {
+IC_HD unsigned ic_rowdiff(const ic_u8* A, const ic_u8* B, int p, int w, int row, const ic_rect2* ex, int* shift = nullptr) {
     unsigned s = 0;
+    int signedSum=0;
     int sx0[2] = {0, 0}, sx1[2] = {0, 0};
     for (int k = 0; k < 2; k++) if (ex && k < ex->n && row >= ex->y0[k] && row < ex->y1[k]) { sx0[k] = ex->x0[k]; sx1[k] = ex->x1[k]; }
     for (int x = 0; x < w; x += 2) {
         if ((x >= sx0[0] && x < sx1[0]) || (x >= sx0[1] && x < sx1[1])) continue;
-        s += (unsigned)ic_absi((int)A[row * p + x] - (int)B[row * p + x]);
+        int d=(int)A[row * p + x] - (int)B[row * p + x];
+        signedSum+=d; s+=(unsigned)ic_absi(d);
     }
+    if(shift) *shift=signedSum;
     return s;
 }

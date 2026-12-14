@@ -167,23 +167,35 @@ struct MonoMixer {
         for (size_t i = 0; i < tmp.size(); i++) d[i] = (float)tmp[i];
     }
 };
-// makes one audio block of a stereo track mono, in the track's own format (FLAC re-encoded, PCM rewritten). Tracks it can't do
-// (not stereo, FLAC above 16 bits, other codecs): init() is false and the block stays as it is.
+#include <map>
+using TrackLevels = std::map<uint64_t,int>;
+static inline int trackLevel(const TrackLevels& levels,uint64_t track) {
+    auto it=levels.find(track);
+    return it==levels.end()?100:it->second;
+}
+// Only changed tracks pass through this processor. Preserve native PCM depth.
 struct MonoBlock {
+    bool mono=false;
+    double gain=1;
     AudioBlockDec dec; MonoMixer mx; bool ok = false; std::vector<int16_t> pcm; std::vector<uint8_t> out; std::vector<double> d;
-    bool init(const MkvTrackInfo& t) {
-        ok = dec.init(t) && (dec.flac ? dec.fd.bps <= 16 && dec.fd.ch == 2 : dec.chs == 2);
+    bool init(const MkvTrackInfo& t,bool fold,int percent) {
+        mono=fold; gain=percent/100.;
+        ok=dec.init(t) && (dec.flac ? dec.fd.bps==16 && dec.fd.ch>=1 && dec.fd.ch<=2 :
+            (dec.fl ? dec.bits==32 : t.codec=="A_PCM/INT/LIT"));
         return ok;
     }
-    void apply(std::vector<uint8_t>& buf) {
-        if (!ok) return;
+    bool apply(std::vector<uint8_t>& buf) {
+        if (!ok) return false;
         if (dec.flac) {
-            int nch = 0; if (!dec.decode(buf, pcm, nch) || nch != 2) return;
-            mx.run16(pcm.data(), (int64_t)pcm.size() / 2, dec.rate);
-            flac_frame(out, pcm.data(), (int)(pcm.size() / 2), 2, dec.fd.lastNum, dec.rate); buf.swap(out);
-            return;
+            int nch=0;
+            if (!dec.decode(buf,pcm,nch)||nch!=dec.fd.ch||pcm.empty()) return false;
+            if (mono && nch==2) mx.run16(pcm.data(), (int64_t)pcm.size()/2,dec.rate);
+            if (gain!=1) for(auto& v:pcm) v=(int16_t)std::clamp(std::lround(v*gain),-32768L,32767L);
+            flac_frame(out,pcm.data(),(int)(pcm.size()/nch),nch,dec.fd.lastNum,dec.rate);
+            buf.swap(out);
+            return true;
         }
-        const size_t B = (size_t)dec.bits / 8, n = buf.size() / B; d.resize(n);
+        const size_t B = (size_t)dec.bits / 8, n = buf.size() / B; if(buf.size()%B || !n) return false; d.resize(n);
         for (size_t i = 0; i < n; i++) {                              // PCM: to [-1, 1] and back in the same format
             const uint8_t* q = &buf[i * B];
             if (dec.fl) { float f; memcpy(&f, q, 4); d[i] = f; }
@@ -192,14 +204,15 @@ struct MonoBlock {
             else if (B == 4) d[i] = (int32_t)(q[0] | (q[1] << 8) | (q[2] << 16) | ((uint32_t)q[3] << 24)) / 2147483648.0;
             else d[i] = ((int)q[0] - 128) / 128.0;
         }
-        mx.run(d.data(), (int64_t)(n / 2), dec.rate);
+        if (mono && dec.chs==2) mx.run(d.data(), (int64_t)(n / 2), dec.rate);
         for (size_t i = 0; i < n; i++) {
-            uint8_t* q = &buf[i * B]; const double v = std::max(-1.0, std::min(1.0, d[i]));
-            if (dec.fl) { float f = (float)d[i]; memcpy(q, &f, 4); }
+            uint8_t* q = &buf[i * B]; const double v = std::max(-1.0, std::min(1.0, d[i]*gain));
+            if (dec.fl) { float f = (float)v; memcpy(q, &f, 4); }
             else if (B == 2) { int x = (int)std::lround(v * 32767.0); q[0] = (uint8_t)x; q[1] = (uint8_t)(x >> 8); }
             else if (B == 3) { int x = (int)std::lround(v * 8388607.0); q[0] = (uint8_t)x; q[1] = (uint8_t)(x >> 8); q[2] = (uint8_t)(x >> 16); }
             else if (B == 4) { int64_t x = std::llround(v * 2147483647.0); q[0] = (uint8_t)x; q[1] = (uint8_t)(x >> 8); q[2] = (uint8_t)(x >> 16); q[3] = (uint8_t)(x >> 24); }
             else q[0] = (uint8_t)std::lround(v * 127.0 + 128.0);
         }
+        return true;
     }
 };

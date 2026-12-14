@@ -12,7 +12,20 @@
 #include <string>
 #include "interp_core.h"
 
+// A change to a different dark or bright scene can have a low mean
+// absolute difference. Require a coherent shift across nearly every row.
+struct SceneDelta {
+    int64_t signedSum=0;
+    int up=0,down=0;
+    void add(int d,int n){signedSum+=d; up+=d>12*n; down+=d< -12*n;}
+    bool boundary(int rows,int n,double mean) const {
+        return rows>0 && mean>=19 && std::max(up,down)*10>=9*rows &&
+            std::abs((double)signedSum)>=rows*(double)n*std::max(18.,.68*mean);
+    }
+};
+
 struct ICBackend {
+    bool sceneJump=false;
     virtual ~ICBackend() {}
     virtual bool alloc(uint64_t& h, size_t bytes) = 0;
     virtual void release(uint64_t h) = 0;
@@ -108,7 +121,7 @@ struct InterpSettings {
 #endif
 struct InterpEngine {
     ICBackend* be = nullptr; int W = 0, H = 0, P = 0; InterpSettings st; int r = 0;
-    struct Fr { uint64_t buf = 0; int64_t pos = 0; double tau = 0; bool tauOk = false; uint64_t pyr[4] = {0, 0, 0, 0}; uint64_t sb[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; ic_cursor cur{0, 0, 0, 0, 0}; uint64_t sprite = 0; };
+    struct Fr { bool cutBefore=false; uint64_t buf = 0; int64_t pos = 0; double tau = 0; bool tauOk = false; uint64_t pyr[4] = {0, 0, 0, 0}; uint64_t sb[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; ic_cursor cur{0, 0, 0, 0, 0}; uint64_t sprite = 0; };
     bool hasCursor = false;                             // clip carries exact cursor data
     // 0: frames have the cursor painted in - lift it off and redraw it on its true path
     // 1: lift it off and leave it off (first stage of a two-stage pipeline)
@@ -540,17 +553,18 @@ struct InterpEngine {
         double md = 0;
         if (!be->meanDiff(prev.buf, buf, P, W, H, cursorRects(prev.pos, pos), md, sideDiff)) return fail("diff failed");
         if (getenv("DEDUPDBG")) fprintf(stderr, "md %lld %.3f\n", (long long)pos, md);
+        bool cut = md>48. || (!st.manualBlend && be->sceneJump);
         int range = st.dedupRange < 0 ? 32 : st.dedupRange;          // "unlimited": capped so held frames stay bounded
-        if (st.dedup && range > 0 && md < st.dedupThreshold * 255.0) {
+        if (!cut && st.dedup && range > 0 && md < st.dedupThreshold * 255.0) {
             pend.push_back({buf, pos});                                // wait: does a changed frame come within 'range'?
             if ((int)pend.size() > range) { Pd d = pend.front(); pend.pop_front(); stillPos.push_back(d.pos); return commit(d.buf, d.pos, false); }   // no: keep it
             return true;
         }
         // A cut cannot interpolate the preceding hold. Keep its real duration.
-        if (md > 48.0 && !pend.empty() && !flushPend()) return false;
+        if (cut && !pend.empty() && !flushPend()) return false;
         for (auto& d : pend) { recycle(d.buf); dupDropped++; dupPos.push_back(d.pos); }
         pend.clear();
-        return commit(buf, pos, md > 48.0);                            // big jump: scene cut, don't morph
+        return commit(buf, pos, cut);                            // big jump: scene cut, don't morph
     }
     bool flushPend() {
         std::deque<Pd> q; q.swap(pend);
@@ -558,7 +572,7 @@ struct InterpEngine {
         return true;
     }
     bool commit(uint64_t buf, int64_t pos, bool cut) {
-        Fr f; f.buf = buf; f.pos = pos; cursorOf(pos, f.cur, f.sprite);
+        Fr f; f.cutBefore=cut; if(cut) {cuts++; bgInit=false;} f.buf = buf; f.pos = pos; cursorOf(pos, f.cur, f.sprite);
         if (hasCursor && curMode != 2) {
             if (!bgBuf && !be->alloc(bgBuf, frameBytes())) return fail("out of GPU memory");
             ic_rect2 ex; ex.n = 0; if (bgInit) ex = cursorRects(pos, pos); ex.n = std::min(ex.n, 1);
@@ -577,7 +591,7 @@ struct InterpEngine {
             if (!be->box(buf, (i % 5) ? f.sb[i - 1] : 0, f.sb[i], P, W, H, 2 << (i % 5), i >= 5)) return fail("streak copy failed");
         }
         if (!frames.empty() && (st.interpFps > st.srcFps + 1e-6 || st.dedup)) {
-            Pr pr; pr.p0 = frames.back().pos; pr.p1 = pos; pr.cut = cut; if (cut) { cuts++; smkLast = vpFast = 0; vpPend = false; std::fill(vp, vp + 6, 0); }
+            Pr pr; pr.p0 = frames.back().pos; pr.p1 = pos; pr.cut = cut; if (cut) { smkLast = vpFast = 0; vpPend = false; std::fill(vp, vp + 6, 0); }
             const Pr* tp = (!pairs.empty() && pairs.back().p1 == pr.p0 && !pairs.back().cut) ? &pairs.back() : nullptr;
             float ts = tp ? (float)(pr.p1 - pr.p0) / (float)(tp->p1 - tp->p0) : 0.f;
             pr.fab = getField(); pr.fba = getField();
@@ -1731,8 +1745,7 @@ struct InterpEngine {
         const Fr *sceneFirst=nullptr, *sceneLast=nullptr;
         if (cuts && !st.manualBlend) for (size_t i=1; i<frames.size(); ++i) {
             auto& a=frames[i-1]; auto& b=frames[i];
-            const Pr* pair=findPair(&a,&b);
-            if (!pair || !pair->cut) continue;
+            if (!b.cutBefore) continue;
             if (posOf(c) >= 0.5*(a.tau+b.tau)) sceneFirst=&b;
             else { sceneLast=&a; break; }
         }
@@ -2112,8 +2125,13 @@ struct CpuBackend : ICBackend {
         return true;
     }
     bool meanDiff(uint64_t A, uint64_t B, int p, int w, int h, const ic_rect2& ex, double& mean, bool) override {
-        uint64_t s = 0; int rows = 0;
-        for (int y = 0; y < h; y += 4, rows++) s += ic_rowdiff((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, y, &ex);
-        mean = rows ? (double)s / (rows * ((w + 1) / 2)) : 0; return true;
+        uint64_t s = 0; int rows = 0, n=(w+1)/2; SceneDelta delta;
+        for(int y=0;y<h;y+=4,rows++){
+            int d; s+=ic_rowdiff((const ic_u8*)(uintptr_t)A,(const ic_u8*)(uintptr_t)B,p,w,y,&ex,&d);
+            delta.add(d,n);
+        }
+        mean = rows ? (double)s/(rows*n):0;
+        sceneJump=delta.boundary(rows,n,mean);
+        return true;
     }
 };

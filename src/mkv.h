@@ -113,6 +113,7 @@ struct MkvJob {
     bool avc = false;                           // H.264 instead of HEVC
     std::vector<std::shared_ptr<VPkt>> video;   // must start with a keyframe
     std::vector<MkvAudioTrack> audio;
+    bool mixAudio = false;
     std::string comment;
     std::vector<uint8_t> cursorBlob;            // exact mouse cursor positions/images (for frame blending); stored as an attachment
     // If set, packet data lives outside RAM (disk ring): load(off, size, dst) must fill dst and return false if unavailable.
@@ -140,8 +141,13 @@ static inline bool mkv_write(const MkvJob& j, FILE* fp) {
             blk.push_back({(j.video[k]->idx - v0) * 1000 / fps, (pts[k] - v0) * 1000 / fps, 1, j.video[k]->key, j.video[k].get(), 0});
     }
     struct AState { int64_t s0 = 0, total = 0, step = 4096; size_t ci = 0, cachedIdx = SIZE_MAX; std::vector<int16_t> cache, pcm; std::vector<uint8_t> out; std::vector<uint8_t> priv; };
+    const bool mix = j.mixAudio && j.audio.size() > 1;
+    const size_t outputs = mix ? 1 : j.audio.size();
+    if (mix) for (const auto& t : j.audio)
+        if (t.rate != 48000 || t.ch != 2) return false; // Recorder's normalized format
+    double gain = 1;
     std::vector<AState> as(j.audio.size());
-    for (size_t a = 0; a < j.audio.size(); a++) {
+    for (size_t a = 0; a < outputs; a++) {
         const auto& t = j.audio[a]; auto& st = as[a];
         st.s0 = v0 * t.rate / fps; st.total = v1 * t.rate / fps - st.s0;
         st.step = t.flac ? 4096 : std::max(1, t.rate / 20);
@@ -161,7 +167,7 @@ static inline bool mkv_write(const MkvJob& j, FILE* fp) {
             if (b >= from + n) break;
             const int16_t* src = c->d.data();
             if (c->d.empty()) {
-                if (!j.load) continue;
+                if (!j.load) return false;
                 if (st.cachedIdx != i) { st.cache.resize(c->bytes / 2); if (!j.load(c->off, c->bytes, st.cache.data())) return false; st.cachedIdx = i; }
                 src = st.cache.data();
             }
@@ -200,13 +206,13 @@ static inline bool mkv_write(const MkvJob& j, FILE* fp) {
         vi.u(0xB0, j.w); vi.u(0xBA, j.h);
         co.u(0x55B1, 1); co.u(0x55B9, 1); co.u(0x55BA, 1); co.u(0x55BB, 1);
         vi.el(0x55B0, co); te.el(0xE0, vi); tr.el(0xAE, te); }
-      for (size_t a = 0; a < j.audio.size(); a++) {
+      for (size_t a = 0; a < outputs; a++) {
         const auto& t = j.audio[a];
         EB te, au;
         te.u(0xD7, 2 + a); te.u(0x73C5, uid()); te.u(0x83, 2); te.s(0x86, t.flac ? "A_FLAC" : "A_PCM/INT/LIT");
         if (t.flac) te.bin(0x63A2, as[a].priv);
         te.u(0x9C, 0); te.u(0x88, a == 0 ? 1 : 0); te.s(0x22B59C, "und");
-        if (!t.name.empty()) te.s(0x536E, t.name);
+        if (mix) te.s(0x536E, "Clip mix"); else if (!t.name.empty()) te.s(0x536E, t.name);
         au.f(0xB5, t.rate); au.u(0x9F, t.ch); au.u(0x6264, 16);
         te.el(0xE1, au); tr.el(0xAE, te);
       }
@@ -248,6 +254,23 @@ static inline bool mkv_write(const MkvJob& j, FILE* fp) {
             size_t a = b.track - 2; const auto& t = j.audio[a]; auto& st = as[a];
             int64_t s = b.ai * st.step; int cnt = (int)std::min<int64_t>(st.step, st.total - s);
             if (!gather(a, st.s0 + s, cnt)) return false;
+            if (mix) {
+                for (size_t k = 1; k < as.size(); ++k)
+                    if (!gather(k, st.s0 + s, cnt)) return false;
+                // Stereo-linked peak limiter, immediate attack and ~100 ms release across packets.
+                for (size_t i = 0; i < st.pcm.size(); i += 2) {
+                    int left = 0, right = 0;
+                    for (const auto& src : as) {
+                        left += src.pcm[i];
+                        right += src.pcm[i+1];
+                    }
+                    int peak = std::max(std::abs(left), std::abs(right));
+                    gain += (1 - gain) / 4800;
+                    if (peak * gain > 32767) gain = 32767.0 / peak;
+                    st.pcm[i] = (int16_t)std::lround(left * gain);
+                    st.pcm[i+1] = (int16_t)std::lround(right * gain);
+                }
+            }
             if (t.flac) { flac_frame(st.out, st.pcm.data(), cnt, t.ch, (uint32_t)b.ai, t.rate); data = st.out.data(); n = st.out.size(); }
             else { data = (const uint8_t*)st.pcm.data(); n = st.pcm.size() * 2; }
         }

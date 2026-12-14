@@ -986,6 +986,7 @@ struct BlendCfg {
     bool av1 = false;                                                // AV1 output when the GPU can (RTX 40+), else HEVC
     double tIn = -1, tOut = -1;                                      // trim (s from the clip's start; < 0: from the start / to the end)
     std::vector<uint64_t> mute;                                      // audio track numbers left out of the output
+    TrackLevels levels;
     std::vector<uint64_t> mono;                                      // audio track numbers made mono in the output
     PreviewSink* preview = nullptr;                                  // render to memory instead of a file (tIn..tOut)
 };   // output: "<name><suffix>.mkv"
@@ -1246,16 +1247,20 @@ struct CudaBackend : ICBackend {
     bool meanDiff(uint64_t A, uint64_t B, int p, int w, int h, const ic_rect2& ex, double& mean, bool useSide) override {
         CUstream st = useSide && side ? side : nullptr;
         int rows = (h + 3) / 4;
-        if (diffCap < (size_t)rows) { if (diffBuf) cu->cuMemFree(diffBuf); diffBuf = 0; if (cu->cuMemAlloc(&diffBuf, (size_t)rows * 4) != CUDA_SUCCESS) return false; diffCap = rows; }
+        const size_t words=(size_t)rows*2;
+        if (diffCap < words) { if (diffBuf) cu->cuMemFree(diffBuf); diffBuf = 0; if (cu->cuMemAlloc(&diffBuf, words * 4) != CUDA_SUCCESS) return false; diffCap = words; }
         uint64_t out = diffBuf;
         ic_rect2 ex2 = ex;
         void* a[] = {&A, &B, &p, &w, &h, &ex2, &out};
         if (cu->cuLaunchKernel(fDiff, (unsigned)((rows + 127) / 128), 1, 1, 128, 1, 1, 0, st, a, nullptr) != CUDA_SUCCESS) return false;
-        diffHost.resize(rows);
+        diffHost.resize(words);
         { ScopedTime t{waitGpu};
-          if (cu->cuMemcpyDtoHAsync(diffHost.data(), diffBuf, (size_t)rows * 4, st) != CUDA_SUCCESS || cu->cuStreamSynchronize(st) != CUDA_SUCCESS) return false; }   // waits for this queue only
-        uint64_t sum = 0; for (unsigned v : diffHost) sum += v;
-        mean = (double)sum / ((double)rows * ((w + 1) / 2)); return true;
+          if (cu->cuMemcpyDtoHAsync(diffHost.data(), diffBuf, (amd ? words/2 : words)*4, st) != CUDA_SUCCESS || cu->cuStreamSynchronize(st) != CUDA_SUCCESS) return false; }   // waits for this queue only
+        uint64_t sum=0; SceneDelta delta;
+        for(int i=0;i<rows;i++){sum+=diffHost[i];if(!amd)delta.add((int)diffHost[i+rows],(w+1)/2); /* bundled legacy HIP reports absolute errors only */}
+        mean=(double)sum/((double)rows*((w+1)/2));
+        sceneJump=delta.boundary(rows,(w+1)/2,mean);
+        return true;
     }
 };
 
@@ -1684,7 +1689,7 @@ struct BlendRun {
             const MkvBlockRef* b = audio[audioPos++];
             if (b->t < aShift || b->t >= aEnd) continue;                 // outside the trimmed range
             if (!rd.read(*b, abuf)) return false;
-            if (auto mb = monoFor(b->track)) mb->apply(abuf);                  // a track made mono in the editor
+            if (auto mb = monoFor(b->track); mb && !mb->apply(abuf)) return false;                  // a track made mono in the editor
             if (!mw.block(trackMap[b->track], b->t - aShift, b->key, false, abuf.data(), abuf.size())) return false;
         }
         return true;
@@ -1886,7 +1891,35 @@ struct BlendRun {
     // runs the analysis pass and sets b (blur amount, interpolation, dedup) from it; false only on a decode error
     bool analyze(const std::vector<const MkvBlockRef*>& vids, size_t feedFrom, size_t feedTo, const std::vector<uint8_t>& ps, int lenSize, BlurSettings& b, std::string& rep,
                  std::function<void(double, double)>& progress) {
+        // Reuse only motion statistics; decisions are recomputed for the current
+        // output fps and shutter. Never retain decoded images or device handles.
+        struct Entry { std::wstring key; AutoAnalysis stats; };
+        static std::mutex lock;
+        static std::deque<Entry> cache;
+        std::wstring key;
+        BY_HANDLE_FILE_INFORMATION fi{};
+        if (GetFileInformationByHandle((HANDLE)_get_osfhandle(_fileno(rd.f)),&fi)
+            && (fi.nFileIndexHigh||fi.nFileIndexLow)) {
+            auto part=[&](auto x){key+=std::to_wstring(x)+L"/";};
+            part(fi.dwVolumeSerialNumber); part(fi.nFileIndexHigh); part(fi.nFileIndexLow);
+            part(fi.ftLastWriteTime.dwHighDateTime); part(fi.ftLastWriteTime.dwLowDateTime);
+            part(rd.fsize); part(accA); part(accB); part(F0); part(srcFps); part(W); part(H);
+            std::lock_guard<std::mutex> guard(lock);
+            for(const auto& entry:cache) if(entry.key==key){
+                entry.stats.decide(outFps,b,rep);
+                return true;
+            }
+        }
         AutoAnalysis A;
+        auto decide=[&](){
+            A.decide(outFps,b,rep);
+            if(key.empty() || A.pairs.empty() || A.cursorSteps.size()>32768 || A.pairs.size()>512)return;
+            AutoAnalysis m; m.src=A.src; m.W=A.W; m.H=A.H; m.nFrames=A.nFrames;
+            m.pairs=A.pairs; m.cursorSteps=A.cursorSteps;
+            std::lock_guard<std::mutex> guard(lock);
+            if(cache.size()>=8)cache.pop_front();
+            cache.push_back({key,std::move(m)});
+        };
         int64_t nIn = 0; for (auto* v : vids) if (v->t >= accA && v->t <= accB) nIn++;   // frames in the (trimmed) range
         std::vector<double> ms, *msp = nullptr;                        // raw mouse speed per frame (counts), if recorded
         { std::vector<uint8_t> blob; CursorData cd;
@@ -1933,7 +1966,7 @@ struct BlendRun {
             ana = nullptr; firstT = INT64_MIN; lastIdx = -1;
             if (!ok2) return false;
             failed = false; err.clear();
-            A.decide(outFps, b, rep);
+            decide();
             return true;
         }
         CUVIDPARSERPARAMS pp{}; pp.CodecType = isAvc ? cudaVideoCodec_H264 : cudaVideoCodec_HEVC; pp.ulMaxNumDecodeSurfaces = 1; pp.ulMaxDisplayDelay = 4;
@@ -1964,7 +1997,7 @@ struct BlendRun {
         ana = nullptr; firstT = INT64_MIN; lastIdx = -1;
         if (!ok) return false;
         failed = false; err.clear();
-        A.decide(outFps, b, rep);
+        decide();
         return true;
     }
 
@@ -2106,7 +2139,16 @@ struct BlendRun {
             for (size_t i = 0; i < vids.size(); i++) { if (vids[i]->t > firstAcc) break; if (vids[i]->key && vids[i]->t <= firstAcc) feedFrom = i; }   // decoding starts at a keyframe
             if (accB != INT64_MAX) { feedTo = feedFrom; while (feedTo < vids.size() && !(vids[feedTo]->t > accB + 1000)) feedTo++; }   // +1 s: reordered frames
         }
-        if (prev) { prev->blurred.clear(); prev->orig.clear(); prev->outFps = outFps; prevS = std::max(1, (W + prev->maxW - 1) / prev->maxW); }
+        if (prev) {
+            prev->blurred.clear(); prev->orig.clear(); prev->outFps = outFps;
+            prevS = std::max(1, (W + prev->maxW - 1) / prev->maxW);
+            // Both synchronized NV12 tracks share 128 MiB. Preserve timing
+            // and change only the preview scale for long or high-rate ranges.
+            const double frames=std::ceil((c.tOut-c.tIn)*outFps)+3;
+            if(c.tOut<=c.tIn || frames>65536){err=L"Choose a shorter preview range.";return false;}
+            while(frames*(W/prevS)*(H/prevS)*3.0>(128u<<20)) ++prevS;
+            if(W/prevS<2||H/prevS<2){err=L"Preview exceeds memory budget.";return false;}
+        }
 
         // parameter sets from hvcC / avcC (Annex B), prepended to the first packet
         std::vector<uint8_t> ps; int lenSize = 4; blendParamSets(*vt, isAvc, ps, lenSize);
@@ -2278,7 +2320,12 @@ struct BlendRun {
             if (t.type != 2) continue;
             if (std::find(c.mute.begin(), c.mute.end(), t.num) != c.mute.end()) continue;   // muted: not in the output
             trackMap[t.num] = nextTn;
-            if (std::find(c.mono.begin(), c.mono.end(), t.num) != c.mono.end()) { auto mb = std::make_unique<MonoBlock>(); if (mb->init(t)) monos[t.num] = std::move(mb); }
+            const bool fold=std::find(c.mono.begin(),c.mono.end(),t.num)!=c.mono.end();
+            if (fold || c.levels.count(t.num)) {
+                auto mb=std::make_unique<MonoBlock>();
+                if(!mb->init(t,fold,trackLevel(c.levels,t.num))) return false;
+                monos[t.num]=std::move(mb);
+            }
             EB te, au; te.u(0xD7, nextTn); te.u(0x73C5, 0xA0D10ull + nextTn); te.u(0x83, 2); te.s(0x86, t.codec);
             if (!t.priv.empty()) te.bin(0x63A2, t.priv);
             te.u(0x9C, 0); te.u(0x88, firstAudio ? 1 : 0); te.s(0x22B59C, "und"); if (!t.name.empty()) te.s(0x536E, t.name);
@@ -2372,7 +2419,7 @@ struct BlendRun {
         if (!eng->finish()) { if (err.empty()) err = std::wstring(eng->err.begin(), eng->err.end()); return false; }
         if (prev) {                                                    // preview: pair each blurred frame with the original at its moment
             size_t n = prev->blurred.size(); prev->orig.assign(n, SmallFrame());
-            for (size_t k = 0; k < n; k++) { auto it = prevOrig.find((int64_t)k); if (it != prevOrig.end()) prev->orig[k] = it->second; else if (k) prev->orig[k] = prev->orig[k - 1]; }
+            for (size_t k = 0; k < n; k++) { auto it = prevOrig.find((int64_t)k); if (it != prevOrig.end()) prev->orig[k] = std::move(it->second); else if (k) prev->orig[k] = prev->orig[k - 1]; }
             for (size_t k = n; k-- > 1;) if (prev->orig[k - 1].w == 0) prev->orig[k - 1] = prev->orig[k];   // a gap at the start: the first one there is
             for (size_t k = 0; k < n; k++) if (prev->blurred[k].w == 0 && k) prev->blurred[k] = prev->blurred[k - 1];
             prev->t0 = (double)(aShift - tClip0) / 1000.0;
@@ -2417,7 +2464,7 @@ struct BlendRun {
             else snprintf(rb, sizeof rb, ", frame timing checked (already even)");
             info += rb;
         }
-        if (c.autoBlur) info += ", auto blur (best quality)"; else if (c.fps) info += ", FPS game";
+        if (c.autoBlur) info += ", Smart Blur (best quality)"; else if (c.fps) info += ", FPS game";
         if (!autoRep.empty()) info += ", " + autoRep;
         if (rTrim) { char tb[96]; snprintf(tb, sizeof tb, ", trimmed to %.2f-%.2f s", (double)(aShift - tClip0) / 1000.0, (double)(aShift - tClip0) / 1000.0 + nOut / (double)outFps); info += tb; }
         if (host && !gpuHip && (hipRt().dll || !c.blur.gpu) && !hipNote.empty()) info += ", blended on the CPU (" + hipNote + ")";

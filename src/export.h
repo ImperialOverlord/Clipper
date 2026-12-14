@@ -19,13 +19,13 @@ static const int kNumSizePresets = 6, kCustomPreset = 5;
 
 // ------------------------------------------------------------------ audio tracks -> PCM on one timeline (trim, mute, mix)
 // decode one track's blocks with t in [t0, t1) ms into stereo float at its own rate, placed by timestamp (t0 = sample 0)
-static inline bool decodeTrackStereo(MkvReader& rd, const MkvTrackInfo& t, int64_t t0, int64_t t1, std::vector<float>& out, int& rate) {
+static inline bool decodeTrackStereo(MkvReader& rd, const MkvTrackInfo& t, int64_t t0, int64_t t1, std::vector<float>& out, int& rate, bool strict=false) {
     out.clear(); AudioBlockDec d; if (!d.init(t)) return false; rate = d.rate;
     std::vector<uint8_t> buf; std::vector<int16_t> pcm; const int64_t endF = std::llround((double)(t1 - t0) * rate / 1000.0);
     int64_t next = 0; bool have = false;
     for (auto& b : rd.blocks) {
         if (b.track != t.num || b.t < t0 - 2000 || b.t >= t1) continue;
-        int nch = 0; if (!rd.read(b, buf) || !d.decode(buf, pcm, nch)) continue;
+        int nch = 0; if (!rd.read(b, buf) || !d.decode(buf, pcm, nch) || nch<1) { if(strict)return false; continue; }
         int64_t frames = (int64_t)pcm.size() / nch, at = std::llround((double)(b.t - t0) * rate / 1000.0);
         if (have && at >= next - (rate / 500 + 2) && at <= next + (rate / 500 + 2)) at = next;   // contiguous (block times are whole ms)
         have = true; next = at + frames;
@@ -283,7 +283,7 @@ static inline bool mp4_add_comment(const wchar_t* path, const std::wstring& text
 // ------------------------------------------------------------------ lossless trim (no re-encode): copies the packets of [tIn, tOut]
 // into a new .mkv - instant. Video can only start on a keyframe: it starts at the keyframe at or before tIn (Clipper records one
 // every 2 s); the end is exact to the frame. keep[n]: keep audio track number n (absent / true = keep).
-static inline bool losslessTrim(const std::wstring& in, const std::wstring& out, double tIn, double tOut, const std::vector<uint64_t>& mute, const std::vector<uint64_t>& mono,
+static inline bool losslessTrim(const std::wstring& in, const std::wstring& out, double tIn, double tOut, const std::vector<uint64_t>& mute, const std::vector<uint64_t>& mono, const TrackLevels& levels,
                                 std::wstring& err, std::string& info, std::atomic<bool>* cancel = nullptr, std::function<void(double)> progress = nullptr) {
     MkvReader rd; if (!rd.open(in.c_str())) { err = L"Couldn't read the clip."; return false; }
     const MkvTrackInfo* vt = nullptr; for (auto& t : rd.tracks) if (t.type == 1) { vt = &t; break; }
@@ -309,7 +309,12 @@ static inline bool losslessTrim(const std::wstring& in, const std::wstring& out,
         if (t.type != 2) continue;
         if (muted(t.num)) { dropped++; continue; }
         map[t.num] = tn; kept++;
-        if (std::find(mono.begin(), mono.end(), t.num) != mono.end()) { auto mb = std::make_unique<MonoBlock>(); if (mb->init(t)) monos[t.num] = std::move(mb); }
+        const bool fold=std::find(mono.begin(),mono.end(),t.num)!=mono.end();
+        if (fold || levels.count(t.num)) {
+            auto mb=std::make_unique<MonoBlock>();
+            if(!mb->init(t,fold,trackLevel(levels,t.num))) {err=L"Cannot adjust this audio format.";return false;}
+            monos[t.num]=std::move(mb);
+        }
         EB te, au; te.u(0xD7, tn); te.u(0x73C5, 0xA0D10ull + tn); te.u(0x83, 2); te.s(0x86, t.codec); if (!t.priv.empty()) te.bin(0x63A2, t.priv);
         te.u(0x9C, 0); te.u(0x88, first ? 1 : 0); te.s(0x22B59C, "und"); if (!t.name.empty()) te.s(0x536E, t.name);
         au.f(0xB5, t.rate); au.u(0x9F, t.ch ? t.ch : 2); if (t.bits) au.u(0x6264, t.bits); te.el(0xE1, au); tracks.el(0xAE, te); first = false; tn++;
@@ -327,7 +332,7 @@ static inline bool losslessTrim(const std::wstring& in, const std::wstring& out,
     setvbuf(f, nullptr, _IOFBF, 1 << 20);
     MkvStreamWriter w; bool ok = w.begin(f, tracks);
     std::vector<uint8_t> buf; size_t ai = 0;
-    auto audioUpTo = [&](int64_t t) { while (ok && ai < auds.size() && auds[ai]->t < t) { const MkvBlockRef* b = auds[ai++]; ok = rd.read(*b, buf); if (ok) { auto m = monos.find(b->track); if (m != monos.end()) m->second->apply(buf); } ok = ok && w.block(map[b->track], b->t - shift, b->key, false, buf.data(), buf.size()); } };
+    auto audioUpTo = [&](int64_t t) { while (ok && ai < auds.size() && auds[ai]->t < t) { const MkvBlockRef* b = auds[ai++]; ok = rd.read(*b, buf); if (ok) { auto m = monos.find(b->track); if (m != monos.end()) ok=m->second->apply(buf); } ok = ok && w.block(map[b->track], b->t - shift, b->key, false, buf.data(), buf.size()); } };
     for (size_t i = s; i <= e && ok; i++) {
         if (cancel && *cancel) { fclose(f); err = L"cancelled"; return false; }
         audioUpTo(vids[i]->t);
@@ -420,7 +425,7 @@ struct MfAac {
 struct Transcoder {
     std::wstring err; std::string info; std::atomic<bool>* cancel = nullptr;
     // inputs
-    double tIn = -1, tOut = -1, maxMB = 10; std::vector<uint64_t> mute, mono; int maxFps = 60; double bitScale = 1.0;
+    double tIn = -1, tOut = -1, maxMB = 10; std::vector<uint64_t> mute, mono; TrackLevels levels; int maxFps = 60; double bitScale = 1.0;
     int fmt = FMT_MP4;          // container
     int codec = 0;              // 0 H.264, 1 HEVC, 2 AV1
     bool to4k = false;          // scale up to fit 3840x2160 (YouTube gives 4K uploads a much higher bitrate)
@@ -778,6 +783,7 @@ struct Transcoder {
             keptN++;
             if (audioDecodable(t)) { std::vector<float> s; int r = 48000; if (decodeTrackStereo(rd, t, tA, tB, s, r)) {
                 if (std::find(mono.begin(), mono.end(), t.num) != mono.end()) { MonoMixer mx; mx.runF(s.data(), (int64_t)(s.size() / 2), r); }   // made mono in the editor
+                if(levels.count(t.num)){const float gain=trackLevel(levels,t.num)/100.f;for(auto& v:s)v*=gain;}
                 tr.push_back(std::move(s)); rates.push_back(r); } }
             else if (t.codec == "A_AAC" && !aacCopy) aacCopy = &t; else skipped++;
         }
@@ -831,11 +837,11 @@ struct Transcoder {
     }
 };
 // the whole size-targeted export: retries with a lower bitrate if the result came out over the limit
-static inline bool exportForSize(const std::wstring& in, const std::wstring& out, double tIn, double tOut, const std::vector<uint64_t>& mute, const std::vector<uint64_t>& mono, double maxMB,
+static inline bool exportForSize(const std::wstring& in, const std::wstring& out, double tIn, double tOut, const std::vector<uint64_t>& mute, const std::vector<uint64_t>& mono, const TrackLevels& levels, double maxMB,
                                  std::atomic<bool>* cancel, std::function<void(double)> progress, std::wstring& err, std::string& info, int fmt = FMT_MP4, int codec = 0, bool to4k = false) {
     double scale = 1.0;
     for (int attempt = 0; attempt < 3; attempt++) {
-        Transcoder t; t.tIn = tIn; t.tOut = tOut; t.mute = mute; t.mono = mono; t.maxMB = maxMB; t.cancel = cancel; t.progress = progress; t.bitScale = scale;
+        Transcoder t; t.tIn = tIn; t.tOut = tOut; t.mute = mute; t.mono = mono; t.levels=levels; t.maxMB = maxMB; t.cancel = cancel; t.progress = progress; t.bitScale = scale;
         t.fmt = fmt; t.codec = codec; t.to4k = to4k;
         if (!t.run(in, out)) { err = t.err; DeleteFileW(out.c_str()); return false; }
         WIN32_FILE_ATTRIBUTE_DATA fa{}; uint64_t size = GetFileAttributesExW(out.c_str(), GetFileExInfoStandard, &fa) ? ((uint64_t)fa.nFileSizeHigh << 32) | fa.nFileSizeLow : 0;
@@ -849,9 +855,9 @@ static inline bool exportForSize(const std::wstring& in, const std::wstring& out
 }
 // re-encoded at full quality (no size limit): every frame at the clip's fps, about the clip's bitrate - for 4K, or a file type
 // whose codec the clip doesn't have (WebM / AV1)
-static inline bool exportQuality(const std::wstring& in, const std::wstring& out, double tIn, double tOut, const std::vector<uint64_t>& mute, const std::vector<uint64_t>& mono,
+static inline bool exportQuality(const std::wstring& in, const std::wstring& out, double tIn, double tOut, const std::vector<uint64_t>& mute, const std::vector<uint64_t>& mono, const TrackLevels& levels,
                                  int fmt, int codec, bool to4k, std::atomic<bool>* cancel, std::function<void(double)> progress, std::wstring& err, std::string& info) {
-    Transcoder t; t.tIn = tIn; t.tOut = tOut; t.mute = mute; t.mono = mono; t.maxMB = 0; t.quality = true; t.cancel = cancel; t.progress = progress;
+    Transcoder t; t.tIn = tIn; t.tOut = tOut; t.mute = mute; t.mono = mono; t.levels=levels; t.maxMB = 0; t.quality = true; t.cancel = cancel; t.progress = progress;
     t.fmt = fmt; t.codec = codec; t.to4k = to4k;
     if (!t.run(in, out)) { err = t.err; DeleteFileW(out.c_str()); return false; }
     info = t.info; return true;

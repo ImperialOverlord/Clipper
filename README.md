@@ -26,7 +26,7 @@ Clipper records your Windows desktop, keeps a replay buffer for instant clips, a
 2. On first launch, choose **Simple setup** or open **Settings → Run simple setup** at any time. Pick a save folder, display, capture method, resolution, frame rate, replay length, shortcuts, audio devices and recording quality. Use **Back** and **Next** to review your choices.
 3. Press **Apply** to save capture settings. This restarts an enabled replay buffer. Save any replay you want to keep before applying changes.
 4. With the replay buffer on, press **Alt+F10** by default or choose **Save clip** to save recent footage. Use **Record** and **Stop** for a longer recording.
-5. Find saved videos in **Library**. For editing, open a clip in **Clips**, trim it and choose **Blur now** or **Export only**. Turn off **Clipping only** in Settings if you need the editor.
+5. Find saved videos in **Library**. For editing, open a clip in **Clips**, trim it and choose **Blur now** or **Export only**. Turn off **Noob mode** in Settings if you need the editor.
 
 ## Requirements
 - **OS:** Windows 10 or 11, 64-bit.
@@ -59,7 +59,7 @@ Drag empty header space to move the window or double-click to maximize. The mini
 | Steady green | Replay buffer running |
 | Dim | Idle |
 
-The status line shows the engine's latest message. Hover over a control for help.
+The bottom status line is hidden by default. In Settings, turn off **Hide the bottom status line** to see the latest engine message. Hover over a control for help.
 
 ### Clips
 Everything for one clip: pick it, trim it, preview the blur, choose its audio tracks, and blur or export it. The view
@@ -92,9 +92,9 @@ of its file at once.
 
 **The column (right):**
 - **Output filename** shows the suggested name. Enter a custom name or clear the field to restore automatic naming. The format determines the extension.
-- **Blur:** the config (1-3), Edit config, Auto config, Auto blur. (Drag lock, blend as light and the pixel debug view are in the
+- **Blur:** the config (1-3), Edit config, Auto config, Smart Blur. (Drag lock, blend as light and the pixel debug view are in the
   config: `drag lock: true`, `blend as light: false` and `pixel debug view: false` under `- clipper`.) The sharp HUD is always on.
-- **Audio tracks:** keep or leave out each track, and make it mono in the export.
+- **Audio tracks:** drag each slider to change its volume for blur, export and sequences. 0% removes the track, 100% keeps the original level and 200% doubles it. Use **Mono** beside a slider to send that track to both ears in the export. Tracks that cannot be decoded have only off and original levels.
 - **Export:** size (with a Custom size slider), file type, 4K, AV1 (smaller files, RTX 40-series and newer), copy when done,
   date exports now, delete original after export.
 - **Blur now**, **Add to queue** and **Export only** (export without blur). Once the blur is done and the export runs, the live view goes blank and says "Blur done - exporting...".
@@ -122,19 +122,15 @@ Watch an active blur and its progress in **Live**. Under **Settings → Views**,
 
 ### Home and simple controls
 
-Enable **Noob mode (simple Home)** in Settings to open Home with the replay buffer, Save last clip, Start recording,
+Enable **Noob mode** in Settings to open Home with the replay buffer, Save last clip, Start recording,
 Recording FPS, clip length and Audio Devices. Use + to add speakers or headphones for game sound and your microphone
 for voice. With no devices selected Clipper saves silent video. Apply changes before starting the next recording.
 
-Under **Settings → Sounds and save alerts**, choose from 20 clip sounds and 10 sounds each for recording start and save. Use **Preview** to try a sound or **Off** to silence that event. Sounds play through the Windows default output and may be captured with desktop audio.
+Under **Settings → Clip audio, sounds and save alerts**, choose from 20 clip sounds and 10 sounds each for recording start and save. Use **Preview** to try a sound or **Off** to silence that event. Sounds play through the Windows default output and may be captured with desktop audio.
 
 Enable **Show when a clip or recording is saved** and choose one of six screen positions. A green dot marks a saved clip. A pulsing red dot indicates recording start and fades into a check mark on save. The overlay stays hidden if Windows cannot confirm capture exclusion.
 
-Applying changes restarts an enabled replay buffer. Turn Noob mode off to restore advanced Recording controls.
-
-**Clipping only** hides Clips and Live, pauses folder monitoring and makes Library play videos in your player.
-Jobs already submitted may finish. With Noob mode off, Home also offers an optional live screen view.
-With Clipping only off, Noob mode keeps Clips and Live available separately.
+Noob mode replaces Clips and Live with Home. Recording settings are on the left, the optional screen preview is in the middle and audio devices are on the right. Library plays videos in your player. Folder monitoring pauses and submitted jobs can finish. The full Recording tab stays available.
 
 ### Recording
 Five folders (Capture, Encoding, Hotkeys, Folders, Audio tracks), each with a short
@@ -147,10 +143,20 @@ devices. Changes take effect with **Apply**.
 **Audio tracks** defaults to desktop audio. Add a microphone to include your voice. The **+** opens a list of your audio devices; each one you pick becomes a track, and the
 **+** moves below it. Drag a track by its handle to reorder; each has a Mono switch and a **×** to remove it.
 
+In Settings or Simple setup, **Mix replay clips into one audio track** combines the devices so you hear them together in any player that supports the clip. Leave it off to edit each device separately. Full recordings keep separate tracks.
+
 ### Themes and Settings
 See [Themes and liquid glass](#themes-and-liquid-glass).
 
-Settings includes guided setup, sound and screen alerts, startup and tray behavior, simple Home, Clipping only, sharing hosts, capture shortcuts, preview preferences, updates and engine controls.
+Search Settings by feature. Choose **Keyboard shortcuts** to reassign navigation, playback, trim, queue and Library commands. Global capture shortcuts are separate.
+
+**Blur output** lets you select a folder for future blurred videos. Choose a location before or after enabling the switch. Until you choose a folder, or while the switch is off, videos save beside their sources. Turning it off keeps the folder choice. Plain exports retain their usual locations.
+
+**Replay shortcuts and extension** lets you bind up to eight extra replay lengths in seconds. The longest requested length plus the extension window determines buffer duration. Set extension to 0 for separate saves. With extension enabled, repeating the same length inside the window from the first press can extend that file if its beginning is still buffered and the file hasn’t changed. A successful extension uses the Clip extended alert and a variation of your chosen sound when enabled.
+
+**Capture mixer** adjusts incoming devices for new recordings and replay audio. Drag the slider or type a percentage from 0 to 300. 100% preserves the incoming level. Meters follow active capture. The Recording page estimates data per minute, replay size and free minutes. Allow extra free space to finish a recording. Quality-based encoding varies with the scene.
+
+Use the arrows beside a sound to hear the previous or next choice. Off silences that event. A burst of clip saves plays one sound until there's a pause of at least 750 ms.
 
 Menus with more choices than fit show a scrollbar. Use the wheel over the list, drag the thumb or click the track. The page behind the menu stays still.
 
@@ -209,7 +215,7 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
   2. Clipper's own motion-compensated interpolation up to the *interpolated fps*.
   3. Blur's frame window and weights.
   4. Encoding with NVENC (HEVC, or AV1 with the AV1 box ticked).
-- **Auto blur** uses motion estimates from neighboring frames to distinguish camera movement, moving objects and stationary interface elements. Where motion is uncertain, Clipper smooths the motion field to reduce visible block boundaries.
+- **Smart Blur** uses motion estimates from neighboring frames to distinguish camera movement, moving objects and stationary interface elements. Where motion is uncertain, Clipper smooths the motion field to reduce visible block boundaries.
 - **Auto config** analyzes the clip to choose interpolation, duplicate-frame handling and blur strength. Dynamic exposure follows changes in motion. With Auto config off, the selected config controls blur strength. Disable both automatic modes for manual blending.
 - **Sharp HUD** tries to preserve stationary text, crosshairs and other screen overlays. Clipper uses recorded pointer data when available. Fast turns, low frame rates, occlusion and changing HUD elements can make motion ambiguous. Check the result with **Preview blur** before rendering a long video.
 - **Advanced config** includes `drag lock` for moving windows, `blend as light` for highlights and `pixel debug view` to visualize motion processing.
@@ -224,6 +230,13 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
   Windows 11 it's under *Show more options*. It's registered for your account only.
 
 ## Exports
+
+Pin a favorite blur configuration with the star. Other configs appear in recent order. The time remaining estimate updates after the renderer reports enough progress.
+
+Open **Sequence** beneath the clip list. Add selected clips, arrange the rows and export a combined stereo MKV. Use two to 128 entries with the same resolution. Repeated entries share source trims and levels. Compatible full clips copy video. Precise trims use H.264. Use PCM or FLAC audio and set unsupported tracks to 0%. Open the saved MKV to apply blur.
+
+Use **Ctrl+Z** and **Ctrl+Y** to undo and redo trim marks, volume changes, filenames and sequence arrangement during the session. Reopen the relevant clip to undo its edits. They do not reverse file operations.
+
 - **Size** offers Original quality, Discord presets of 10, 50, 100 and 500 MB, and Custom size. Use the slider for 1 MB to 1 GB or type a value up to 4000 MB. For size-limited exports, Clipper adjusts encoding to fit the target.
   - The video bitrate is the limit minus the audio, divided by the length, with a 6% margin.
   - The frame rate is capped at 60, and the kept audio tracks are mixed into one AAC track.
@@ -251,10 +264,18 @@ The default host is SAVEDLY. Settings also offers Catbox for files up to 200 MB 
 
 ## Library
 
-Library lists videos from the save and watch folders, newest first. Search filters by filename. Use **Refresh** or **F5** to rescan. Thumbnails load in the background.
+Library lists videos from the save, watch, blur and configured game folders. Choose **All folders** to filter by location, or search by filename. Refresh or F5 rescans. Library thumbnails load near the viewport.
+
+### Game folders and profiles
+
+In **Library → Game folders**, turn on **Organize clips by game** to save replays under the foreground game’s folder. This is off by default and also available during setup. Unrecognized apps use Desktop. Recognized games use names like `Apex Legends_2026-12-14_05-09-12.mkv`, even when saving to the default folder. Clipper uses the profile folder name for custom apps without a known title. Desktop clips keep the `Clip_` prefix. Full recordings stay in the recording folder.
+
+1. Scan installed games or choose **Add app** and select the game executable. Exact executable matches take priority over installation folders. Use the game process instead of its launcher.
+2. Choose the game or Desktop. Edit **Folder name** and optionally **Choose location** to pick the parent directory. Turn on **Use default save location** to save directly in the main recording folder and keep the app’s recording settings. Turn it off to return to the custom subfolder. Check the destination shown below. Changes affect future clips and leave existing files in place.
+3. Under **Customize recording settings**, enter FPS, clip length, bitrate or quality. Blank fields inherit the main recording settings. A change that needs a new encoder restarts the replay buffer. Active full recordings keep their starting settings until stopped. Profiles work independently of folder sorting.
 
 - Click to select, Ctrl+click to change individual selections, or drag a box across clips. Hold Ctrl while dragging to extend the selection.
-- Double-click or press Enter to open a video. In Clipping only mode, it opens in your player.
+- Double-click or press Enter to open a video. In Noob mode, it opens in your player.
 - The buttons and right-click menu offer actions including **Copy**, **Show in folder**, **Create link**, **Add to clip list** and **To DaVinci**.
 - Press **Delete**, use **Delete...** or choose **Move to Recycle Bin...** to request recycling. **Delete permanently...** skips the Recycle Bin. Both ask you to confirm. Cancel or press Escape to keep the files. Clips being blended cannot be deleted until the job stops.
 - **Clear all WAVs** cleans up extracted track files after confirmation.
@@ -351,6 +372,8 @@ picker are floating glass: frosted all through, bent only at the rim.
 
 ## How the app stays smooth
 
+Direct3D 11 can accelerate theme wipes and large glass blur passes. CPU paths remain available. Smart Blur checks for scene changes, and repeated renders can reuse Auto Config scan summaries. Timeline and preview images use bounded memory. Long previews can use smaller images without changing export resolution.
+
 The interface tracks changed regions and redraws them into a bitmap. It uses the Windows compositor for animation timing, caches reusable shapes and refreshes glass when the pixels behind it change. The capture engine runs in a separate process. Commands travel through a queue and video previews use shared memory.
 
 ## Files and folders
@@ -364,6 +387,9 @@ The interface tracks changed regions and redraws them into a bitmap. It uses the
 | Track WAVs for Resolve | `%TEMP%\Clipper\Audio tracks` |
 
 ## Interrupted saves
+
+**Starting…** waits for a fresh capture keyframe. Press again to cancel. Recording requires at least 256 MiB available at startup and attempts to reserve 64 MiB for finalization. If capture stalls, Clipper can switch capture methods and save separate recovery segments. Automatic recording recovery allows two retries in 45 seconds, with a 12-second timeout per start request. Disk errors and critically low space stop automatic resumption. Check the status line and the saved segments before continuing.
+
 
 Leave unfinished recording files ending in `.recording` in place. Free enough space for another copy and restart Clipper. It checks the save folder and `Videos\Clips` for recoverable data. Look for `_recovered.mkv` and verify playback before discarding any `.damaged` files. A `.mkv.ready` file is awaiting publication. A `.part` file may be incomplete.
 

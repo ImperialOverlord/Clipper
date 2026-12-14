@@ -63,7 +63,10 @@ G k_final(const float* accY, const float* accUV, ic_u8* out, int p, int w, int h
     int qx = gx(), qy = gy(); if (qx < w / 2 && qy < h / 2) ic_final_quad(accY, accUV, out, p, w, h, filt, b, c, s, qx, qy);
 }
 G k_rowdiff(const ic_u8* A, const ic_u8* B, int p, int w, int h, ic_rect2 ex, unsigned* out) {
-    int i = gx(); if (i * 4 < h) out[i] = ic_rowdiff(A, B, p, w, i * 4, &ex);
+    int i = gx(); if (i * 4 < h) {
+        int d; out[i] = ic_rowdiff(A, B, p, w, i * 4, &ex, &d);
+        out[(h+3)/4+i]=(unsigned)d;
+    }
 }
 G k_bg(const ic_u8* F, ic_u8* bg, int p, int w, int h, ic_rect2 ex) {
     int qx = gx(), qy = gy(); if (qx < w / 2 && qy < h / 2) ic_bg_quad(F, bg, p, w, h, &ex, qx, qy);

@@ -11,7 +11,6 @@
 #include <set>
 
 #define WM_ENGINE_CMD (WM_APP + 60)
-static bool g_engine = false;
 static std::wstring g_engToken;
 static std::mutex g_engOutMtx;
 static std::map<int, std::wstring> g_tipText;                    // tooltip per control id (sent once)
@@ -77,7 +76,7 @@ static void engPublishSmall(int i, const SmallFrame* f) {
 }
 
 // ---- state snapshots (sent when they change)
-static std::string g_engLast[6];
+static std::string g_engLast[7];
 static void engSection(int k, const char* name, const std::string& body) {
     if (body == g_engLast[k]) return;
     g_engLast[k] = body;
@@ -172,7 +171,7 @@ static std::string engEditor() {
         o += ",\"tr\":[";
         for (size_t i = 0; i < g_ed.tracks.size(); i++) {
             const EdTrack& t = g_ed.tracks[i]; if (i) o += ',';
-            o += "{\"n\":" + std::to_string(t.num) + ",\"nm\":" + jS(t.name) + ",\"m\":" + std::to_string(edMuted(t.num) ? 1 : 0) + ",\"mo\":" + std::to_string(edMono(t.num) ? 1 : 0) + ",\"dc\":" + std::to_string(t.decodable ? 1 : 0) + "}";
+            o += "{\"n\":" + std::to_string(t.num) + ",\"nm\":" + jS(t.name) + ",\"gain\":" + std::to_string(trackLevel(g_ed.levels,t.num)) + ",\"m\":" + std::to_string(edMuted(t.num) ? 1 : 0) + ",\"mo\":" + std::to_string(edMono(t.num) ? 1 : 0) + ",\"dc\":" + std::to_string(t.decodable ? 1 : 0) + "}";
         }
         o += "]";
     }
@@ -232,9 +231,35 @@ static void pruneMissing() {
     refreshQueue();
     status(fmt(L"Took %d clip%s off the list - the file is gone (deleted or moved).", (int)gone.size(), gone.size() == 1 ? L"" : L"s"));
 }
+static bool g_meters=false;
 static void engTick() {                                              // on the engine's UI thread, every 33 ms
     if (!g_engine) return;
     { static int k = 0; if (++k >= 30) { k = 0; pruneMissing(); } }
+    static ULONGLONG meterAt;
+    if(GetTickCount64()>=meterAt){
+        meterAt=GetTickCount64()+80;
+        if(g_meters) {
+        auto ring=g_rec.ring;
+        int64_t ram=ring?(ring->inRam()?(int64_t)ring->ramBytes():-1):0;
+        if(!ring && g_rec.run){
+            {std::lock_guard<std::mutex> lock(g_rec.vm);for(auto& v:g_rec.vq)ram+=v->d.capacity();}
+            for(auto& t:g_rec.tracks){std::lock_guard<std::mutex> lock(t->m);for(auto& p:t->q)ram+=2*p->d.capacity();}
+        }
+        engSection(6,"ramBytes",std::to_string(ram));
+        std::string levels="[";
+        for(auto& t:g_rec.tracks){
+            if(levels.size()>1) levels+=',';
+            levels+=std::to_string(t->level.load());
+        }
+        engSection(5,"levels",levels+"]");
+        }
+        static std::wstring lastDir;
+        static int lastFPS=-1;
+        if(lastDir!=g_set.dir||lastFPS!=g_set.fps){
+            lastDir=g_set.dir; lastFPS=g_set.fps;
+            engWrite("{\"baseDir\":"+jS(lastDir)+",\"baseFPS\":"+std::to_string(lastFPS)+"}");
+        }
+    }
     engSection(0, "ctl", engControls());
     engSection(1, "q", engQueue());
     engSection(2, "ed", engEditor());
@@ -321,7 +346,14 @@ static void engSharpTick() {
 }
 static void engOnSharp(EdSharp* r) {
     if (r->gen == g_ed.gen && g_ed.active && !g_sharpPlaying) {
-        if (!r->prov) { g_sharpCache.push_back(*r); while (g_sharpCache.size() > 16) g_sharpCache.pop_front(); }
+        if (!r->prov) { size_t bytes=r->f.y.size()+r->f.uv.size();
+            for(auto& e:g_sharpCache) bytes+=e.f.y.capacity()+e.f.uv.capacity();
+            while(!g_sharpCache.empty() && (bytes>(16u<<20)||g_sharpCache.size()>=16)){
+                auto& old=g_sharpCache.front().f;
+                bytes-=old.y.capacity()+old.uv.capacity();
+                g_sharpCache.pop_front();
+            }
+            if(bytes<=(16u<<20)) g_sharpCache.push_back(*r); }
         if (!r->prov || r->pos == g_ed.pos) { g_sharpLast = std::move(*r); engEdPublish(); }
     }
     delete r;
@@ -444,7 +476,7 @@ static void engCommand(const std::string& line) {
         { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.id == id) { orig = q.path; if (q.state == Q_DONE) out = q.out; } }
         if (a.size() > 2 && a[2] == L"open") openInPlayer(orig);
         else if (a.size() > 2 && a[2] == L"out") openInPlayer(out);
-        else if (a.size() > 2 && a[2] == L"show") queueShow();
+        else if (a.size() > 2 && a[2] == L"show") queueShow(id);
         else if (a.size() > 2 && a[2] == L"copy") queueCopy();
     }
     else if (op == L"seek") { if (g_ed.active) { edStop(); edSetPos((int)std::lround(D(1) * g_ed.R), false); } }
@@ -453,6 +485,7 @@ static void engCommand(const std::string& line) {
     else if (op == L"stop") edStop();
     else if (op == L"preview") { if (g_ed.active) edPreview(a.size() > 1 && D(1) > 0 ? D(1) : 2.5); }
     else if (op == L"pvexport") edExportPreview();
+    else if (op == L"mixclips") g_mixClips = I(1) != 0;
     else if (op == L"capview") g_capView = I(1) != 0;               // the app's Home shows the screen (Recorder::capPreview)
     else if (op == L"cliponly") {
         bool only = I(1) != 0;
@@ -468,10 +501,49 @@ static void engCommand(const std::string& line) {
     }
     else if (op == L"pvsolo") { g_pvSolo = I(1) != 0; if (!g_pvSolo) engEdPublish(); }   // the config window's preview open: it alone plays
     else if (op == L"pvcancel") { g_ed.cancelPrev = true; edStop(); }   // the config window shut: no preview finishes and plays after it
+    else if(op==L"blurdir"){
+        std::lock_guard<std::mutex> guard(g_qMtx);
+        g_blurDir=a.size()>1?a[1]:L"";
+    }
+    else if (op==L"meters"){g_meters=I(1)!=0;g_engLast[5].clear();g_engLast[6].clear();}
+    else if (op == L"ed43") editor43(a);
+    else if (op == L"profile") {
+        g_profileDir=a.size()>1?a[1]:L"";
+        g_profileGame=a.size()>6?a[6]:L"";
+        g_profileFps=std::clamp(I(2),0,360);
+        g_profileMbps=std::clamp(I(3),0,1000);
+        g_profileCQ=std::clamp(I(4),0,51);
+        g_profileLength=std::clamp(I(5),0,1800);
+        SetTimer(g_wnd,62,250,nullptr);
+    } else if(op==L"profiledirs"){
+        g_profileDirs.assign(a.begin()+1,a.end());
+        if(g_lib.active) libScan();
+    } else if(op==L"gains"){
+        g_audioGains.clear();
+        for(size_t k=1;k<a.size();k++) g_audioGains.push_back(std::clamp(I(k),0,300));
+        for(size_t k=0;k<g_rec.tracks.size();k++)
+            g_rec.tracks[k]->gain=k<g_audioGains.size()?g_audioGains[k]:100;
+    } else if(op==L"replaykeys"){
+        g_extension=std::clamp(I(1),0,120);
+        g_extraKeys.clear();
+        for(size_t k=2;k+1<a.size() && g_extraKeys.size()<8;k+=2)
+            if(LOBYTE(I(k)) && I(k+1)>0) g_extraKeys.emplace_back((WORD)I(k),std::min(1800,I(k+1)));
+        extraKeys(g_set.clipping);
+        SetTimer(g_wnd,62,250,nullptr);
+    } else if(op==L"viewport" && g_lib.active){
+        std::vector<int> wanted;
+        for(size_t k=1;k<a.size() && wanted.size()<256;k++)
+            if(I(k)>=0 && I(k)<(int)g_lib.all.size()) wanted.push_back(I(k));
+        libRequest(std::move(wanted));
+    }
     else if (op == L"queue") { if (g_ed.active) edQueue(); }
     else if (op == L"trk") edToggleTrack(I(1), I(2) != 0);
     else if (op == L"mono") {
         if (g_ed.active && I(1) >= 0 && I(1) < (int)g_ed.tracks.size()) { g_trkSel = I(1); SendMessageW(H(IDE_TRKMONO), BM_SETCHECK, I(2) ? BST_CHECKED : BST_UNCHECKED, 0); edToggleMono(); }
+    }
+    else if(op==L"libfolder"){
+        g_libFolder=a.size()>1&&!a[1].empty()?normDir(a[1]):L"";
+        if(g_lib.active)libFill();
     }
     else if (op == L"lsel") {
         std::set<int> want; for (size_t k = 1; k < a.size(); k++) if (!a[k].empty()) want.insert(_wtoi(a[k].c_str()));
