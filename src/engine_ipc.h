@@ -515,6 +515,7 @@ static void engCommand(const std::string& line) {
         g_profileCQ=std::clamp(I(4),0,51);
         g_profileLength=std::clamp(I(5),0,1800);
         SetTimer(g_wnd,62,250,nullptr);
+    } else if(op==L"sequencequeue"){sequenceQueue487=I(1)!=0;
     } else if(op==L"profiledirs"){
         g_profileDirs.assign(a.begin()+1,a.end());
         if(g_lib.active) libScan();
@@ -589,7 +590,7 @@ static void engStart() {
     SetUnhandledExceptionFilter(engCrash);
     engShmOpen();
     g_liveTap.wanted = []() { EngSlot* s = engSlot(2); return s && s->taken == s->seq; };   // the app took the last one
-    g_liveTap.publish = [](const uint8_t* y, int pitch, int w, int h, int64_t k) { engPublish(2, y, y + (size_t)pitch * h, pitch, w, h, k); };
+    g_liveTap.publish = [](const uint8_t* y, int pitch, int w, int h, int64_t k) { if(!g_capView) engPublish(2, y, y + (size_t)pitch * h, pitch, w, h, k); };
     SetTimer(g_wnd, 61, 33, nullptr);
     std::thread(engReader).detach();
     engWrite("{\"hello\":1}");

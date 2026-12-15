@@ -1,8 +1,33 @@
-# Clipper
+# Clipper 1.48.7
 
-Clipper records your Windows desktop, keeps a replay buffer for instant clips, and lets you trim, blend, export and share videos. Run `Clipper.exe` without an installer. It includes the Go interface and the C++ capture and rendering engine.
+Clipper records your Windows desktop, keeps a replay buffer for instant clips, and lets you trim, blend, export and share videos. Run the executable without an installer. It includes the Go interface and the C++ capture and rendering engine.
+
+## Overlays
+
+On **Clips**, open a clip and choose **Add overlay** for a picture, transparent graphic, animated GIF or video. Drag a layer to move it. Drag its lower-right handle to resize. Use **Layers** to select a covered layer, change its size, bring it to the front or remove it. Media loops from its start time. Its audio is muted.
+
+For new captures, click **Show screen** first. This temporarily replaces the progress preview, even during a blur job. **Hide screen** restores the previous view. With capture off, the preview uses the primary desktop. With replay or recording active, it uses the capture feed. Live layers last until removed or Clipper closes. Moving or resizing a live layer commits a new placement when you release the mouse.
+
+### Web browser
+
+1. In **Clips → Add overlay → Web browser**, paste a trusted HTTPS or local HTTP widget URL and click **Add**. Clipper opens the live screen preview for future captures. Wait for the widget to load before saving a clip.
+2. Drag it into place and resize it with the lower-right handle. Choose **Layers → Remove selected** to stop that browser. Hiding the preview keeps the layer running.
+3. Record or save a replay. Open the resulting clip and choose **Blur now** or **Export only**. Share the exported video to include the widget.
+
+For [GirlGlock Input Overlay](https://overlay.girlglock.com/), start **input-overlay-ws** on the same PC and copy the generated browser source URL with its local port. When Clipper asks, choose **Allow & remember** only if you trust the site. This lets that origin reach services on this PC for this layer, including the input server. The permission is scoped to that site and layer and restored when Clipper starts. Remove the layer to revoke access. Each browser session uses a temporary profile. Cancel leaves your URL in the editor. If a browser layer fails, select it and choose **Layers → Retry browser**. A failed initial connection retries once automatically.
+
+The browser is a muted, isolated Chrome session with Edge as a fallback. One of those browsers must be installed in its standard Windows location. Clipper clears the page and body backgrounds. Elements drawn by the widget itself can still be opaque. The browser viewport is 800 × 450 at up to 30 snapshots per second. Use a URL intended for browser sources. A keyboard display needs a service that supplies its own input. Clipper does not forward game keypresses, mouse input or your normal browser cookies to the page. Pages requiring focus or a login may not work. Only load pages you trust.
+
+Clipper restores live overlay positions, sizes and sources on startup. Windows protects the live layout and browser URLs for your Windows account in `scenes48/live-layout.dat`. Choose **Layers → Remove selected** to stop restoring a layer. Saved browser frames are separate from this live layout.
+
+Clipper stores the original video without these layers. Layout, media references and timestamped transparent browser images live under `%APPDATA%\Clipper\scenes48`. The scene is keyed to the source path. Keep that folder, the source and any linked media in place until export. Browser tracks replay offline, without saving the URL in the layout. They cannot reconstruct input from before the layer was active. Removing a live layer stops future capture. Saved scenes keep their images. Each browser layer allows up to 512 MiB of distinct PNGs per session. Unsaved images are cleaned up at normal exit. A constantly changing page costs more CPU and disk than a mostly static widget.
+
+The Clips renderer first processes the clean video, then composites visible layers in order at the matching source times. A keyframe-aligned trim uses the actual start frame. Video already present in the original, including any burned-in graphics, is processed with the base. The overlay pass re-encodes video and copies audio. Size targets are approximate. The final filename, automatic sharing and original recycling wait for the overlay pass. A failed pass leaves the base available and writes diagnostics to `%APPDATA%\Clipper\scenes48\render-error.txt`. Sequence export uses the source videos. Export individual clips with layers first if needed.
+
+FFmpeg and ffprobe are included in Clipper. They unpack on demand under `%LOCALAPPDATA%\Clipper\media`. No PATH setup is required.
 
 ## Contents
+- [Overlays](#overlays)
 - [Quick start](#quick-start)
 - [Requirements](#requirements)
 - [The window](#the-window)
@@ -74,6 +99,7 @@ of its file at once.
 - A clip whose file is gone (deleted or recycled from the Library, or in Explorer) comes off the list within a second.
 - Drag a selection box or Ctrl+click to pick several clips. Right-click a clip for *Open file*, *Open export* (done clips only), *Show in folder* and
   *Copy file*.
+- **Sequence queue** under **Export** joins two or more successful exports from the current **Blend queue** run in queue order. It saves an additional `Sequence_….mkv` beside the first output and keeps every individual export. Compatible outputs join without re-encoding. Mixed formats use H.264 at the first output’s dimensions and stereo audio, with silence for clips without sound. Cancelled or failed batches skip the join. The separate Sequence editor still works independently.
 - **Blend queue** blurs every queued clip. While a blur runs it splits in two: **Cancel** (stops it and deletes the
   unfinished file) and **Keep progress** (stops it where it is and finishes the file properly as `... (partial)`, audio cut
   to the same length, ready to watch; waiting clips stay in the list).
@@ -266,16 +292,26 @@ The default host is SAVEDLY. Settings also offers Catbox for files up to 200 MB 
 
 Library lists videos from the save, watch, blur and configured game folders. Choose **All folders** to filter by location, or search by filename. Refresh or F5 rescans. Library thumbnails load near the viewport.
 
+### Watch, trim and share
+
+Select a video and choose **Watch**, double-click it or press Enter. Use the round arrows or Left and Right to cycle through the current Library results. Space plays or pauses, M mutes, and Escape returns to the grid. Click the title, use **Rename** or press F2 to rename the file. Enter saves and Escape cancels. The extension and saved overlays follow the file. Remove files from the Clips queue before renaming them.
+
+Drag the ends of the filmstrip or press I and O at the playhead to set the start and end. **Reset trim** selects the whole recording. **Export trim** creates a separate H.264 MP4 beside the source, with saved overlays applied and audio mixed to stereo. Mute affects playback only. **Share trim** exports the selected range and uploads that copy publicly using Create link. After export, **Create link** shares the finished copy without rendering again. Anyone with the link can access the file. Library links use a 60 FPS MP4. Enable **Custom share size** to set a maximum in MB. Local videos stay unchanged. The player uses the original resolution and targets the source frame rate. It uses Direct3D 11 hardware decoding and presentation where available, with a software fallback. Actual displayed FPS depends on the decoder, system load and monitor.
+
+Select **Tracks** to adjust individual audio tracks from 0 (off) to 100%. The sliders affect playback and new trim exports. Levels stay with each video while cycling through the current viewing session. The original files are unchanged. A file recorded as one mixed track has one slider.
+
 ### Game folders and profiles
 
 In **Library → Game folders**, turn on **Organize clips by game** to save replays under the foreground game’s folder. This is off by default and also available during setup. Unrecognized apps use Desktop. Recognized games use names like `Apex Legends_2026-12-14_05-09-12.mkv`, even when saving to the default folder. Clipper uses the profile folder name for custom apps without a known title. Desktop clips keep the `Clip_` prefix. Full recordings stay in the recording folder.
+
+Clipper imports profiles and blur preferences from the previous installation automatically. It also checks for Roblox Player when opening Library and recognizes new version directories under the same Roblox installation.
 
 1. Scan installed games or choose **Add app** and select the game executable. Exact executable matches take priority over installation folders. Use the game process instead of its launcher.
 2. Choose the game or Desktop. Edit **Folder name** and optionally **Choose location** to pick the parent directory. Turn on **Use default save location** to save directly in the main recording folder and keep the app’s recording settings. Turn it off to return to the custom subfolder. Check the destination shown below. Changes affect future clips and leave existing files in place.
 3. Under **Customize recording settings**, enter FPS, clip length, bitrate or quality. Blank fields inherit the main recording settings. A change that needs a new encoder restarts the replay buffer. Active full recordings keep their starting settings until stopped. Profiles work independently of folder sorting.
 
 - Click to select, Ctrl+click to change individual selections, or drag a box across clips. Hold Ctrl while dragging to extend the selection.
-- Double-click or press Enter to open a video. In Noob mode, it opens in your player.
+- Use **Edit** to open the video in Clips when the editor is enabled.
 - The buttons and right-click menu offer actions including **Copy**, **Show in folder**, **Create link**, **Add to clip list** and **To DaVinci**.
 - Press **Delete**, use **Delete...** or choose **Move to Recycle Bin...** to request recycling. **Delete permanently...** skips the Recycle Bin. Both ask you to confirm. Cancel or press Escape to keep the files. Clips being blended cannot be deleted until the job stops.
 - **Clear all WAVs** cleans up extracted track files after confirmation.
@@ -382,6 +418,8 @@ The interface tracks changed regions and redraws them into a bitmap. It uses the
 | Recording, blur and export settings (the engine's) | `%APPDATA%\Clipper\clipper.ini` |
 | Blur configs | `%APPDATA%\Clipper\blur-config.cfg`, `-2.cfg`, `-3.cfg` |
 | The app's settings (theme, glass, window, live view) | `%APPDATA%\Clipper\app.json` |
+| Game profiles, folder history and blur destination | `%APPDATA%\Clipper\library-settings.json` |
+| Prior settings and original migration snapshot | `%APPDATA%\Clipper\app.json.bak` and `app.json.pre-1.48.2` |
 | Logs | `%APPDATA%\Clipper\app.log`, `engine.log` |
 | The unpacked engine | `%LOCALAPPDATA%\Clipper\engine\ClipperEngine-<version>.exe` (older versions are removed) |
 | Track WAVs for Resolve | `%TEMP%\Clipper\Audio tracks` |
@@ -406,7 +444,9 @@ Leave unfinished recording files ending in `.recording` in place. Free enough sp
 For a Windows x64 build, put LLVM-MinGW and Go on PATH and run ./build-windows.ps1 in PowerShell. It writes Clipper.exe in this directory.
 *For the author and people with written permission only - see [LICENSE](LICENSE).*
 
-**Engine** (`src/`, C++17):
+On Windows, run `build-windows.ps1` with x64 UCRT LLVM-MinGW and Go 1.24 or newer. Keep `app/ffmpeg48.zip` and `app/vendor` with the source. The script rebuilds the native engine, packs it, runs tests and builds the GUI. Set `CLIPPER_BROWSER_TEST=1` to include the local headless browser tests.
+
+**Engine** (`src/`, C++17)
 - Linux: `sh build.sh` with [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on the `PATH`. It builds the engine, `ClipperEngine.exe`,
   and then the app, `Clipper.exe`.
 - Windows: `build.bat` from an "x64 Native Tools" prompt. The MSVC build isn't tested and can't embed the AMD kernels, so AMD
@@ -434,6 +474,9 @@ memory `Local\ClipperEngine-<token>`; see `src/engine_ipc.h`. Started on its own
 Clipper checks GitHub for updates on startup. You can also open **Settings → Engine and files → Check for updates**. If you accept an update, Clipper verifies the downloaded executable and restarts. Your settings carry over. A separate prompt asks whether to remove the previous executable.
 
 ## Licenses and credits
+- **FFmpeg and ffprobe** from [Gyan’s Windows essentials build](https://www.gyan.dev/ffmpeg/builds/), version 9.1. Clipper unpacks and invokes these unmodified, separate programs. See the [GPL v3 license](third_party/ffmpeg/LICENSE), [build details](third_party/ffmpeg/README.txt) and [FFmpeg source revision](https://github.com/FFmpeg/FFmpeg/tree/74e4393595). The bundled archive omits ffplay.
+- **Gorilla WebSocket** v1.5.3 provides the browser control connection. See the [BSD license](app/vendor/github.com/gorilla/websocket/LICENSE) and [authors](app/vendor/github.com/gorilla/websocket/AUTHORS).
+- **Microsoft Edge** and **Google Chrome** are used from the system installation under their own terms.
 - **Clipper itself:** proprietary - see [LICENSE](LICENSE). The source and this README are published for viewing only;
   running the official release for personal use is allowed. Copying, modifying or building it, or using the code or the
   explanations of how Clipper works to make another app, needs written permission.

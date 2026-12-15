@@ -284,7 +284,7 @@ static inline bool mp4_add_comment(const wchar_t* path, const std::wstring& text
 // into a new .mkv - instant. Video can only start on a keyframe: it starts at the keyframe at or before tIn (Clipper records one
 // every 2 s); the end is exact to the frame. keep[n]: keep audio track number n (absent / true = keep).
 static inline bool losslessTrim(const std::wstring& in, const std::wstring& out, double tIn, double tOut, const std::vector<uint64_t>& mute, const std::vector<uint64_t>& mono, const TrackLevels& levels,
-                                std::wstring& err, std::string& info, std::atomic<bool>* cancel = nullptr, std::function<void(double)> progress = nullptr) {
+                                std::wstring& err, std::string& info, std::atomic<bool>* cancel = nullptr, std::function<void(double)> progress = nullptr, double* actualStart=nullptr) {
     MkvReader rd; if (!rd.open(in.c_str())) { err = L"Couldn't read the clip."; return false; }
     const MkvTrackInfo* vt = nullptr; for (auto& t : rd.tracks) if (t.type == 1) { vt = &t; break; }
     if (!vt) { err = L"No video in this file."; return false; }
@@ -295,6 +295,7 @@ static inline bool losslessTrim(const std::wstring& in, const std::wstring& out,
     size_t s = 0; for (size_t i = 0; i < vids.size(); i++) { if (vids[i]->key && vids[i]->t <= a) s = i; if (vids[i]->t > a && vids[i]->key) break; }
     size_t e = s; for (size_t i = s; i < vids.size(); i++) if (vids[i]->t < bEnd) e = i;   // the last packet shown before the end (and what it needs, in file order)
     const int64_t shift = vids[s]->t; int64_t vEnd = shift;
+    if(actualStart)*actualStart=(shift-t0)/1000.;
     for (size_t i = s; i <= e; i++) vEnd = std::max(vEnd, vids[i]->t);
     const double fdur = vt->defDur ? vt->defDur / 1e6 : 16.7; vEnd += (int64_t)std::llround(fdur);
     auto muted = [&](uint64_t n) { for (auto m : mute) if (m == n) return true; return false; };

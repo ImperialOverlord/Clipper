@@ -1680,6 +1680,13 @@ static std::vector<std::wstring> g_trackSpecs;
 static std::vector<int> g_trackMono;          // parallel to g_trackSpecs
 static std::atomic<int> g_saving{0};
 static void captureSignal(int kind);
+static void savedScene48(const std::wstring&,int64_t,int64_t);
+static int64_t frameTime48(const MkvJob& job,bool end) {
+    if(job.video.empty())return g_rec.t0;
+    int64_t slot=job.video.front()->idx;
+    if(end)for(auto& frame:job.video)slot=std::max(slot,frame->idx+1);
+    return g_rec.t0+slot*g_freq/std::max(1,job.fps);
+}
 struct ClipDone { std::wstring msg, path; int fps = 0; bool recording=false,extended=false,segment=false; };
 static std::atomic<bool> g_blendCancel{false};
 static std::thread g_blendThread;
@@ -2036,12 +2043,12 @@ static int64_t g_watchIdx = -2; static ULONGLONG g_watchT = 0;
 // What was buffered when capture had to be restarted: kept (its packets and the buffer file they live in stay alive through the
 // pins) so the next Save clip still has it - saved next to the new clip as "..._before_restart" - instead of it being lost with
 // the old capture. Dropped once it's older than the clip length.
-struct RescueBuf { std::wstring folder,game; std::shared_ptr<MkvJob> job; std::shared_ptr<DiskRing> rg; std::shared_ptr<RingPin> pin; ULONGLONG t = 0; };
+struct RescueBuf { int64_t first=0,last=0; std::wstring folder,game; std::shared_ptr<MkvJob> job; std::shared_ptr<DiskRing> rg; std::shared_ptr<RingPin> pin; ULONGLONG t = 0; };
 static RescueBuf g_rescue;
 static void rescueBuffer() {
     if (!g_rec.run && g_rec.vq.empty()) return;
     auto j = std::make_shared<MkvJob>(); std::shared_ptr<DiskRing> rg; auto pin = std::make_shared<RingPin>(g_rec.ring);
-    if (g_rec.snapshot(*j, rg,clipLength()) && !j->video.empty()) { g_rescue.folder=g_bufferDir; g_rescue.game=g_bufferGame; g_rescue.job = j; g_rescue.rg = rg; g_rescue.pin = pin; g_rescue.t = GetTickCount64(); }
+    if (g_rec.snapshot(*j, rg,clipLength()) && !j->video.empty()) { g_rescue.first=frameTime48(*j,false);g_rescue.last=frameTime48(*j,true);g_rescue.folder=g_bufferDir; g_rescue.game=g_bufferGame; g_rescue.job = j; g_rescue.rg = rg; g_rescue.pin = pin; g_rescue.t = GetTickCount64(); }
 }
 static int g_deadRestarts = 0;
 static ULONGLONG g_liveSince = 0;                                     // when the current capture's frames started coming                                        // watchdog restarts in a row that brought no frames back
@@ -2050,8 +2057,20 @@ static void saveClip(int seconds=0);
 static bool g_forceRestart = false;                                   // the watchdog: restart even though capture claims to run
 // Pending recording declared beside the header state.                                     // Record pressed while capture was (re)starting: starts once it runs
 static void recStart();
+static bool registerReplay487(unsigned key){
+    const BYTE m=HIBYTE(key);
+    const UINT mods=MOD_NOREPEAT | ((m&HOTKEYF_ALT)?MOD_ALT:0) | ((m&HOTKEYF_CONTROL)?MOD_CONTROL:0) | ((m&HOTKEYF_SHIFT)?MOD_SHIFT:0);
+    return RegisterHotKey(g_wnd,1,mods,LOBYTE(key))!=FALSE;
+}
 static void recWatch() {
     if (!g_set.clipping) return;
+    static ULONGLONG nextKeyTry=0;
+    if(!g_saveKeyOK && LOBYTE(g_set.hotkey) && GetTickCount64()>=nextKeyTry){
+        nextKeyTry=GetTickCount64()+2000;
+        if((g_saveKeyOK=registerReplay487(g_set.hotkey))){
+            updateClipButton();postStatus(L"Save clip shortcut restored.");
+        }
+    }
     if (g_rescue.job && GetTickCount64() - g_rescue.t > (ULONGLONG)(clipLength() + 10) * 1000) g_rescue = RescueBuf();
     if (!g_rec.run) { if (!g_saving) startRecorder(true); return; }
     const int64_t n = g_rec.newestIdx(); const ULONGLONG now = GetTickCount64();
@@ -2104,9 +2123,7 @@ static void startRecorder(bool autoRetry) {
     }
     std::wstring hkMsg;
     if (LOBYTE(s.hotkey)) {
-        BYTE m = HIBYTE(s.hotkey); UINT mods = MOD_NOREPEAT;
-        if (m & HOTKEYF_ALT) mods |= MOD_ALT; if (m & HOTKEYF_CONTROL) mods |= MOD_CONTROL; if (m & HOTKEYF_SHIFT) mods |= MOD_SHIFT;
-        if (!(g_saveKeyOK=RegisterHotKey(g_wnd, 1, mods, LOBYTE(s.hotkey))!=FALSE)) hkMsg = L"  [hotkey is taken by another app]";
+        if (!(g_saveKeyOK=registerReplay487(s.hotkey))) hkMsg = L"  [hotkey is taken by another app]";
     } else hkMsg = L"  [no hotkey set]";
     extraKeys(true);
     Settings sc = s; if (g_capFlip) sc.capMethod ^= 1;                // (the other method when the chosen one kept failing - see recWatch)
@@ -2296,7 +2313,8 @@ static void saveRescue(const std::wstring& dir, const SYSTEMTIME& time) {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         if (r.rg) { auto rg = r.rg; r.job->load = [rg](uint64_t off, uint32_t n, void* dst) { return rg->read(off, n, dst); }; }
         std::wstring msg;
-        publishClip(*r.job, r.folder.empty()?dir:r.folder, base + L"_before_restart", msg, r.pin);
+        auto rescued=publishClip(*r.job, r.folder.empty()?dir:r.folder, base + L"_before_restart", msg, r.pin);
+        if(!rescued.empty())savedScene48(rescued,r.first,r.last);
         postStatus(L"Before capture restarted: " + msg);
         g_saving--;
     }).detach();
@@ -2351,7 +2369,7 @@ static void saveClip(int seconds) {
     g_saving++;
     const int clipFps = job->fps;
     const std::wstring capInfo = captureInfo();
-    std::thread([job, rg, dir, base, clipFps, pin, dropNote, capInfo,chain,ticket]() mutable {
+    std::thread([job, rg, dir, base, clipFps, pin, dropNote, capInfo,chain,ticket, first48=frameTime48(*job,false), last48=frameTime48(*job,true)]() mutable {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         if (rg) job->load = [rg](uint64_t off, uint32_t n, void* dst) { return rg->read(off, n, dst); };
         job->comment = utf8(dropNote + L"\r\n" + capInfo);
@@ -2368,6 +2386,7 @@ static void saveClip(int seconds) {
                 msg+=dropNote;
             }
         } else msg=L"Already saved through the latest frame.";
+        if(!dst.empty()) savedScene48(dst,first48,last48);
         ClipDone* cd = new ClipDone{msg, dst, clipFps,false,extended};
         if (!PostMessageW(g_wnd, WM_CLIPDONE, 0, (LPARAM)cd)) delete cd;
         ++chain->turn;
@@ -2580,7 +2599,7 @@ static void recStop(const wchar_t* why, bool endingCapture) {
     g_saving++;
     const std::wstring capInfo = captureInfo();
     const bool segment=g_resuming && !ioErr && !g_lowSpace;
-    std::thread([job, dir, base, spill, gap, ioErr, capInfo,segment]() mutable {
+    std::thread([job, dir, base, spill, gap, ioErr, capInfo,segment, first48=frameTime48(*job,false), last48=frameTime48(*job,true)]() mutable {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         const std::wstring dropNote = missingFramesNote(*job);
         HANDLE rf = CreateFileW(spill.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
@@ -2599,6 +2618,7 @@ static void recStop(const wchar_t* why, bool endingCapture) {
             if (!dst.empty() && ioErr) msg += L" (the drive stopped taking data partway - it ends early: disk full?)";
             
         }
+        if(!dst.empty()) savedScene48(dst,first48,last48);
         ClipDone* cd = new ClipDone{msg, dst, 0, true,false,segment};
         if (!dst.empty()) { double f = 0, sc = 0; clipFpsLen(dst, f, sc); cd->fps = (int)std::lround(f); }
         if (!PostMessageW(g_wnd, WM_CLIPDONE, 0, (LPARAM)cd)) delete cd;
@@ -2798,6 +2818,10 @@ static std::mutex g_qMtx;                                   // guards g_queue an
 static std::vector<QItem> g_queue; static int g_qNextId = 1; static BlendOpts g_opts; static std::wstring g_lastResult;   // the newest finished output
 static std::atomic<bool> g_qAddedWhileRunning{false};
 static std::atomic<bool> g_runAll{false};
+// Written by the worker in dispatch order, consumed after its thread joins.
+// An empty entry means the batch is incomplete. Never splice in old results.
+static bool sequenceQueue487=false;
+static std::vector<std::wstring> batch487;
 static int g_openItemId = 0;                                // the clip open in the editor (kept selected in the list)                   // the worker does the whole queue ("Blend queue"), not only the "now" clips
 static std::atomic<int64_t> g_qLastPost{0};
 #define WM_QREFRESH (WM_APP + 6)   // the queue changed (worker): redraw the list
@@ -3334,22 +3358,35 @@ static void sendToResolve(std::vector<std::wstring> clips) {
     }).detach();
 }
 static void completedExport(const std::wstring& path);
+#include "overlay48.h"
 static void blendWorker() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);   // (the app's window and the recorder come first)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     int ok = 0, failed = 0, deleted = 0; bool cancelled = false; std::wstring lastInfo, lastName, fails;
     for (;;) {
         if (g_blendCancel) { cancelled = true; break; }
-        QItem it; BlendOpts o;
+        QItem it; BlendOpts o; bool queued487=false;
         {   std::lock_guard<std::mutex> l(g_qMtx);
             QItem* nx = nullptr; for (auto& q : g_queue) if (q.state == Q_WAIT && q.now) { nx = &q; break; }
             if (!nx && g_runAll) for (auto& q : g_queue) if (q.state == Q_WAIT) { nx = &q; break; }
             if (!nx) break;
+            queued487=!nx->now;
+            if(queued487) batch487.emplace_back();
             nx->now = false; nx->state = Q_RUN; nx->prog = 0; nx->note.clear(); it = *nx; o = g_opts;
         }
         postQueueRefresh(true);
         const std::wstring name = baseName(it.path);
         if (GetFileAttributesW(it.path.c_str()) == INVALID_FILE_ATTRIBUTES) { setItem(it.id, Q_FAIL, L"file not found"); failed++; fails += L"  [" + name + L": file not found]"; postQueueRefresh(true); continue; }
+        const auto sceneFile=scene48(it.path);
+        const bool layered=!sceneFile.empty() && GetFileAttributesW(sceneFile.c_str())!=INVALID_FILE_ATTRIBUTES;
+        double layerStart=std::max(0.,it.tIn);
+        // Freeze the layer order and positions for this queue item.
+        struct FrozenScene {std::wstring file; ~FrozenScene(){if(!file.empty())DeleteFileW(file.c_str());}} frozen;
+        if(layered){
+            auto snap=sceneFile+L"."+uniqueSaveId()+L".snapshot";
+            if(!CopyFileW(sceneFile.c_str(),snap.c_str(),TRUE)){setItem(it.id,Q_FAIL,L"Cannot read overlay layout");failed++;postQueueRefresh(true);continue;}
+            frozen.file=snap;
+        }
         const bool trimmed = it.tIn > 0 || it.tOut > 0;
         const int preset = std::max(0, std::min(kNumSizePresets - 1, it.preset >= 0 ? it.preset : o.preset));
         SizePreset sp = kSizePresets[preset]; std::wstring spTag = preset==kCustomPreset ? fmt(L"%dMB",(int)std::lround(o.customMb)) : presetTag(preset); sp.mb = preset==kCustomPreset ? o.customMb : presetMb(preset); sp.tag = spTag.c_str();
@@ -3358,17 +3395,18 @@ static void blendWorker() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORIT
         const int cont = ft >= 0 ? kFileTypes[ft].fmt : -1; const bool needAv1 = ft >= 0 && kFileTypes[ft].av1;
         bool mixedOut = sp.mb > 0;                                      // the audio ends up as one mixed track
         auto stemOf = [](const std::wstring& p2) { size_t sl = p2.find_last_of(L"\\/"), dot = p2.find_last_of(L'.'); return dot != std::wstring::npos && (sl == std::wstring::npos || dot > sl) ? p2.substr(0, dot) : p2; };
-        auto setProg = [&](double p) { { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.id == it.id) q.prog = p; } postQueueRefresh(false); };
+        auto setProg = [&](double p) { { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.id == it.id) q.prog = layered?p*.9:p; } postQueueRefresh(false); };
         const int outputFmt = cont >= 0 ? cont : sp.mb > 0 ? FMT_MP4 : FMT_MKV;
         std::wstring custom;
         std::wstring blurDir;
         if(it.blur) {std::lock_guard<std::mutex> l(g_qMtx);blurDir=g_blurDir;}
-        if (!it.customName.empty() || !blurDir.empty()) {
+        if (layered || !it.customName.empty() || !blurDir.empty()) {
             if(!blurDir.empty() && !ensureDir(blurDir)){
                 setItem(it.id,Q_FAIL,L"Cannot access blur folder: "+blurDir);
                 failed++;postQueueRefresh(true);continue;
             }
             auto leaf = it.customName;
+            if(layered && leaf.empty()) leaf=stemOf(baseName(it.path))+(it.blur?L" (blurred, overlays)":L" (overlays)");
             if(leaf.empty()){
                 std::wstring extra = it.mute.empty() ? L"" : L"muted";
                 if(sp.mb>0) extra+=(extra.empty()?L"":L", ")+std::wstring(sp.tag);
@@ -3401,6 +3439,8 @@ static void blendWorker() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORIT
             }
             if (custom.empty()) {setItem(it.id,Q_FAIL,L"Choose a shorter or different output filename");failed++;postQueueRefresh(true);continue;}
         }
+        const auto final48=custom+fmtExt(outputFmt);
+        if(layered)custom=custom.substr(0,custom.find_last_of(L"\\/")+1)+L".clipper-base-"+uniqueSaveId();
         const DWORD publishFlags = MOVEFILE_WRITE_THROUGH | (custom.empty()?MOVEFILE_REPLACE_EXISTING:0);
         if (it.blur) {
             BlendCfg c; c.customBase=custom;
@@ -3448,7 +3488,10 @@ static void blendWorker() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORIT
             const bool reenc = sp.mb > 0 || k4 || (needAv1 && srcCodec != 2);
             const std::wstring o2 = (custom.empty() ? base + (tag.empty() ? (reenc ? L" (export)" : L"") : L" (" + tag + L")") : custom) + fmtExt(fmtD), part = o2 + L".part";
             auto finishPart = [&](bool okp) { if (okp) { if (MoveFileExW(part.c_str(), o2.c_str(), publishFlags)) out = o2; else { err = L"Could not rename output. Finished file retained at " + part; } } else DeleteFileW(part.c_str()); };
-            if ((parts.empty() && cont < 0) || (!_wcsicmp(o2.c_str(), it.path.c_str()) && !reenc)) err = L"nothing to do (no trim or audio changes, original quality, same file type)";
+            if (layered && parts.empty() && cont<0) {
+                if(CopyFileW(it.path.c_str(),part.c_str(),TRUE)) finishPart(true);
+                else err=L"Cannot stage overlay export";
+            } else if ((parts.empty() && cont < 0) || (!_wcsicmp(o2.c_str(), it.path.c_str()) && !reenc)) err = L"nothing to do (no trim or audio changes, original quality, same file type)";
             else if (sp.mb > 0) {
                 postStatus(fmt(L"Exporting %s for %s...", name.c_str(), sp.name));
                 finishPart(exportForSize(it.path, part, it.tIn, it.tOut, it.mute, it.mono, it.levels, sp.mb, &g_blendCancel, setProg, err, info, fmtD, needAv1 ? 2 : 0, k4));
@@ -3457,15 +3500,27 @@ static void blendWorker() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORIT
                 finishPart(exportQuality(it.path, part, it.tIn, it.tOut, it.mute, it.mono, it.levels, fmtD, needAv1 ? 2 : srcCodec >= 0 ? srcCodec : 1, k4, &g_blendCancel, setProg, err, info));
             } else if (fmtD == FMT_MKV) {
                 postStatus(fmt(L"Trimming %s (no re-encode)...", name.c_str()));
-                finishPart(losslessTrim(it.path, part, it.tIn, it.tOut, it.mute, it.mono, it.levels, err, info, &g_blendCancel, setProg));
+                finishPart(losslessTrim(it.path, part, it.tIn, it.tOut, it.mute, it.mono, it.levels, err, info, &g_blendCancel, setProg,&layerStart));
             } else {                                                    // another container, video copied (trimmed first if needed)
                 postStatus(fmt(L"Saving %s as %s...", name.c_str(), kFileTypes[ft].name)); mixedOut = true;
                 std::wstring src = it.path, tmpTrim; bool okp = true; std::string i1;
-                if (edits) { tmpTrim = o2 + L".trim.part"; okp = losslessTrim(it.path, tmpTrim, it.tIn, it.tOut, it.mute, it.mono, it.levels, err, i1, &g_blendCancel, [&](double p) { setProg(p * 0.5); }); src = tmpTrim; }
+                if (edits) { tmpTrim = o2 + L".trim.part"; okp = losslessTrim(it.path, tmpTrim, it.tIn, it.tOut, it.mute, it.mono, it.levels, err, i1, &g_blendCancel, [&](double p) { setProg(p * 0.5); },&layerStart); src = tmpTrim; }
                 if (okp) { okp = remuxFile(src, part, fmtD, &g_blendCancel, [&](double p) { setProg(edits ? 0.5 + p * 0.5 : p); }, err, info); if (okp && !i1.empty()) info += "; " + i1; }
                 if (!tmpTrim.empty()) DeleteFileW(tmpTrim.c_str());
                 finishPart(okp);
             }
+        }
+        if(layered && !out.empty()){
+            postStatus(L"Rendering overlays after video processing...");
+            {std::lock_guard<std::mutex> l(g_qMtx);for(auto& q:g_queue)if(q.id==it.id)q.note=L"Adding overlays";}
+            postQueueRefresh(false);
+            if(g_blendCancel || !compose48(frozen.file,out,layerStart,sp.mb)){
+                err=g_blendCancel?L"cancelled":L"Overlay rendering failed. Base retained at "+out;
+                out.clear();
+            }else if(g_blendCancel){err=L"cancelled";out.clear();}
+            else if(!MoveFileExW(out.c_str(),final48.c_str(),MOVEFILE_WRITE_THROUGH)){
+                err=L"Cannot publish layered export. Finished video retained at "+out;out.clear();
+            }else out=final48;
         }
         std::wstring winfo(info.begin(), info.end());
         if (!out.empty()) {
@@ -3493,7 +3548,7 @@ static void blendWorker() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORIT
                 else note += L"; original kept (couldn't verify the new copy)";
             }
             setItem(it.id, Q_DONE, note, out);
-            if (!kept && !out.empty()) completedExport(out);
+            if (!kept && !out.empty()) { if(queued487) batch487.back()=out; completedExport(out); }
             if (it.copyAfter || o.copy) { std::wstring* p2 = new std::wstring(out); if (!PostMessageW(g_wnd, WM_COPYFILE, 0, (LPARAM)p2)) delete p2; }
             if (kept) { cancelled = true; postQueueRefresh(true); break; }   // (the rest of the queue waits, as with Cancel)
         } else if (err == L"cancelled") { setItem(it.id, Q_CANCEL, L"cancelled"); cancelled = true; postQueueRefresh(true); break; }
@@ -3521,6 +3576,7 @@ static void startWorker(bool all = false) {                 // UI thread. all: t
     wavTempCleanup();                                         // WAVs of clips no longer in the save folder: gone
     refreshQueue();
 }
+#include "queue487.h"
 static void startBlend() {                                  // the Frame blend / Cancel button
     if (g_blendRunning && !g_runAll && workToDo(true)) { g_runAll = true; updateBlendButton(); status(L"The queue is blended after the clip in progress."); return; }
     if (g_blendRunning) { g_blendCancel = true; g_blendStopEarly = false; status(L"Cancelling frame blend (the clip being blended stops within a frame; waiting clips stay in the list)..."); return; }
@@ -3683,7 +3739,7 @@ static void watchStart() {
         auto list = [&](std::vector<std::pair<std::wstring, uint64_t>>& out) {
             out.clear(); WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((dir + L"\\*").c_str(), &fd);
             if (fh == INVALID_HANDLE_VALUE) return;
-            do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && isVideoExt(fd.cFileName) && !isBlendOutput(fd.cFileName) && !wcsstr(fd.cFileName,L"_recovered") && wcsncmp(fd.cFileName,L"Recovered_clip",14))
+            do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && isVideoExt(fd.cFileName) && wcsncmp(fd.cFileName,L".clipper-",9) && !isBlendOutput(fd.cFileName) && !wcsstr(fd.cFileName,L"_recovered") && wcsncmp(fd.cFileName,L"Recovered_clip",14))
                      out.push_back({dir + L"\\" + fd.cFileName, ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow}); } while (FindNextFileW(fh, &fd));
             FindClose(fh);
         };
@@ -4171,7 +4227,8 @@ static void edExport(bool blur) {
     const int preset = std::max(0, std::min(kNumSizePresets - 1, g_set.outPreset));
     const bool del = g_set.deleteOriginals, copy = g_set.copyDone;
     const bool trimmed = g_ed.tIn > 0 || g_ed.tOut > 0;
-    if (!blur && !trimmed && g_ed.mute.empty() && g_ed.mono.empty() && g_ed.levels.empty() && preset == 0 && !g_set.export4k && !g_set.ftypeOn) { g_ed.msg = L"Nothing to do: mark a start / end, adjust track volume, pick a Discord size, 4K or a file type first."; edLabels(); return; }
+    const bool hasScene=GetFileAttributesW(scene48(g_ed.path).c_str())!=INVALID_FILE_ATTRIBUTES;
+    if (!hasScene && !blur && !trimmed && g_ed.mute.empty() && g_ed.mono.empty() && g_ed.levels.empty() && preset == 0 && !g_set.export4k && !g_set.ftypeOn) { g_ed.msg = L"Nothing to do: mark a start / end, adjust track volume, pick a Discord size, 4K or a file type first."; edLabels(); return; }
     {   std::lock_guard<std::mutex> l(g_qMtx);
         for (auto& qi : g_queue) if (qi.id == g_ed.itemId) {
             if (qi.state == Q_RUN) return;
@@ -4181,7 +4238,7 @@ static void edExport(bool blur) {
     }
     syncOpts();
     startWorker(false); refreshQueue();
-    std::wstring m = blur ? L"Blurring" : (preset || g_set.export4k || g_set.ftypeOn ? L"Exporting" : L"Trimming (no re-encode, takes a moment)");
+    std::wstring m = blur ? L"Blurring" : (hasScene || preset || g_set.export4k || g_set.ftypeOn ? L"Exporting" : L"Trimming (no re-encode, takes a moment)");
     m += trimmed ? L" this part" : L" the clip";
     if (preset) m += L" for " + (preset == kCustomPreset ? presetTag(preset) : std::wstring(kSizePresets[preset].name));
     if (g_set.export4k) m += L" in 4K";
@@ -4365,7 +4422,7 @@ static void libScan() {
         if(key.empty() || !scanned.emplace(key,true).second)continue;
         WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((d + L"\\*").c_str(), &fd); if (fh == INVALID_HANDLE_VALUE) continue;
         do {
-            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !isVideoExt(fd.cFileName)) continue;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !isVideoExt(fd.cFileName) || !wcsncmp(fd.cFileName,L".clipper-",9)) continue;
             LibItem it; it.path = d + L"\\" + fd.cFileName; it.size = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow; it.mt = fd.ftLastWriteTime; g_lib.all.push_back(it);
         } while (FindNextFileW(fh, &fd));
         FindClose(fh);
@@ -4543,6 +4600,9 @@ static void unpark() {
 
 #include "editor43.h"
 #include "engine_ipc.h"
+static void savedScene48(const std::wstring& path,int64_t first,int64_t last) {
+    if(g_engine) engWrite("{\"savedScene\":"+jS(path)+",\"first\":"+std::to_string(first)+",\"last\":"+std::to_string(last)+"}");
+}
 static void captureSignal(int kind){
     if(g_engine)engWrite("{\"captureEvent\":"+std::to_string(kind)+"}");
 }
@@ -4628,7 +4688,12 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         setGpuPriority(true);
         refreshQueue(); SetTimer(hw, 1, 2000, nullptr);   // trim memory afterwards
         if (wp == 0 && g_qAddedWhileRunning && workToDo(g_runAll)) startWorker(g_runAll);   // added just as the worker finished
-        else g_runAll = false;
+        else {
+            g_runAll = false;
+            auto batch=std::move(batch487);
+            batch487.clear();
+            if(sequenceQueue487 && !wp && !g_blendCancel && batch.size()>1) startSequence487(std::move(batch));
+        }
         return 0;
     }
     case WM_QREFRESH: refreshQueue(); return 0;
