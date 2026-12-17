@@ -21,7 +21,7 @@ type question struct {
 	id, title, body, no, yes string
 	answer                   chan bool
 	onAnswer                 func(bool)
-	holdUntil                time.Time // 1.48.8: the yes button can't be pressed before this (a countdown on it)
+	holdUntil                time.Time // 1.48: the yes button can't be pressed before this (a countdown on it)
 }
 
 func (u *UI) askUpdate(q question) bool {

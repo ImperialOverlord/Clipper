@@ -13,7 +13,7 @@ func TestManage46(t *testing.T) {
 	u.tools.scanned = true
 	u.frame(c, .016)
 	press36(t, u, c, "settings:search")
-	for _, r := range "games" { // 1.48.8: games are on the Recording page; the search leads there
+	for _, r := range "games" { // 1.48: games are on the Recording page; the search leads there
 		u.events = append(u.events, event{k: evChar, r: r})
 	}
 	u.frame(c, .016)

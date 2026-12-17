@@ -97,7 +97,7 @@ func (a *appUI) watchMixer483(c *mCanvas, r rect, l *levels483) {
 		u.card(c, r.x, r.y, r.w, r.h, 16*s, 11, false)
 		u.textC(c, rect{r.x, r.y + 5*s, r.w, 30 * s}, "Audio tracks", 14, textC(), true)
 	}
-	ctlH := 120 * s // 1.48.8: file size and frame rate, under the tracks
+	ctlH := 120 * s // 1.48: file size and frame rate, under the tracks
 	box := rect{r.x + 12*s, r.y + 40*s, r.w - 24*s, max(20*s, r.h-48*s-ctlH)}
 	a.trimControls488(c, rect{box.x, box.y + box.h + 8*s, box.w, ctlH - 8*s})
 	u.scrollArea(c, "watch:levels", box, func(c *mCanvas, oy float64) float64 {

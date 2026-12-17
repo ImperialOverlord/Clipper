@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// 1.48.8: everything about recording lives on the Recording page. Folders with a free-form body measure themselves
+// 1.48: everything about recording lives on the Recording page. Folders with a free-form body measure themselves
 // (as Audio tracks always has) so they open to the right height.
 func (a *appUI) bodyRow488(id string, draw func(c *mCanvas, x, y, w float64) float64) tweakRow {
 	u := a.u
@@ -80,7 +80,7 @@ func (u *UI) gameBox488(c *mCanvas, id, key, name string, j int, r rect) {
 
 var captureModes488 = []string{"Off", "Window", "Hook"}
 
-// setCapture488 (1.48.8): a game's Game Capture. The hook loads Clipper's code into the game: two warnings first, each
+// setCapture488 (1.48): a game's Game Capture. The hook loads Clipper's code into the game: two warnings first, each
 // with its accept button held for 5 seconds; cancel works at once and changes nothing.
 func (u *UI) setCapture488(key string, mode int) {
 	p := u.profile(key)
@@ -123,7 +123,7 @@ func (a *appUI) gameCardH488() float64 {
 	return 150 * u.s
 }
 
-// gameCard488 (1.48.8): under the screen on Home while a game with its own settings runs - its FPS, clip length, bitrate,
+// gameCard488 (1.48): under the screen on Home while a game with its own settings runs - its FPS, clip length, bitrate,
 // quality and Game Capture, changed right there (the same settings as Recording > Games). Returns its height.
 func (a *appUI) gameCard488(c *mCanvas, x, y, w float64) float64 {
 	u := a.u
@@ -170,7 +170,7 @@ func (a *appUI) gameCard488(c *mCanvas, x, y, w float64) float64 {
 	}
 	sel := max(p.Capture, 1) - 1
 	u.dropdown(c, "home:game:capmode", rect{x + pad + half + gap, ry, half, 32 * s}, []string{"Window (safe)", "Hook (loads into the game)"}, sel, p.Capture != 0, "How "+p.Folder+" is captured", func(i int) { u.setCapture488(key, i+1) })
-	// 1.48.8: what capture is taking right now, as a light beside "Use Game Capture"
+	// 1.48: what capture is taking right now, as a light beside "Use Game Capture"
 	if p.Capture != 0 {
 		label, col := u.gcapState488(p)
 		lx := x + pad + 200*s
@@ -239,7 +239,7 @@ func (u *UI) gameTable(c *mCanvas, x, y, w float64) float64 {
 	return y - top + 44*s
 }
 
-// gcapState488 (1.48.8): Game Capture's light - green: the game is being captured the chosen way (hook in, or its window);
+// gcapState488 (1.48): Game Capture's light - green: the game is being captured the chosen way (hook in, or its window);
 // amber: the hook is loading, or failed and its window is used; grey: the game isn't in front (the screen is captured)
 func (u *UI) gcapState488(p *gameProfile) (string, mCol) {
 	green, amber, grey := c8(52, 199, 89, 255), c8(255, 179, 64, 255), c8(140, 140, 140, 255)

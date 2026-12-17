@@ -106,7 +106,7 @@ type Misc struct {
 	Page     int    `json:"page"`
 	Status   string `json:"status"`
 	Live     int    `json:"live"`
-	GCap     int    `json:"gcap"` // 1.48.8 Game Capture now: 0 the screen, 1 the game's window, 2 its hook, 3 the hook loading
+	GCap     int    `json:"gcap"` // 1.48 Game Capture now: 0 the screen, 1 the game's window, 2 its hook, 3 the hook loading
 }
 type Wave struct {
 	ID  int         `json:"id"`

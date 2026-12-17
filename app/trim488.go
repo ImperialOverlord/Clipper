@@ -10,7 +10,7 @@ import (
 // webNeeded48: live web overlays only take snapshots while something can use them (set by studioTick)
 var webNeeded48 atomic.Bool
 
-// ovEngine48 (1.48.8): the engine draws the live overlays into the captured frames (clips, recordings and the screen view
+// ovEngine48 (1.48): the engine draws the live overlays into the captured frames (clips, recordings and the screen view
 // have them as they happen); the app then neither paints them over the screen view nor draws them into clips afterwards
 var ovEngine48 atomic.Bool
 

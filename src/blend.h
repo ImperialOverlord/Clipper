@@ -1491,7 +1491,7 @@ struct AutoAnalysis {
         // interpolation: needed unless real frames are already closer than the gap (and there are enough of them)
         const double stepReal = vFast, stepPeak = std::max(peak, pct(curMov, 0.995));   // px between consecutive real frames
         // Sparse windows cannot rule out an unsampled flick at low capture rates.
-        // 1.48.8: always. Real frames alone are separate instants: at any recording rate a fast move shows them as layered
+        // 1.48: always. Real frames alone are separate instants: at any recording rate a fast move shows them as layered
         // copies (600 fps, 4000 px/s: 19 ripples along a streak against 1 interpolated - test/interp_hifps.cpp). Only the
         // continuous sampler between interpolated steps gives one unbroken streak, so every rate goes through it alike.
         bool interp = true; (void)stepReal; (void)stepPeak;
@@ -2182,7 +2182,7 @@ struct BlendRun {
         b.camModel = c.camMode; b.dragLock = c.dragLock; b.retime = !c.evenTiming; b.hudSharp = c.hudSharp; b.linearLight = c.linLight ? (b.linearLight ? b.linearLight : 1) : 0;
         if (c.autoConfig && !analyze(vids, feedFrom, feedTo, ps, lenSize, b, autoRep, progress)) return false;
 
-        // 1.48.8: Auto blur without Auto config: a blur config with interpolation off still blends continuously (real frames
+        // 1.48: Auto blur without Auto config: a blur config with interpolation off still blends continuously (real frames
         // alone show as layered copies whenever something moves fast, at any recording rate)
         if (!c.autoConfig && c.autoBlur && b.blur && b.amount > 0 && (!b.interpolate || parseInterpFps(b.interpolatedFps.empty() ? "1200" : b.interpolatedFps, srcFps) <= srcFps + 0.5)) {
             char fb[32]; snprintf(fb, sizeof fb, "%.0f", gaplessFps(srcFps, outFps)); b.interpolate = true; b.interpolatedFps = fb;
@@ -2200,7 +2200,7 @@ struct BlendRun {
         int bf = 1;
         // dynamic blur: the window is the full frame time (the most any frame can need); each output frame then takes as much of
         // it as its own motion needs to leave no gap (InterpEngine::dynAmount), the blur amount being the least it gets
-        // 1.48.8: not above 500 fps. There a frame moves a fraction of a pixel, which motion search can't measure to the
+        // 1.48: not above 500 fps. There a frame moves a fraction of a pixel, which motion search can't measure to the
         // precision this needs: measured short, the exposure came out short - gaps (strobing) at moderate speeds, at every
         // output rate (test/interp_dynreal.cpp: 1000 -> 24/30/60 fps). The whole frame time is used instead: never a gap.
         const bool dyn = c.dynamicBlur && b.blur && b.amount > 0 && is.interpFps > srcFps + 0.5 && srcFps <= 500.5;

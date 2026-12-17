@@ -15,12 +15,12 @@ import (
 )
 
 type appUI struct {
-	lastScreen                 *Frame // 1.48.8: the screen view's last picture - held through a capture restart (a game switch)
+	lastScreen                 *Frame // 1.48: the screen view's last picture - held through a capture restart (a game switch)
 	lastScreenAt               time.Time
 	watch                      watch482
 	trim                       *trimJob482
 	layers                     sceneEditor
-	scr                        screen488 // 1.48.8: Show screen on the GPU
+	scr                        screen488 // 1.48: Show screen on the GPU
 	cuts                       cutSession
 	uploadSerial               uint64
 	liveItem                   int
@@ -36,7 +36,7 @@ type appUI struct {
 	limitShare                 bool
 	custMb                     float64             // the Custom size shown (follows the slider while it's dragged)
 	segs                       map[string]*navDock // slideSeg's pills
-	setCat                     int                 // 1.48.8: the Settings group shown (0: all)
+	setCat                     int                 // 1.48: the Settings group shown (0: all)
 	lastSwitch                 float64             // when the page last changed
 	u                          *UI
 	preview                    bool    // the second view (blur preview) is open
@@ -244,7 +244,7 @@ func (a *appUI) goPage(p int) {
 		*st = tsec{}
 	}
 	a.wantScrollID = ""
-	// 1.48.8: a switch while the last one is still coming in (spam clicks) shows the page at once - no animation to wait
+	// 1.48: a switch while the last one is still coming in (spam clicks) shows the page at once - no animation to wait
 	// for - and whatever only the page you leave needed is let go (see unloadPage488)
 	if u.wipe != nil { // (a theme still wiping in: finished at once, so the page's entrance runs on the new theme alone)
 		u.wipe = nil
@@ -644,7 +644,7 @@ func (a *appUI) editor(c *mCanvas, r rect, ed EdState, q QState) {
 func (a *appUI) view(c *mCanvas, id string, r rect, slot int, caption, hint string, closable bool) {
 	u := a.u
 	s := u.s
-	// 1.48.8: the screen view fills its card edge to edge (no dark ring round it), on the GPU when it can be
+	// 1.48: the screen view fills its card edge to edge (no dark ring round it), on the GPU when it can be
 	screen := id == "screen48" || id == "home:view"
 	card := r
 	if screen {
@@ -656,14 +656,14 @@ func (a *appUI) view(c *mCanvas, id string, r rect, slot int, caption, hint stri
 	if screen {
 		inset = 0
 	}
-	// 1.48.8: the screen view asks for its picture only when it's really drawn - the pages warmed up out of sight asked at
+	// 1.48: the screen view asks for its picture only when it's really drawn - the pages warmed up out of sight asked at
 	// their own sizes, and the engine's pictures then came alternately at two sizes: the preview flicked between a too big
 	// and a too small (and older) picture. A picture over a second old (from before a pause) is never shown.
 	var f *Frame
 	if !(screen && u.warming) {
 		f = u.eng.Frame(slot, int(r.w-inset), int(r.h-inset))
 	}
-	// 1.48.8: switching games restarts capture for a moment (the encoder takes the game's frame rate): the last picture stays
+	// 1.48: switching games restarts capture for a moment (the encoder takes the game's frame rate): the last picture stays
 	// on screen meanwhile - it went blank, then came back
 	if screen && !u.warming {
 		if misc := u.eng.st.Misc(); f != nil {
@@ -729,7 +729,7 @@ func (a *appUI) view(c *mCanvas, id string, r rect, slot int, caption, hint stri
 		return
 	}
 	// draw the card first, then the picture, then the close button again on top
-	// 1.48.8: a screen view whose picture fits it exactly redraws the window's background and the card only round the picture
+	// 1.48: a screen view whose picture fits it exactly redraws the window's background and the card only round the picture
 	// (its ring and rounded corners): under the picture they were redrawn 60 times a second for nothing - most of each frame
 	only := (*rect)(nil)
 	if screen && pic && !gpu && !a.layers.anim && f.W <= int(r.w)+1 && f.H <= int(r.h)+1 && (f.W >= int(r.w)-1 || f.H >= int(r.h)-1) {
@@ -1718,7 +1718,7 @@ func scaleBGRA(px []byte, w, h, dw, dh int) []byte {
 			copy(out[(y*dw+x)*4:(y*dw+x)*4+4], px[(sy*w+sx)*4:(sy*w+sx)*4+4])
 		}
 	}
-	remaining := 8 << 20 // (1.48.8: half: the pictures it holds are quick to make again)
+	remaining := 8 << 20 // (1.48: half: the pictures it holds are quick to make again)
 	for _, v := range scaleCache {
 		remaining -= len(v)
 	}
@@ -2035,7 +2035,7 @@ func (a *appUI) settings(c *mCanvas, r rect) {
 		return 36 * s
 	}
 	r = u.settingsSearch(c, r)
-	// 1.48.8: Settings holds the app itself, in four groups; everything about recording is on the Recording page (and
+	// 1.48: Settings holds the app itself, in four groups; everything about recording is on the Recording page (and
 	// a search here finds it there too)
 	cats := []string{"All", "Interface", "Alerts", "Output", "App"}
 	if u.tools.query == "" {
@@ -2856,7 +2856,7 @@ func (a *appUI) home(c *mCanvas, r rect) {
 	screenY := r.y + (10+52+60)*s
 	left := rect{r.x, screenY, side, math.Max(1, r.y+r.h-screenY)}
 	right := rect{r.x + r.w - side, screenY, side, left.h}
-	if u.set.HomeFull { // 1.48.8: Clean Home leaves just the state, the three actions and the screen
+	if u.set.HomeFull { // 1.48: Clean Home leaves just the state, the three actions and the screen
 		u.scrollArea(c, "home:settings", left, func(c *mCanvas, oy float64) float64 {
 			y := left.y + oy
 			return 16*s + a.recCard(c, "home:settings", rect{left.x, y, side, 0}, 13, "Recording", func(c *mCanvas, x, y, w float64) float64 {
@@ -2924,7 +2924,7 @@ func (a *appUI) home(c *mCanvas, r rect) {
 		u.eng.Click(IDC_RECORD)
 	}
 	y = screenY
-	// 1.48.8: the screen with Clips' own overlay toolbar (Show screen, Add overlay, Layers): the live screen viewer,
+	// 1.48: the screen with Clips' own overlay toolbar (Show screen, Add overlay, Layers): the live screen viewer,
 	// with the buffer on or off, and the same live layers; the running game's own settings in a card under it
 	cardH := a.gameCardH488()
 	below := 0.0

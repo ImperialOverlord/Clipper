@@ -33,7 +33,7 @@ func TestModes(t *testing.T) {
 				t.Fatal(err)
 			}
 			set = loadSettings()
-			// 1.48.8: Noob mode is gone - its users land on the Home tab
+			// 1.48: Noob mode is gone - its users land on the Home tab
 			want := pageHome // (and it opens on Home)
 			if set.Noob || set.ClipOnly || set.Page != want {
 				t.Fatal("migration", set.Page)
@@ -42,7 +42,7 @@ func TestModes(t *testing.T) {
 			e.st.up = true
 			u := newUI(e, set)
 			ids, names, _, tips := u.ui.navPages()
-			// 1.48.8: Home comes first either way - Noob mode's Home in place of Clips, else its own tab beside Clips
+			// 1.48: Home comes first either way - Noob mode's Home in place of Clips, else its own tab beside Clips
 			if names[0] != "Home" || len(names) < 2 || names[1] != "Clips" {
 				t.Fatal(names)
 			}

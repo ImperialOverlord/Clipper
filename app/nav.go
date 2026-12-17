@@ -45,7 +45,7 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 	var divs []float64
 	// too narrow for the labels between the title and the buttons on the right: icons only (each page's name
 	// shows as its tooltip)
-	// 1.48.8: the dock stays centred in the window on every page and with any setting; the buttons on the right
+	// 1.48: the dock stays centred in the window on every page and with any setting; the buttons on the right
 	// narrow first (shorter labels), then the dock drops its labels, and only then does it move off centre
 	rightMin := 430 * s // window buttons, the light, narrow Record and Save clip and the bare Replay buffer switch
 	compact := false
@@ -132,7 +132,7 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 		sts[i].hov = u.ease(id+"#h", b2f(u.hovered(id)), 16)
 		sts[i].press = u.ease(id+"#p", b2f(u.pressed(id) && u.hovered(id)), 32)
 		u.mark(id, slots[i], newH().f(sts[i].hov, sts[i].press).b(i == curPos).h)
-		if u.pressedNow(id) || u.clicked == id { // 1.48.8: on the press, not the release (goPage ignores the page you're on)
+		if u.pressedNow(id) || u.clicked == id { // 1.48: on the press, not the release (goPage ignores the page you're on)
 			a.goPage(ids[i])
 		}
 	}

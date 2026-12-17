@@ -7,7 +7,7 @@ import (
 	"unsafe"
 )
 
-// 1.48.8 Show screen on the GPU. The capture's NV12 picture goes straight to a flip-model surface (the Library player's,
+// 1.48 Show screen on the GPU. The capture's NV12 picture goes straight to a flip-model surface (the Library player's,
 // display483): no BGRA conversion, CPU scaling or repaint of the page per frame, so it runs at the recording's own frame
 // rate - limited to the refresh rate of the monitor the window is on, followed as the window moves between monitors.
 // Anything the CPU draws over it (menus, dialogs, transitions, overlay layers being placed) puts the CPU picture back.
@@ -73,14 +73,14 @@ func (a *appUI) gpuScreen(id string, r rect) bool {
 	if a.layers.anim { // (the Layers list moving: the CPU picture follows it, the window would show bands as it's moved)
 		ok = false
 	}
-	// 1.48.8: never a swap chain of its own - the engine hands over finished pixels at the view's size, copied onto the window
+	// 1.48: never a swap chain of its own - the engine hands over finished pixels at the view's size, copied onto the window
 	// like any picture. A swap chain presenting on a 60 Hz monitor tied the desktop's composition to it: dragging a window
 	// on a 360 Hz one lagged while the screen view was on.
 	ok = false
 	if ok && id == "screen48" && a.layers.panel { // (editing the layers: their handles are drawn over the picture by the CPU)
 		ok = false
 	}
-	if ok && id == "screen48" && !ovEngine48.Load() { // (1.48.8: the engine draws them into the picture itself: GPU view as well)
+	if ok && id == "screen48" && !ovEngine48.Load() { // (1.48: the engine draws them into the picture itself: GPU view as well)
 		for _, l := range a.layers.Layers {
 			if !l.Off {
 				ok = false // (layers are drawn and placed over the picture by the CPU)
@@ -105,7 +105,7 @@ func (a *appUI) gpuScreen(id string, r rect) bool {
 			hz = monitorHz488(theWin.hwnd)
 		}
 		if hz == 0 || hz > 60 {
-			hz = 60 // 1.48.8: the screen view never updates more than 60 times a second
+			hz = 60 // 1.48: the screen view never updates more than 60 times a second
 		}
 		if hz != g.hz || maxW != g.maxW || maxH != g.maxH {
 			g.hz, g.maxW, g.maxH = hz, maxW, maxH
@@ -151,7 +151,7 @@ func (a *appUI) screenWatch488(seq uint32) {
 		g.seq, g.seqAt = seq, now
 		return
 	}
-	// 1.48.8: the view stood still for 1 s while capture runs (the engine's view sends pictures at its rate even of a still
+	// 1.48: the view stood still for 1 s while capture runs (the engine's view sends pictures at its rate even of a still
 	// screen). The engine has newer ones: this side lost track (as after a capture switch) - started afresh, exactly as a
 	// page switch did. It has none: the engine's view copies are started afresh (pvreset), and the view asked for again.
 	if now.Sub(g.seqAt) > time.Second && now.Sub(g.kick) > 2*time.Second {

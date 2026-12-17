@@ -37,7 +37,7 @@ type watch482 struct {
 	stopStrip                  context.CancelFunc
 	result                     string
 	lastLo, lastHi             float64
-	seekX                      float64 // where a click while playing seeked (1.48.8)
+	seekX                      float64 // where a click while playing seeked (1.48)
 	clickSeek                  bool
 }
 type trimJob482 struct {
@@ -64,7 +64,7 @@ func (a *appUI) openWatch(path string) {
 		return
 	}
 	a.closeWatch()
-	a.u.startPageFx() // 1.48.8: the viewer comes in with the page entrance (and the grid again when it closes)
+	a.u.startPageFx() // 1.48: the viewer comes in with the page entrance (and the grid again when it closes)
 	v := &a.watch
 	for _, it := range a.u.eng.st.Lib().Items {
 		if it.P == path {
@@ -307,7 +307,7 @@ func (a *appUI) watchDraw(c *mCanvas, r rect) {
 			}
 		}
 	}
-	if u.rec && v.duration > 0 && v.stopStrip == nil && u.edit == nil { // (1.48.8: at once, not after the first picture)
+	if u.rec && v.duration > 0 && v.stopStrip == nil && u.edit == nil { // (1.48: at once, not after the first picture)
 		ctx, cancel := context.WithCancel(context.Background())
 		v.stopStrip = cancel
 		v.strip = &strip482{}
@@ -393,7 +393,7 @@ func (a *appUI) watchDraw(c *mCanvas, r rect) {
 		a.closeWatch()
 		return
 	}
-	// 1.48.8: the clip's name, large, over the picture: click it to rename (Enter or clicking away saves, Escape cancels)
+	// 1.48: the clip's name, large, over the picture: click it to rename (Enter or clicking away saves, Escape cancels)
 	head := rect{r.x + 106*s, r.y - 2*s, r.w - 212*s, 38 * s}
 	if u.edit != nil && u.edit.id == "library:name" {
 		u.textBox(c, "library:name", head, stem(v.path), false, true, "Enter or clicking away saves · Escape cancels", nil)
@@ -504,7 +504,7 @@ func (a *appUI) watchBar(c *mCanvas, r rect) {
 			if !v.drag {
 				v.resume = !v.paused && u.act == "watch:seek"
 				v.drag = true
-				if u.act == "watch:seek" && !v.paused { // 1.48.8: a click while playing seeks and keeps playing at once
+				if u.act == "watch:seek" && !v.paused { // 1.48: a click while playing seeks and keeps playing at once
 					t := clampF(clampF((u.mx-r.x)/r.w, 0, 1)*v.duration, v.lo, max(v.lo, v.hi-.05))
 					t = snapKey488(v.path, t, v.lo, v.hi) // (a keyframe within a second: the new spot shows at once)
 					v.pos = t

@@ -152,7 +152,7 @@ func TestWatchMedia482(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	u.frame(c, .05) // 1.48.8: the tracks panel is open from the start
+	u.frame(c, .05) // 1.48: the tracks panel is open from the start
 	if !a.watch.mixer || len(a.watch.levels.gain) != 2 {
 		t.Fatal("tracks panel")
 	}

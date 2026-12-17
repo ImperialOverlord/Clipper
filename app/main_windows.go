@@ -19,7 +19,7 @@ import (
 func init() { runtime.LockOSThread() }
 
 func main() {
-	// 1.48.8: a smaller heap - the collector runs at 50% growth (was 100%) and works harder near 512 MB
+	// 1.48: a smaller heap - the collector runs at 50% growth (was 100%) and works harder near 512 MB
 	debug.SetGCPercent(35)
 	debug.SetMemoryLimit(512 << 20)
 	if len(os.Args) == 6 && (os.Args[1] == "--compose48" || os.Args[1] == "--queue487") {
@@ -28,7 +28,7 @@ func main() {
 	if p := settingsPath(); p != "" {
 		os.MkdirAll(filepath.Dir(p), 0o755)
 		lp := filepath.Join(filepath.Dir(p), "app.log")
-		flag := os.O_CREATE | os.O_WRONLY | os.O_APPEND // 1.48.8: kept across starts (what went wrong last time), cut at 1 MB
+		flag := os.O_CREATE | os.O_WRONLY | os.O_APPEND // 1.48: kept across starts (what went wrong last time), cut at 1 MB
 		if fi, err := os.Stat(lp); err == nil && fi.Size() > 1<<20 {
 			flag |= os.O_TRUNC
 		}
@@ -65,7 +65,7 @@ func main() {
 	u := newUI(e, set)
 	e.st.onFront = bringToFront
 	e.start()
-	startOvPump48(e)                                             // 1.48.8: the live overlays, handed to the engine (drawn into the frames on the GPU)
+	startOvPump48(e)                                             // 1.48: the live overlays, handed to the engine (drawn into the frames on the GPU)
 	go func() { time.Sleep(15 * time.Second); burnResume48() }() // (overlays not yet drawn into clips when Clipper last closed)
 	runWindow(u, e)
 	exitAll48(u)

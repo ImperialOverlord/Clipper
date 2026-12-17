@@ -47,12 +47,12 @@ type Settings struct {
 	Noob          bool                     `json:"noob,omitempty"`  // migration only
 	MixClips      bool                     `json:"mixClips"`
 	ClipOnly      bool                     `json:"clipOnly"` // Clipping only: no blur anywhere - a simple Home page with the screen view
-	HomeFull      bool                     `json:"homeFull"` // 1.48.8: Home with its Recording and Audio panels (simple, without them, by default)
-	HideHome      bool                     `json:"hideHome"` // 1.48.8: no Home tab (it's shown beside Clips by default) // 1.48.8: Home without the beginner panels (recording, save folder, audio devices)
+	HomeFull      bool                     `json:"homeFull"` // 1.48: Home with its Recording and Audio panels (simple, without them, by default)
+	HideHome      bool                     `json:"hideHome"` // 1.48: no Home tab (it's shown beside Clips by default) // 1.48: Home without the beginner panels (recording, save folder, audio devices)
 	Yuv444        bool                     `json:"yuv444"`
-	TracksHidden  bool                     `json:"tracksHidden"` // 1.48.8: Library's Tracks panel closed (open by default)
+	TracksHidden  bool                     `json:"tracksHidden"` // 1.48: Library's Tracks panel closed (open by default)
 	TrimFPSOff    bool                     `json:"trimFpsOff"`   // Library exports keep the video's own frame rate
-	TrimFPS       int                      `json:"trimFps"`      // else this rate (0: 60)    // 1.48.8: record full-colour 4:4:4 (NVIDIA), kept through blur and export
+	TrimFPS       int                      `json:"trimFps"`      // else this rate (0: 60)    // 1.48: record full-colour 4:4:4 (NVIDIA), kept through blur and export
 	WinX          int                      `json:"winX"`
 	WinY          int                      `json:"winY"`
 	WinW          int                      `json:"winW"`
@@ -111,20 +111,20 @@ func loadSettings() Settings {
 	if b, err := os.ReadFile(libraryPath(p)); err == nil && json.Unmarshal(b, &lib) == nil && lib.Schema == 1 {
 		s.Profiles, s.PastFolders, s.SortGames, s.BlurDir, s.BlurEnabled = lib.Profiles, lib.PastFolders, lib.SortGames, lib.BlurDir, lib.BlurEnabled
 	}
-	s.Profiles = dedupeProfiles48(s.Profiles) // 1.48.8: one profile (and folder) per game
+	s.Profiles = dedupeProfiles48(s.Profiles) // 1.48: one profile (and folder) per game
 	if s.Noob {
 		if s.Page == pageRecording {
 			s.Page = pageClips
 		}
 		s.ClipOnly, s.Noob = true, false
 	}
-	if s.ClipOnly { // 1.48.8: Noob mode is gone - its Home is the Home tab now, beside Clips
+	if s.ClipOnly { // 1.48: Noob mode is gone - its Home is the Home tab now, beside Clips
 		if s.Page == pageClips || s.Page == pageLive {
 			s.Page = pageHome
 		}
 		s.ClipOnly, s.HideHome = false, false
 	}
-	if !s.HideHome { // 1.48.8: Clipper opens on Home
+	if !s.HideHome { // 1.48: Clipper opens on Home
 		s.Page = pageHome
 	}
 	if s.Page == pageHome && (s.ClipOnly || s.HideHome) {

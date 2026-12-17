@@ -194,7 +194,7 @@ func TestLiveChoice32(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 		v := newUI(u.eng, loadSettings())
-		v.page = pageClips // (1.48.8 opens on Home; the choice is about the Clips page)
+		v.page = pageClips // (1.48 opens on Home; the choice is about the Clips page)
 		u.eng.st.q.Items[0].St = 1
 		v.fontR, v.fontB = u.fontR, u.fontB
 		v.frame(c, .016)

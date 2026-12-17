@@ -124,7 +124,7 @@ func (s *sceneEditor) toolbar(a *appUI, c *mCanvas, r *rect, ed EdState) {
 		}})
 	}
 	b.x += w + gap
-	// 1.48.8: Layers always shows (with the screen hidden too) and opens a list with a switch per overlay
+	// 1.48: Layers always shows (with the screen hidden too) and opens a list with a switch per overlay
 	layersLbl := "Layers"
 	if len(s.Layers) > 0 {
 		layersLbl += " (" + itoa(len(s.Layers)) + ")"
@@ -142,7 +142,7 @@ func (s *sceneEditor) toolbar(a *appUI, c *mCanvas, r *rect, ed EdState) {
 		if len(s.Layers) > 0 {
 			full = float64(len(s.Layers))*36*k + 8*k
 		}
-		// 1.48.8: the list unrolls (revealed top to bottom as it fades in, rolled back up when closed). Its room is taken
+		// 1.48: the list unrolls (revealed top to bottom as it fades in, rolled back up when closed). Its room is taken
 		// at once, so the picture below resizes once - not on every frame (the old lag) - and only the list's own area is
 		// redrawn as it moves; the rows stay put, so their glass is drawn once. Once open nothing clips it: every
 		// switch's glow shows whole.
@@ -290,7 +290,7 @@ var stretch48 = gdi32.NewProc("StretchBlt")
 
 func (s *sceneEditor) desktop(u *UI, r rect, f *Frame) *Frame {
 	misc := u.eng.st.Misc()
-	// 1.48.8: the engine's own picture whenever there is one - with the buffer off too (its view capture: the GDI read of
+	// 1.48: the engine's own picture whenever there is one - with the buffer off too (its view capture: the GDI read of
 	// the screen below made dragged windows lag); the desktop is only read when the engine sends nothing for 1.5 s
 	if f != nil {
 		s.liveAt, s.frame, s.called = time.Now(), nil, time.Now()
@@ -311,7 +311,7 @@ func (s *sceneEditor) desktop(u *UI, r rect, f *Frame) *Frame {
 	if f := desktopNext48.Swap(nil); f != nil {
 		s.frame = f
 	}
-	// 1.48.8: the desktop is read on its own thread (a GDI read of the screen took the UI thread 5-15 ms a frame)
+	// 1.48: the desktop is read on its own thread (a GDI read of the screen took the UI thread 5-15 ms a frame)
 	if time.Since(s.last) < 32*time.Millisecond || !desktopBusy48.CompareAndSwap(false, true) {
 		return s.frame
 	}
@@ -378,7 +378,7 @@ func (s *sceneEditor) paint(a *appUI, c *mCanvas, id string, r rect, f *Frame) {
 	}
 	vw, vh := float64(f.W), float64(f.H)
 	ox, oy := math.Floor(r.x+(r.w-vw)/2), math.Floor(r.y+(r.h-vh)/2)
-	// 1.48.8: the live layers as they are right now (a move or resize included) go to the engine, which draws them into the
+	// 1.48: the live layers as they are right now (a move or resize included) go to the engine, which draws them into the
 	// picture - painting them here as well would show them twice; their handles and outlines are still drawn here
 	engineDraws := false
 	if id == "screen48" && s.target == "" {

@@ -1,6 +1,6 @@
 package main
 
-// 1.48.8: the live overlays, handed to the engine, which draws them into every captured frame on the GPU (like OBS):
+// 1.48: the live overlays, handed to the engine, which draws them into every captured frame on the GPU (like OBS):
 // clips, recordings and the screen view have them as they happen, at the overlay's own frame rate - nothing is rendered
 // into a clip afterwards. A shared memory block the engine reads (see the engine's Recorder::ovPoll for the layout):
 // "OV48", a generation (odd while the list is rewritten), the count, 64-byte entries, then two picture buffers per layer.

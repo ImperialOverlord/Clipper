@@ -379,7 +379,7 @@ func runWindow(u *UI, e *Engine) {
 			}
 		}
 		if ic != 0 || vis == 0 { // minimized or in the tray: nothing to draw but the tray's menu
-			// 1.48.8: memory stays at the minimum while hidden - what the few timers still running touch (the tray, the
+			// 1.48: memory stays at the minimum while hidden - what the few timers still running touch (the tray, the
 			// foreground check) goes back to Windows every 30 s, and the engine's too while nothing is being captured
 			// (never while the buffer runs: its pages are in use 60+ times a second)
 			if !menu && time.Since(hiddenTrimAt) > 30*time.Second {
@@ -398,7 +398,7 @@ func runWindow(u *UI, e *Engine) {
 			}
 			continue
 		}
-		// 1.48.8: while the tray's menu is open it comes first - the window behind it (a live screen view, a playing
+		// 1.48: while the tray's menu is open it comes first - the window behind it (a live screen view, a playing
 		// clip) is redrawn at most 30 times a second, so the menu's own frames are never late
 		if !menu || time.Since(mainAt) >= 33*time.Millisecond {
 			mainAt = time.Now()

@@ -40,7 +40,7 @@ func playPCM482(ctx context.Context, in io.Reader, start chan<- time.Time) error
 	return playPCMDev482(ctx, in, start, 0xffffffff)
 }
 
-// playPCMDev482: on one output device (1.48.8: the clip's own), the Windows default when that one can't open
+// playPCMDev482: on one output device (1.48: the clip's own), the Windows default when that one can't open
 func playPCMDev482(ctx context.Context, in io.Reader, start chan<- time.Time, dev uint32) error {
 	format := struct {
 		Tag, Channels      uint16
@@ -225,10 +225,10 @@ func (p *watchRun482) decode(ctx context.Context, path string, at float64, mute,
 		issue = err.Error()
 		return
 	}
-	// 1.48.8: always Windows' default output (it followed the device a track was recorded from: a clip recorded from your
+	// 1.48: always Windows' default output (it followed the device a track was recorded from: a clip recorded from your
 	// headphones played on them even with the speakers as the default)
 	dev := uint32(0xffffffff) // WAVE_MAPPER
-	var clock0 atomic.Int64   // the picture's clock (1.48.8): audio that opens late skips to it instead of holding the picture
+	var clock0 atomic.Int64   // the picture's clock (1.48): audio that opens late skips to it instead of holding the picture
 	play := func(ctx context.Context, in io.Reader, start chan<- time.Time) error {
 		return playPCMDev482(ctx, &catchUp488{src: in, clock: &clock0}, start, dev)
 	}

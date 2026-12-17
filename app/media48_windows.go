@@ -23,7 +23,7 @@ type media48 struct {
 	Duration float64
 	Codec    string
 	Packets  int
-	FPS      float64 // 1.48.8: the source's own frame rate (previews play at it)
+	FPS      float64 // 1.48: the source's own frame rate (previews play at it)
 	Pix      string  // its pixel format: a 4:4:4 recording is exported 4:4:4
 }
 
@@ -112,7 +112,7 @@ func (d *decoder48) run(l layer48, wake func()) {
 	if err != nil {
 		return
 	}
-	// 1.48.8: at the source's own rate (up to 240) and up to 1280 px, not 30 fps in 540 px
+	// 1.48: at the source's own rate (up to 240) and up to 1280 px, not 30 fps in 540 px
 	w, h := dims48(layer48{W: 1}, m, min(1280, m.W), min(1280, m.H))
 	rate := 30.0
 	if m.FPS >= 1 {
@@ -279,7 +279,7 @@ func (s scene48) render(ctx context.Context, path string, start, mb float64) err
 	return s.renderWith(ctx, path, start, mb, false)
 }
 
-// burn (1.48.8): the overlays drawn into the clip itself, right after it's saved - every player, the Library and anything
+// burn (1.48): the overlays drawn into the clip itself, right after it's saved - every player, the Library and anything
 // you share show them. (They used to live only beside the clip and appear only in an export "with overlays", so a clip
 // never showed them.) The GPU's encoder at the clip's own bitrate; the CPU's if none works.
 func (s scene48) burn(ctx context.Context, path string) error {
@@ -293,7 +293,7 @@ func (s scene48) renderWith(ctx context.Context, path string, start, mb float64,
 		return err
 	}
 	args := []string{"-nostdin", "-v", "error", "-xerror", "-y", "-protocol_whitelist", "file", "-i", path}
-	if burn { // 1.48.8: in the background, gently - the GPU decodes, two threads at most (it took half the CPU)
+	if burn { // 1.48: in the background, gently - the GPU decodes, two threads at most (it took half the CPU)
 		args = []string{"-nostdin", "-v", "error", "-y", "-threads", "2", "-hwaccel", "auto", "-protocol_whitelist", "file", "-i", path}
 	}
 	if m.Duration <= 0 || m.Packets <= 0 {
@@ -384,7 +384,7 @@ func (s scene48) renderWith(ctx context.Context, path string, start, mb float64,
 		encs = append(encs, append(cpu, "-crf", "17"))
 	}
 	tmpDir := filepath.Dir(path)
-	if burn { // 1.48.8: never a stray file beside the clip - the temporary folder (same drive), or a hidden one on its drive
+	if burn { // 1.48: never a stray file beside the clip - the temporary folder (same drive), or a hidden one on its drive
 		tmpDir = tempNear48(path)
 	}
 	tmp, err := os.CreateTemp(tmpDir, ".clipper-*.part"+filepath.Ext(path))

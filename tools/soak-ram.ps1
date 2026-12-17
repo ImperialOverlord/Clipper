@@ -1,4 +1,4 @@
-# Clipper 1.48.8 - RAM soak check (requirement: flat memory while minimized with the buffer off)
+# Clipper 1.48 - RAM soak check (requirement: flat memory while minimized with the buffer off)
 # 1. Start Clipper, turn the replay buffer OFF from the tray menu, close Clipper to the tray.
 # 2. Run:  powershell -ExecutionPolicy Bypass -File soak-ram.ps1 -Minutes 30
 # Samples Task Manager's "Memory" column (private working set) of Clipper and its engine every 10 s.

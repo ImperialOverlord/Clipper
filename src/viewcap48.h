@@ -1,4 +1,4 @@
-// 1.48.8: the screen view with the replay buffer off. The app used to read the screen itself with GDI (StretchBlt from the
+// 1.48: the screen view with the replay buffer off. The app used to read the screen itself with GDI (StretchBlt from the
 // desktop, 30 a second): that makes the desktop's composition wait for each read - windows dragged around lagged and the
 // view stuttered, only while the buffer was off (on, the recorder's own capture feeds the view). Now the same Windows
 // Graphics Capture the recorder uses, alone: no encoder, never above the view's rate (<= 60), shrunk on the GPU

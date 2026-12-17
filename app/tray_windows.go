@@ -74,7 +74,7 @@ func trayRemove(hwnd uintptr) {
 // ---- the menu ----
 
 type trayMenu struct {
-	s              float64 // 1.48.8: the scale of the monitor it opens on (not the window's: that could be another monitor)
+	s              float64 // 1.48: the scale of the monitor it opens on (not the window's: that could be another monitor)
 	hwnd           uintptr
 	x, y, w, h     int // the window, on the screen (the menu body inside it, past the shadow's margin)
 	m              int
@@ -444,7 +444,7 @@ func showMain(h uintptr) {
 			pScreenToClient.Call(h, uintptr(unsafe.Pointer(&pt)))
 			u.startIntro(float64(pt[0]), float64(pt[1])) // (outside the window: from its nearest edge)
 			w.hidden = false
-			u.eng.hidden.Store(false) // (1.48.8: else the pictures stayed parked: Show screen came back blank from the tray)
+			u.eng.hidden.Store(false) // (1.48: else the pictures stayed parked: Show screen came back blank from the tray)
 			u.reshown = true
 			w.last = time.Now()
 			w.frame()
@@ -479,7 +479,7 @@ func quitApp(h uintptr) {
 	go exitAll48(u)
 }
 
-// exitAll48 (1.48.8): Exit leaves nothing behind. The engine finishes in-flight saves and ends itself (15 s at most; a
+// exitAll48 (1.48): Exit leaves nothing behind. The engine finishes in-flight saves and ends itself (15 s at most; a
 // recording being written gets up to 10 minutes) - after that it's ended from here. Overlay browsers and FFmpeg go too,
 // and a browser that won't close isn't waited for.
 func exitAll48(u *UI) {

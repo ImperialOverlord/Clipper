@@ -18,7 +18,7 @@ import (
 	"unsafe"
 )
 
-// 1.48.8: the archive is kept in parts under GitHub's 25 MB file limit and read through as one (no copy is made)
+// 1.48: the archive is kept in parts under GitHub's 25 MB file limit and read through as one (no copy is made)
 //
 //go:embed ffmpeg48.zip.part0
 var ffPart0 string
@@ -37,7 +37,7 @@ var toolMutex48 sync.Mutex
 var toolPaths48 = map[string]string{}
 
 func init() {
-	// 1.48.8: the engine only needs the path; an FFmpeg already unpacked isn't read and hashed again (100 MB at every
+	// 1.48: the engine only needs the path; an FFmpeg already unpacked isn't read and hashed again (100 MB at every
 	// engine start), only a missing one is unpacked (and checked)
 	ffmpegForEngine = func() string {
 		dir := os.Getenv("LOCALAPPDATA")
@@ -151,7 +151,7 @@ func tool48(ctx context.Context, name string, args ...string) *exec.Cmd {
 	return c
 }
 
-// tempNear48 (1.48.8): where a clip's temporary render goes - Windows' temporary folder when it's on the clip's drive (a rename
+// tempNear48 (1.48): where a clip's temporary render goes - Windows' temporary folder when it's on the clip's drive (a rename
 // then replaces the clip), otherwise a hidden ".clipper-tmp" folder next to it. Renders older than a day left there by a
 // crash or a power cut are removed.
 func tempNear48(path string) string {
@@ -178,7 +178,7 @@ func tempNear48(path string) string {
 	return filepath.Dir(path)
 }
 
-// killHelpers48 (1.48.8): Clipper's own ffmpeg / ffprobe and overlay-browser processes end with it (an overlay render
+// killHelpers48 (1.48): Clipper's own ffmpeg / ffprobe and overlay-browser processes end with it (an overlay render
 // kept running at 40% CPU after Clipper was closed from the tray). Only direct children, only those programs.
 func killHelpers48() {
 	burnStop48()

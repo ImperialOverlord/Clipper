@@ -28,7 +28,7 @@ type webFeed48 struct {
 	cancel  context.CancelFunc
 	done    chan struct{}
 	files   map[string]bool // a saved scene owns this image
-	owners  map[string]int  // 1.48.8: how many saved clips still use it (released once drawn into them)
+	owners  map[string]int  // 1.48: how many saved clips still use it (released once drawn into them)
 }
 
 var feeds48 sync.Map
@@ -98,7 +98,7 @@ func newFeed48(raw string, e *Engine, allow bool) (string, error) {
 			wake()
 			return nil
 		}
-		// 1.48.8: the browser runs while its frames can be recorded (the buffer or a recording on) or Clipper's window is
+		// 1.48: the browser runs while its frames can be recorded (the buffer or a recording on) or Clipper's window is
 		// open (adding, editing and seeing the overlay); minimized with nothing recording, it's closed entirely (no process,
 		// no memory) after a few seconds, and opened again the moment it's wanted
 		var err error
@@ -148,7 +148,7 @@ func newFeed48(raw string, e *Engine, allow bool) (string, error) {
 				continue
 			default:
 			}
-			// 1.48.8: an overlay that was working and whose browser then quit or stopped answering is started again (the
+			// 1.48: an overlay that was working and whose browser then quit or stopped answering is started again (the
 			// last picture stays meanwhile) - it used to stay dead until the layer was removed and added again
 			if ctx.Err() == nil && err != nil && seq > before && !errors.As(err, &pe) && !errors.Is(err, errPermission48) {
 				if time.Since(began) > time.Minute {
@@ -176,7 +176,7 @@ func newFeed48(raw string, e *Engine, allow bool) (string, error) {
 }
 
 // feedWanted48: capture can record the overlay, or Clipper's window is open (minimized for 5 s with nothing recording: not)
-// (1.48.8: it used to also need a live layer already showing this browser - a just-added link has none yet, so its
+// (1.48: it used to also need a live layer already showing this browser - a just-added link has none yet, so its
 // browser never started and the layer stayed on "Connecting to browser…")
 func feedWanted48(e *Engine) bool {
 	if webNeeded48.Load() || e == nil {
@@ -193,7 +193,7 @@ func feedWanted48(e *Engine) bool {
 
 var hiddenSince48 atomic.Int64
 
-// pruneFeed48 (1.48.8): frames older than any clip can reach, and the oldest ones past the disk budget, are let go of
+// pruneFeed48 (1.48): frames older than any clip can reach, and the oldest ones past the disk budget, are let go of
 // (their images deleted unless a saved scene uses them) - the history used to only grow, and the overlay stopped for
 // good once 512 MB of frames were written (about a minute and a half of a video widget). Call with f locked.
 func pruneFeed48(f *webFeed48, dir string, now float64, used *int64, refs map[string]int, sizes map[string]int64) {

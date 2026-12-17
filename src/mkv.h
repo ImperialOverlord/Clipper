@@ -138,7 +138,7 @@ static inline bool mkv_write(const MkvJob& j, FILE* fp) {
         for (auto& v : j.video) pts.push_back(v->idx);
         std::sort(pts.begin(), pts.end());
         for (size_t k = 0; k < j.video.size(); k++)
-            // (1.48.8: rounded, not cut down - above 500 fps a cut-down millisecond put a frame nearer its neighbour's number
+            // (1.48: rounded, not cut down - above 500 fps a cut-down millisecond put a frame nearer its neighbour's number
             // than its own when it was read back; rounded, every frame up to 1000 fps keeps its own exact number)
             blk.push_back({((j.video[k]->idx - v0) * 1000 + fps / 2) / fps, ((pts[k] - v0) * 1000 + fps / 2) / fps, 1, j.video[k]->key, j.video[k].get(), 0});
     }

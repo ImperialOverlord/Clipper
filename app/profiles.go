@@ -14,10 +14,10 @@ type gameProfile struct {
 	Match, Folder, Parent      string
 	Tree, Ignore, UseDefault   bool
 	FPS, Rate, Quality, Length int
-	// 1.48.8: other places the same game runs from (another install, Bloxstrap, a moved copy; a trailing
+	// 1.48: other places the same game runs from (another install, Bloxstrap, a moved copy; a trailing
 	// separator marks an install folder). One game is one profile and one folder.
 	Also []string `json:",omitempty"`
-	// 1.48.8 Game Capture while this game is in front: 0 off (the screen), 1 its window, 2 its own frames (hook48.dll)
+	// 1.48 Game Capture while this game is in front: 0 off (the screen), 1 its window, 2 its own frames (hook48.dll)
 	Capture int `json:",omitempty"`
 }
 
@@ -128,12 +128,12 @@ type studioState struct {
 	scanned                                             bool
 	foreground, active, dir, base, profileCmd, trackCmd string
 	nextPoll, nextSpace                                 time.Time
-	layersOn                                            int    // 1.48.8: what the engine was last told (-1: not yet)
-	lockPID                                             uint32 // 1.48.8: the running game capture is locked to (0: none)
+	layersOn                                            int    // 1.48: what the engine was last told (-1: not yet)
+	lockPID                                             uint32 // 1.48: the running game capture is locked to (0: none)
 	lockMatch                                           string
 	lockCheck                                           time.Time
 	nextProcScan                                        time.Time
-	gsPid                                               uint32 // 1.48.8 Game Capture: the game's process sent to the engine
+	gsPid                                               uint32 // 1.48 Game Capture: the game's process sent to the engine
 	gsCmd                                               string
 	gsHellos                                            int
 	procs                                               map[uint32]bool // the game processes seen at the last scan
@@ -389,7 +389,7 @@ func (u *UI) studioTick() {
 	}
 	misc := st.Misc()
 	need := misc.Clip == 1 || misc.Rec == 1 || misc.Pending == 1
-	// 1.48.8: the buffer just went off while Clipper is hidden (the tray's menu): the memory capture used goes back at once
+	// 1.48: the buffer just went off while Clipper is hidden (the tray's menu): the memory capture used goes back at once
 	if webNeeded48.Swap(need) && !need && u.eng.hidden.Load() {
 		trimHidden488()
 	}
@@ -488,7 +488,7 @@ func (u *UI) studioTick() {
 		}
 		u.eng.Send(dirs...)
 	}
-	// 1.48.8: capture is locked to a game's own settings for as long as the game runs - from the moment it's first in front
+	// 1.48: capture is locked to a game's own settings for as long as the game runs - from the moment it's first in front
 	// until its process ends (or another game with its own settings comes to the front). Tabbing out to the desktop, Clipper
 	// or another app doesn't switch the encoder: no restarts, no conversions, every clip whole at the game's settings.
 	// (Where a clip goes still follows what's in front when it's saved: the game's folder, or the desktop's.)
@@ -497,7 +497,7 @@ func (u *UI) studioTick() {
 			t.lockPID, t.lockMatch, t.lockCheck = pid, u.set.Profiles[i].Match, now.Add(time.Second)
 		}
 	}
-	// 1.48.8: and whether it's in front or not - a game is found the moment its process starts (the running programs are
+	// 1.48: and whether it's in front or not - a game is found the moment its process starts (the running programs are
 	// looked at once a second: Clipper opened while Roblox runs, or Roblox launched, uses its settings at once)
 	if now.After(t.nextProcScan) {
 		t.nextProcScan = now.Add(time.Second)
@@ -522,7 +522,7 @@ func (u *UI) studioTick() {
 			t.lockPID, t.lockMatch = 0, ""
 		}
 	}
-	// 1.48.8 Game Capture: the locked game's choice and its process in front (the engine itself switches the moment it's
+	// 1.48 Game Capture: the locked game's choice and its process in front (the engine itself switches the moment it's
 	// in front or not - each capture loop - so tabbing needs no word from here)
 	gs := []string{"gamesrc", "0", "0"}
 	if t.lockPID != 0 && cp.Capture != 0 && cp.Match != "" {

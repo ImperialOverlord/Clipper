@@ -250,7 +250,7 @@ static void pruneMissing() {
     status(fmt(L"Took %d clip%s off the list - the file is gone (deleted or moved).", (int)gone.size(), gone.size() == 1 ? L"" : L"s"));
 }
 static bool g_meters=false;
-// 1.48.8: the app hears from the engine every 33 ms while anything happens (capture, a recording, a save, a blur, the
+// 1.48: the app hears from the engine every 33 ms while anything happens (capture, a recording, a save, a blur, the
 // editor playing, meters, Library, or a command in the last 1.5 s) and every 250 ms when nothing does: building the
 // state (every control, read back from its window) 30 times a second was most of an idle Clipper's CPU
 static ULONGLONG g_engHot = 0; static UINT g_engEvery = 33;
@@ -263,7 +263,7 @@ static void engPace() {
 static void engTick() {                                              // on the engine's UI thread, every 33 ms (250 when idle)
     if (!g_engine) return;
     engPace();
-    viewTick48(g_capView.load() && !g_set.clipping && !g_rec.run.load(), g_set.monitor);   // 1.48.8: the screen view with the buffer off
+    viewTick48(g_capView.load() && !g_set.clipping && !g_rec.run.load(), g_set.monitor);   // 1.48: the screen view with the buffer off
     { static int k = 0; if (++k >= 30) { k = 0; pruneMissing(); } }
     static ULONGLONG meterAt;
     if(GetTickCount64()>=meterAt){
@@ -519,9 +519,9 @@ static void engCommand(const std::string& line) {
     else if (op == L"pvexport") edExportPreview();
     else if (op == L"mixclips") g_mixClips = I(1) != 0;
     else if (op == L"capview") { const bool on = I(1) != 0; if (on && !g_capView.load()) g_pvReset = true; g_capView = on; }
-    else if (op == L"pvreset") g_pvReset = true;                      // 1.48.8: the app's view stood still while capture ran
+    else if (op == L"pvreset") g_pvReset = true;                      // 1.48: the app's view stood still while capture ran
     else if (op == L"pvshare") g_pvShare = I(1) != 0;
-    else if (op == L"pvhz") { g_pvHz = std::clamp(I(1) > 0 ? I(1) : 60, 1, 60);   // 1.48.8: the screen view: 60 a second at most, whatever the monitors
+    else if (op == L"pvhz") { g_pvHz = std::clamp(I(1) > 0 ? I(1) : 60, 1, 60);   // 1.48: the screen view: 60 a second at most, whatever the monitors
         g_pvMaxW = std::clamp(I(2) > 0 ? I(2) : 1280, 64, 16384); g_pvMaxH = std::clamp(I(3) > 0 ? I(3) : 16384, 36, 16384); }               // the app's Home shows the screen (Recorder::capPreview)
     else if (op == L"cliponly") {
         bool only = I(1) != 0;
@@ -546,14 +546,14 @@ static void engCommand(const std::string& line) {
     else if (op == L"profile") {
         g_profileDir=a.size()>1?a[1]:L"";
         g_profileGame=a.size()>6?a[6]:L"";
-        g_gameFront = !g_profileGame.empty();                          // 1.48.8: high GPU priority only while a game is in front
+        g_gameFront = !g_profileGame.empty();                          // 1.48: high GPU priority only while a game is in front
         if (g_rec.run) setGpuPriority(!g_blendRunning);
-        const int pf=std::clamp(I(2),0,1000),   /* 1.48.8: a game's own fps up to 1000 (it was cut to 360 here) */pm=std::clamp(I(3),0,1000),pq=std::clamp(I(4),0,51);
+        const int pf=std::clamp(I(2),0,1000),   /* 1.48: a game's own fps up to 1000 (it was cut to 360 here) */pm=std::clamp(I(3),0,1000),pq=std::clamp(I(4),0,51);
         g_profileFps=pf; g_profileMbps=pm; g_profileCQ=pq;
         g_profileLength=std::clamp(I(5),0,1800);
-        SetTimer(g_wnd,62,100,nullptr);  // 1.48.8: at once (100 ms: this and profilemax of one change together) - capture only
+        SetTimer(g_wnd,62,100,nullptr);  // 1.48: at once (100 ms: this and profilemax of one change together) - capture only
                                          // changes when a game opens or closes: the app locks it to the game while it runs
-    } else if(op==L"trim"){   // 1.48.8: the app is minimized - spare frames go, and memory not in use goes back to Windows
+    } else if(op==L"trim"){   // 1.48: the app is minimized - spare frames go, and memory not in use goes back to Windows
         g_sharpCache.clear(); g_sharpCache.shrink_to_fit();
         HeapCompact(GetProcessHeap(), 0);
         SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
@@ -618,10 +618,10 @@ static void engCommand(const std::string& line) {
         SendMessageW(H(IDC_TRKMONO), BM_SETCHECK, I(2) ? BST_CHECKED : BST_UNCHECKED, 0); engNotify(IDC_TRKMONO, BN_CLICKED);
     }
     else if (op == L"quit") { { std::lock_guard<std::mutex> l(g_burnM); g_appGone = true; } g_burnCv.notify_all(); engQuitWatch48(); DestroyWindow(g_wnd); }
-    else if (op == L"gamesrc") { g_gsPid = (uint32_t)I(2); g_gsMode = std::clamp(I(1), 0, 2); }   // 1.48.8 Game Capture: 0 off, 1 window, 2 hook
+    else if (op == L"gamesrc") { g_gsPid = (uint32_t)I(2); g_gsMode = std::clamp(I(1), 0, 2); }   // 1.48 Game Capture: 0 off, 1 window, 2 hook
     else if (op == L"burned") { { std::lock_guard<std::mutex> l(g_burnM); if (g_burnRes.count(a.size() > 1 ? a[1] : L"")) g_burnRes[a[1]] = I(2) == 1 ? 1 : 2; } g_burnCv.notify_all(); }
     else if (op == L"layerson") g_layersOn = I(1) != 0;
-    else if (op == L"ovmap") { { std::lock_guard<std::mutex> l(g_ovM); g_ovName = a.size() > 1 ? a[1] : L""; } g_ovNameGen.fetch_add(1, std::memory_order_release); }   // 1.48.8: the app's overlay pictures
+    else if (op == L"ovmap") { { std::lock_guard<std::mutex> l(g_ovM); g_ovName = a.size() > 1 ? a[1] : L""; } g_ovNameGen.fetch_add(1, std::memory_order_release); }   // 1.48: the app's overlay pictures
 }
 // a crash leaves its code, address and module offset in engine.log (stderr), so it can be found
 static LONG WINAPI engCrash(EXCEPTION_POINTERS* x) {

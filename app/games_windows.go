@@ -26,7 +26,7 @@ var fgHookCB488 = syscall.NewCallback(func(hook, event, hwnd, obj, child, thread
 	return 0
 })
 
-// fgHook488 (1.48.8): f runs the moment another window comes to the front (EVENT_SYSTEM_FOREGROUND, delivered through this
+// fgHook488 (1.48): f runs the moment another window comes to the front (EVENT_SYSTEM_FOREGROUND, delivered through this
 // thread's message loop) - a game's settings apply at once instead of at the next poll
 func fgHook488(f func()) {
 	fgHookFn488 = f
@@ -77,7 +77,7 @@ func init() {
 	processAlive48 = func(pid uint32) bool {
 		h, _, err := openGame.Call(0x1000, 0, uintptr(pid)) // PROCESS_QUERY_LIMITED_INFORMATION
 		if h == 0 {
-			// 1.48.8: a protected game (anti-cheat) refuses even this - it's running all the same. Taking that as closed
+			// 1.48: a protected game (anti-cheat) refuses even this - it's running all the same. Taking that as closed
 			// dropped the game's lock while it ran: capture switched settings, and clips were joined in the work folder.
 			return err == syscall.ERROR_ACCESS_DENIED
 		}
@@ -89,7 +89,7 @@ func init() {
 	chooseGameFile = pickLocal
 	foregroundPath = func() string {
 		hwnd, _, _ := pGetForeground2.Call()
-		// 1.48.8: a clip is made for whatever is in front when it's saved - Clipper's own window or the taskbar (a clip saved
+		// 1.48: a clip is made for whatever is in front when it's saved - Clipper's own window or the taskbar (a clip saved
 		// by clicking, tabbed out) is the desktop; only the instant between two windows (none in front) keeps the last one
 		if hwnd == 0 {
 			return fgKeep488

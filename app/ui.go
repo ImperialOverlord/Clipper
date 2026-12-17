@@ -27,7 +27,7 @@ const (
 	pageRecording
 	pageThemes
 	pageSettings
-	pageHome // 1.48.8: Home as its own tab beside Clips (Noob mode's Home is the Clips tab)
+	pageHome // 1.48: Home as its own tab beside Clips (Noob mode's Home is the Clips tab)
 	numPages
 )
 
@@ -128,7 +128,7 @@ type popup struct {
 	dragThumb                         bool
 	thumbGrab                         float64
 	box                               rect // the body, as last drawn
-	// 1.48.8 compositor: the menu is a cached layer laid over the shown frame, so its motion never repaints the page
+	// 1.48 compositor: the menu is a cached layer laid over the shown frame, so its motion never repaints the page
 	cOp, cSc, cDy    float64 // this frame's opacity, scale and lift
 	cBox             rect    // the body at rest
 	lx, ly, lw, lh   int     // the layer's place and size at rest
@@ -156,7 +156,7 @@ type textEdit struct {
 }
 
 type UI struct {
-	waking488     atomic.Bool // 1.48.8: a countdown dialog wakes the window to tick
+	waking488     atomic.Bool // 1.48: a countdown dialog wakes the window to tick
 	tools         studioState
 	feedbackGlass [4]fieldGlass
 	setup         int

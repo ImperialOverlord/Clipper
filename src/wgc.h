@@ -51,7 +51,7 @@ struct MonitorCapture {
     ABI::Windows::Graphics::SizeInt32 sz{}; int buffers = 8; bool borderOff = false, rateLifted = false, cursorOff = false; std::wstring err;
 
     bool start(ID3D11Device* dev, HMONITOR mon, int nbuf) { return startOn(dev, mon, nullptr, nbuf); }
-    // 1.48.8 Game Capture (window): one window only - what's drawn in it, whatever covers it
+    // 1.48 Game Capture (window): one window only - what's drawn in it, whatever covers it
     bool startWindow(ID3D11Device* dev, HWND w, int nbuf) { return startOn(dev, nullptr, w, nbuf); }
     bool startOn(ID3D11Device* dev, HMONITOR mon, HWND win, int nbuf) {
         stop(); err.clear(); buffers = nbuf;
@@ -70,7 +70,7 @@ struct MonitorCapture {
         if (FAILED(RoGetActivationFactory(s2, __uuidof(WGC::IDirect3D11CaptureFramePoolStatics2), (void**)&st)) ||
             FAILED(st->CreateFreeThreaded(wdev, ABI::Windows::Graphics::DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized, buffers, sz, &pool)) ||
             FAILED(pool->CreateCaptureSession(item, &session))) { stop(); err = L"couldn't start the capture session"; return false; }
-        // 1.48.8: without the pointer - Clipper draws it into the frames itself (as with Desktop Duplication). With the pointer
+        // 1.48: without the pointer - Clipper draws it into the frames itself (as with Desktop Duplication). With the pointer
         // painted in by Windows, the desktop's composition drew it (no hardware pointer any more): with the screen view updating
         // on another monitor, the pointer on the captured one moved only as often as that composition ran - mouse lag.
         // (Windows 10 before 2004 can't leave it out: then it's in the image, found there like a software pointer.)

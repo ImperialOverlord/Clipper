@@ -87,7 +87,7 @@ func (a *saveAlerts) allowSound(kind int, demo bool, now time.Time) bool {
 }
 
 func (a *saveAlerts) trigger(u *UI, kind int, demo bool) {
-	if kind == 5 || kind == 6 { // 1.48.8: a clip or recording that failed: always shown (even with save popups off), no cue
+	if kind == 5 || kind == 6 { // 1.48: a clip or recording that failed: always shown (even with save popups off), no cue
 		a.pending = kind
 		a.demo = demo
 		return
@@ -138,7 +138,7 @@ func (a *saveAlerts) start(u *UI) {
 	a.left = pos < 3
 	fg, _, _ := user32.NewProc("GetForegroundWindow").Call()
 	mon, _, _ := user32.NewProc("MonitorFromWindow").Call(fg, 1)
-	s := u.s // 1.48.8: the scale of the monitor it shows on (the window's own monitor may be another)
+	s := u.s // 1.48: the scale of the monitor it shows on (the window's own monitor may be another)
 	var dx, dy uint32
 	if pGetDpiForMonitor.Find() == nil {
 		if r, _, _ := pGetDpiForMonitor.Call(mon, 0, uintptr(unsafe.Pointer(&dx)), uintptr(unsafe.Pointer(&dy))); r == 0 && dx >= 48 {

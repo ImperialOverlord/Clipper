@@ -52,7 +52,7 @@ func TestControls44(t *testing.T) {
 	if !strings.Contains(got, cmdLine("trkmono", "0", "1")) {
 		t.Fatal(got)
 	}
-	// 1.48.8: the mixer moved to Recording → Audio tracks; a Settings search leads there
+	// 1.48: the mixer moved to Recording → Audio tracks; a Settings search leads there
 	u.page = pageSettings
 	u.tools.query = "mixer"
 	u.frame(c, .016)

@@ -23,7 +23,7 @@ void main(uint3 id:SV_DispatchThreadID){
  target[id.xy]=float4(saturate(y+float3(1.5748*uv.y,-.187324*uv.x-.468124*uv.y,1.8556*uv.x)),1.);
 }`
 
-// 1.48.8: the screen view from the engine's shared texture (RGB, already at the shown size): sampled into the window
+// 1.48: the screen view from the engine's shared texture (RGB, already at the shown size): sampled into the window
 const rgbShader483 = `
 Texture2D<float4> src:register(t0);
 SamplerState linearClamp:register(s0);
@@ -45,12 +45,12 @@ type display483 struct {
 	run                                       *watchRun482
 	visible, failed                           bool
 	rgnW, rgnH                                float64 // the rounded corners' size (Show screen)
-	stretch                                   bool    // 1.48.8: resizing every frame (an animation): the window is moved and its buffers stretched, not remade
+	stretch                                   bool    // 1.48: resizing every frame (an animation): the window is moved and its buffers stretched, not remade
 	bw, bh                                    int     // the buffers' size
 	rgbShader, sharedTex, sharedSRV, sharedKm gpuObject
 	sharedH                                   uint32
-	pending                                   bool // 1.48.8: positioned, but hidden until it presents a new picture
-	lowPri                                    bool // 1.48.8 (Show screen): lowest GPU priority, one frame queued, synced to its own monitor
+	pending                                   bool // 1.48: positioned, but hidden until it presents a new picture
+	lowPri                                    bool // 1.48 (Show screen): lowest GPU priority, one frame queued, synced to its own monitor
 }
 
 func (g *display483) close() {
@@ -174,7 +174,7 @@ func (g *display483) draw(parent uintptr, r rect, p *watchRun482, f Frame) bool 
 		g.pending = true
 	}
 	if g.area != area || !g.visible {
-		// 1.48.8: shown only once it has presented a new picture at this size (pending) - it showed its last picture first,
+		// 1.48: shown only once it has presented a new picture at this size (pending) - it showed its last picture first,
 		// stretched to the new size: an old frame, big or small, for a moment
 		if !g.visible {
 			g.seq = 0
@@ -211,7 +211,7 @@ func (g *display483) draw(parent uintptr, r rect, p *watchRun482, f Frame) bool 
 			}
 			g.sharedH = f.Shared
 		}
-		// 1.48.8: the engine's picture is taken only when it's done writing it (key 1) and handed back right after this draw
+		// 1.48: the engine's picture is taken only when it's done writing it (key 1) and handed back right after this draw
 		// is queued (key 0) - neither side ever waits: not ready yet -> the next refresh tries again
 		if uint32(g.sharedKm.call(8, 1, 0)) != 0 {
 			return true

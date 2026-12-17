@@ -298,7 +298,7 @@ func runBrowser483(parent context.Context, raw string, allow bool, onFrame func(
 	return streamPage48(ctx, p, onFrame)
 }
 
-// streamPage48 (1.48.8): the page's own compositor pushes every frame it draws (Page.startScreencast) - the widget's full
+// streamPage48 (1.48): the page's own compositor pushes every frame it draws (Page.startScreencast) - the widget's full
 // frame rate, and nothing at all while it's still (no polling). Each frame is acknowledged before the next comes, so a busy
 // PC gets fewer frames instead of a backlog. A screenshot fills in when nothing came for 2 s (a still page), and if this
 // browser's screencast frames lose the page's transparency, plain screenshots at 60 a second are used instead.

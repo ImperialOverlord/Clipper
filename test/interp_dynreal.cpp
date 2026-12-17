@@ -1,4 +1,4 @@
-// 1.48.8: dynamic blur on real frames (a high-fps recording, no interpolation) at several output rates. A bar moves at a
+// 1.48: dynamic blur on real frames (a high-fps recording, no interpolation) at several output rates. A bar moves at a
 // constant speed; each output frame's streak (row 25, above background) must cover the bar's move per output frame M
 // (gap-free: streak >= M - 1 px... within the width of the bar) and, for slow motion, be shorter than the full frame time
 // would make it (not over-blurred). Compared with dynamic off (the whole frame time always).

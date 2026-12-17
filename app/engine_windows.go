@@ -195,7 +195,7 @@ func (e *Engine) supervise() {
 		sc.Buffer(make([]byte, 1<<20), 64<<20)
 		for sc.Scan() {
 			b := sc.Bytes()
-			if bytes.HasPrefix(b, []byte(`{"ovReady":`)) { // 1.48.8: the engine draws the overlays into the frames itself
+			if bytes.HasPrefix(b, []byte(`{"ovReady":`)) { // 1.48: the engine draws the overlays into the frames itself
 				ovEngine48.Store(bytes.Contains(b, []byte("true")))
 				if e.wake != nil {
 					e.wake()
@@ -427,7 +427,7 @@ func (e *Engine) frameReader() {
 						rawF = &Frame{W: w, H: h, Seq: seq, Shared: uint32(hdr[4]), T: int64(uint32(hdr[6])) | int64(hdr[7])<<32}
 					}
 					e.dropScreen488()
-				} else if i == 2 && hdr[5] == 2 { // 1.48.8: finished pixels at the view's size: copied as they are (three buffers in turn)
+				} else if i == 2 && hdr[5] == 2 { // 1.48: finished pixels at the view's size: copied as they are (three buffers in turn)
 					if n := w * h * 4; want != 0 && w > 1 && h > 1 && n <= slotBytes[i]-64 {
 						e.bgN = (e.bgN + 1) % len(e.bgBuf)
 						b := e.bgBuf[e.bgN]
@@ -483,7 +483,7 @@ func (e *Engine) frameReader() {
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
-		// 1.48.8: no view showing a picture: look 10 times a second (was 125). Pictures coming: every 2 ms (was every 1 ms
+		// 1.48: no view showing a picture: look 10 times a second (was 125). Pictures coming: every 2 ms (was every 1 ms
 		// for a quarter second after each one, 1000 wake-ups a second through any playback); silence: back off to 16 ms.
 		wanted := e.rawOn.Load()
 		for i := range e.want {
@@ -501,7 +501,7 @@ func (e *Engine) frameReader() {
 	}
 }
 
-// screenSeq488 (1.48.8): the screen view's newest picture as the engine numbered it (0: none / no mapping)
+// screenSeq488 (1.48): the screen view's newest picture as the engine numbered it (0: none / no mapping)
 func (e *Engine) screenSeq488() uint32 {
 	e.plat.viewMu.Lock()
 	defer e.plat.viewMu.Unlock()

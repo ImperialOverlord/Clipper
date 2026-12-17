@@ -1,4 +1,4 @@
-// 1.48.8 Game Capture: per game (op "gamesrc <mode> <pid>"), while that game's window is in front, capture takes only the
+// 1.48 Game Capture: per game (op "gamesrc <mode> <pid>"), while that game's window is in front, capture takes only the
 // game - mode 1 its window (Windows Graphics Capture, nothing loaded into the game), mode 2 its frames straight from its
 // Present / SwapBuffers (hook48.dll, loaded into the game: Direct3D 11 and OpenGL). Out of front: the screen as chosen.
 #pragma once

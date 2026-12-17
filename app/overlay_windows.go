@@ -23,7 +23,7 @@ type layer48 struct {
 	X, Y, W    float64 // fractions of free space, width as a fraction of frame
 	Start, End float64 // media epoch, visibility end, in source seconds
 	From       float64
-	Off        bool `json:",omitempty"` // 1.48.8: switched off in Layers (kept, not shown, not recorded)
+	Off        bool `json:",omitempty"` // 1.48: switched off in Layers (kept, not shown, not recorded)
 }
 type scene48 struct {
 	Layers []layer48
@@ -37,11 +37,11 @@ type sceneEditor struct {
 	scene48
 	cached    map[string]*webPreview48
 	addingWeb bool
-	panel     bool      // 1.48.8: the Layers list (a switch per overlay) is open
+	panel     bool      // 1.48: the Layers list (a switch per overlay) is open
 	anim      bool      // it's unrolling or rolling up (the view below is resized every frame then)
 	editWeb   int       // the browser layer whose address is being changed (-1 none)
-	liveAt    time.Time // 1.48.8: the last live picture of the screen view (desktop)
-	called    time.Time // 1.48.8: the view last asked (over a second ago: it was hidden)
+	liveAt    time.Time // 1.48: the last live picture of the screen view (desktop)
+	called    time.Time // 1.48: the view last asked (over a second ago: it was hidden)
 	address   string
 	target    string
 	loaded    bool
@@ -81,7 +81,7 @@ func sceneHash48(path string) string {
 	return filepath.Join(sceneDir48(), strconv.FormatUint(h, 10)+".json")
 }
 
-// sceneFile48: a clip's saved overlays. 1.48.8: found by the path as Windows sees it - letter case, \\?\ and . / ..
+// sceneFile48: a clip's saved overlays. 1.48: found by the path as Windows sees it - letter case, \\?\ and . / ..
 // don't matter. They were found by the exact spelling: the engine wrote "...\Roblox\clip.mkv" while the Library listed the
 // folder as it is on disk ("...\roblox\..."), so the clip played without its overlays. (Old files: by their old name.)
 func sceneFile48(path string) string {
@@ -143,7 +143,7 @@ func saveCapture48(data []byte) error {
 	var e struct {
 		SavedScene  string
 		First, Last int64
-		Burn        string // 1.48.8: the engine waits for the overlays to be drawn into this (unpublished) clip
+		Burn        string // 1.48: the engine waits for the overlays to be drawn into this (unpublished) clip
 	}
 	if json.Unmarshal(data, &e) != nil || e.SavedScene == "" {
 		return nil
@@ -218,7 +218,7 @@ func saveCapture48(data []byte) error {
 // burnReply48: tells the engine a clip's overlays are drawn in (or couldn't be) - set by the engine's reader
 var burnReply48 = func(token string, ok bool) {}
 
-// 1.48.8: overlays are drawn into each new clip (scene48.burn), one clip at a time in the background. Done: the clip has them
+// 1.48: overlays are drawn into each new clip (scene48.burn), one clip at a time in the background. Done: the clip has them
 // for good and its saved layout is removed (nothing drawn twice); failed: the layout stays beside the clip as before.
 var errClipChanged48 = errors.New("the clip changed while its overlays were drawn")
 
@@ -411,7 +411,7 @@ func pick48() string {
 	return syscall.UTF16ToString(file[:])
 }
 
-// liveLayersOn48 (1.48.8): an overlay layer is switched on - new clips get it drawn in before they're put in their folder
+// liveLayersOn48 (1.48): an overlay layer is switched on - new clips get it drawn in before they're put in their folder
 func liveLayersOn48() bool {
 	history48.Lock()
 	defer history48.Unlock()

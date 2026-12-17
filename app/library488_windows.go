@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// 1.48.8 Library player: export choices under the audio tracks, playback on the clip's own output device, and seeks
+// 1.48 Library player: export choices under the audio tracks, playback on the clip's own output device, and seeks
 // that don't probe the file again.
 
 func (u *UI) trimFPS488() int {

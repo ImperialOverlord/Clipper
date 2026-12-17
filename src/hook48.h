@@ -1,4 +1,4 @@
-// 1.48.8 Game Capture (hook): what the engine and hook48.dll (loaded into the game) share.
+// 1.48 Game Capture (hook): what the engine and hook48.dll (loaded into the game) share.
 // "Local\Clipper48Hook_<game pid>": this header, made by the engine before it loads the DLL into the game.
 // "Local\Clipper48HookPx_<game pid>_<pxGen>": OpenGL frames, made by the DLL (two w*h*4 BGRA buffers, top row first).
 #pragma once

@@ -82,7 +82,7 @@ func (p *watchRun482) present484(ctx context.Context, rd io.Reader, w, h int, fp
 				return
 			}
 			ready <- b
-			if !started { // 1.48.8: starts on its first picture (a seek shows at once)
+			if !started { // 1.48: starts on its first picture (a seek shows at once)
 				close(primed)
 				started = true
 			}

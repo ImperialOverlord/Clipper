@@ -40,7 +40,7 @@ func mixArgs482(tracks int, gains ...int) []string {
 	return []string{"-filter_complex", mix.String(), "-map", "[out]"}
 }
 
-// exportTrim482: fps > 0 sets the frame rate, mb > 0 fits the file to about that many MB (1.48.8: the Tracks panel's choices)
+// exportTrim482: fps > 0 sets the frame rate, mb > 0 fits the file to about that many MB (1.48: the Tracks panel's choices)
 func exportTrim482(ctx context.Context, path string, from, to float64, progress func(int), fps, mb int, gains ...int) (string, error) {
 	_, _, d, tracks, err := probeWatch482(ctx, path)
 	if err != nil || from < 0 || to <= from || to > d+.05 {
@@ -169,7 +169,7 @@ type strip482 struct {
 	pix [10]atomic.Pointer[Frame]
 }
 
-// 1.48.8: all ten in one go - one FFmpeg that decodes only the keyframes (one every 2 s of a clip: a fraction of its
+// 1.48: all ten in one go - one FFmpeg that decodes only the keyframes (one every 2 s of a clip: a fraction of its
 // frames) and hands out the ten pictures across the clip as they come; a clip seen before: at once from a small cache
 // (it was ten FFmpegs in a row, each opening the file and seeking, started only once the clip was playing)
 func (s *strip482) load(ctx context.Context, path string, d float64, wake func()) {

@@ -1,4 +1,4 @@
-// hook48.dll (1.48.8): Clipper's Game Capture. Loaded into a game the user opted in, it hands each presented frame to
+// hook48.dll (1.48): Clipper's Game Capture. Loaded into a game the user opted in, it hands each presented frame to
 // Clipper's engine: Direct3D 11 through two shared GPU textures (no copy to the CPU), OpenGL through shared memory
 // (read back a frame late, so the game never waits). Hooks: IDXGISwapChain::Present/Present1 (vtable) and
 // SwapBuffers/wglSwapBuffers (patched entry, restored around each call). Everything is undone and the DLL unloads itself
@@ -151,7 +151,7 @@ static void unhook11() {
 }
 
 // ---------------------------------------------------------------- OpenGL
-// 1.48.8: GPU to GPU. The frame is copied (and turned right way up) by the GPU straight into a Direct3D 11 texture shared with
+// 1.48: GPU to GPU. The frame is copied (and turned right way up) by the GPU straight into a Direct3D 11 texture shared with
 // Clipper, through WGL_NV_DX_interop2 (NVIDIA, AMD and Intel drivers) - nothing comes back to the CPU and the game never waits.
 // (The first version read every frame back to memory on the game's own thread: Minecraft fell from 1500 to 240 fps.)
 // No interop: Game Capture says so and Clipper captures the game's window instead.
