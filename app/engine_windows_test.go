@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
+	"io"
 	"os"
 	"sync/atomic"
 	"syscall"
@@ -17,6 +19,20 @@ func TestExtractEngine(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile("engine/ClipperEngine.exe")
+	if os.IsNotExist(err) {
+		// In the source ZIP only the packed engine is present.
+		packed, e := os.Open("engine/ClipperEngine.gz")
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer packed.Close()
+		z, e := gzip.NewReader(packed)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer z.Close()
+		raw, err = io.ReadAll(z)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

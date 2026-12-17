@@ -11,6 +11,7 @@ import (
 	"hash/fnv"
 	"math"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,8 +27,14 @@ const (
 	pageRecording
 	pageThemes
 	pageSettings
+	pageHome // 1.48.8: Home as its own tab beside Clips (Noob mode's Home is the Clips tab)
 	numPages
 )
+
+// onHome: the Home page is showing (its own tab, or Noob mode's Clips tab)
+func (u *UI) onHome() bool {
+	return u.page == pageHome || u.set.ClipOnly && u.page == pageClips
+}
 
 type rect struct{ x, y, w, h float64 }
 
@@ -82,11 +89,12 @@ type hit struct {
 }
 
 type item struct {
-	id    string
-	r     rect
-	h     uint64
-	glass bool
-	m     float64 // glass: how far around it it reads what's behind (bend + frost)
+	id        string
+	r         rect
+	h         uint64
+	glass     bool
+	liveField bool
+	m         float64 // glass: how far around it it reads what's behind (bend + frost)
 }
 
 type scroller struct {
@@ -120,12 +128,19 @@ type popup struct {
 	dragThumb                         bool
 	thumbGrab                         float64
 	box                               rect // the body, as last drawn
-	layer                             []byte
-	canvas                            mCanvas
-	surface                           []byte
-	surfaceBox                        rect
-	surfaceGen                        uint64
-	surfaceScale                      float64
+	// 1.48.8 compositor: the menu is a cached layer laid over the shown frame, so its motion never repaints the page
+	cOp, cSc, cDy    float64 // this frame's opacity, scale and lift
+	cBox             rect    // the body at rest
+	lx, ly, lw, lh   int     // the layer's place and size at rest
+	lHash, drawnHash uint64  // what the layer should show / shows
+	glassT           float64 // when its glass was last sampled
+	layerOK          bool
+	layer            []byte
+	canvas           mCanvas
+	surface          []byte
+	surfaceBox       rect
+	surfaceGen       uint64
+	surfaceScale     float64
 	sampledBackdrop
 	shadow []byte
 	lens   *glassPiece
@@ -141,8 +156,11 @@ type textEdit struct {
 }
 
 type UI struct {
+	waking488     atomic.Bool // 1.48.8: a countdown dialog wakes the window to tick
+	tools         studioState
 	feedbackGlass [4]fieldGlass
 	setup         int
+	modal         modalTransition
 	guideBar      navDock
 	startupDone   atomic.Bool
 	previewEffect func(int, bool)
@@ -173,13 +191,17 @@ type UI struct {
 	cfgComp    bool // the last frame was composed by the config window
 	cursorKind int  // a resize edge under the pointer: 1 left-right, 2 up-down, 3 and 4 the diagonals
 	// paint tracking
-	items     []item
-	prevItems map[string]item
-	full      bool
-	staticGen uint64
-	rec       bool
-	changed   bool
-	busy      bool
+	flatRows                      bool
+	settingsView                  rect
+	settingsStart, settingsEnd    int
+	settingsOffset, paintedOffset int
+	items                         []item
+	prevItems                     map[string]item
+	full                          bool
+	staticGen                     uint64
+	rec                           bool
+	changed                       bool
+	busy                          bool
 	// state
 	anim                     map[string]float64
 	animF                    map[string]uint64 // the frame each eased value last moved in (several layout passes per frame move it once)
@@ -239,6 +261,10 @@ type UI struct {
 	ctrlHeld                 func() bool // (Windows) Ctrl is down and the window is in front
 	grab                     bool        // drawGlass hands its piece back instead of drawing it
 	grabbed, reuseGlass      *glassPiece
+	popPass                  bool    // composePopup is drawing the menu's layer
+	trimmed                  bool    // idleTrim488 has run for this still spell
+	popShown                 rect    // where the menu was last laid over the shown frame
+	popKey                   uint64  // its opacity, scale and place then
 	gsq                      rect    // a squished button: its full box (the glass is cached at that size)
 	glassDY                  float64 // inside a scroll area: its offset (glass is cached by where it sits in the content)
 	wipe                     *wipeFx
@@ -309,6 +335,9 @@ func (u *UI) save() { saveSettings(u.settingsSnapshot()) }
 func (u *UI) settingsSnapshot() Settings {
 	u.stashGlass() // (the glass being edited belongs to this theme, or to every theme)
 	s := u.set
+	s.PastFolders = append([]string(nil), s.PastFolders...)
+	s.Profiles = append([]gameProfile(nil), s.Profiles...)
+	s.Gains = append([]deviceGain(nil), s.Gains...)
 	s.Custom = append([]CustomTheme(nil), u.set.Custom...)
 	s.ThemeGlass = map[string]GlassSettings{}
 	for k, v := range u.set.ThemeGlass {
@@ -320,6 +349,18 @@ func (u *UI) settingsSnapshot() Settings {
 // ---- the frame
 // frame: input -> layout -> repaint what changed. Returns the parts of the window to show (nil: nothing changed).
 func (u *UI) frame(c *mCanvas, dt float64) []rect {
+	d := u.frameBase(c, dt)
+	if d == nil && u.pop == nil && u.popShown.w == 0 {
+		return nil
+	}
+	if len(d) == 1 && d[0].w >= float64(u.W) && d[0].h >= float64(u.H) {
+		u.popShown, u.popKey = rect{}, 0 // (the whole page was just shown: the menu goes on afresh)
+	}
+	return u.composePopup(c, d)
+}
+
+func (u *UI) frameBase(c *mCanvas, dt float64) []rect {
+	u.ui.watchTick()
 	u.eng.links.mu.Lock()
 	if msg := u.eng.links.notice; msg != "" {
 		u.say(msg)
@@ -346,6 +387,7 @@ func (u *UI) frame(c *mCanvas, dt float64) []rect {
 			buf = make([]byte, c.W*c.H*4)
 		}
 		u.back = newCanvas(c.W, c.H, buf)
+		u.modal = modalTransition{}
 		u.guideBar.ready = false
 		u.pfx, u.wipe = nil, nil // a resize ends a transition at once
 	}
@@ -371,11 +413,22 @@ func (u *UI) frame(c *mCanvas, dt float64) []rect {
 		u.changed = false
 		u.layout(c)
 	}
+	u.prepareModal()
 	dirty := u.paint(c)
 	if !u.busy && len(dirty) == 0 && u.pfx == nil && u.wipe == nil && u.intro == nil && time.Since(u.lastInput) > 700*time.Millisecond {
 		u.warmUp()
 	}
 	all := []rect{{0, 0, float64(u.W), float64(u.H)}}
+	if u.modal.animating {
+		// Give dialogs priority over any entrance already in flight.
+		if !u.modal.closing {
+			u.intro = nil
+			u.pfx = nil
+		}
+		if u.composeModal(win, len(dirty) != 0) {
+			return all
+		}
+	}
 	if u.cfgComp && (u.wipe != nil || u.pfx != nil || u.intro != nil || u.fxEnd) && u.ui.cfg != nil {
 		u.ui.cfg.lastComposeOK = false
 	}
@@ -440,10 +493,12 @@ func (u *UI) copyRegions(win, c *mCanvas, dirty []rect) {
 }
 
 func (u *UI) layout(c *mCanvas) {
+	u.modal.next = modalBounds{}
 	u.rec = true
 	c.NoDraw = true
 	c.resetClip()
 	u.hclip, u.glassDY = nil, 0 // (a draw that stopped part way - a recovered panic - can't leave hits clipped)
+	u.settingsView = rect{}
 	u.items = u.items[:0]
 	u.opaque = u.opaque[:0]
 	u.hits = u.hits[:0]
@@ -486,8 +541,78 @@ func (u *UI) layout(c *mCanvas) {
 	}
 }
 
+// Slide already composited rows only over a vertically invariant background.
+// Live backdrops, overlays and transitions always take the normal render path.
+func (u *UI) shiftSettings(c *mCanvas) (rect, rect) {
+	r := u.settingsView
+	dy := u.paintedOffset - u.settingsOffset
+	if !u.flatRows || dy == 0 || r.w <= 0 || u.full || u.resizing || len(u.redo) > 0 ||
+		u.pfx != nil || u.wipe != nil || u.intro != nil || u.setup != 0 || u.dialog != nil ||
+		u.pop != nil || u.picker != nil || u.ui.cfgOpen() || u.ui.askLive || u.toastT > 0 ||
+		u.tipID != "" && time.Since(u.tipStart) > 600*time.Millisecond || len(u.items) != len(u.prevItems) {
+		return rect{}, rect{}
+	}
+	half := math.Min(r.w/2, 386*u.s)
+	r.x, r.w = r.cx()-half, 2*half
+	x0, x1 := int(math.Floor(r.x)), int(math.Ceil(r.x+r.w))
+	y0, y1 := int(math.Floor(r.y)), int(math.Ceil(r.y+r.h))
+	if x0 < 0 || x1 > c.W || y0 < 0 || y1 > c.H || max(dy, -dy) >= y1-y0 {
+		return rect{}, rect{}
+	}
+	for i, it := range u.items {
+		p, ok := u.prevItems[it.id]
+		if !ok {
+			return rect{}, rect{}
+		}
+		if i < u.settingsStart || i >= u.settingsEnd {
+			if it.id != "hdr:buf" && (it.r.inter(r) || p.r.inter(r)) {
+				return rect{}, rect{}
+			}
+		} else if math.Abs(p.r.y+float64(dy)-it.r.y) > .001 {
+			return rect{}, rect{}
+		}
+	}
+	stride := c.W * 4
+	lo, hi := y0+max(0, dy), y1+min(0, dy)
+	for n := 0; n < hi-lo; n++ {
+		y := lo + n
+		if dy > 0 {
+			y = hi - 1 - n
+		}
+		off := y * stride
+		copy(c.Pix[off+x0*4:off+x1*4], c.Pix[off-dy*stride+x0*4:off-dy*stride+x1*4])
+	}
+	for _, it := range u.items[u.settingsStart:u.settingsEnd] {
+		p := u.prevItems[it.id]
+		p.r.y = it.r.y
+		u.prevItems[it.id] = p
+	}
+	edge := rect{r.x, float64(hi), r.w, float64(y1 - hi)}
+	if dy > 0 {
+		edge.y, edge.h = float64(y0), float64(dy)
+	}
+	return rect{float64(x0), float64(lo), float64(x1 - x0), float64(hi - lo)}, edge
+}
+
 func (u *UI) paint(c *mCanvas) []rect {
+	moved, edge := u.shiftSettings(c)
+	u.paintedOffset = u.settingsOffset
 	dirty := u.redo
+	if moved.w > 0 {
+		dirty = append(dirty, edge)
+		// Repaint the opposite boundary too. Clipped controls sample a changing lens margin.
+		y := moved.y
+		if edge.y < moved.y {
+			y += moved.h - 24*u.s
+		}
+		margin := rect{moved.x, y, moved.w, 24 * u.s}
+		for _, it := range u.items[u.settingsStart:u.settingsEnd] {
+			if it.liveField && it.r.inter(margin) {
+				dirty = append(dirty, it.r)
+				break
+			}
+		}
+	}
 	u.redo = nil
 	seen := make(map[string]bool, len(u.items))
 	if !u.full {
@@ -573,6 +698,9 @@ func (u *UI) paint(c *mCanvas) []rect {
 		c.resetClip()
 		shown = append(shown, r)
 	}
+	if moved.w > 0 {
+		shown = append(shown, moved)
+	}
 	return shown
 }
 
@@ -599,6 +727,8 @@ func (u *UI) ensureBG() {
 		wblur = 0
 	}
 	u.bg = paintBackdrop(u.W, u.H, grain, g.Dim, tint, g.TintAmt, u.bg, loadWall(g.Wallpaper), wblur)
+	stride := u.W * 4
+	u.flatRows = bytes.Equal(u.bg[stride:], u.bg[:len(u.bg)-stride])
 	u.bgW, u.bgH, u.bgKey = u.W, u.H, key
 	u.full = true
 	u.staticGen++
@@ -819,6 +949,12 @@ func (u *UI) handle(e event) {
 			u.closePopup()
 			return
 		}
+		if u.tools.libraryEditor {
+			if e.vk == 0x1B {
+				u.closeGameEditor()
+			}
+			return
+		}
 		if u.ui.cfgKey(e) {
 			return
 		}
@@ -944,6 +1080,24 @@ func (u *UI) wrap(text string, px, w float64, bold bool) []string {
 				line = wd
 			} else {
 				line = t
+			}
+			// A path or long device name may have no spaces. Keep it inside its card.
+			if w > 0 && u.tw(line, px, bold) > w {
+				runes := []rune(line)
+				for len(runes) > 1 && u.tw(string(runes), px, bold) > w {
+					lo, hi := 1, len(runes)
+					for lo+1 < hi {
+						mid := (lo + hi) / 2
+						if u.tw(string(runes[:mid]), px, bold) <= w {
+							lo = mid
+						} else {
+							hi = mid
+						}
+					}
+					out = append(out, string(runes[:lo]))
+					runes = runes[lo:]
+				}
+				line = string(runes)
 			}
 		}
 		out = append(out, line)
@@ -1226,6 +1380,9 @@ func (u *UI) dropdownField(c *mCanvas, live *fieldGlass, id string, r rect, opts
 	}
 	oldLabel := u.strs[id+"#old"]
 	u.markGlass(id, r, newH().s(label, oldLabel).f(hv, r.w, b2f(enabled), b2f(open), tx).h)
+	if u.rec && live != nil {
+		u.items[len(u.items)-1].liveField = true
+	}
 	u.addHit(id, r, enabled, tip)
 	if enabled && u.clicked == id {
 		if open {
@@ -1269,7 +1426,7 @@ func (u *UI) floatTint() mCol {
 	return withA(c8(255, 255, 255, 255), math.Max(.02, u.gv.fill))
 }
 
-// openPopup: shows a menu (it fades in 8 px down over 220 ms, and a ripple spreads from the pointer)
+// openPopup shows a menu with the floating window transition.
 func (u *UI) openPopup(p *popup) {
 	p.t0, p.fire, p.hov, p.clickRow = u.t, -1, map[int]float64{}, -1
 	if p.speed <= 0 {
@@ -1307,7 +1464,8 @@ func (u *UI) closePopup() {
 
 func (u *UI) popOpacity(p *popup) float64 {
 	k := math.Max(speedOf(u.set.Glass.Motion), 1e-6)
-	return easeOutCubic((u.t - p.t0) / (.22 * k))
+	op, _, _, _ := panelMotion(u.t-p.t0, k, u.s, false)
+	return op
 }
 
 // Compare the sampled pixels on every repaint, including entrance and exit.
@@ -1363,13 +1521,11 @@ func (u *UI) drawPopup(c *mCanvas) {
 		k = 1e-6
 	}
 	// where it stands: opening, closing, or waiting to act on a pick
-	op := u.popOpacity(p)
-	dy := -8 * s * (1 - op)
+	op, sc, dy, done := panelMotion(u.t-p.t0, k, s, false)
 	if p.closing {
-		dur := math.Max(.07, .22*math.Max(p.cop, .25)) * k
-		v := easeOutCubic((u.t - p.ct0) / dur)
-		op, dy = p.cop*(1-v), -8*s*p.cop*v
-		if v >= 1 {
+		op, sc, dy, done = panelMotion(u.t-p.ct0, k, s, true)
+		op *= p.cop
+		if done {
 			if u.rec {
 				u.pop = nil
 				u.changed = true
@@ -1381,9 +1537,8 @@ func (u *UI) drawPopup(c *mCanvas) {
 		wait, fade := .26/p.speed*k, .15/p.speed*k
 		el := u.t - p.ft0
 		if el > wait {
-			v := easeOutCubic((el - wait) / fade)
-			op = 1 - v
-			if v >= 1 {
+			op, sc, dy, done = panelMotion((el-wait)/fade*.18, 1, s, true)
+			if done {
 				if u.rec {
 					f, i := p.pick, p.fire
 					u.pop = nil
@@ -1395,9 +1550,8 @@ func (u *UI) drawPopup(c *mCanvas) {
 				return
 			}
 		}
-		dy = 0
 	}
-	if op < 1 || p.fire >= 0 || p.closing {
+	if !done || p.fire >= 0 || p.closing {
 		u.busy = true
 	}
 	rowH := 32 * s
@@ -1431,8 +1585,11 @@ func (u *UI) drawPopup(c *mCanvas) {
 	}
 	x, y = math.Max(8*s, x), math.Max(8*s, y)
 	box := rect{x, y, w, h}
-	p.box = box
-	p.box.y += dy
+	transform := func(r rect) rect {
+		return rect{box.cx() + (r.x-box.cx())*sc, box.cy() + (r.y-box.cy())*sc + dy, r.w * sc, r.h * sc}
+	}
+	px, py := box.cx()+(u.mx-box.cx())/sc, box.cy()+(u.my-dy-box.cy())/sc
+	p.box = transform(box)
 	if !p.started { // the entrance ripple, from the pointer (kept inside the menu)
 		p.started = true
 		p.scrollPos = clampF(p.scroll, 0, float64(n-vis))
@@ -1450,7 +1607,7 @@ func (u *UI) drawPopup(c *mCanvas) {
 		limit := float64(n - vis)
 		if interactive {
 			barHeat = u.ease("pop:scroll#hover", b2f(u.hovered("pop:scroll") || u.pressed("pop:scroll")), 24)
-			pointer := u.my - dy - rail.y
+			pointer := py - rail.y
 			down := u.pressedNow("pop:scroll")
 			if down {
 				p.thumbGrab = pointer - travel*p.scrollPos/limit
@@ -1486,7 +1643,7 @@ func (u *UI) drawPopup(c *mCanvas) {
 		u.animF["pop#hov"] = u.frameNo
 		a := 1 - math.Exp(-math.Min(.05, u.dt)*18)
 		for i := start; i < end; i++ {
-			tg := b2f(interactive && !u.pressed("pop:scroll") && viewport.has(u.mx, u.my-dy) && rowR(i).has(u.mx, u.my-dy))
+			tg := b2f(interactive && !u.pressed("pop:scroll") && viewport.has(px, py) && rowR(i).has(px, py))
 			v := p.hov[i] + (tg-p.hov[i])*a
 			if math.Abs(tg-v) < .004 {
 				v = tg
@@ -1498,7 +1655,7 @@ func (u *UI) drawPopup(c *mCanvas) {
 		}
 	}
 	m := 10 * s
-	hh := newH().f(op, dy, p.scrollPos*rowH, float64(n), w, barHeat)
+	hh := newH().f(p.scrollPos*rowH, float64(n), w, barHeat, x, y, h) // (not op, scale or lift: those are composed)
 	for i := start; i < end; i++ {
 		hh.f(p.hov[i] * 100)
 	}
@@ -1506,15 +1663,11 @@ func (u *UI) drawPopup(c *mCanvas) {
 	p.click.hash(u, hh)
 	samplePad := glassReadPad(14*s*1.15*u.gv.lensK, u.gv.blur*s)
 	margin := math.Max(m, float64(samplePad)) + 1
-	bounds := rect{x - margin, y - margin - 8*s, w + 2*margin, h + 2*margin + 16*s}
-	if u.rec {
-		// A change anywhere in the sample region repaints the whole menu.
-		u.items = append(u.items, item{id: "pop", r: bounds, h: hh.h, glass: true})
-	}
+	bounds := rect{x - margin, y - margin - 8*s, w + 2*margin, h + 2*margin + 24*s}
+	_ = bounds
 	u.addHit("pop:box", p.box, false, "")
 	if interactive && n > vis {
-		hit := rail
-		hit.y += dy
+		hit := transform(rail)
 		u.addHit("pop:scroll", hit, true, "")
 	}
 
@@ -1522,12 +1675,11 @@ func (u *UI) drawPopup(c *mCanvas) {
 		for i := start; i < end; i++ {
 			id := "pop:" + itoa(i)
 			rr := clipRect(rowR(i), viewport)
-			rr.y += dy
-			u.addHit(id, rr, true, "")
+			u.addHit(id, transform(rr), true, "")
 			if u.pressedNow(id) {
 				p.scroll, p.scrollFrom = p.scrollPos, p.scrollPos
 				p.clickRow = i
-				p.click.trigger(u.mx, u.my, u.t)
+				p.click.trigger(px, py, u.t)
 			}
 			// (not in its first quarter second: a quick second click on the button - or one that bounced - landed on whatever
 			// row opened under the pointer and picked it, the last one, without being meant)
@@ -1538,11 +1690,16 @@ func (u *UI) drawPopup(c *mCanvas) {
 	}
 	p.intro.live(u)
 	p.click.live(u)
-	if c.NoDraw || op <= .003 || !bounds.inter(rect{float64(c.clip[0]), float64(c.clip[1]), float64(c.clip[2] - c.clip[0]), float64(c.clip[3] - c.clip[1])}) {
+	LW, LH := int(math.Ceil(w+2*m)), int(math.Ceil(h+2*m))
+	if u.rec {
+		p.cOp, p.cSc, p.cDy, p.cBox = op, sc, dy, box
+		p.lx, p.ly, p.lw, p.lh = int(math.Floor(x-m)), int(math.Floor(y-m)), LW, LH
+		p.lHash = hh.h
+	}
+	// drawn only by composePopup, into the menu's own layer (never during the page's repaint)
+	if c.NoDraw || !u.popPass || op <= .003 {
 		return
 	}
-	// the menu in a layer of its own, then laid over the window at its opacity
-	LW, LH := int(math.Ceil(w+2*m)), int(math.Ceil(h+2*m))
 	if cap(p.layer) < LW*LH*4 {
 		p.layer = make([]byte, LW*LH*4)
 	}
@@ -1555,10 +1712,22 @@ func (u *UI) drawPopup(c *mCanvas) {
 	body := roundRect(x, y, w, h, 16*s)
 	// Sample the frame at the menu's animated location. Only static
 	// decoration is independent of the pixels behind the glass.
+	// (sampled at rest: the entrance doesn't re-blur every frame; a moving page behind refreshes it at most 10x a second)
 	sample := box
-	sample.y += math.Round(dy)
 	changed := p.backdropChanged(c, sample, samplePad)
 	rebuild := p.surfaceBox != box || p.surfaceGen != u.staticGen || p.surfaceScale != s || len(p.surface) != len(p.layer)
+	if changed && !rebuild && u.t-p.glassT < .1 {
+		changed = false
+		p.backdrop = nil // (compared afresh next frame)
+		u.busy = true
+	}
+	if !rebuild && !changed && p.layerOK && p.drawnHash == p.lHash {
+		return // the layer already shows this
+	}
+	p.drawnHash, p.layerOK = p.lHash, true
+	if rebuild || changed {
+		p.glassT = u.t
+	}
 	if rebuild {
 		p.lens = nil
 		clear(p.layer)
@@ -1623,12 +1792,70 @@ func (u *UI) drawPopup(c *mCanvas) {
 		rrFill(lc, rail.cx()-2*s, rail.y, 4*s, rail.h, 2*s, ink(35), nil, 0)
 		rrFill(lc, thumb.x, thumb.y, thumb.w, thumb.h, thumb.w/2, withA(textC(), .55+.3*barHeat), nil, 0)
 	}
-	offset := math.Floor(dy)
-	q := glassPiece{int(ox), int(oy + offset), LW, LH, p.layer}
-	old := c.Alpha
-	c.Alpha = old * op
-	blitPieceY(c, &q, uint32((dy-offset)*256+.5))
-	c.Alpha = old
+}
+
+// composePopup lays the menu's cached layer over the shown frame at this frame's opacity, scale and lift - the
+// CPU stand-in for a GPU-composited layer: opening, closing, hover and ripples never repaint the page underneath,
+// whatever the menu's size or what else is animating.
+func (u *UI) composePopup(win *mCanvas, dirty []rect) []rect {
+	p := u.pop
+	last := u.popShown
+	if p == nil || p.cOp <= .003 || u.warming || len(p.layer) == 0 && p.lw == 0 {
+		if last.w > 0 {
+			u.popShown = rect{}
+			u.copyRegions(win, u.back, []rect{last})
+			dirty = append(dirty, last)
+		}
+		return dirty
+	}
+	c := u.back
+	c.resetClip()
+	pc := u.paintClip
+	u.paintClip = c.clip
+	u.popPass = true
+	drawn := p.drawnHash
+	u.drawPopup(c)
+	u.popPass = false
+	u.paintClip = pc
+	if !p.layerOK || len(p.layer) != p.lw*p.lh*4 {
+		return dirty
+	}
+	sc, dy, b := p.cSc, p.cDy, p.cBox
+	var next rect
+	if math.Abs(sc-1) > .0001 {
+		next = rect{b.cx() + (float64(p.lx)-b.cx())*sc, b.cy() + (float64(p.ly)-b.cy())*sc + dy, float64(p.lw) * sc, float64(p.lh) * sc}
+	} else {
+		next = rect{float64(p.lx), float64(p.ly) + math.Floor(dy), float64(p.lw), float64(p.lh) + 1}
+	}
+	key := newH().f(p.cOp, sc, dy, next.x, next.y).h
+	touched := drawn != p.drawnHash || key != u.popKey || last.w == 0
+	for _, d := range dirty {
+		touched = touched || d.inter(last) || d.inter(next)
+	}
+	if !touched {
+		return dirty
+	}
+	u.popKey = key
+	area := clipRect(rect{math.Floor(next.x - 2), math.Floor(next.y - 2), math.Ceil(next.w + 4), math.Ceil(next.h + 4)}, rect{0, 0, float64(u.W), float64(u.H)})
+	if last.w > 0 {
+		u.copyRegions(win, u.back, []rect{last})
+	}
+	u.copyRegions(win, u.back, []rect{area})
+	win.resetClip()
+	q := glassPiece{p.lx, p.ly + int(math.Floor(dy)), p.lw, p.lh, p.layer}
+	old := win.Alpha
+	if math.Abs(sc-1) > .0001 {
+		blitScaledFast(win, &q, next.x, next.y, next.w, next.h, old*p.cOp)
+	} else {
+		win.Alpha = old * p.cOp
+		blitPieceY(win, &q, uint32((dy-math.Floor(dy))*256+.5))
+		win.Alpha = old
+	}
+	u.popShown = area
+	if last.w > 0 {
+		dirty = append(dirty, last)
+	}
+	return append(dirty, area)
 }
 
 // slider: a track with a glass knob; onChange while dragging
@@ -1924,15 +2151,27 @@ func (u *UI) scrollArea(c *mCanvas, id string, r rect, draw func(c *mCanvas, oy 
 	if u.rec && u.animF["sc:"+id] != u.frameNo { // critically damped: follows the wheel at the display's rate, never overshoots
 		u.animF["sc:"+id] = u.frameNo
 		k := speedOf(u.set.Glass.Motion)
-		if sc.drag {
-			sc.pos = sc.target
-		} else if k <= 0.001 {
-			sc.pos = sc.target
+		if sc.drag || k <= .001 {
+			sc.pos, sc.v = sc.target, 0
 		} else {
-			w := 22.0 / k
-			a := w*w*(sc.target-sc.pos) - 2*w*sc.v
-			sc.v += a * u.dt
-			sc.pos += sc.v * u.dt
+			// Exact critically damped solution, independent of the refresh interval.
+			w := 26.0 / k
+			delta := sc.pos - sc.target
+			dt := u.dt
+			// An idle window may have slept for several refreshes before the first wheel event.
+			if sc.v == 0 && u.ev != nil && u.ev.k == evWheel {
+				dt = math.Min(dt, 1.0/360)
+			}
+			step := (sc.v + w*delta) * dt
+			decay := math.Exp(-w * dt)
+			sc.pos = sc.target + (delta+step)*decay
+			sc.v = (sc.v - w*step) * decay
+			if sc.pos < 0 || sc.pos > sc.max {
+				sc.pos, sc.v = clampF(sc.pos, 0, sc.max), 0
+			}
+			if (sc.pos-sc.target)*delta <= 0 {
+				sc.pos, sc.v = sc.target, 0
+			}
 			if math.Abs(sc.target-sc.pos) < .3 && math.Abs(sc.v) < 5 {
 				sc.pos, sc.v = sc.target, 0
 			} else {
@@ -1952,7 +2191,11 @@ func (u *UI) scrollArea(c *mCanvas, id string, r rect, draw func(c *mCanvas, oy 
 		}
 		u.hclip = &hc
 		u.glassDY = ogd + math.Round(sc.pos)
+		start := len(u.items)
 		ch := draw(c, -math.Round(sc.pos))
+		if u.rec && id == "settings" {
+			u.settingsView, u.settingsStart, u.settingsEnd, u.settingsOffset = hc, start, len(u.items), int(math.Round(sc.pos))
+		}
 		u.hclip, u.glassDY = oh, ogd
 		if u.rec {
 			sc.max = math.Max(0, ch-r.h)
@@ -1995,9 +2238,12 @@ func (u *UI) drawOverlays(c *mCanvas) {
 	if u.setup > 0 && !u.warming {
 		u.drawSetup(c)
 	}
+	if u.tools.libraryEditor && !u.warming {
+		u.drawLibraryEditor(c)
+	}
 	u.drawPopup(c)
 	u.drawPicker(c)
-	if u.rec && !u.warming && u.setup == 0 && !u.ui.askLive && !u.down && u.picker == nil && u.pop == nil && !u.ui.cfgOpen() {
+	if u.rec && !u.warming && !u.tools.libraryEditor && u.setup == 0 && !u.ui.askLive && !u.down && u.picker == nil && u.pop == nil && !u.ui.cfgOpen() {
 		// A file action already has a selection. An editor that took focus
 		// while the engine was responding must not strand its confirmation.
 		if u.dialog == nil || u.dialog.token != "" {
@@ -2361,81 +2607,83 @@ func (u *UI) composeWipe(win *mCanvas) {
 	}
 	W, H := u.W, u.H
 	const shade, glow, sheenW = 120.0, 190.0, 540.0
-	// per pixel: which picture, then the light (screen-blended on dark themes)
-	parallelRows(0, H, func(ya, yb int) {
-		for y := ya; y < yb; y++ {
-			o := y * W * 4
-			row, oldR, newR := win.Pix[o:o+W*4], w.old[o:o+W*4], u.back.Pix[o:o+W*4]
-			xe := (s - float64(y)*w.ny) / w.nx // where the edge crosses this row
-			xi := clampI(int(math.Floor(xe)), 0, W)
-			if w.nx > 0 {
-				copy(row[:xi*4], newR[:xi*4])
-				copy(row[xi*4:], oldR[xi*4:])
-			} else {
-				copy(row[:xi*4], oldR[:xi*4])
-				copy(row[xi*4:], newR[xi*4:])
+	if !gpuWipe(win.Pix, w.old, u.back.Pix, W, H, s, w.nx, w.ny, sc, env, kk, w.dark, w.acc, w.core) {
+		// per pixel: which picture, then the light (screen-blended on dark themes)
+		parallelRows(0, H, func(ya, yb int) {
+			for y := ya; y < yb; y++ {
+				o := y * W * 4
+				row, oldR, newR := win.Pix[o:o+W*4], w.old[o:o+W*4], u.back.Pix[o:o+W*4]
+				xe := (s - float64(y)*w.ny) / w.nx // where the edge crosses this row
+				xi := clampI(int(math.Floor(xe)), 0, W)
+				if w.nx > 0 {
+					copy(row[:xi*4], newR[:xi*4])
+					copy(row[xi*4:], oldR[xi*4:])
+				} else {
+					copy(row[:xi*4], oldR[:xi*4])
+					copy(row[xi*4:], newR[xi*4:])
+				}
+				if env <= .002 {
+					continue
+				}
+				// the band of light around the edge on this row
+				xa := (s - sheenW*sc - float64(y)*w.ny) / w.nx
+				xb := (s + shade*sc - float64(y)*w.ny) / w.nx
+				if xa > xb {
+					xa, xb = xb, xa
+				}
+				for x := max(0, int(xa)); x < min(W, int(xb)+2); x++ {
+					d := (float64(x)+.5)*w.nx + (float64(y)+.5)*w.ny - s // + ahead (old), - behind (new)
+					i := x * 4
+					b, g, r := float64(row[i]), float64(row[i+1]), float64(row[i+2])
+					over := func(col mCol, a float64) {
+						if a <= 0 {
+							return
+						}
+						b, g, r = b+(col.B-b)*a, g+(col.G-g)*a, r+(col.R-r)*a
+					}
+					light := func(col mCol, a float64) {
+						if a <= 0 {
+							return
+						}
+						if w.dark { // screen
+							b, g, r = b+a*col.B*(1-b/255), g+a*col.G*(1-g/255), r+a*col.R*(1-r/255)
+						} else {
+							over(col, a)
+						}
+					}
+					if d >= 0 && d < shade*sc {
+						over(c8(0, 0, 0, 255), 64./255*env*(1-d/(shade*sc)))
+					}
+					if d < -glow*.3*sc && d > -sheenW*sc { // sheen: 0 ... 20 at .78 ... 0
+						q := (d + sheenW*sc) / ((sheenW - glow*.3) * sc)
+						a := 0.0
+						if q < .78 {
+							a = q / .78
+						} else {
+							a = 1 - (q-.78)/.22
+						}
+						light(c8(255, 255, 255, 255), 20./255*env*kk*a)
+					}
+					if d < 0 && d > -glow*sc { // accent glow: 0 ... 52 at .62 ... 128 at the edge
+						q := (d + glow*sc) / (glow * sc)
+						a := 0.0
+						if q < .62 {
+							a = 52 * q / .62
+						} else {
+							a = 52 + (128-52)*(q-.62)/.38
+						}
+						light(w.acc, a/255*env*kk)
+					}
+					ad := math.Abs(d)
+					if ad < 3*sc+1 { // the edge: a soft accent line with a fine bright core
+						over(w.acc, 120./255*env*clampF(3*sc+.5-ad, 0, 1))
+						over(w.core, 235./255*env*clampF(.75*sc+.5-ad, 0, 1))
+					}
+					row[i], row[i+1], row[i+2] = byte(clampF(b, 0, 255)), byte(clampF(g, 0, 255)), byte(clampF(r, 0, 255))
+				}
 			}
-			if env <= .002 {
-				continue
-			}
-			// the band of light around the edge on this row
-			xa := (s - sheenW*sc - float64(y)*w.ny) / w.nx
-			xb := (s + shade*sc - float64(y)*w.ny) / w.nx
-			if xa > xb {
-				xa, xb = xb, xa
-			}
-			for x := max(0, int(xa)); x < min(W, int(xb)+2); x++ {
-				d := (float64(x)+.5)*w.nx + (float64(y)+.5)*w.ny - s // + ahead (old), - behind (new)
-				i := x * 4
-				b, g, r := float64(row[i]), float64(row[i+1]), float64(row[i+2])
-				over := func(col mCol, a float64) {
-					if a <= 0 {
-						return
-					}
-					b, g, r = b+(col.B-b)*a, g+(col.G-g)*a, r+(col.R-r)*a
-				}
-				light := func(col mCol, a float64) {
-					if a <= 0 {
-						return
-					}
-					if w.dark { // screen
-						b, g, r = b+a*col.B*(1-b/255), g+a*col.G*(1-g/255), r+a*col.R*(1-r/255)
-					} else {
-						over(col, a)
-					}
-				}
-				if d >= 0 && d < shade*sc {
-					over(c8(0, 0, 0, 255), 64./255*env*(1-d/(shade*sc)))
-				}
-				if d < -glow*.3*sc && d > -sheenW*sc { // sheen: 0 ... 20 at .78 ... 0
-					q := (d + sheenW*sc) / ((sheenW - glow*.3) * sc)
-					a := 0.0
-					if q < .78 {
-						a = q / .78
-					} else {
-						a = 1 - (q-.78)/.22
-					}
-					light(c8(255, 255, 255, 255), 20./255*env*kk*a)
-				}
-				if d < 0 && d > -glow*sc { // accent glow: 0 ... 52 at .62 ... 128 at the edge
-					q := (d + glow*sc) / (glow * sc)
-					a := 0.0
-					if q < .62 {
-						a = 52 * q / .62
-					} else {
-						a = 52 + (128-52)*(q-.62)/.38
-					}
-					light(w.acc, a/255*env*kk)
-				}
-				ad := math.Abs(d)
-				if ad < 3*sc+1 { // the edge: a soft accent line with a fine bright core
-					over(w.acc, 120./255*env*clampF(3*sc+.5-ad, 0, 1))
-					over(w.core, 235./255*env*clampF(.75*sc+.5-ad, 0, 1))
-				}
-				row[i], row[i+1], row[i+2] = byte(clampF(b, 0, 255)), byte(clampF(g, 0, 255)), byte(clampF(r, 0, 255))
-			}
-		}
-	})
+		})
+	}
 	// sparks: born on the edge, drifting back into the new theme as they fade
 	if env > .002 {
 		dx, dy := -w.ny, w.nx
@@ -2460,6 +2708,47 @@ func (u *UI) composeWipe(win *mCanvas) {
 			win.fill([][]mPt{circlePoly(x, y, r)}, solid(withA(w.core, 235./255*al)))
 		}
 	}
+}
+
+// Drop only derived surfaces. The next frame rebuilds from app and engine state.
+// idleTrim488: 5 s with nothing moving and no input - the scratch buffers only drawing new glass or warming pages use
+// are let go and the memory goes back to Windows (once per still spell; nothing on screen changes)
+func (u *UI) idleTrim488() {
+	if u.busy || u.pop != nil || u.pfx != nil || u.wipe != nil || u.intro != nil || time.Since(u.lastInput) < 5*time.Second {
+		u.trimmed = false
+		return
+	}
+	if u.trimmed {
+		return
+	}
+	u.trimmed = true
+	if u.warm != nil { // (pages not warmed yet keep their scratch canvas)
+		all := true
+		key := T.key + "|" + itoa(u.W) + "x" + itoa(u.H) + "|" + ftoa(u.s) + "|" + itoa(int(u.staticGen))
+		for p := 0; p < numPages; p++ {
+			all = all && (p == u.page || u.warm[key+"|p"+itoa(p)])
+		}
+		if all {
+			u.scratch = nil
+		}
+	}
+	scrSharp, scrFrost, scrTmp, scrCols = nil, nil, nil, nil
+	go debug.FreeOSMemory()
+}
+
+func (u *UI) releaseDrawing() {
+	u.modal = modalTransition{}
+	u.bg, u.win, u.back, u.scratch = nil, nil, nil, nil
+	u.feedbackGlass = [4]fieldGlass{}
+	u.pfx, u.wipe, u.intro = nil, nil, nil
+	u.grabbed, u.reuseGlass = nil, nil
+	u.full = true
+	releaseGlassGPU()
+	clear(glassCache)
+	clear(glassProgs)
+	clear(layerCache)
+	clear(scaleCache)
+	scrSharp, scrFrost, scrTmp, scrCols = nil, nil, nil, nil
 }
 
 // warmUp: while nothing happens, draw the other pages once off screen, so their cards and glass are ready the
@@ -2503,6 +2792,7 @@ func (u *UI) warmUp() {
 		}
 		return // one page (or part of one) per idle frame
 	}
+	u.scratch = nil
 }
 
 // accFx: the colour of a menu's ripples - the accent, lightened a little so it glows (white stays white)

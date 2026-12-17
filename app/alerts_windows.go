@@ -13,7 +13,7 @@ import (
 var playCue = syscall.NewLazyDLL("winmm.dll").NewProc("PlaySoundW")
 var alertClass bool
 var readAffinity = user32.NewProc("GetWindowDisplayAffinity")
-var audioBank [3][20]struct {
+var audioBank [4][20]struct {
 	once sync.Once
 	data []byte
 }
@@ -27,15 +27,29 @@ func cachedCue(kind, choice int) []byte {
 	return b.data
 }
 
+// One worker replaces the playing sound. Never accumulate pending playback.
+var cueWorker sync.Once
+var latestCue = make(chan [2]int, 1)
+
 func playDefaultCue(kind, choice int) {
 	if !validCue(kind, choice) {
 		return
 	}
-	go func() {
-		wave := cachedCue(kind, choice)
-		playCue.Call(uintptr(unsafe.Pointer(&wave[0])), 0, 6)
-		runtime.KeepAlive(wave)
-	}()
+	cueWorker.Do(func() {
+		go func() {
+			for req := range latestCue {
+				wave := cachedCue(req[0], req[1])
+				// The global audio bank retains the buffer throughout async playback.
+				playCue.Call(uintptr(unsafe.Pointer(&wave[0])), 0, 7)
+				runtime.KeepAlive(wave)
+			}
+		}()
+	})
+	select {
+	case <-latestCue:
+	default:
+	}
+	latestCue <- [2]int{kind, choice}
 }
 func excludeAlert(hwnd uintptr) bool {
 	if ok, _, _ := pSetDispAffinity.Call(hwnd, 0x11); ok == 0 {
@@ -47,26 +61,47 @@ func excludeAlert(hwnd uintptr) bool {
 }
 
 type saveAlerts struct {
-	layer   *trayMenu
-	since   time.Time
-	kind    int
-	left    bool
-	pending int
-	demo    bool
-	base    []byte
-	canvas  *mCanvas
-	still   bool
-	skin    []byte
-	theme   string
-	glass   GlassSettings
-	scale   float64
+	lastClip time.Time
+	layer    *trayMenu
+	since    time.Time
+	kind     int
+	left     bool
+	pending  int
+	demo     bool
+	base     []byte
+	canvas   *mCanvas
+	still    bool
+	skin     []byte
+	theme    string
+	glass    GlassSettings
+	scale    float64
+}
+
+func (a *saveAlerts) allowSound(kind int, demo bool, now time.Time) bool {
+	if demo || kind != 1 {
+		return true
+	}
+	prev := a.lastClip
+	a.lastClip = now
+	return now.Sub(prev) >= 750*time.Millisecond
 }
 
 func (a *saveAlerts) trigger(u *UI, kind int, demo bool) {
-	if kind < 1 || kind > 3 {
+	if kind == 5 || kind == 6 { // 1.48.8: a clip or recording that failed: always shown (even with save popups off), no cue
+		a.pending = kind
+		a.demo = demo
 		return
 	}
-	playDefaultCue(kind, u.set.Sounds[kind-1])
+	if kind < 1 || kind > 4 {
+		return
+	}
+	index := kind - 1
+	if kind == 4 {
+		index = 0
+	}
+	if a.allowSound(index+1, demo, time.Now()) {
+		playDefaultCue(kind, u.set.Sounds[index])
+	}
 	if u.set.ShowSave {
 		a.pending = kind
 		a.demo = demo
@@ -101,10 +136,18 @@ func (a *saveAlerts) start(u *UI) {
 	a.pending = 0
 	pos := clampI(u.set.SavePosition, 0, 5)
 	a.left = pos < 3
-	s := u.s
-	t := &trayMenu{w: int(286 * s), h: int(94 * s), m: int(13 * s)}
 	fg, _, _ := user32.NewProc("GetForegroundWindow").Call()
 	mon, _, _ := user32.NewProc("MonitorFromWindow").Call(fg, 1)
+	s := u.s // 1.48.8: the scale of the monitor it shows on (the window's own monitor may be another)
+	var dx, dy uint32
+	if pGetDpiForMonitor.Find() == nil {
+		if r, _, _ := pGetDpiForMonitor.Call(mon, 0, uintptr(unsafe.Pointer(&dx)), uintptr(unsafe.Pointer(&dy))); r == 0 && dx >= 48 {
+			s = float64(dx) / 96
+		}
+	}
+	defer func(old float64) { u.s = old }(u.s)
+	u.s = s // (its glass and text at that scale; the window's is back right after)
+	t := &trayMenu{s: s, w: int(286 * s), h: int(94 * s), m: int(13 * s)}
 	mi := [10]int32{40}
 	if ok, _, _ := pGetMonitorInfo.Call(mon, uintptr(unsafe.Pointer(&mi))); ok == 0 {
 		return
@@ -152,7 +195,7 @@ func (a *saveAlerts) start(u *UI) {
 		label += "   /   PREVIEW"
 	}
 	u.textAt(c, 76*s, 36*s, label, 10, muted(), true)
-	u.textAt(c, 76*s, 56*s, eventNames[a.kind-1], 15, textC(), true)
+	u.textAt(c, 76*s, 56*s, alertLabel(a.kind), 15, textC(), true)
 	a.since = time.Now()
 }
 
@@ -194,6 +237,10 @@ func drawSignal(c *mCanvas, s, sec float64, kind int, accent mCol) {
 		col = c8(255, 62, 78, 255)
 		strength = 1 - easeOutCubic(clampF((sec-.30)/.47, 0, 1))
 	}
+	if kind >= 5 { // a failure: a steady red dot
+		col = c8(255, 62, 78, 255)
+		strength = fade
+	}
 	drawGlyph(c, "capture", x, y, (38-6*fade)*s, withA(accent, .94), s)
 	if strength > .005 {
 		c.dot(x, y, (10+strength*2)*s, withA(col, .14*strength))
@@ -206,7 +253,7 @@ func drawSignal(c *mCanvas, s, sec float64, kind int, accent mCol) {
 	}
 }
 func (a *saveAlerts) tick(u *UI) bool {
-	if !u.set.ShowSave {
+	if !u.set.ShowSave && a.pending < 5 && (a.layer == nil || a.kind < 5) {
 		a.pending = 0
 		if a.layer != nil {
 			a.close()

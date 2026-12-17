@@ -462,7 +462,11 @@ func (u *UI) beginPageFx() {
 	if u.page == pageRecording {
 		p.stagger = 70
 	}
-	p.top, p.bt = int(60*u.s), u.H-int(30*u.s)
+	p.top, p.bt = int(60*u.s), u.H
+	// A hidden footer gives the preview these rows. Fade them with the page.
+	if u.statusVisible() {
+		p.bt -= int(30 * u.s)
+	}
 	p.t0 = u.t
 	W := u.W
 	if cap(p.mask) >= W*u.H {

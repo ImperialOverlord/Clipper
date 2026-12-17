@@ -492,7 +492,11 @@ func main() {
 			u.mx, u.my = float64(w)/2, 160
 		}
 		if os.Getenv("SECT") != "" && p == pageRecording {
-			st := u.ui.sec("encode")
+			id := os.Getenv("SECT")
+			if len(id) < 3 {
+				id = "encode"
+			}
+			st := u.ui.sec(id)
 			st.open, st.opening, st.anim, st.el = true, false, false, 99999
 		}
 		pix := make([]byte, w*h*4)
@@ -633,7 +637,7 @@ func sample(e *Engine) {
 	ctl(IDC_OPEN, "b", "Show in folder")
 	ctl(IDC_CLIP, "b", "Save clip now")
 	ctl(IDC_CFGSEL, "c", "", "s", 0, "o", []string{"Config 1: 180 fps, 50% shutter", "Config 2", "Config 3"})
-	ctl(IDC_AUTO, "k", "Auto blur (best quality, slow)", "k", 0)
+	ctl(IDC_AUTO, "k", "Smart Blur (best quality, slow)", "k", 0)
 	ctl(IDC_DYNBLUR, "k", "Dynamic config", "k", 1)
 	ctl(IDC_NOWDATE, "k", "Date exports now", "k", 1)
 	ctl(IDC_CAMAUTO, "c", "", "s", 2, "o", []string{"Off", "On", "Auto"})

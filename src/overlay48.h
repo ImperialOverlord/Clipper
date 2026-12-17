@@ -3,9 +3,17 @@ static std::wstring scene48(const std::wstring& path) {
     wchar_t root[32768];
     DWORD n=GetEnvironmentVariableW(L"CLIPPER_SCENES",root,32768);
     if (!n || n>=32768) return {};
-    uint64_t h=14695981039346656037ULL;
-    for (wchar_t c:path) h=(h^uint16_t(c))*1099511628211ULL;
-    return std::wstring(root)+L"\\"+std::to_wstring(h)+L".json";
+    auto file=[&](const std::wstring& key){ uint64_t h=14695981039346656037ULL;
+        for (wchar_t c:key) h=(h^uint16_t(c))*1099511628211ULL;
+        return std::wstring(root)+L"\\"+std::to_wstring(h)+L".json"; };
+    // 1.48.8: by the path as Windows sees it (letter case, \\?\, . and .. don't matter) - the app's sceneFile48 does the same
+    std::wstring p=path.rfind(L"\\\\?\\",0)==0?path.substr(4):path;
+    wchar_t full[32768]; DWORD m=GetFullPathNameW(p.c_str(),32768,full,nullptr);
+    std::wstring key=(m&&m<32768)?std::wstring(full,m):p;
+    CharLowerBuffW(key.data(),(DWORD)key.size());
+    const auto f=file(L"n:"+key), old=file(path);
+    if(GetFileAttributesW(f.c_str())==INVALID_FILE_ATTRIBUTES && GetFileAttributesW(old.c_str())!=INVALID_FILE_ATTRIBUTES) return old;
+    return f;
 }
 static bool compose48(const std::wstring& scene,const std::wstring& video,double start,double mb,bool sequence=false) {
     wchar_t app[32768];

@@ -411,11 +411,20 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 		enc = append(enc, tweakRow{id: "br", glyph: "gauge", label: "Bitrate (Mbps)", ctl: edit(IDC_BR), tip: tip(IDC_BR)})
 	}
 	enc = append(enc, tweakRow{id: "preset", glyph: "bolt", label: "Preset", ctl: combo(IDC_PRESET), tip: tip(IDC_PRESET)},
+		tweakRow{id: "y444", glyph: "sparkle", label: "Full colour (4:4:4)", tip: "Keeps every pixel's colour - sharp coloured text and UI. NVIDIA (GTX 16 / RTX and newer); others record 4:2:0. Blur and exports keep it. Files are larger and some players can't open them.",
+			ctl: func(c *mCanvas, r rect) {
+				if u.toggle(c, "rec:y444", rect{r.x + r.w - 52*s, r.y, 52 * s, r.h}, "", u.set.Yuv444, true, "Record 4:4:4 (applies when the buffer restarts)") {
+					u.set.Yuv444 = !u.set.Yuv444
+					u.save()
+					u.eng.Send("yuv444", itoa(int(b2f(u.set.Yuv444))))
+				}
+			}},
 		tweakRow{id: "afmt", glyph: "music", label: "Audio format", ctl: combo(IDC_AFMT), tip: tip(IDC_AFMT)})
 	keys := []tweakRow{
 		{id: "hk", glyph: "key", label: "Save clip", ctl: hotkey(IDC_HK), tip: tip(IDC_HK)},
 		{id: "reck", glyph: "key", label: "Record", ctl: hotkey(IDC_RECKEY), tip: tip(IDC_RECKEY)},
 		{id: "resk", glyph: "key", label: "To DaVinci", ctl: hotkey(IDC_RESKEY), tip: tip(IDC_RESKEY)},
+		a.bodyRow488("replay", u.replayControls), // (extra replay lengths: were in Settings)
 	}
 	folders := []tweakRow{
 		{id: "dir", glyph: "folder", label: "Save folder", ctl: folder(IDC_DIR, IDC_BROWSE), tip: tip(IDC_DIR)},
@@ -452,7 +461,7 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 			u.warmAgain = true
 		}
 		return h
-	}}}
+	}}, a.bodyRow488("mixer", u.gainControls)} // (the capture mixer: was in Settings)
 	a.secScroll, a.secView = "rec", area
 	a.followScroll()
 	u.scrollArea(c, "rec", area, func(c *mCanvas, oy float64) float64 {
@@ -460,16 +469,18 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 		x := area.x + (area.w-w)/2
 		y := area.y + oy
 		y0 := y
+		y += u.para(c, "rec:estimate", x+8*s, y, w-16*s, u.estimate(), 13, muted()) + 10*s
 		gd := u.glassDY
 		for _, sc := range []struct {
 			id, glyph, title, sub string
 			rows                  []tweakRow
 		}{
 			{"capture", "monitor", "Capture", "What's recorded, how, and how much of it is kept", capture},
-			{"encode", "film", "Encoding", "Codec, rate control, quality and the audio format", enc},
-			{"keys", "key", "Hotkeys", "Save a clip, record, or send to DaVinci from anywhere", keys},
+			{"encode", "film", "Encoding", "Codec, rate control, quality, 4:4:4 colour and the audio format", enc},
+			{"audio", "speaker", "Audio tracks", "Each device is its own track (drag to reorder) and its capture volume", audio},
+			{"keys", "key", "Hotkeys", "Save a clip, record, send to DaVinci and extra replay lengths", keys},
 			{"folders", "folder", "Folders", map[bool]string{true: "Where your clips are saved", false: "Save folder and automatic blending"}[u.set.ClipOnly], folders},
-			{"audio", "speaker", "Audio tracks", "Each device is its own track; drag to reorder", audio},
+			{"games", "gauge", "Games", "Every detected game, its folder and its own recording settings", []tweakRow{a.bodyRow488("games", u.gameTable)}},
 		} {
 			y += a.tweakSection(c, sc.id, x, y, w, sc.glyph, sc.title, sc.sub, sc.rows) + 6*s
 			u.glassDY += a.secDelta // the folders below are cached where they'll settle

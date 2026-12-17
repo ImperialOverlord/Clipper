@@ -55,12 +55,30 @@ func soundNames(extra []voice) []string {
 
 var instruments = [3][]string{soundNames(clipVoices), soundNames(nil), soundNames(nil)}
 
+func alertLabel(kind int) string {
+	switch kind {
+	case 4:
+		return "Clip extended"
+	case 5:
+		return "Clip not saved"
+	case 6:
+		return "Recording stopped"
+	}
+	return eventNames[kind-1]
+}
 func validCue(kind, choice int) bool {
+	if kind == 4 {
+		kind = 1
+	}
 	return kind >= 1 && kind <= 3 && choice > 0 && choice < len(instruments[kind-1])
 }
 func cueWAV(kind, choice int) []byte {
 	if !validCue(kind, choice) {
 		return nil
+	}
+	extended := kind == 4
+	if extended {
+		kind = 1
 	}
 	var v voice
 	notes := [][]float64{{7, 12}, {-5, 0, 7}, {7, 2, -5}}[kind-1]
@@ -69,6 +87,10 @@ func cueWAV(kind, choice int) []byte {
 		v, notes = clipVoices[i], clipNotes[i]
 	} else {
 		v = voices[choice-1]
+	}
+	if extended {
+		notes = []float64{notes[0], notes[len(notes)-1], notes[len(notes)-1] + 5}
+		v.space *= .8
 	}
 	const rate = 44100
 	count := int((v.decay*5 + v.space*float64(len(notes)-1)) * rate)
@@ -107,6 +129,30 @@ func cueWAV(kind, choice int) []byte {
 	return data
 }
 
+func (u *UI) clipMixControl(c *mCanvas, x, y, w float64, key string) float64 {
+	s, top := u.s, y
+	if u.toggle(c, key, rect{x, y, w, 32 * s}, "Mix replay clips into one audio track", u.set.MixClips, true, "Full recordings keep separate tracks.") {
+		u.set.MixClips = !u.set.MixClips
+		u.eng.Send("mixclips", itoa(int(b2f(u.set.MixClips))))
+		u.changed = true
+		u.save()
+	}
+	y += 34 * s
+	hint := "Off keeps each device separate for editing. Some players play only one track."
+	if u.set.MixClips {
+		hint = "On combines all devices for playback. You can't adjust them separately later."
+	}
+	lines := u.wrap(hint, 13, w, false)
+	u.mark(key+":hint", rect{x, y, w, float64(len(lines)) * 18 * s}, newH().s(hint).h)
+	for _, line := range lines {
+		if !c.NoDraw {
+			u.textAt(c, x, y+9*s, line, 13, muted(), false)
+		}
+		y += 18 * s
+	}
+	return y - top + 10*s
+}
+
 func (u *UI) feedbackControls(c *mCanvas, x, y, w float64) float64 {
 	s, top := u.s, y
 	preview := func(kind int) {
@@ -116,15 +162,24 @@ func (u *UI) feedbackControls(c *mCanvas, x, y, w float64) float64 {
 	}
 	for i, name := range eventNames {
 		key := "cue" + itoa(i)
-		r := u.ui.field(c, key, x, y, w-88*s, name, 174*s)
-		u.dropdownField(c, &u.feedbackGlass[i], key, r, instruments[i], clampI(u.set.Sounds[i], 0, len(instruments[i])-1), true, "Choose a sound. Off keeps this event silent.", func(p int) {
+		r := u.ui.field(c, key, x, y, w-160*s, name, 140*s)
+		list := instruments[i]
+		selected := clampI(u.set.Sounds[i], 0, len(list)-1)
+		choose := func(p int) {
 			u.set.Sounds[i] = p
 			u.changed = true
 			u.save()
 			if p != 0 {
 				preview(i + 1)
 			}
-		})
+		}
+		u.dropdownField(c, &u.feedbackGlass[i], key, r, list, selected, true, "Choose a sound. Off keeps this event silent.", choose)
+		if u.btn(c, key+":prev", rect{x + w - 154*s, y, 31 * s, 34 * s}, "‹", stGlass, true, "Previous sound") {
+			choose((selected + len(list) - 1) % len(list))
+		}
+		if u.btn(c, key+":next", rect{x + w - 117*s, y, 31 * s, 34 * s}, "›", stGlass, true, "Next sound") {
+			choose((selected + 1) % len(list))
+		}
 		if u.btn(c, key+":play", rect{x + w - 80*s, y, 80 * s, 34 * s}, "Preview", stGlass, u.set.Sounds[i] != 0 || u.set.ShowSave, "Preview the sound and enabled screen alert.") {
 			preview(i + 1)
 		}

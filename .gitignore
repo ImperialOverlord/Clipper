@@ -1,0 +1,7 @@
+# build outputs
+Clipper.exe
+*.res
+*.o
+*.obj
+ClipperApp.exe
+app/engine/

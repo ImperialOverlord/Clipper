@@ -3,18 +3,37 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
+// the window, its message loop and the foreground hook (fgHook488) stay on the main thread: a hook's events go to the
+// thread that set it, and a goroutine could otherwise move to another thread between two calls
+func init() { runtime.LockOSThread() }
+
 func main() {
+	// 1.48.8: a smaller heap - the collector runs at 50% growth (was 100%) and works harder near 512 MB
+	debug.SetGCPercent(35)
+	debug.SetMemoryLimit(512 << 20)
+	if len(os.Args) == 6 && (os.Args[1] == "--compose48" || os.Args[1] == "--queue487") {
+		os.Exit(renderJob48(os.Args[2:]))
+	}
 	if p := settingsPath(); p != "" {
 		os.MkdirAll(filepath.Dir(p), 0o755)
-		if f, err := os.OpenFile(filepath.Join(filepath.Dir(p), "app.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND|os.O_TRUNC, 0o644); err == nil {
+		lp := filepath.Join(filepath.Dir(p), "app.log")
+		flag := os.O_CREATE | os.O_WRONLY | os.O_APPEND // 1.48.8: kept across starts (what went wrong last time), cut at 1 MB
+		if fi, err := os.Stat(lp); err == nil && fi.Size() > 1<<20 {
+			flag |= os.O_TRUNC
+		}
+		if f, err := os.OpenFile(lp, flag, 0o644); err == nil {
+			fmt.Fprintf(f, "\n===== Clipper start %s =====\n", time.Now().Format(time.RFC3339))
 			log.SetOutput(f)
 		}
 		if f, err := os.OpenFile(filepath.Join(filepath.Dir(p), "crash.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644); err == nil {
@@ -33,11 +52,21 @@ func main() {
 	set := loadSettings()
 	if freshSetup() {
 		set.SetupPending = true
+	} else if _, err := os.Stat(libraryPath(settingsPath())); os.IsNotExist(err) {
+		// Snapshot the legacy installation before any UI events or automatic scans.
+		if err = writeSettings(settingsPath(), set); err != nil {
+			log.Print("Settings migration: ", err)
+		}
+	}
+	if set.SetupPending {
 		saveSettings(set)
 	}
 	e := newEngine(nil)
 	u := newUI(e, set)
 	e.st.onFront = bringToFront
 	e.start()
+	startOvPump48(e)                                             // 1.48.8: the live overlays, handed to the engine (drawn into the frames on the GPU)
+	go func() { time.Sleep(15 * time.Second); burnResume48() }() // (overlays not yet drawn into clips when Clipper last closed)
 	runWindow(u, e)
+	exitAll48(u)
 }

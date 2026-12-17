@@ -1,6 +1,21 @@
-# Clipper 1.48.7
+# Clipper 1.48.8
 
 Clipper records your Windows desktop, keeps a replay buffer for instant clips, and lets you trim, blend, export and share videos. Run the executable without an installer. It includes the Go interface and the C++ capture and rendering engine.
+
+
+## What's new in 1.48.8
+
+- **Smoother menus and buttons.** Dropdown and right-click menus are drawn once into their own layer and composited over the window, so opening, closing, hovering and ripples never repaint the page underneath.
+- **Centred top bar.** The page tabs stay centred on every page and with every setting. On narrow windows the buttons on the right shorten their labels first, then the tabs switch to icons.
+- **One place for each setting.** Everything about recording is on the **Recording** page: Capture, Encoding (with **Full colour 4:4:4**), Audio tracks (with the capture mixer), Hotkeys (with extra replay lengths), Folders and the new **Games** folder. **Settings** groups the app itself under Interface, Alerts, Output and App, and a search there also finds Recording items.
+- **Clean Home.** Under **Settings → Interface**, turn on **Clean Home** to hide the Recording and Audio devices panels in Noob mode.
+- **Games folder.** **Recording → Games** lists every detected game (and Desktop) with its own FPS, clip length, bitrate and quality. Duplicate profiles for the same game, such as two Roblox installs, are merged into one profile and one folder.
+- **Whole clips across game switches.** Switching games no longer restarts the replay buffer for a clip-length change. A game's own FPS, bitrate or quality takes effect after it has been in front for 2 seconds. A clip that spans a restart is joined into one file in the active game's folder, with no separate `_before_restart` file.
+- **Show screen at full rate.** With the buffer or a recording running, the screen view is drawn on the GPU at the recording's frame rate, up to the refresh rate of the monitor the window is on. It follows the window to another monitor. No dark ring appears round the picture, and the desktop picture used while the buffer is off is read off the UI thread.
+- **Layers.** **Layers** is always shown. It opens a list with a switch per overlay (off keeps the overlay but neither shows nor records it), plus size, front, retry and remove buttons. Video and GIF overlays preview at their own frame rate in up to 1280 px, and web overlays refresh 60 times a second.
+- **4:4:4 recording.** NVIDIA GPUs that encode 4:4:4 can record full-colour HEVC or H.264. Library's Export trim and overlay exports keep 4:4:4. Blur and size exports still need 4:2:0 and say so.
+- **Instant tabs.** A tab switches the moment you press it. Click through tabs as fast as you like: a switch during the last one's animation shows the page at once. Leaving a page lets go of its pictures, screen surface and player, and the memory goes back to Windows once you stop switching.
+- **Library player.** A click on the timeline while playing seeks and keeps playing. Seeks no longer probe the file again. Audio plays on the output device the clip was recorded from. The Tracks panel stays open and holds **Custom file size** and **Custom FPS** (on, 60 FPS by default). Click the large title above the video to rename the clip; Enter or clicking away saves.
 
 ## Overlays
 
@@ -159,7 +174,7 @@ Enable **Show when a clip or recording is saved** and choose one of six screen p
 Noob mode replaces Clips and Live with Home. Recording settings are on the left, the optional screen preview is in the middle and audio devices are on the right. Library plays videos in your player. Folder monitoring pauses and submitted jobs can finish. The full Recording tab stays available.
 
 ### Recording
-Five folders (Capture, Encoding, Hotkeys, Folders, Audio tracks), each with a short
+Six folders (Capture, Encoding, Audio tracks, Hotkeys, Folders, Games), each with a short
 description and, where it has switches, how many are on. Press a folder's head to fold it up or open it again.
 
 Together they hold the monitor, capture method, resolution, fps, clip length, cursor, buffer mode, codec, rate control,
@@ -178,9 +193,9 @@ Search Settings by feature. Choose **Keyboard shortcuts** to reassign navigation
 
 **Blur output** lets you select a folder for future blurred videos. Choose a location before or after enabling the switch. Until you choose a folder, or while the switch is off, videos save beside their sources. Turning it off keeps the folder choice. Plain exports retain their usual locations.
 
-**Replay shortcuts and extension** lets you bind up to eight extra replay lengths in seconds. The longest requested length plus the extension window determines buffer duration. Set extension to 0 for separate saves. With extension enabled, repeating the same length inside the window from the first press can extend that file if its beginning is still buffered and the file hasn’t changed. A successful extension uses the Clip extended alert and a variation of your chosen sound when enabled.
+**Recording → Hotkeys → Replay shortcuts and extension** lets you bind up to eight extra replay lengths in seconds. The longest requested length plus the extension window determines buffer duration. Set extension to 0 for separate saves. With extension enabled, repeating the same length inside the window from the first press can extend that file if its beginning is still buffered and the file hasn’t changed. A successful extension uses the Clip extended alert and a variation of your chosen sound when enabled.
 
-**Capture mixer** adjusts incoming devices for new recordings and replay audio. Drag the slider or type a percentage from 0 to 300. 100% preserves the incoming level. Meters follow active capture. The Recording page estimates data per minute, replay size and free minutes. Allow extra free space to finish a recording. Quality-based encoding varies with the scene.
+**Recording → Audio tracks → Capture mixer** adjusts incoming devices for new recordings and replay audio. Drag the slider or type a percentage from 0 to 300. 100% preserves the incoming level. Meters follow active capture. The Recording page estimates data per minute, replay size and free minutes. Allow extra free space to finish a recording. Quality-based encoding varies with the scene.
 
 Use the arrows beside a sound to hear the previous or next choice. Off silences that event. A burst of clip saves plays one sound until there's a pause of at least 750 ms.
 
@@ -294,11 +309,11 @@ Library lists videos from the save, watch, blur and configured game folders. Cho
 
 ### Watch, trim and share
 
-Select a video and choose **Watch**, double-click it or press Enter. Use the round arrows or Left and Right to cycle through the current Library results. Space plays or pauses, M mutes, and Escape returns to the grid. Click the title, use **Rename** or press F2 to rename the file. Enter saves and Escape cancels. The extension and saved overlays follow the file. Remove files from the Clips queue before renaming them.
+Select a video and choose **Watch**, double-click it or press Enter. Use the round arrows or Left and Right to cycle through the current Library results. Space plays or pauses, M mutes, and Escape returns to the grid. Click the large title above the video or press F2 to rename the file. Enter saves and Escape cancels. The extension and saved overlays follow the file. Remove files from the Clips queue before renaming them.
 
 Drag the ends of the filmstrip or press I and O at the playhead to set the start and end. **Reset trim** selects the whole recording. **Export trim** creates a separate H.264 MP4 beside the source, with saved overlays applied and audio mixed to stereo. Mute affects playback only. **Share trim** exports the selected range and uploads that copy publicly using Create link. After export, **Create link** shares the finished copy without rendering again. Anyone with the link can access the file. Library links use a 60 FPS MP4. Enable **Custom share size** to set a maximum in MB. Local videos stay unchanged. The player uses the original resolution and targets the source frame rate. It uses Direct3D 11 hardware decoding and presentation where available, with a software fallback. Actual displayed FPS depends on the decoder, system load and monitor.
 
-Select **Tracks** to adjust individual audio tracks from 0 (off) to 100%. The sliders affect playback and new trim exports. Levels stay with each video while cycling through the current viewing session. The original files are unchanged. A file recorded as one mixed track has one slider.
+The **Tracks** panel stays open beside the video (Tracks hides it). Use it to adjust individual audio tracks from 0 (off) to 100%. The sliders affect playback and new trim exports. Levels stay with each video while cycling through the current viewing session. The original files are unchanged. A file recorded as one mixed track has one slider.
 
 ### Game folders and profiles
 
@@ -444,7 +459,7 @@ Leave unfinished recording files ending in `.recording` in place. Free enough sp
 For a Windows x64 build, put LLVM-MinGW and Go on PATH and run ./build-windows.ps1 in PowerShell. It writes Clipper.exe in this directory.
 *For the author and people with written permission only - see [LICENSE](LICENSE).*
 
-On Windows, run `build-windows.ps1` with x64 UCRT LLVM-MinGW and Go 1.24 or newer. Keep `app/ffmpeg48.zip` and `app/vendor` with the source. The script rebuilds the native engine, packs it, runs tests and builds the GUI. Set `CLIPPER_BROWSER_TEST=1` to include the local headless browser tests.
+On Windows, run `build-windows.ps1` with x64 UCRT LLVM-MinGW and Go 1.24 or newer. Keep `app/ffmpeg48.zip.part0` to `part3` (the FFmpeg archive in parts under 25 MB, embedded and read as one) and `app/vendor` with the source. The script rebuilds the native engine, packs it, runs tests and builds the GUI. Set `CLIPPER_BROWSER_TEST=1` to include the local headless browser tests.
 
 **Engine** (`src/`, C++17)
 - Linux: `sh build.sh` with [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on the `PATH`. It builds the engine, `ClipperEngine.exe`,

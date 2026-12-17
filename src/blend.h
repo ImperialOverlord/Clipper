@@ -1270,6 +1270,19 @@ static double parseInterpFps(const std::string& v, double srcFps) {     // "1920
     return bl_num(t, srcFps);
 }
 
+// the interpolated rate for a gap-free blur of src fps to out fps: a multiple of both (whole steps per output frame, real
+// frames on steps), at least 32 steps per output frame, at most 64 per frame pair
+static double gaplessFps(double src, double out) {
+    auto gcdll = [](long long a, long long b) { while (b) { long long t = a % b; a = b; b = t; } return a; };
+    long long o = std::max(1LL, std::llround(out)), s = std::llround(src), L = o;
+    if (std::fabs(src - (double)s) < 0.01 && s > 0) { long long gc = gcdll(s, o); if (s / gc <= 1000000 / o) L = s / gc * o; }
+    const double kmax = 64.0 * src; double ifps = 0;
+    for (long long m = 1; (double)(m * L) <= kmax + 1e-6; m++) { double c = (double)(m * L); if (c <= src + 0.5) continue; ifps = c; if (c / out >= 32.0 - 1e-9) break; }
+    if (ifps <= 0) {                                               // the source and output rates share no small multiple: output multiples
+        long long m = (long long)std::ceil(std::max(32.0, 2.0 * src / out)); ifps = (double)(m * o);
+    }
+    return ifps;
+}
 // ------------------------------------------------------------------ Auto config: blur amount, interpolated fps (and the settings
 // that follow from them) worked out from the clip itself, before blending.
 //
@@ -1478,17 +1491,11 @@ struct AutoAnalysis {
         // interpolation: needed unless real frames are already closer than the gap (and there are enough of them)
         const double stepReal = vFast, stepPeak = std::max(peak, pct(curMov, 0.995));   // px between consecutive real frames
         // Sparse windows cannot rule out an unsampled flick at low capture rates.
-        bool interp = src < 1.5 * out || src <= 65.0 || stepReal > g || stepPeak > 2 * g;
-        double ifps = src;
-        if (interp) {
-            long long o = std::max(1LL, std::llround(out)), s = std::llround(src), L = o;
-            if (std::fabs(src - (double)s) < 0.01 && s > 0) { long long gc = gcdll(s, o); if (s / gc <= 1000000 / o) L = s / gc * o; }
-            const double kmax = 64.0 * src; ifps = 0;
-            for (long long m = 1; (double)(m * L) <= kmax + 1e-6; m++) { double c = (double)(m * L); if (c <= src + 0.5) continue; ifps = c; if (c / out >= 32.0 - 1e-9) break; }
-            if (ifps <= 0) {                                           // the source and output rates share no small multiple: output multiples
-                long long m = (long long)std::ceil(std::max(32.0, 2.0 * src / out)); ifps = (double)(m * o);
-            }
-        }
+        // 1.48.8: always. Real frames alone are separate instants: at any recording rate a fast move shows them as layered
+        // copies (600 fps, 4000 px/s: 19 ripples along a streak against 1 interpolated - test/interp_hifps.cpp). Only the
+        // continuous sampler between interpolated steps gives one unbroken streak, so every rate goes through it alike.
+        bool interp = true; (void)stepReal; (void)stepPeak;
+        double ifps = interp ? gaplessFps(src, out) : src;
         // apply
         char buf[96];
         b.blur = true; b.amount = amt; b.interpolate = interp; b.preInterpolate = false;
@@ -2175,6 +2182,11 @@ struct BlendRun {
         b.camModel = c.camMode; b.dragLock = c.dragLock; b.retime = !c.evenTiming; b.hudSharp = c.hudSharp; b.linearLight = c.linLight ? (b.linearLight ? b.linearLight : 1) : 0;
         if (c.autoConfig && !analyze(vids, feedFrom, feedTo, ps, lenSize, b, autoRep, progress)) return false;
 
+        // 1.48.8: Auto blur without Auto config: a blur config with interpolation off still blends continuously (real frames
+        // alone show as layered copies whenever something moves fast, at any recording rate)
+        if (!c.autoConfig && c.autoBlur && b.blur && b.amount > 0 && (!b.interpolate || parseInterpFps(b.interpolatedFps.empty() ? "1200" : b.interpolatedFps, srcFps) <= srcFps + 0.5)) {
+            char fb[32]; snprintf(fb, sizeof fb, "%.0f", gaplessFps(srcFps, outFps)); b.interpolate = true; b.interpolatedFps = fb;
+        }
         // Blur pipeline settings: interpolated fps, window = int(int(interp/out) * amount) (made odd), weights
         is.srcFps = srcFps; is.outFps = outFps;
         is.interpFps = b.interpolate ? std::max(srcFps, parseInterpFps(b.interpolatedFps.empty() ? "1200" : b.interpolatedFps, srcFps)) : srcFps;
@@ -2188,7 +2200,10 @@ struct BlendRun {
         int bf = 1;
         // dynamic blur: the window is the full frame time (the most any frame can need); each output frame then takes as much of
         // it as its own motion needs to leave no gap (InterpEngine::dynAmount), the blur amount being the least it gets
-        const bool dyn = c.dynamicBlur && b.blur && b.amount > 0 && is.interpFps > srcFps + 0.5;
+        // 1.48.8: not above 500 fps. There a frame moves a fraction of a pixel, which motion search can't measure to the
+        // precision this needs: measured short, the exposure came out short - gaps (strobing) at moderate speeds, at every
+        // output rate (test/interp_dynreal.cpp: 1000 -> 24/30/60 fps). The whole frame time is used instead: never a gap.
+        const bool dyn = c.dynamicBlur && b.blur && b.amount > 0 && is.interpFps > srcFps + 0.5 && srcFps <= 500.5;
         const double amtWin = dyn ? 1.0 : b.amount;
         if (b.blur && b.amount > 0) { int gap = (int)(is.interpFps / outFps); bf = (int)(gap * amtWin); if (bf < 1) bf = 1; if (bf % 2 == 0) bf++; }
         { std::string e8; if (!blurWeights(b, bf, is.weights, e8)) { err = std::wstring(e8.begin(), e8.end()); return false; } }

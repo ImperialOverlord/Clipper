@@ -69,6 +69,24 @@ static void engPublish(int i, const uint8_t* y, const uint8_t* uv, int pitch, in
     MemoryBarrier();
     InterlockedIncrement(&s->seq);                                  // even: complete
 }
+static void engPublishBgra(int i, const uint8_t* src, int pitch, int w, int h, int64_t t) {   // finished pixels (fmt 2): BGRA rows
+    EngSlot* s = engSlot(i); if (!s || w <= 0 || h <= 0) return;
+    const size_t need = (size_t)w * h * 4; if (need > s->cap) return;
+    uint8_t* px = (uint8_t*)(s + 1);
+    VirtualAlloc(s, sizeof(EngSlot) + need, MEM_COMMIT, PAGE_READWRITE);
+    InterlockedIncrement(&s->seq);
+    for (int r = 0; r < h; r++) memcpy(px + (size_t)r * w * 4, src + (size_t)r * pitch, (size_t)w * 4);
+    s->w = w; s->h = h; s->pitch = w * 4; s->fmt = 2; s->t = t;
+    MemoryBarrier();
+    InterlockedIncrement(&s->seq);
+}
+static void engPublishShared(int i, uint32_t handle, int w, int h, int64_t t) {   // the picture is in a shared texture (fmt 1)
+    EngSlot* s = engSlot(i); if (!s || !handle || w <= 0 || h <= 0) return;
+    InterlockedIncrement(&s->seq);
+    s->w = w; s->h = h; s->pitch = (int32_t)handle; s->fmt = 1; s->t = t;
+    MemoryBarrier();
+    InterlockedIncrement(&s->seq);
+}
 static void engPublishSmall(int i, const SmallFrame* f) {
     EngSlot* s = engSlot(i); if (!s) return;
     if (!f || f->w <= 0) { InterlockedIncrement(&s->seq); s->w = s->h = 0; MemoryBarrier(); InterlockedIncrement(&s->seq); return; }
@@ -195,7 +213,7 @@ static std::string engLibrary() {
 }
 static std::string engMisc() {
     return "{\"rec\":" + std::to_string(recOn() ? 1 : 0) + ",\"pending\":" + std::to_string(g_recPending ? 1 : 0) + ",\"clip\":" + std::to_string(g_set.clipping ? 1 : 0) + ",\"starting\":" + std::to_string(g_set.clipping && !g_rec.run ? 1 : 0) + ",\"page\":" + std::to_string(g_page) +
-           ",\"status\":" + jS(winText(H(IDC_STATUS))) + ",\"live\":" + std::to_string(g_liveTap.intervalMs.load()) + "}";
+           ",\"status\":" + jS(winText(H(IDC_STATUS))) + ",\"live\":" + std::to_string(g_liveTap.intervalMs.load()) + ",\"gcap\":" + std::to_string(g_gsActive.load()) + "}";
 }
 static void engTips() {
     std::string o = "{";
@@ -232,8 +250,20 @@ static void pruneMissing() {
     status(fmt(L"Took %d clip%s off the list - the file is gone (deleted or moved).", (int)gone.size(), gone.size() == 1 ? L"" : L"s"));
 }
 static bool g_meters=false;
-static void engTick() {                                              // on the engine's UI thread, every 33 ms
+// 1.48.8: the app hears from the engine every 33 ms while anything happens (capture, a recording, a save, a blur, the
+// editor playing, meters, Library, or a command in the last 1.5 s) and every 250 ms when nothing does: building the
+// state (every control, read back from its window) 30 times a second was most of an idle Clipper's CPU
+static ULONGLONG g_engHot = 0; static UINT g_engEvery = 33;
+static void engPace() {
+    bool hot = GetTickCount64() - g_engHot < 1500 || g_set.clipping || recOn() || g_recPending || g_meters || g_lib.active || g_ed.play || g_saving > 0;
+    if (!hot) { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.state == Q_RUN || q.state == Q_WAIT) { hot = true; break; } }
+    const UINT every = hot ? 33 : 250;
+    if (every != g_engEvery) { g_engEvery = every; SetTimer(g_wnd, 61, every, nullptr); }
+}
+static void engTick() {                                              // on the engine's UI thread, every 33 ms (250 when idle)
     if (!g_engine) return;
+    engPace();
+    viewTick48(g_capView.load() && !g_set.clipping && !g_rec.run.load(), g_set.monitor);   // 1.48.8: the screen view with the buffer off
     { static int k = 0; if (++k >= 30) { k = 0; pruneMissing(); } }
     static ULONGLONG meterAt;
     if(GetTickCount64()>=meterAt){
@@ -433,6 +463,8 @@ static void engCommand(const std::string& line) {
     std::vector<std::wstring> a = engSplit(line);
     if (a.empty()) return;
     const std::wstring& op = a[0];
+    g_engHot = GetTickCount64();                                      // (an answer comes at once, not at the idle pace)
+    if (g_engEvery != 33 && g_wnd) { g_engEvery = 1; SetTimer(g_wnd, 61, 1, nullptr); }
     auto I = [&](size_t k) { return k < a.size() ? _wtoi(a[k].c_str()) : 0; };
     auto D = [&](size_t k) { return k < a.size() ? _wtof(a[k].c_str()) : 0.0; };
     AllowSetForegroundWindow(ASFW_ANY);   // what a command opens (Explorer, a player, a question) may come to the front
@@ -486,7 +518,11 @@ static void engCommand(const std::string& line) {
     else if (op == L"preview") { if (g_ed.active) edPreview(a.size() > 1 && D(1) > 0 ? D(1) : 2.5); }
     else if (op == L"pvexport") edExportPreview();
     else if (op == L"mixclips") g_mixClips = I(1) != 0;
-    else if (op == L"capview") g_capView = I(1) != 0;               // the app's Home shows the screen (Recorder::capPreview)
+    else if (op == L"capview") { const bool on = I(1) != 0; if (on && !g_capView.load()) g_pvReset = true; g_capView = on; }
+    else if (op == L"pvreset") g_pvReset = true;                      // 1.48.8: the app's view stood still while capture ran
+    else if (op == L"pvshare") g_pvShare = I(1) != 0;
+    else if (op == L"pvhz") { g_pvHz = std::clamp(I(1) > 0 ? I(1) : 60, 1, 60);   // 1.48.8: the screen view: 60 a second at most, whatever the monitors
+        g_pvMaxW = std::clamp(I(2) > 0 ? I(2) : 1280, 64, 16384); g_pvMaxH = std::clamp(I(3) > 0 ? I(3) : 16384, 36, 16384); }               // the app's Home shows the screen (Recorder::capPreview)
     else if (op == L"cliponly") {
         bool only = I(1) != 0;
         if (g_clipOnly != only) {
@@ -510,11 +546,20 @@ static void engCommand(const std::string& line) {
     else if (op == L"profile") {
         g_profileDir=a.size()>1?a[1]:L"";
         g_profileGame=a.size()>6?a[6]:L"";
-        g_profileFps=std::clamp(I(2),0,360);
-        g_profileMbps=std::clamp(I(3),0,1000);
-        g_profileCQ=std::clamp(I(4),0,51);
+        g_gameFront = !g_profileGame.empty();                          // 1.48.8: high GPU priority only while a game is in front
+        if (g_rec.run) setGpuPriority(!g_blendRunning);
+        const int pf=std::clamp(I(2),0,1000),   /* 1.48.8: a game's own fps up to 1000 (it was cut to 360 here) */pm=std::clamp(I(3),0,1000),pq=std::clamp(I(4),0,51);
+        g_profileFps=pf; g_profileMbps=pm; g_profileCQ=pq;
         g_profileLength=std::clamp(I(5),0,1800);
-        SetTimer(g_wnd,62,250,nullptr);
+        SetTimer(g_wnd,62,100,nullptr);  // 1.48.8: at once (100 ms: this and profilemax of one change together) - capture only
+                                         // changes when a game opens or closes: the app locks it to the game while it runs
+    } else if(op==L"trim"){   // 1.48.8: the app is minimized - spare frames go, and memory not in use goes back to Windows
+        g_sharpCache.clear(); g_sharpCache.shrink_to_fit();
+        HeapCompact(GetProcessHeap(), 0);
+        SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+    } else if(op==L"profilemax"){ g_profileMaxLen=std::clamp(I(1),0,1800); SetTimer(g_wnd,62,250,nullptr);
+    } else if(op==L"ffmpeg"){ g_ffmpeg48=a.size()>1?a[1]:L"";
+    } else if(op==L"yuv444"){ if(g_yuv444.exchange(I(1)!=0)!=(I(1)!=0)){ SetTimer(g_wnd,62,250,nullptr); }   // (the buffer restarts in 4:4:4 / 4:2:0)
     } else if(op==L"sequencequeue"){sequenceQueue487=I(1)!=0;
     } else if(op==L"profiledirs"){
         g_profileDirs.assign(a.begin()+1,a.end());
@@ -572,7 +617,11 @@ static void engCommand(const std::string& line) {
         SendMessageW(H(IDC_TRACKS), LB_SETCURSEL, I(1), 0);
         SendMessageW(H(IDC_TRKMONO), BM_SETCHECK, I(2) ? BST_CHECKED : BST_UNCHECKED, 0); engNotify(IDC_TRKMONO, BN_CLICKED);
     }
-    else if (op == L"quit") DestroyWindow(g_wnd);
+    else if (op == L"quit") { { std::lock_guard<std::mutex> l(g_burnM); g_appGone = true; } g_burnCv.notify_all(); engQuitWatch48(); DestroyWindow(g_wnd); }
+    else if (op == L"gamesrc") { g_gsPid = (uint32_t)I(2); g_gsMode = std::clamp(I(1), 0, 2); }   // 1.48.8 Game Capture: 0 off, 1 window, 2 hook
+    else if (op == L"burned") { { std::lock_guard<std::mutex> l(g_burnM); if (g_burnRes.count(a.size() > 1 ? a[1] : L"")) g_burnRes[a[1]] = I(2) == 1 ? 1 : 2; } g_burnCv.notify_all(); }
+    else if (op == L"layerson") g_layersOn = I(1) != 0;
+    else if (op == L"ovmap") { { std::lock_guard<std::mutex> l(g_ovM); g_ovName = a.size() > 1 ? a[1] : L""; } g_ovNameGen.fetch_add(1, std::memory_order_release); }   // 1.48.8: the app's overlay pictures
 }
 // a crash leaves its code, address and module offset in engine.log (stderr), so it can be found
 static LONG WINAPI engCrash(EXCEPTION_POINTERS* x) {

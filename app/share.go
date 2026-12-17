@@ -154,6 +154,7 @@ func uploadTo(ctx context.Context, path string, progress func(int), transport ht
 }
 
 type shareJob struct {
+	mb     int
 	origin string
 	path   string
 	auto   bool
@@ -180,7 +181,8 @@ func (e *Engine) share(path string, auto bool) {
 	}
 	e.shareAt(path, origin)
 }
-func (e *Engine) shareAt(path, origin string) {
+func (e *Engine) shareAt(path, origin string) { e.shareSized486(path, origin, 0) }
+func (e *Engine) shareSized486(path, origin string, mb int) {
 	auto := origin == "share:auto"
 	v := &e.links
 	if path == "" || auto && !v.auto.Load() {
@@ -196,7 +198,7 @@ func (e *Engine) shareAt(path, origin string) {
 			return
 		}
 	}
-	v.queue = append(v.queue, shareJob{origin, path, auto})
+	v.queue = append(v.queue, shareJob{mb, origin, path, auto})
 	if v.current == "" && len(v.queue) == 1 {
 		go e.shareLoop()
 	}
@@ -231,7 +233,7 @@ func (e *Engine) shareLoop() {
 			size = st.Size()
 		}
 		start := time.Now()
-		link, err := v.send(context.Background(), j.path, func(p int) {
+		link, err := v.sendJob485(context.Background(), j, func(p int) {
 			v.mu.Lock()
 			active := v.current == j.path
 			if active {
@@ -329,11 +331,14 @@ func (u *UI) linkButton(c *mCanvas, id string, r rect, path string) bool {
 		label = "Queued"
 	}
 	tip := u.shareInfo() + " File " + filepath.Base(path)
+	if id == "share:library" || id == "watch:share" {
+		tip = "Upload a public 60 FPS copy and copy the link"
+	}
 	if show {
 		tip = filepath.Base(current) + " · " + itoa(pct) + "%" + rate
 	}
 	if u.btn(c, id, r, label, stGlass, path != "" && !show && !active && !queued, tip) {
-		u.eng.shareAt(path, id)
+		u.eng.shareSized486(path, id, u.ui.shareLimit486())
 	}
 	if show {
 		u.uploadBar(c, id, r, pct)

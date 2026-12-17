@@ -7,6 +7,8 @@ package main
 import (
 	"math"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"syscall"
 	"time"
 	"unsafe"
@@ -72,6 +74,7 @@ func trayRemove(hwnd uintptr) {
 // ---- the menu ----
 
 type trayMenu struct {
+	s              float64 // 1.48.8: the scale of the monitor it opens on (not the window's: that could be another monitor)
 	hwnd           uintptr
 	x, y, w, h     int // the window, on the screen (the menu body inside it, past the shadow's margin)
 	m              int
@@ -91,7 +94,6 @@ type trayMenu struct {
 	bits           []byte
 	lastHash       uint64
 	tracking       bool
-	live           bool // the desktop under it is read again every frame (it's left out of its own capture)
 }
 
 var tray *trayMenu
@@ -169,10 +171,24 @@ func (tm *trayMenu) k() float64 {
 
 func (tm *trayMenu) opacity() float64 { return easeOutCubic((tm.t - tm.t0) / (.22 * tm.k())) }
 
-func (tm *trayMenu) rowH() float64 { return 34 * theWin.ui.s }
+func (tm *trayMenu) rowH() float64 { return 34 * tm.s }
+
+// scaleAt488: the display scale of the monitor at a screen point
+func scaleAt488(x, y int32) float64 {
+	mon, _, _ := pMonitorFromPoint.Call(uintptr(uint32(x))|uintptr(uint32(y))<<32, 2)
+	var dx, dy uint32
+	if mon != 0 && pGetDpiForMonitor.Find() == nil {
+		if r, _, _ := pGetDpiForMonitor.Call(mon, 0, uintptr(unsafe.Pointer(&dx)), uintptr(unsafe.Pointer(&dy))); r == 0 && dx >= 48 {
+			return float64(dx) / 96
+		}
+	}
+	return theWin.ui.s
+}
+
+var pGetDpiForMonitor = syscall.NewLazyDLL("shcore.dll").NewProc("GetDpiForMonitor")
 
 func (tm *trayMenu) rowRect(i int) rect {
-	s := theWin.ui.s
+	s := tm.s
 	y := float64(tm.m) + 6*s
 	for j := 0; j < i; j++ {
 		y += tm.rowH()
@@ -207,7 +223,7 @@ func openTrayMenu(owner uintptr) {
 	}
 	rec := "Start recording"
 	if misc.Pending == 1 {
-		rec = "Cancel recording request"
+		rec = "Starting…  ·  Cancel request"
 	}
 	if misc.Rec == 1 {
 		rec = "Stop recording"
@@ -223,8 +239,12 @@ func openTrayMenu(owner uintptr) {
 		{label: buf, on: true, act: func() { u.eng.Click(IDC_CLIPONOFF) }},
 		{label: "Exit", on: true, act: func() { quitApp(owner) }, sep: true},
 	}
-	s := u.s
-	tm := &trayMenu{items: items, fire: -1, clickRow: -1, hot: -1, hov: make([]float64, len(items)), last: time.Now()}
+	var cur [2]int32
+	pGetCursorPos.Call(uintptr(unsafe.Pointer(&cur)))
+	s := scaleAt488(cur[0], cur[1])
+	tm := &trayMenu{s: s, items: items, fire: -1, clickRow: -1, hot: -1, hov: make([]float64, len(items)), last: time.Now()}
+	defer func(old float64) { u.s = old }(u.s)
+	u.s = s // (text measured at the menu's own scale)
 	tm.intro.dur, tm.click.dur = 1.1, .95
 	tm.m = int(math.Ceil(18 * s))
 	bw := 200 * s
@@ -281,11 +301,8 @@ func openTrayMenu(owner uintptr) {
 		tm.destroy()
 		return
 	}
-	// live glass, as intended: the menu is left out of screen captures, so what's behind it (a video playing,
-	// say) is read again each frame without the menu itself in the picture
-	if r, _, _ := pSetDispAffinity.Call(tm.hwnd, 0x11); r != 0 { // WDA_EXCLUDEFROMCAPTURE (Windows 10 2004+)
-		tm.live = true
-	}
+	// Keep the interactive tray menu capturable. The initial desktop snapshot
+	// prevents the menu from repeatedly sampling its own pixels.
 	tray = tm
 	tm.t, tm.t0 = 0, 0
 	tm.render()
@@ -353,7 +370,9 @@ func trayTick() bool {
 // render: the glass menu, into the layered window
 func (tm *trayMenu) render() {
 	u := theWin.ui
-	s := u.s
+	s := tm.s
+	defer func(old float64) { u.s = old }(u.s)
+	u.s = s // (drawn at its monitor's scale; the window's own is back right after)
 	op := tm.opacity()
 	dy := -8 * s * (1 - op)
 	if tm.closing {
@@ -376,15 +395,9 @@ func (tm *trayMenu) render() {
 	}
 	tm.intro.hash(u, h)
 	tm.click.hash(u, h)
-	live := tm.intro.live(u) || tm.click.live(u) || tm.live
+	live := tm.intro.live(u) || tm.click.live(u)
 	if h.h == tm.lastHash && !live {
 		return
-	}
-	if tm.live && tm.hwnd != 0 { // what's behind it now
-		sdc, _, _ := pGetDC.Call(0)
-		pBitBlt.Call(tm.dc, 0, 0, uintptr(tm.w), uintptr(tm.h), sdc, uintptr(tm.x), uintptr(tm.y+int(math.Round(dy))), 0x00CC0020|0x40000000)
-		pReleaseDC.Call(0, sdc)
-		copy(tm.shot, tm.bits)
 	}
 	tm.lastHash = h.h
 	W, H := tm.w, tm.h
@@ -431,6 +444,7 @@ func showMain(h uintptr) {
 			pScreenToClient.Call(h, uintptr(unsafe.Pointer(&pt)))
 			u.startIntro(float64(pt[0]), float64(pt[1])) // (outside the window: from its nearest edge)
 			w.hidden = false
+			u.eng.hidden.Store(false) // (1.48.8: else the pictures stayed parked: Show screen came back blank from the tray)
 			u.reshown = true
 			w.last = time.Now()
 			w.frame()
@@ -450,19 +464,47 @@ func showMain(h uintptr) {
 func quitApp(h uintptr) {
 	w := theWin
 	if w != nil {
+		w.ui.commitEdit()
 		w.saveRect()
+		if err := w.ui.saveForUpdate(); err != nil {
+			w.ui.say("Could not save settings. Check free space and try again.")
+			return
+		}
 	}
 	trayRemove(h)
 	u := w.ui
 	u.eng.quit.Store(true)
 	u.eng.Send("quit")
 	pShowWindow.Call(h, 0)
-	go func() {
-		for i := 0; i < 1200 && u.eng.running(); i++ {
-			time.Sleep(50 * time.Millisecond)
+	go exitAll48(u)
+}
+
+// exitAll48 (1.48.8): Exit leaves nothing behind. The engine finishes in-flight saves and ends itself (15 s at most; a
+// recording being written gets up to 10 minutes) - after that it's ended from here. Overlay browsers and FFmpeg go too,
+// and a browser that won't close isn't waited for.
+func exitAll48(u *UI) {
+	killHelpers48()
+	limit := 400 // 20 s
+	for i := 0; i < limit && u.eng.running(); i++ {
+		if i == 399 && u.eng.st.Misc().Rec != 0 {
+			limit = 12000 // (a recording still being written: 10 minutes)
 		}
-		os.Exit(0)
-	}()
+		time.Sleep(50 * time.Millisecond)
+	}
+	if pid := u.eng.plat.pid.Load(); pid > 0 && u.eng.running() {
+		if h, err := syscall.OpenProcess(syscall.PROCESS_TERMINATE, false, uint32(pid)); err == nil {
+			syscall.TerminateProcess(h, 0)
+			syscall.CloseHandle(h)
+		}
+	}
+	done := make(chan struct{})
+	go func() { shutdownWeb48(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(1500 * time.Millisecond):
+	}
+	killHelpers48()
+	os.Exit(0)
 }
 
 // ---- starting with Windows: the Run key (HKCU), with --tray when it should start quietly
@@ -529,7 +571,10 @@ func setAutoStart(on, shown bool) {
 // handed on it only blinked in the taskbar). Off the UI thread: Explorer can take a moment.
 func openFolder(p string) {
 	go func() {
-		pAllowSetFg.Call(^uintptr(0)) // ASFW_ANY
+		allowFgHook()
+		if err := exec.Command(filepath.Join(os.Getenv("WINDIR"), "explorer.exe"), p).Run(); err == nil {
+			return
+		}
 		r, _, _ := pShellExecute.Call(0, uintptr(unsafe.Pointer(u16("explore"))), uintptr(unsafe.Pointer(u16(p))), 0, 0, 1)
 		if r <= 32 {
 			pShellExecute.Call(0, uintptr(unsafe.Pointer(u16("open"))), uintptr(unsafe.Pointer(u16("explorer.exe"))), uintptr(unsafe.Pointer(u16(`"`+p+`"`))), 0, 1)
