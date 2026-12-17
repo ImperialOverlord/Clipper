@@ -276,8 +276,7 @@ Menus with more choices than fit show a scrollbar. Use the wheel over the list, 
   game to rename its folder, choose its location, use the default save location, or set **Use Desktop settings for this
   app** to ignore it without losing its profile. Duplicate profiles for one game (two Roblox installs, Bloxstrap) are
   merged into one profile and one folder. Changes affect future clips only.
-- Clipper imports profiles and blur preferences from the previous installation automatically, and recognizes new Roblox
-  version folders under the same installation.
+- New Roblox version folders under the same installation are recognized as the same game.
 
 ## Game Capture
 
@@ -338,14 +337,6 @@ until export. Each browser layer allows up to 512 MiB of distinct PNGs per sessi
 For [GirlGlock Input Overlay](https://overlay.girlglock.com/), start **input-overlay-ws** on the same PC and copy the generated browser source URL with its local port. When Clipper asks, choose **Allow & remember** only if you trust the site. This lets that origin reach services on this PC for this layer, including the input server. The permission is scoped to that site and layer and restored when Clipper starts. Remove the layer to revoke access. Each browser session uses a temporary profile. Cancel leaves your URL in the editor. If a browser layer fails, select it and choose **Layers → Retry browser**. A failed initial connection retries once automatically.
 
 The browser is a muted, isolated Chrome session with Edge as a fallback. One of those browsers must be installed in its standard Windows location. Clipper clears the page and body backgrounds. Elements drawn by the widget itself can still be opaque. The browser viewport is 800 × 450 and its picture refreshes up to 60 times a second. Use a URL intended for browser sources. A keyboard display needs a service that supplies its own input. Clipper does not forward game keypresses, mouse input or your normal browser cookies to the page. Pages requiring focus or a login may not work. Only load pages you trust.
-
-Clipper restores live overlay positions, sizes and sources on startup. Windows protects the live layout and browser URLs for your Windows account in `scenes48/live-layout.dat`. Choose **Layers → Remove selected** to stop restoring a layer. Saved browser frames are separate from this live layout.
-
-Clipper stores the original video without these layers. Layout, media references and timestamped transparent browser images live under `%APPDATA%\Clipper\scenes48`. The scene is keyed to the source path. Keep that folder, the source and any linked media in place until export. Browser tracks replay offline, without saving the URL in the layout. They cannot reconstruct input from before the layer was active. Removing a live layer stops future capture. Saved scenes keep their images. Each browser layer allows up to 512 MiB of distinct PNGs per session. Unsaved images are cleaned up at normal exit. A constantly changing page costs more CPU and disk than a mostly static widget.
-
-The Clips renderer first processes the clean video, then composites visible layers in order at the matching source times. A keyframe-aligned trim uses the actual start frame. Video already present in the original, including any burned-in graphics, is processed with the base. The overlay pass re-encodes video and copies audio. Size targets are approximate. The final filename, automatic sharing and original recycling wait for the overlay pass. A failed pass leaves the base available and writes diagnostics to `%APPDATA%\Clipper\scenes48\render-error.txt`. Sequence export uses the source videos. Export individual clips with layers first if needed.
-
-FFmpeg and ffprobe are included in Clipper. They unpack on demand under `%LOCALAPPDATA%\Clipper\media`. No PATH setup is required.
 
 FFmpeg and ffprobe are included in Clipper. They unpack on demand under `%LOCALAPPDATA%\Clipper\media`. No PATH setup
 is required.
@@ -611,7 +602,7 @@ picker are floating glass: frosted all through, bent only at the rim.
 | Blur configs | `%APPDATA%\Clipper\blur-config.cfg`, `-2.cfg`, `-3.cfg` |
 | The app's settings (theme, glass, window, live view) | `%APPDATA%\Clipper\app.json` |
 | Game profiles, folder history and blur destination | `%APPDATA%\Clipper\library-settings.json` |
-| Prior settings and original migration snapshot | `%APPDATA%\Clipper\app.json.bak` and `app.json.pre-1.48.2` |
+| Backup of the app's settings | `%APPDATA%\Clipper\app.json.bak` |
 | Overlay layouts and saved overlay images | `%APPDATA%\Clipper\scenes48` |
 | Logs (each saved clip, where it went and why, is in `engine.log`) | `%APPDATA%\Clipper\app.log`, `engine.log` |
 | The unpacked engine | `%LOCALAPPDATA%\Clipper\engine\ClipperEngine-<version>.exe` (older versions are removed) |
