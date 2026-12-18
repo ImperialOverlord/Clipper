@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"os"
 	"os/exec"
@@ -119,20 +120,26 @@ func (d *decoder48) run(l layer48, wake func()) {
 		wake()
 	}
 	if err != nil {
+		log.Printf("overlay %s: can't be read: %v", filepath.Base(l.Path), err)
 		return
 	}
+	log.Printf("overlay %s: %s %dx%d, %.3f s, %.2f fps, picture %v", filepath.Base(l.Path), m.Codec, m.W, m.H, m.Duration, m.FPS, still48(m))
 	// 1.48: at the source's own rate (up to 240) and up to 1280 px, not 30 fps in 540 px
 	w, h := dims48(layer48{W: 1}, m, min(1280, m.W), min(1280, m.H))
 	if still48(m) { // a picture: decoded once, kept for as long as the layer is
 		ctx, stop := context.WithTimeout(context.Background(), 15*time.Second)
 		defer stop()
-		b, err := tool48(ctx, "ffmpeg", "-v", "error", "-nostdin", "-protocol_whitelist", "file,pipe", "-i", l.Path, "-frames:v", "1", "-an",
-			"-vf", fmt.Sprintf("scale=%d:%d:flags=bicubic", w, h), "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1").Output()
+		cmd := tool48(ctx, "ffmpeg", "-v", "error", "-nostdin", "-protocol_whitelist", "file,pipe", "-i", l.Path, "-frames:v", "1", "-an",
+			"-vf", fmt.Sprintf("scale=%d:%d:flags=bicubic", w, h), "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1")
+		var errb strings.Builder
+		cmd.Stderr = &errb
+		b, err := cmd.Output()
 		d.Lock()
 		if err == nil && len(b) >= w*h*4 {
 			d.frame = &Frame{Pix: b[:w*h*4], W: w, H: h, Seq: 1}
 		} else {
 			d.bad = true
+			log.Printf("overlay %s: picture not decoded (%d of %d bytes): %v %s", filepath.Base(l.Path), len(b), w*h*4, err, strings.TrimSpace(errb.String()))
 		}
 		d.Unlock()
 		if wake != nil {
@@ -191,6 +198,9 @@ func (d *decoder48) run(l layer48, wake func()) {
 				_, err = io.ReadFull(pipe, b)
 				timer.Stop()
 				if err != nil {
+					if d.frame == nil {
+						log.Printf("overlay %s: no picture from the video stream: %v", filepath.Base(l.Path), err)
+					}
 					closeStream()
 					d.Lock()
 					d.bad = d.frame == nil

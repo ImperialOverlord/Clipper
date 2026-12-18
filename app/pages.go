@@ -702,11 +702,19 @@ func (a *appUI) view(c *mCanvas, id string, r rect, slot int, caption, hint stri
 	}
 	u.mark(id, card, newH().f(float64(seq), r.w, r.h, b2f(gpu)).s(caption, hint).h)
 	pic := f != nil && f.W > 0 && f.H > 0 && (hint == "" || slot == 2)
+	// 1.48: where the picture is really shown - fitted when it was made for another size (the engine's view picture comes
+	// at the nearest size it makes, not the view's). Its outline, the opaque area and the overlays all follow this, not
+	// the picture's own pixel size: going by that put overlays and their handles in the wrong place (over the Layers
+	// switches, unclickable) and left a strip of an old picture beside the view.
+	var disp rect
+	if pic {
+		disp = frameRect488(r, f, a.layers.anim || screen)
+	}
 	if u.rec && !u.warming && pic && !gpu {
 		if screen { // (only the picture itself is opaque: round it the card shows)
-			px, py := math.Floor(r.x+(r.w-float64(f.W))/2), math.Floor(r.y+(r.h-float64(f.H))/2)
+			px, py := disp.x, disp.y
 			top := math.Max(py, r.y+18*s)
-			if o := (rect{px + 1, top, float64(f.W) - 2, math.Min(py+float64(f.H), r.y+r.h-18*s) - top}); o.w > 0 && o.h > 0 {
+			if o := (rect{px + 1, top, disp.w - 2, math.Min(py+disp.h, r.y+r.h-18*s) - top}); o.w > 0 && o.h > 0 {
 				u.opaque = append(u.opaque, o)
 			}
 		} else {
@@ -714,7 +722,7 @@ func (a *appUI) view(c *mCanvas, id string, r rect, slot int, caption, hint stri
 		}
 	}
 	if u.rec && pic {
-		a.layers.paint(a, c, id, r, f)
+		a.layers.paint(a, c, id, disp, f)
 	}
 	if closable {
 		cr := rect{r.x + r.w - 40*s, r.y + 10*s, 30 * s, 30 * s}
@@ -771,7 +779,7 @@ func (a *appUI) view(c *mCanvas, id string, r rect, slot int, caption, hint stri
 	} else if pic {
 		x0 := int(r.x + (r.w-float64(f.W))/2)
 		y0 := int(r.y + (r.h-float64(f.H))/2)
-		fr = &rect{float64(x0), float64(y0), float64(f.W), float64(f.H)}
+		fr = &rect{disp.x, disp.y, disp.w, disp.h}
 		if screen {
 			around(cardFor)
 		} else {
@@ -780,14 +788,12 @@ func (a *appUI) view(c *mCanvas, id string, r rect, slot int, caption, hint stri
 		if (a.layers.anim || screen) && (f.W > int(r.w)+1 || f.H > int(r.h)+1 || f.W < int(r.w)-1 && f.H < int(r.h)-1) {
 			// (the view resizes every frame of the Layers animation, and a picture made for another size is never drawn at its own
 			// size: it's fitted to the view now, not a frame later)
-			k := math.Min(r.w/float64(f.W), r.h/float64(f.H))
-			pw, ph := float64(f.W)*k, float64(f.H)*k
-			blitScaledFast(c, &glassPiece{w: f.W, h: f.H, px: f.Pix}, r.x+(r.w-pw)/2, r.y+(r.h-ph)/2, pw, ph, 1)
+			blitScaledFast(c, &glassPiece{w: f.W, h: f.H, px: f.Pix}, disp.x, disp.y, disp.w, disp.h, 1)
 		} else {
 			blitBGRA(c, f.Pix, f.W, f.H, x0, y0, roundedMask(r, 18*s))
-			if !u.rec {
-				a.layers.paint(a, c, id, r, f)
-			}
+		}
+		if !u.rec {
+			a.layers.paint(a, c, id, disp, f) // (fitted or not: the overlays on the picture as it's shown)
 		}
 	} else { // nothing to show: the theme's own card, not a black hole
 		cardFor()
@@ -2952,4 +2958,17 @@ func (a *appUI) home(c *mCanvas, r rect) {
 			u.textC(c, rect{vr.x, vr.y + vr.h/2 - 12*s, vr.w, 24 * s}, "Press Show screen to preview capture.", 14, muted(), false)
 		}
 	}
+}
+
+// frameRect488: where a view shows a picture - at its own size, centred, when it fits the view (within a pixel), or
+// fitted (scaled) when fit is set and it was made for another size. The view's drawing and everything on the picture
+// (overlays, their handles, the opaque area) use this one rectangle.
+func frameRect488(r rect, f *Frame, fit bool) rect {
+	fw, fh := float64(f.W), float64(f.H)
+	if fit && (f.W > int(r.w)+1 || f.H > int(r.h)+1 || f.W < int(r.w)-1 && f.H < int(r.h)-1) {
+		k := math.Min(r.w/fw, r.h/fh)
+		pw, ph := fw*k, fh*k
+		return rect{r.x + (r.w-pw)/2, r.y + (r.h-ph)/2, pw, ph}
+	}
+	return rect{float64(int(r.x + (r.w-fw)/2)), float64(int(r.y + (r.h-fh)/2)), fw, fh}
 }

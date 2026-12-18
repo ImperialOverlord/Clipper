@@ -3,6 +3,7 @@
 package main
 
 import (
+	"math"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -274,5 +275,22 @@ func TestGameCapture488(t *testing.T) {
 	delete(running, 300) // the game closed
 	if g := gs(); g != "gamesrc\t0\t0" {
 		t.Fatalf("game closed: %q", g)
+	}
+}
+
+// the overlays and the picture share one rectangle: a picture made for another size is fitted (and the overlays with it)
+func TestFrameRect488(t *testing.T) {
+	r := rect{100, 50, 1000, 600}
+	if d := frameRect488(r, &Frame{W: 1000, H: 562}, true); d != (rect{100, 69, 1000, 562}) {
+		t.Fatalf("fits: %+v", d)
+	}
+	if d := frameRect488(r, &Frame{W: 1280, H: 720}, true); math.Abs(d.w-1000) > .01 || math.Abs(d.h-562.5) > .01 || math.Abs(d.x-100) > .01 || math.Abs(d.y-68.75) > .01 {
+		t.Fatalf("bigger, fitted: %+v", d)
+	}
+	if d := frameRect488(r, &Frame{W: 640, H: 360}, true); math.Abs(d.w-1000) > .01 {
+		t.Fatalf("smaller, fitted: %+v", d)
+	}
+	if d := frameRect488(r, &Frame{W: 1280, H: 720}, false); d.w != 1280 {
+		t.Fatalf("not fitted: %+v", d)
 	}
 }

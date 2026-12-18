@@ -7,6 +7,7 @@ package main
 
 import (
 	"hash/fnv"
+	"log"
 	"math"
 	"os"
 	"sync/atomic"
@@ -38,11 +39,12 @@ type ovPump48 struct {
 		x, y   float64
 		w      float64
 	}
-	n    int
-	pic  [ovMax48]*Frame
-	seq  [ovMax48]uint32
-	cur  [ovMax48]uint32
-	decs map[string]*decoder48
+	n      int
+	pic    [ovMax48]*Frame
+	seq    [ovMax48]uint32
+	cur    [ovMax48]uint32
+	decs   map[string]*decoder48
+	logged [3]int
 }
 
 var k32ov48 = syscall.NewLazyDLL("kernel32.dll")
@@ -212,6 +214,16 @@ func (p *ovPump48) publish(layers []layer48) {
 		changed = changed || d.id != it.id || d.tw != gs[i].tw || d.th != gs[i].th || d.x != it.l.X || d.y != it.l.Y || d.w != it.l.W
 	}
 	if changed {
+		withPic := 0
+		for _, it := range items {
+			if it.pic != nil {
+				withPic++
+			}
+		}
+		if k := [3]int{len(items), withPic, map[bool]int{true: 1}[ovEngine48.Load()]}; k != p.logged { // (once per change, not per drag step)
+			p.logged = k
+			log.Printf("overlays to the engine: %d layer(s), %d with a picture (engine draws them: %v)", len(items), withPic, ovEngine48.Load())
+		}
 		g := p.u32(4)
 		atomic.StoreUint32(g, p.gen|1)
 		*p.u32(8) = uint32(len(items))

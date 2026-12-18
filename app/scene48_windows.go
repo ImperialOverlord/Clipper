@@ -368,7 +368,8 @@ var (
 	pSetStretchBltMode48 = gdi32.NewProc("SetStretchBltMode")
 )
 
-func (s *sceneEditor) paint(a *appUI, c *mCanvas, id string, r rect, f *Frame) {
+// paint: the overlays on a picture shown at dr (the view's rectangle for it: fitted or at its own size)
+func (s *sceneEditor) paint(a *appUI, c *mCanvas, id string, dr rect, f *Frame) {
 	if id != "v0" && id != "v1" && id != "screen48" {
 		return
 	}
@@ -376,8 +377,8 @@ func (s *sceneEditor) paint(a *appUI, c *mCanvas, id string, r rect, f *Frame) {
 	if u.warming || !s.loaded {
 		return
 	}
-	vw, vh := float64(f.W), float64(f.H)
-	ox, oy := math.Floor(r.x+(r.w-vw)/2), math.Floor(r.y+(r.h-vh)/2)
+	vw, vh := dr.w, dr.h
+	ox, oy := dr.x, dr.y
 	// 1.48: the live layers as they are right now (a move or resize included) go to the engine, which draws them into the
 	// picture - painting them here as well would show them twice; their handles and outlines are still drawn here
 	engineDraws := false
@@ -400,9 +401,9 @@ func (s *sceneEditor) paint(a *appUI, c *mCanvas, id string, r rect, f *Frame) {
 			pic, status = s.browserFrame(u, l.Web)
 			if pic == nil {
 				if status != "" {
-					u.mark(key, r, newH().s(status).h)
+					u.mark(key, dr, newH().s(status).h)
 					if !c.NoDraw {
-						u.textC(c, r, status, 13, muted(), true)
+						u.textC(c, dr, status, 13, muted(), true)
 					}
 				}
 				continue
@@ -438,15 +439,15 @@ func (s *sceneEditor) paint(a *appUI, c *mCanvas, id string, r rect, f *Frame) {
 			if pic == nil {
 				if bad {
 					if u.rec {
-						u.mark(key, r, newH().s(l.Path).h)
+						u.mark(key, dr, newH().s(l.Path).h)
 					} else if !c.NoDraw {
-						u.textC(c, r, "Unavailable: "+filepath.Base(l.Path), 13, muted(), true)
+						u.textC(c, dr, "Unavailable: "+filepath.Base(l.Path), 13, muted(), true)
 					}
 				}
 				continue
 			}
 		}
-		w, h := dims48(l, media48{W: pic.W, H: pic.H}, f.W, f.H)
+		w, h := dims48(l, media48{W: pic.W, H: pic.H}, int(math.Round(vw)), int(math.Round(vh)))
 		box := rect{ox + math.Round(l.X*(vw-float64(w))), oy + math.Round(l.Y*(vh-float64(h))), float64(w), float64(h)}
 		grip := rect{box.x + box.w - 14*u.s, box.y + box.h - 14*u.s, 14 * u.s, 14 * u.s}
 		if u.rec {
