@@ -18,7 +18,7 @@ type navDock struct {
 	compact            bool
 }
 
-var navGlyphs = []string{"film", "live", "grid", "record", "palette", "gear"}
+var navGlyphs = []string{"film", "live", "grid", "record", "palette", "gear", "monitor"}
 
 const (
 	navLeadMs, navTrailMs, navTrailDelayMs = 250.0, 330.0, 60.0
@@ -45,7 +45,9 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 	var divs []float64
 	// too narrow for the labels between the title and the buttons on the right: icons only (each page's name
 	// shows as its tooltip)
-	rightMin := 614 * s // window buttons, the light, Record, Save clip and the Replay buffer switch
+	// 1.48: the dock stays centred in the window on every page and with any setting; the buttons on the right
+	// narrow first (shorter labels), then the dock drops its labels, and only then does it move off centre
+	rightMin := 430 * s // window buttons, the light, narrow Record and Save clip and the bare Replay buffer switch
 	compact := false
 	for pass := 0; pass < 2; pass++ {
 		tw := inL + pad
@@ -57,7 +59,7 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 			}
 		}
 		tw += div + pad + inR
-		if compact || 130*s+tw <= r.w-rightMin {
+		if compact || (r.w-tw)/2 >= 130*s && (r.w+tw)/2 <= r.w-rightMin {
 			break
 		}
 		compact = true
@@ -130,7 +132,7 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 		sts[i].hov = u.ease(id+"#h", b2f(u.hovered(id)), 16)
 		sts[i].press = u.ease(id+"#p", b2f(u.pressed(id) && u.hovered(id)), 32)
 		u.mark(id, slots[i], newH().f(sts[i].hov, sts[i].press).b(i == curPos).h)
-		if u.clicked == id {
+		if u.pressedNow(id) || u.clicked == id { // 1.48: on the press, not the release (goPage ignores the page you're on)
 			a.goPage(ids[i])
 		}
 	}
@@ -327,15 +329,15 @@ func (a *appUI) slideSeg(c *mCanvas, id string, r rect, opts []string, sel int, 
 // navPages: the dock's pages - every page, or with Clipping only (no blur at all) Home, Library, Recording, Themes, Settings
 func (a *appUI) navPages() (ids []int, names, glyphs, tips []string) {
 	order := []int{pageClips, pageLive, pageLibrary, pageRecording, pageThemes, pageSettings}
-	if a.u.set.Noob {
-		order = []int{pageRecording, pageClips, pageLive, pageLibrary, pageThemes, pageSettings}
+	if !a.u.set.ClipOnly && !a.u.set.HideHome {
+		order = append([]int{pageHome}, order...)
 	}
 	for _, i := range order {
-		if a.u.set.ClipOnly && (i == pageLive || (a.u.set.Noob && i == pageClips)) {
+		if a.u.set.ClipOnly && i == pageLive {
 			continue
 		}
 		name := pageNames[i]
-		if (a.u.set.Noob && i == pageRecording) || (a.u.set.ClipOnly && i == pageClips) {
+		if a.u.set.ClipOnly && i == pageClips {
 			name = "Home"
 		}
 		tip := name + "   (Ctrl+" + itoa(len(ids)+1) + ")"

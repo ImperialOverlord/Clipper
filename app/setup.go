@@ -33,7 +33,7 @@ func (e *Engine) captureMessage(b []byte) {
 		default:
 		}
 		e.confirmations <- q
-	} else if m.CaptureEvent >= 1 && m.CaptureEvent <= 3 {
+	} else if m.CaptureEvent >= 1 && m.CaptureEvent <= 6 {
 		select {
 		case e.signals <- m.CaptureEvent:
 		default:
@@ -85,8 +85,8 @@ func (u *UI) validateStep() string {
 			return "Choose a full folder path."
 		}
 	case 3:
-		if !number(IDC_FPS, 360) {
-			return "Enter a frame rate from 1 to 360."
+		if !number(IDC_FPS, 1000) {
+			return "Enter a frame rate from 1 to 1000."
 		}
 	case 4:
 		if !number(IDC_LEN, 1800) {
@@ -117,6 +117,7 @@ func (u *UI) drawSetup(c *mCanvas) {
 	if u.rec {
 		u.hits = u.hits[:0]
 	}
+	u.trackModal("setup", rect{x, y, w, h}, 124)
 	gap := (w - 56*s) / float64(len(guide))
 	bx, by := x+28*s, y+55*s
 	l, r := u.guideBar.travel(u, step-1, rect{bx + float64(step-1)*gap, by, gap - 4*s, 3 * s})
@@ -163,6 +164,8 @@ func (u *UI) drawSetup(c *mCanvas) {
 			yy += 49 * s
 			a.cBtn(c, IDC_BROWSE, rect{left, yy, wide, 38 * s}, stGlass, "Choose folder…")
 			yy += 52 * s
+			yy += u.sortToggle(c, "guide:games", left, yy, wide)
+			yy += u.para(c, "guide:gameshint", left, yy, wide, "Recognized games get their own folders. Other clips go into Desktop. Set custom locations and recording profiles in Settings.", 13, muted())
 		case 2:
 			a.cCombo(c, IDC_MON, field(IDC_MON, "Screen"))
 			a.cCombo(c, IDC_CAPMETHOD, field(IDC_CAPMETHOD, "Capture method"))
@@ -189,6 +192,7 @@ func (u *UI) drawSetup(c *mCanvas) {
 			a.cHotkey(c, IDC_RECKEY, field(IDC_RECKEY, "Start / stop recording"))
 		case 6:
 			a.cCombo(c, IDC_AFMT, field(IDC_AFMT, "Audio format"))
+			yy += u.clipMixControl(c, left, yy, wide, "guide:mix")
 			yy += a.audioTracks(c, left, yy, wide)
 		case 7:
 			a.cCombo(c, IDC_CODEC, field(IDC_CODEC, "Video codec"))
@@ -204,11 +208,6 @@ func (u *UI) drawSetup(c *mCanvas) {
 			line("Save to   " + a.ctl(IDC_DIR).T)
 			line(a.ctl(IDC_FPS).T + " FPS    ·    " + a.ctl(IDC_LEN).T + " seconds per clip    ·    " + itoa(len(a.ctl(IDC_TRACKS).O)) + " audio tracks")
 			line("Clip   " + hotkeyName(a.ctl(IDC_HK).P) + "      Record   " + hotkeyName(a.ctl(IDC_RECKEY).P))
-			if u.toggle(c, "guide:simple", rect{left, yy, wide, 32 * s}, "Use the simplified Home page", u.set.Noob, true, "You can change this later in Settings.") {
-				u.set.Noob = !u.set.Noob
-				u.save()
-			}
-			yy += 42 * s
 			if u.autoStart != nil && u.setAutoStart != nil {
 				auto := u.autoStart()
 				if u.toggle(c, "guide:startup", rect{left, yy, wide, 32 * s}, "Start Clipper with Windows", auto, true, "Have your shortcuts ready when you sign in.") {

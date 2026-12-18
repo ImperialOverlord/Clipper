@@ -48,7 +48,7 @@ static inline void mkv_annexb_to_len(const uint8_t* p, size_t n, std::vector<uin
 }
 
 // ---- build HEVCDecoderConfigurationRecord (hvcC) from Annex B VPS/SPS/PPS ----
-static inline std::vector<uint8_t> mkv_build_hvcc(const uint8_t* p, size_t n) {
+static inline std::vector<uint8_t> mkv_build_hvcc(const uint8_t* p, size_t n, int chroma = 1) {
     std::vector<std::vector<uint8_t>> nal[3]; // vps, sps, pps
     mkv_each_nal(p, n, [&](const uint8_t* q, size_t l) {
         if (l < 3) return;
@@ -74,7 +74,7 @@ static inline std::vector<uint8_t> mkv_build_hvcc(const uint8_t* p, size_t n) {
     o.push_back(r[12]);                                 // level
     o.push_back(0xF0); o.push_back(0x00);               // min_spatial_segmentation
     o.push_back(0xFC);                                  // parallelismType
-    o.push_back(0xFD);                                  // chroma 4:2:0
+    o.push_back((uint8_t)(0xFC | (chroma & 3)));        // chroma: 1 = 4:2:0, 3 = 4:4:4
     o.push_back(0xF8); o.push_back(0xF8);               // 8-bit
     o.push_back(0); o.push_back(0);                     // avgFrameRate
     o.push_back(uint8_t((subLayers << 3) | (nested << 2) | 3)); // lengthSizeMinusOne = 3
@@ -138,7 +138,9 @@ static inline bool mkv_write(const MkvJob& j, FILE* fp) {
         for (auto& v : j.video) pts.push_back(v->idx);
         std::sort(pts.begin(), pts.end());
         for (size_t k = 0; k < j.video.size(); k++)
-            blk.push_back({(j.video[k]->idx - v0) * 1000 / fps, (pts[k] - v0) * 1000 / fps, 1, j.video[k]->key, j.video[k].get(), 0});
+            // (1.48: rounded, not cut down - above 500 fps a cut-down millisecond put a frame nearer its neighbour's number
+            // than its own when it was read back; rounded, every frame up to 1000 fps keeps its own exact number)
+            blk.push_back({((j.video[k]->idx - v0) * 1000 + fps / 2) / fps, ((pts[k] - v0) * 1000 + fps / 2) / fps, 1, j.video[k]->key, j.video[k].get(), 0});
     }
     struct AState { int64_t s0 = 0, total = 0, step = 4096; size_t ci = 0, cachedIdx = SIZE_MAX; std::vector<int16_t> cache, pcm; std::vector<uint8_t> out; std::vector<uint8_t> priv; };
     const bool mix = j.mixAudio && j.audio.size() > 1;

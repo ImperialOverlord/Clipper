@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -224,7 +225,7 @@ func runWindow(u *UI, e *Engine) {
 	wc := wndClassEx{style: 0x0008 /* CS_DBLCLKS */, wndProc: cb, instance: inst, cursor: 0, icon: icon, iconSm: icon, className: u16("ClipperWindow")}
 	wc.cbSize = uint32(unsafe.Sizeof(wc))
 	pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
-	const style = 0x00CF0000 // WS_OVERLAPPEDWINDOW: resizable, maximize box
+	const style = 0x02CF0000 // WS_OVERLAPPEDWINDOW: resizable, maximize box
 	h, _, err := pCreateWindowExW.Call(0x10 /* WS_EX_ACCEPTFILES */, uintptr(unsafe.Pointer(u16("ClipperWindow"))), uintptr(unsafe.Pointer(u16("Clipper"))),
 		style, 0x80000000, 0x80000000, 1400, 900, 0, 0, inst, 0)
 	if h == 0 {
@@ -273,6 +274,9 @@ func runWindow(u *UI, e *Engine) {
 	pDragAcceptFiles.Call(h, 1)
 	trayAdd(h, icon)
 	e.wake = func() { pPostMessageW.Call(h, wmWake, 0, 0) }
+	if err := restoreLive487(u); err != nil {
+		u.say("Could not restore all overlays. Check Layers and browser availability.")
+	}
 	// size: the last one, else a comfortable one for this screen
 	dpi, _, _ := pGetDpiForWindow.Call(h)
 	if dpi == 0 {
@@ -296,14 +300,14 @@ func runWindow(u *UI, e *Engine) {
 	for _, a := range os.Args[1:] {
 		quiet = quiet || a == "--tray"
 	}
-	if quiet { // started with Windows: just the tray (the window comes with the tray icon's click)
-		w.hidden = true
-	} else if u.set.Maximized {
-		pShowWindow.Call(h, 3)
-	} else {
-		pShowWindow.Call(h, 1)
-	}
+	// Tray startup takes the same hidden transition as minimizing, including
+	// discarding surfaces created by the initial WM_SIZE.
 	if !quiet {
+		if u.set.Maximized {
+			pShowWindow.Call(h, 3)
+		} else {
+			pShowWindow.Call(h, 1)
+		}
 		pSetForegroundWindow.Call(h)
 	}
 	u.ctrlHeld = func() bool {
@@ -311,13 +315,15 @@ func runWindow(u *UI, e *Engine) {
 		f, _, _ := pGetForeground2.Call()
 		return k&0x8000 != 0 && f == h
 	}
-	{ // entrance: a ripple opens the window from the pointer
+	if !quiet { // entrance: a ripple opens the window from the pointer
 		var pt [2]int32
 		pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 		pScreenToClient.Call(h, uintptr(unsafe.Pointer(&pt)))
 		u.startIntro(float64(pt[0]), float64(pt[1]))
 	}
 	var msg msgT
+	var mainAt, hiddenTrimAt time.Time
+	fgHook488(func() { u.tools.nextPoll = time.Time{} })
 	for {
 		for {
 			r, _, _ := pPeekMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0, 1)
@@ -330,11 +336,11 @@ func runWindow(u *UI, e *Engine) {
 			pTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 			pDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 		}
+		u.studioTick()
 		menu := trayTick()
-		select {
-		case kind := <-e.signals:
-			alerts.trigger(u, kind, false)
-		default:
+		// Consume a burst together, including saves received while the tray was asleep.
+		for n := len(e.signals); n > 0; n-- {
+			alerts.trigger(u, <-e.signals, false)
 		}
 		quietWait := uintptr(500)
 		if alerts.tick(u) {
@@ -348,17 +354,41 @@ func runWindow(u *UI, e *Engine) {
 		vis, _, _ := pIsWindowVisible.Call(h)
 		if hidden := ic != 0 || vis == 0; hidden != w.hidden {
 			w.hidden = hidden
+			e.hidden.Store(hidden)
+			if hidden && u.ui.watch.path != "" {
+				u.ui.watch.display.close()
+				u.ui.pauseWatch()
+			}
+			hiddenTrimAt = time.Now()
 			if hidden { // minimized or in the tray: only the engine's own work goes on (recording, the buffer, exports)
 				u.eng.Send("live", "-1")   // no live frames
 				u.eng.Send("capview", "0") // no screen view (Home): back on when the window is
 				u.eng.Send("page", "0")    // no library thumbnails
 				u.closePopup()
-				go func() { debug.FreeOSMemory() }() // hand back what the drawing used (its caches stay, so coming back is instant)
+				w.releaseBitmap()
+				u.eng.st.dropThumbs()
+				u.releaseDrawing()
+				u.ui.releaseScreen488() // (made afresh when the window is back: Show screen works again at once)
+				u.eng.Send("trim")      // the engine lets go of its caches and spare memory too
+				go func() {
+					debug.FreeOSMemory()
+					trimWorkingSet488()
+				}()
 			} else {
 				u.reshown, u.full = true, true
 			}
 		}
 		if ic != 0 || vis == 0 { // minimized or in the tray: nothing to draw but the tray's menu
+			// 1.48: memory stays at the minimum while hidden - what the few timers still running touch (the tray, the
+			// foreground check) goes back to Windows every 30 s, and the engine's too while nothing is being captured
+			// (never while the buffer runs: its pages are in use 60+ times a second)
+			if !menu && time.Since(hiddenTrimAt) > 30*time.Second {
+				hiddenTrimAt = time.Now()
+				trimWorkingSet488()
+				if !webNeeded48.Load() {
+					u.eng.Send("trim")
+				}
+			}
 			if menu {
 				if r, _, _ := pDwmFlush.Call(); r != 0 {
 					pMsgWaitForMultiple.Call(0, 0, 1, 0x04FF, 0x0004)
@@ -368,12 +398,27 @@ func runWindow(u *UI, e *Engine) {
 			}
 			continue
 		}
-		w.frame()
+		// 1.48: while the tray's menu is open it comes first - the window behind it (a live screen view, a playing
+		// clip) is redrawn at most 30 times a second, so the menu's own frames are never late
+		if !menu || time.Since(mainAt) >= 33*time.Millisecond {
+			mainAt = time.Now()
+			w.frame()
+			u.ui.screenTick()
+			u.idleTrim488()
+		}
+		if u.ui.watch.display.visible {
+			if ok, _ := e.st.Up(); !ok || u.page != pageLibrary {
+				u.ui.watch.display.hide()
+			}
+		}
 		if menu {
 			u.busy = true
 		}
 		// while anything moves, the next frame waits for the display's refresh; when still, sleep until something happens
-		if u.busy || time.Since(u.lastInput) < 600*time.Millisecond {
+		if u.ui.watch.display.visible && !u.ui.watch.paused && !menu {
+			// New video frames wake this loop. Avoid an additional DwmFlush after Present.
+			pMsgWaitForMultiple.Call(0, 0, 4, 0x04FF, 0x0004)
+		} else if u.busy || time.Since(u.lastInput) < 120*time.Millisecond { // (input wakes the loop at once anyway)
 			if r, _, _ := pDwmFlush.Call(); r != 0 {
 				pMsgWaitForMultiple.Call(0, 0, 1, 0x04FF, 0x0004)
 			}
@@ -384,6 +429,16 @@ func runWindow(u *UI, e *Engine) {
 			pMsgWaitForMultiple.Call(0, 0, min(quietWait, 250), 0x04FF, 0x0004) // QS_ALLINPUT, MWMO_INPUTAVAILABLE
 		}
 	}
+}
+
+func (w *win) releaseBitmap() {
+	if w.bmp != 0 {
+		pSelectObject.Call(w.dc, w.old)
+		pDeleteObject.Call(w.bmp)
+		pDeleteDC.Call(w.dc)
+	}
+	w.dc, w.bmp, w.old = 0, 0, 0
+	w.cv, w.bits = nil, nil
 }
 
 func (w *win) frame() {
@@ -407,11 +462,7 @@ func (w *win) frame() {
 		return
 	}
 	if cw != w.bw || ch != w.bh || w.bits == nil {
-		if w.bmp != 0 {
-			pSelectObject.Call(w.dc, w.old)
-			pDeleteObject.Call(w.bmp)
-			pDeleteDC.Call(w.dc)
-		}
+		w.releaseBitmap()
 		w.dc, w.bmp, w.old, w.bits = newDIB(cw, ch)
 		if w.bits == nil {
 			return
@@ -739,7 +790,8 @@ func bringToFront() { // (from the engine's goroutine: handed to the window's ow
 }
 
 // pickImageFile: Windows' own file picker (the Vista one, as Explorer's), showing pictures, starting in Pictures
-func pickImageFile() string {
+func pickImageFile() string { return pickLocal("image") }
+func pickLocal(kind string) string {
 	ole := syscall.NewLazyDLL("ole32.dll")
 	coInit, coCreate, coFree := ole.NewProc("CoInitializeEx"), ole.NewProc("CoCreateInstance"), ole.NewProc("CoTaskMemFree")
 	runtime.LockOSThread()
@@ -766,10 +818,20 @@ func pickImageFile() string {
 	p1, _ := syscall.UTF16PtrFromString("*.png;*.jpg;*.jpeg;*.jfif;*.gif")
 	n2, _ := syscall.UTF16PtrFromString("All files")
 	p2, _ := syscall.UTF16PtrFromString("*.*")
+	if kind == "exe" {
+		n1, _ = syscall.UTF16PtrFromString("Applications")
+		p1, _ = syscall.UTF16PtrFromString("*.exe")
+	}
+	if kind == "folder" {
+		syscall.SyscallN(dlg.vt[9], uintptr(unsafe.Pointer(dlg)), 0x20|0x40|0x800)
+	}
 	spec := [2][2]*uint16{{n1, p1}, {n2, p2}}
-	syscall.SyscallN(dlg.vt[4], uintptr(unsafe.Pointer(dlg)), 2, uintptr(unsafe.Pointer(&spec[0]))) // SetFileTypes
-	syscall.SyscallN(dlg.vt[5], uintptr(unsafe.Pointer(dlg)), 1)                                    // SetFileTypeIndex (1-based)
-	t, _ := syscall.UTF16PtrFromString("Choose a wallpaper")
+	if kind != "folder" {
+		syscall.SyscallN(dlg.vt[4], uintptr(unsafe.Pointer(dlg)), 2, uintptr(unsafe.Pointer(&spec[0]))) // SetFileTypes
+		syscall.SyscallN(dlg.vt[5], uintptr(unsafe.Pointer(dlg)), 1)                                    // SetFileTypeIndex (1-based)
+	}
+	title := map[string]string{"image": "Choose a wallpaper", "exe": "Choose a game or app", "folder": "Choose a parent folder"}[kind]
+	t, _ := syscall.UTF16PtrFromString(title)
 	syscall.SyscallN(dlg.vt[17], uintptr(unsafe.Pointer(dlg)), uintptr(unsafe.Pointer(t))) // SetTitle
 	var owner uintptr
 	if theWin != nil {
@@ -789,7 +851,7 @@ func pickImageFile() string {
 	}
 	defer coFree.Call(uintptr(unsafe.Pointer(ps)))
 	path := windowsUTF16(ps)
-	if !isImagePath(path) {
+	if kind == "exe" && !strings.EqualFold(filepath.Ext(path), ".exe") || kind == "image" && !isImagePath(path) {
 		return ""
 	}
 	return path

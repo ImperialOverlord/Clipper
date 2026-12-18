@@ -1,0 +1,279 @@
+package main
+
+import (
+	"math"
+	"slices"
+	"strconv"
+	"time"
+)
+
+type cutState struct {
+	order  []int
+	source EdState
+}
+type cutSession struct {
+	cutState
+	undo, redo []cutState
+	expanded   bool
+	rate       renderRate
+}
+type renderRate struct {
+	id                     int
+	since, last            time.Time
+	start, progress, speed float64
+}
+
+func (r *renderRate) estimate(it QItem, now time.Time) string {
+	if it.St != 1 || it.Prog >= 1 {
+		if r.id == it.ID {
+			*r = renderRate{}
+		}
+		return ""
+	}
+	if it.ID != r.id || it.Prog < r.progress {
+		*r = renderRate{id: it.ID, since: now, last: now, start: it.Prog, progress: it.Prog}
+	}
+	if elapsed := now.Sub(r.last).Seconds(); elapsed >= 1 && it.Prog > r.progress {
+		speed := (it.Prog - r.progress) / elapsed
+		if r.speed == 0 {
+			r.speed = speed
+		} else {
+			r.speed = .75*r.speed + .25*speed
+		}
+		r.progress, r.last = it.Prog, now
+	}
+	if r.speed <= 0 || it.Prog-r.start < .005 || now.Sub(r.since) < 2*time.Second || now.Sub(r.last) > 6*time.Second {
+		return ""
+	}
+	sec := math.Ceil((1 - it.Prog) / r.speed)
+	if sec > 86400 {
+		return ""
+	}
+	return "≈ " + fmtTime(sec) + " left"
+}
+func (a *appUI) estimate(it QItem) string { return a.cuts.rate.estimate(it, time.Now()) }
+func (s *cutSession) snapshot(ed EdState) cutState {
+	ed.Tr = slices.Clone(ed.Tr)
+	return cutState{slices.Clone(s.order), ed}
+}
+func (a *appUI) rememberClip(ed EdState) {
+	s := &a.cuts
+	if len(s.undo) >= 64 {
+		s.undo = s.undo[1:]
+	}
+	s.undo = append(s.undo, s.snapshot(ed))
+	s.redo = nil
+}
+func (a *appUI) restoreEdit(redo bool) {
+	s := &a.cuts
+	from, to := &s.undo, &s.redo
+	if redo {
+		from, to = to, from
+	}
+	if len(*from) == 0 {
+		return
+	}
+	prev := (*from)[len(*from)-1]
+	ed := prev.source
+	current := EdState{}
+	u := a.u
+	if ed.ID != 0 {
+		current = u.eng.st.Ed()
+		if current.ID != ed.ID || ed.Path != current.Path || current.A != 1 {
+			u.say("Open " + stem(ed.Path) + " to restore its edits")
+			return
+		}
+		for _, it := range u.eng.st.Queue().Items {
+			if it.ID == ed.ID && it.St == 1 {
+				u.say("Wait for this export to finish")
+				return
+			}
+		}
+		args := []string{"ed43", "state", itoa(ed.ID), itoa(int(math.Round(ed.In * 1e6))), itoa(int(math.Round(ed.Out * 1e6)))}
+		for _, t := range ed.Tr {
+			n := strconv.FormatUint(t.N, 10)
+			if t.M == 1 {
+				args = append(args, n)
+			} else if t.Gain > 0 && t.Gain != 100 {
+				args = append(args, n+":"+itoa(t.Gain))
+			}
+			if t.Mo == 1 {
+				args = append(args, "-"+n)
+			}
+		}
+		delete(u.strs, "pending:level")
+		u.eng.Send(args...)
+		if ed.CustomName != current.CustomName {
+			u.eng.Send("filename", itoa(ed.ID), "="+ed.CustomName)
+		}
+	}
+	*to = append(*to, s.snapshot(current))
+	*from = (*from)[:len(*from)-1]
+	s.order = prev.order
+	u.changed = true
+}
+func (s *cutSession) args(order []int) []string {
+	args := []string{"ed43", "render"}
+	for _, id := range order {
+		args = append(args, itoa(id))
+	}
+	return args
+}
+
+func (a *appUI) trackSlider(c *mCanvas, x, y, w float64, ed EdState, index int, t Track, name string, enabled bool) float64 {
+	u := a.u
+	k := u.s
+	n := strconv.FormatUint(t.N, 10)
+	id := "level:" + itoa(ed.ID) + ":" + n
+	v := t.Gain
+	if v == 0 {
+		v = 100
+	}
+	if t.M != 0 {
+		v = 0
+	}
+	hint := name + " · 0% removes this track. 100% keeps its original level."
+	hi := 200.
+	if t.Dc == 0 {
+		hi = 100
+		hint = name + " · This codec can only be kept or removed."
+	}
+	if u.strs["pending:level"] == id {
+		target := int(u.anim["drag:level"])
+		if u.pressed(id) || (target != v && u.t < u.anim["level:until"]) {
+			v = target
+		} else {
+			delete(u.strs, "pending:level")
+		}
+	}
+	if !u.down {
+		delete(u.strs, "drag:level")
+	}
+	style := stQuiet
+	if t.Mo == 1 {
+		style = stOn
+	}
+	if u.btn(c, "mono:"+itoa(index), rect{x + w - 60*k, y + 19*k, 60 * k, 24 * k}, "Mono", style, enabled && t.Dc == 1 && v > 0, "Export this track with the same sound in both ears.") {
+		a.rememberClip(ed)
+		u.eng.Send("mono", itoa(index), itoa(1-t.Mo))
+	}
+	u.slider(c, id, rect{x, y + 19*k, w - 68*k, 24 * k}, float64(v), 0, hi, enabled, hint, func(value float64) {
+		next := int(math.Round(value))
+		if t.Dc == 0 {
+			if value < 50 {
+				next = 0
+			} else {
+				next = 100
+			}
+		}
+		if next == v {
+			return
+		}
+		if u.strs["drag:level"] != id {
+			a.rememberClip(ed)
+		}
+		u.strs["drag:level"] = id
+		u.strs["pending:level"] = id
+		u.anim["level:until"] = u.t + .45
+		u.anim["drag:level"] = float64(next)
+		v = next
+		u.eng.Send("ed43", "gain", itoa(ed.ID), n, itoa(v))
+		u.changed = true
+	})
+	label := itoa(v) + "%"
+	u.mark(id+":label", rect{x, y, w, 19 * k}, newH().s(name).s(label).f(w).h)
+	if !c.NoDraw {
+		u.textFit(c, x, y+10*k, w-50*k, name, 13, textC(), false)
+		u.textAt(c, x+w-u.tw(label, 12, false), y+10*k, label, 12, muted(), false)
+	}
+	return 46 * k
+}
+
+// Keep the source list available above the sequence while arranging clips.
+func (a *appUI) sequence(c *mCanvas, area rect, ed EdState, q QState) float64 {
+	u, s := a.u, &a.cuts
+	k := u.s
+	h := 30 * k
+	open := u.ease("cut:open", b2f(s.expanded), 23)
+	panel := math.Round(open * math.Min(area.h*.55, (90+35*float64(len(s.order)))*k))
+	style := stGlass
+	if s.expanded {
+		style = stOn
+	}
+	label := "Sequence"
+	if len(s.order) > 0 {
+		label += "  ·  " + itoa(len(s.order))
+	}
+	y := area.y + area.h - panel - 38*k
+	if u.btn(c, "cut:show", rect{area.x, y, area.w, h}, label, style, true, "Arrange two or more clips into one video") {
+		s.expanded = !s.expanded
+		u.changed = true
+	}
+	if panel >= 2 {
+		r := rect{area.x, y + 34*k, area.w, panel}
+		u.scrollArea(c, "sequence", r, func(c *mCanvas, oy float64) float64 {
+			return a.sequenceRows(c, r.x, r.y+oy, r.w-8*k, ed, q)
+		})
+	}
+	return panel + 38*k
+}
+
+func (a *appUI) sequenceRows(c *mCanvas, x, y, w float64, ed EdState, q QState) float64 {
+	u, s := a.u, &a.cuts
+	k, top := u.s, y
+	h := 30 * k
+	ids := slices.Clone(q.Sel)
+	if len(ids) == 0 && ed.A == 1 {
+		ids = []int{ed.ID}
+	}
+	if u.btn(c, "cut:add", rect{x, y, w, h}, "Add selected  ·  "+itoa(len(ids)), stGlass, len(ids) > 0 && len(s.order)+len(ids) <= 128, "Append selected clips in list order, up to 128 entries") {
+		a.rememberClip(EdState{})
+		s.order = append(s.order, ids...)
+		u.changed = true
+	}
+	y += 36 * k
+	src := map[int]QItem{}
+	running := false
+	for _, it := range q.Items {
+		src[it.ID] = it
+		running = running || it.St == 1
+	}
+	valid := len(s.order) >= 2 && !running
+	for i, id := range s.order {
+		item, ok := src[id]
+		valid = valid && ok
+		key := "cut:row" + itoa(i)
+		name := stem(item.Path)
+		if !ok {
+			name = "Removed"
+		}
+		if u.btn(c, key, rect{x, y, w - 91*k, h}, itoa(i+1)+"  "+name, stQuiet, ok, item.Path) {
+			u.eng.Send("qsel", itoa(id))
+		}
+		change := -2
+		if u.btn(c, key+"up", rect{x + w - 89*k, y, 27 * k, h}, "↑", stGlass, i > 0, "Move earlier") {
+			change = -1
+		}
+		if u.btn(c, key+"down", rect{x + w - 59*k, y, 27 * k, h}, "↓", stGlass, i+1 < len(s.order), "Move later") {
+			change = 1
+		}
+		if u.btn(c, key+"drop", rect{x + w - 29*k, y, 27 * k, h}, "×", stQuiet, true, "Remove from sequence only") {
+			change = 0
+		}
+		if change != -2 {
+			a.rememberClip(EdState{})
+			if change == 0 {
+				s.order = slices.Delete(s.order, i, i+1)
+			} else {
+				s.order[i], s.order[i+change] = s.order[i+change], s.order[i]
+			}
+			u.changed = true
+			return y - top + 40*k
+		}
+		y += 35 * k
+	}
+	if u.btn(c, "cut:save", rect{x, y, w, h}, "Export sequence", stPrimary, valid, "Combine two or more clips of the same resolution. Saved in the recording folder.") {
+		u.eng.Send(s.args(s.order)...)
+	}
+	return y - top + 38*k
+}

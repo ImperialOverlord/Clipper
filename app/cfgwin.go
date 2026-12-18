@@ -369,6 +369,8 @@ func cfgMod(i, n int) int {
 // ---- the window
 
 type cfgWin struct {
+	rim                    []mPt
+	rimScale, rimLens      float64
 	sf                     []byte // cfgStandIn's picture at full size, tinted
 	sfKey                  uint64
 	dimU                   []byte // the page behind, darkened (cfgCompose)
@@ -514,6 +516,7 @@ func (a *appUI) cfgSwitch(i int) {
 	w.file = loadCfgFile(i + 1)
 	w.wheels = map[string]*cfgWheel{}
 	w.switchT = a.u.t
+	a.u.recentConfig(i)
 	a.u.eng.Set(IDC_CFGSEL, strconv.Itoa(i))
 	a.cfgChanged()
 }
@@ -826,11 +829,8 @@ func (a *appUI) cfgFrost(dst *mCanvas, box, at rect, alpha float64) {
 	bx, by := math.Floor(box.x), math.Floor(box.y)
 	bw, bh := math.Round(box.w), math.Round(box.h)
 	key := newH().f(bx, by, bw, bh, float64(w.underGen), float64(u.staticGen), float64(u.W), float64(u.H)).s(T.key).h
-	// made again: when what's behind changed or it moved - but not while it changes size (every frame a new shape to
-	// work out): then the last one is stretched to fit until it settles
+	// During resize the moving rim samples a screen-aligned backdrop.
 	sizing := w.frGlass != nil && (w.frBox.w != bw || w.frBox.h != bh) && (w.moving && w.grabbing != "cfg:hdr" || w.grabbing != "" && w.grabbing != "cfg:hdr")
-	moving := w.moving || w.grabbing != "" || w.compose
-	_ = moving
 	// dragged by its title: the glass made at half size from a half-size copy of what's behind (a quarter of the work, every
 	// frame), laid on twice as big; the full glass again once it's let go
 	// (off: the half-size glass looked low quality while dragging - the full glass is made for every position instead)
@@ -881,7 +881,7 @@ func (a *appUI) cfgFrost(dst *mCanvas, box, at rect, alpha float64) {
 		q := *g
 		q.x0, q.y0 = int(ax), int(ay)
 		u.blitPiece(dst, &q)
-	} else if sizing { // changing size: what's behind, blurred, in the window's shape (the real glass once it's still)
+	} else if sizing { // changing size: refract a cached backdrop along the moving rim.
 		a.cfgStandIn(dst, at)
 	} else { // opening / closing: the glass, scaled with the window
 		blitScaledFast(dst, g, at.x, at.y, at.w, at.h, dst.Alpha)
@@ -2217,9 +2217,28 @@ func (a *appUI) cfgSeekDraw(c *mCanvas) {
 	c.clip = oc
 }
 
-// cfgStandIn: while the window changes size the glass would have to be worked out anew every frame, so this stands in:
-// the page behind, shrunk and blurred by the Glass blur setting (worked out for the whole window once per change of
-// the page, so moving costs only the drawing back), in the glass's tint - and in the right place, so nothing doubles
+// A single mirrored corner stores the displacement for all four corners
+// and straight edges. Its size depends on scale, never on the window area.
+func (w *cfgWin) resizeLens(s, lens float64) ([]mPt, int) {
+	n := int(math.Ceil(52*s)) + 1
+	if w.rimScale == s && w.rimLens == lens && len(w.rim) == n*n {
+		return w.rim, n
+	}
+	w.rimScale, w.rimLens = s, lens
+	w.rim = make([]mPt, n*n)
+	bd := 14 * s
+	sw := clampF(bd*.25, 1, 32)
+	for y := 0; y < n; y++ {
+		for x := 0; x < n; x++ {
+			nx, ny, k := glassNormal(float64(x)+.5-512, float64(y)+.5-512, 512, 512, 22*s, sw, bd)
+			pull := -bd * 1.15 * lens * math.Pow(k, 2.2)
+			w.rim[y*n+x] = mPt{nx * pull, ny * pull}
+		}
+	}
+	return w.rim, n
+}
+
+// Keep the center as a row copy. Only the moving rim needs filtered samples.
 func (a *appUI) cfgStandIn(dst *mCanvas, box rect) {
 	u := a.u
 	w := a.cfg
@@ -2270,7 +2289,7 @@ func (a *appUI) cfgStandIn(dst *mCanvas, box rect) {
 	ta := float32(tint.A)
 	rad := 22 * s
 	// the blurred, tinted picture at full size, made once per change (it was sampled afresh for every pixel of the window,
-	// every frame of a resize or the preview's expanding): each frame then only copies rows of it
+	// every frame of a resize). The center can be copied as contiguous rows.
 	fk := newH().f(float64(w.sbKey), tint.R, tint.G, tint.B, tint.A).h
 	if fk != w.sfKey || len(w.sf) != u.W*u.H*4 {
 		w.sfKey = fk
@@ -2306,6 +2325,11 @@ func (a *appUI) cfgStandIn(dst *mCanvas, box rect) {
 	ga := float32(clampF(dst.Alpha, 0, 1))
 	Y0, Y1 := max(int(box.y), dst.clip[1]), min(int(math.Ceil(box.y+box.h)), dst.clip[3])
 	sf, W := w.sf, u.W
+	rim, n := w.resizeLens(s, u.gv.lensK)
+	x0, y0 := int(math.Round(box.x)), int(math.Round(box.y))
+	x1, y1 := x0+int(math.Round(box.w))-1, y0+int(math.Round(box.h))-1
+	band := int(math.Ceil(22 * s))
+	ca := u.gv.ca
 	parallelRows(Y0, Y1, func(ya, yb int) {
 		for Y := ya; Y < yb; Y++ {
 			sa, sb, ok := rrSpan(box.x, box.y, box.w, box.h, rad, float64(Y)+.5)
@@ -2315,24 +2339,40 @@ func (a *appUI) cfgStandIn(dst *mCanvas, box rect) {
 			xa, xb := max(int(math.Floor(sa)), dst.clip[0], 0), min(int(math.Ceil(sb)), dst.clip[2], W)
 			do := ((Y-dst.OY)*dst.W - dst.OX) * 4
 			so := Y * W * 4
-			ia, ib := xa, xa // fully inside: copied as is
-			if ga >= .999 {
-				ia, ib = max(int(math.Ceil(sa)), xa), min(int(math.Floor(sb)), xb)
+			iy := min(Y-y0, y1-Y)
+			sy := 1.0
+			if Y-y0 > y1-Y {
+				sy = -1
+			}
+			row := rim[clampI(iy, 0, n-1)*n:]
+			ia, ib := xa, xa
+			if ga >= .999 && iy >= band {
+				ia, ib = max(xa, x0+band), min(xb, x1+1-band)
 				if ia < ib {
 					copy(dst.Pix[do+ia*4:do+ib*4], sf[so+ia*4:so+ib*4])
 				}
 			}
 			for X := xa; X < xb; X++ {
 				if X >= ia && X < ib {
+					X = ib - 1
 					continue
 				}
-				cov := ga
-				if p := float64(X); p < sa || p+1 > sb {
-					cov *= float32(clampF(math.Min(p+1, sb)-math.Max(p, sa), 0, 1))
+				cov := ga * float32(clampF(math.Min(float64(X+1), sb)-math.Max(float64(X), sa), 0, 1))
+				offset := row[clampI(min(X-x0, x1-X), 0, n-1)]
+				if X-x0 > x1-X {
+					offset.X = -offset.X
 				}
 				d := dst.Pix[do+X*4 : do+X*4+4 : do+X*4+4]
 				for ch := 0; ch < 3; ch++ {
-					d[ch] = byte(float32(d[ch])*(1-cov) + float32(sf[so+X*4+ch])*cov)
+					k := 1 + float64(1-ch)*ca
+					fx := clampF(float64(X)+offset.X*k, 0, float64(W-1))
+					fy := clampF(float64(Y)+sy*offset.Y*k, 0, float64(u.H-1))
+					xx, yy := int(fx), int(fy)
+					a, b := float32(fx-float64(xx)), float32(fy-float64(yy))
+					l, r := xx*4+ch, min(xx+1, W-1)*4+ch
+					top, bot := yy*W*4, min(yy+1, u.H-1)*W*4
+					v := (float32(sf[top+l])*(1-a)+float32(sf[top+r])*a)*(1-b) + (float32(sf[bot+l])*(1-a)+float32(sf[bot+r])*a)*b
+					d[ch] = byte(float32(d[ch])*(1-cov) + v*cov)
 				}
 				d[3] = byte(float32(d[3])*(1-cov) + 255*cov)
 			}

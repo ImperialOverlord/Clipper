@@ -47,6 +47,7 @@ type QState struct {
 }
 
 type Track struct {
+	Gain int    `json:"gain"`
 	N    uint64 `json:"n"`
 	Name string `json:"nm"`
 	M    int    `json:"m"`
@@ -105,6 +106,7 @@ type Misc struct {
 	Page     int    `json:"page"`
 	Status   string `json:"status"`
 	Live     int    `json:"live"`
+	GCap     int    `json:"gcap"` // 1.48 Game Capture now: 0 the screen, 1 the game's window, 2 its hook, 3 the hook loading
 }
 type Wave struct {
 	ID  int         `json:"id"`
@@ -117,22 +119,29 @@ type Thumb struct {
 }
 
 type EngineState struct {
-	mu      sync.Mutex
-	ctl     map[int]Ctl
-	tips    map[int]string
-	q       QState
-	ed      EdState
-	lib     LibState
-	misc    Misc
-	wave    Wave
-	thumbs  map[int]*Thumb // library thumbnails by item index
-	up      bool           // the engine is running
-	err     string         // why it isn't
-	gen     atomic.Uint64  // bumped on every change
-	libGen  int
-	pend    map[int]pending // what the app just set, shown until the engine confirms
-	onFront func()
-	hellos  int // engine starts seen (a restarted engine is told the app's choices again)
+	ramBytes int64
+	baseDir  string
+	levels   []int
+
+	thumbBytes int
+	viewport   string
+	viewIDs    map[int]bool
+	mu         sync.Mutex
+	ctl        map[int]Ctl
+	tips       map[int]string
+	q          QState
+	ed         EdState
+	lib        LibState
+	misc       Misc
+	wave       Wave
+	thumbs     map[int]*Thumb // library thumbnails by item index
+	up         bool           // the engine is running
+	err        string         // why it isn't
+	gen        atomic.Uint64  // bumped on every change
+	libGen     int
+	pend       map[int]pending // what the app just set, shown until the engine confirms
+	onFront    func()
+	hellos     int // engine starts seen (a restarted engine is told the app's choices again)
 }
 
 type pending struct {
@@ -154,7 +163,15 @@ func (st *EngineState) apply(line []byte) {
 	defer st.mu.Unlock()
 	for k, v := range m {
 		switch k {
+		case "baseDir":
+			json.Unmarshal(v, &st.baseDir)
+		case "ramBytes":
+			json.Unmarshal(v, &st.ramBytes)
+		case "levels":
+			json.Unmarshal(v, &st.levels)
+
 		case "hello":
+			st.viewport = ""
 			st.up, st.err = true, ""
 			st.hellos++
 		case "front":
@@ -190,6 +207,9 @@ func (st *EngineState) apply(line []byte) {
 			var l LibState
 			if json.Unmarshal(v, &l) == nil {
 				if l.Gen != st.libGen {
+					st.viewport = ""
+					st.thumbBytes = 0
+					st.viewIDs = nil
 					st.thumbs = map[int]*Thumb{}
 					st.libGen = l.Gen
 				}
@@ -207,8 +227,17 @@ func (st *EngineState) apply(line []byte) {
 				X, W, H int
 				D       string
 			}
-			if json.Unmarshal(v, &t) == nil && t.W > 0 && t.H > 0 {
+			if json.Unmarshal(v, &t) == nil && t.W > 0 && t.H > 0 && t.W <= 2048 && t.H <= 2048 && t.W%2 == 0 && t.H%2 == 0 && (st.viewIDs == nil || st.viewIDs[t.X]) {
 				if raw, err := base64.StdEncoding.DecodeString(t.D); err == nil && len(raw) >= t.W*t.H*3/2 {
+					n := t.W * t.H * 4
+					if old := st.thumbs[t.X]; old != nil {
+						st.thumbBytes -= len(old.Pix)
+						delete(st.thumbs, t.X)
+					}
+					if st.thumbBytes+n > 24<<20 {
+						continue
+					}
+					st.thumbBytes += n
 					st.thumbs[t.X] = &Thumb{t.W, t.H, nv12ToBGRA(raw[:t.W*t.H], raw[t.W*t.H:], t.W, t.W, t.H)}
 				}
 			}

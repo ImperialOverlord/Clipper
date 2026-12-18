@@ -286,6 +286,8 @@ func runUpdate(u *UI, startup bool) {
 		for i := 0; i < 1200 && u.eng.running(); i++ { // (the engine saves anything in flight first)
 			time.Sleep(50 * time.Millisecond)
 		}
+		shutdownWeb48()
+		killHelpers48()
 		os.Exit(0)
 	}()
 }

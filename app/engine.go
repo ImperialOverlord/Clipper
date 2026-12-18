@@ -18,9 +18,13 @@ type Frame struct {
 	SW   int // source size
 	SH   int
 	Pix  []byte // BGRA
+	// 1.48: the picture is in the engine's shared texture (its handle), not in Pix
+	Shared uint32
+	T      int64 // (shared) when the engine made it: QPC ticks
 }
 
 type Engine struct {
+	hidden         atomic.Bool
 	signals        chan int
 	confirmations  chan *question
 	links          sharing
@@ -29,7 +33,14 @@ type Engine struct {
 	wake           func() // nudges the UI loop (a new state or picture)
 	fmu            sync.Mutex
 	frames         [3]*Frame
-	want           [3]atomic.Uint64 // target view size per slot (w<<32 | h)
+	want           [3]atomic.Uint64      // target view size per slot (w<<32 | h)
+	raw2           atomic.Pointer[Frame] // 1.48: the screen view's newest NV12 picture, unscaled (Show screen on the GPU)
+	rawOn          atomic.Bool
+	rawBuf         [3][]byte
+	bgBuf          [3][]byte // 1.48: the screen view's finished pixels (three in turn)
+	bgN            int
+	rawN           int
+	reconvert      atomic.Bool // 1.48: the pictures were let go on a page switch: convert the newest again when asked
 	quit           atomic.Bool
 	sendErrorUntil atomic.Int64
 	// platform: the shared memory reader (engine_windows.go) or a stand-in (engine_other.go)
@@ -81,11 +92,39 @@ func (e *Engine) Frame(slot, w, h int) *Frame {
 		return e.frameHook(slot, w, h)
 	}
 	if w >= 8 && h >= 8 { // a collapsed or animating view asks for nothing (a negative size once wrapped into billions of pixels)
-		e.want[slot].Store(uint64(min(w, 8192))<<32 | uint64(min(h, 8192)))
+		w, h = min(w, 8192), min(h, 8192)
+		if w*h > 3840*2160 {
+			k := math.Sqrt(float64(3840*2160) / float64(w*h))
+			w, h = int(float64(w)*k), int(float64(h)*k)
+		}
+		e.want[slot].Store(uint64(w)<<32 | uint64(h))
 	}
 	e.fmu.Lock()
 	defer e.fmu.Unlock()
 	return e.frames[slot]
+}
+
+// dropScreen488 (1.48): the live view's last CPU picture is out of date - the GPU is drawing the newer ones. It was drawn
+// whenever the GPU view stepped aside for a moment (a page's entrance, a popup over it, the Layers list moving): the
+// preview flicked back to an old picture, at the size that one had.
+func (e *Engine) dropScreen488() {
+	e.fmu.Lock()
+	if e.frames[2] != nil {
+		e.frames[2] = nil
+	}
+	e.fmu.Unlock()
+}
+
+// releaseFrames lets go of every converted picture and every view's request (a page switch: the new page asks again
+// for what it shows; the engine's own copy stays, so nothing has to be decoded again)
+func (e *Engine) releaseFrames() {
+	for i := range e.want {
+		e.want[i].Store(0)
+	}
+	e.fmu.Lock()
+	e.frames = [3]*Frame{}
+	e.fmu.Unlock()
+	e.reconvert.Store(true)
 }
 
 func (e *Engine) putFrame(slot int, f *Frame) {

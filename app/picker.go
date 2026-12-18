@@ -160,20 +160,17 @@ func (u *UI) drawPicker(c *mCanvas) {
 		k = 1e-6
 	}
 	// its entrance, or its exit
-	op, dy, sc := 1.0, 0.0, 1.0
+	start := p.t0
 	if p.closing {
-		v := cubicBezier(.42, 0, 1, 1, (u.t-p.ct0)/(.14*k))
-		op, dy, sc = 1-v, -4*s*v, 1-.03*v
-		if v >= 1 {
-			if u.rec {
-				u.picker = nil
-				u.changed = true
-			}
-			return
+		start = p.ct0
+	}
+	op, sc, dy, done := panelMotion(u.t-start, k, s, p.closing)
+	if done && p.closing {
+		if u.rec {
+			u.picker = nil
+			u.changed = true
 		}
-	} else {
-		e := cubicBezier(.2, .9, .3, 1.15, (u.t-p.t0)/(.2*k))
-		op, dy, sc = math.Min(1, e), -6*s*(1-e), .96+.04*e
+		return
 	}
 	// the eyedropper: the picker steps aside (160 ms) while it's in use
 	dk := clampF((u.t-p.dropT)/(.16*k), 0, 1)
@@ -255,7 +252,7 @@ func (u *UI) drawPicker(c *mCanvas) {
 		u.mark("pk:loupe", rect{u.mx, u.my, 200 * s, 60 * s}, newH().f(u.mx, u.my).h)
 		u.busy = true
 	}
-	if op < 1 || p.closing || dk < 1 {
+	if !done || p.closing || dk < 1 {
 		u.busy = true
 	}
 	if c.NoDraw {
@@ -332,7 +329,7 @@ func (u *UI) drawPicker(c *mCanvas) {
 		c.Alpha = old
 	}
 	// the hex code is a real input once the picker has settled
-	if live && op >= .999 {
+	if live && done && op >= .999 {
 		u.textBox(c, "pk:hex", hexR, hex, false, true, "", func(v string) {
 			v = strings.TrimPrefix(strings.TrimSpace(v), "#")
 			if len(v) == 3 {

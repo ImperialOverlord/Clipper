@@ -1,6 +1,6 @@
 package main
 
-// Liquid glass: rendered on the CPU: a lens shader
+// Liquid glass: GPU-assisted frost with SIMD fallback, a lens shader
 // (GL_FS_GLASS: a rounded box whose rim bends what's behind it towards the edge, (1 - depth/band)^2.2, with the
 // three colours bent slightly apart, the sharp picture along the rim fading into the frost inside, saturation and
 // brightness), its CSS material on top (GLASS_BG: pointer light, gloss, tint) and its rim light (RIM) and drop
@@ -101,6 +101,17 @@ func smax2(a, b, w float64) float64 {
 	m := math.Max(a, b)
 	return m + w*math.Log(math.Exp((a-m)/w)+math.Exp((b-m)/w))
 }
+
+// Common soft normal and lens strength for static glass and moving window edges.
+func glassNormal(p0, p1, hbx, hby, rad, sw, bd float64) (nx, ny, k float64) {
+	qx, qy := math.Abs(p0)-hbx+rad, math.Abs(p1)-hby+rad
+	ux, uy := splus(qx, sw), splus(qy, sw)
+	sgx, sgy := p0/math.Sqrt(p0*p0+sw*sw), p1/math.Sqrt(p1*p1+sw*sw)
+	ul := math.Max(math.Hypot(ux, uy), 1e-6)
+	inner := -splus(-smax2(qx, qy, sw), sw)
+	ds := math.Hypot(ux, uy) + inner - rad
+	return sgx * ux / ul, sgy * uy / ul, clampF(1+ds/bd, 0, 1)
+}
 func sdBox(px, py, hbx, hby, rad float64) float64 {
 	qx, qy := math.Abs(px)-hbx+rad, math.Abs(py)-hby+rad
 	return math.Hypot(math.Max(qx, 0), math.Max(qy, 0)) + math.Min(math.Max(qx, qy), 0) - rad
@@ -117,6 +128,30 @@ type glassKey struct {
 	style         int
 	hov, prs      int // quantized
 	gen           uint64
+}
+
+// Budget backing storage, including excess slice capacity. Oversize
+// surfaces remain valid for their current draw but are never retained.
+func pieceSize(p *glassPiece) int { return cap(p.px) + 256 }
+func retainPiece[K comparable, V any](cache map[K]V, key K, v V, budget int, size func(V) int) {
+	need := size(v)
+	if need > budget {
+		return
+	}
+	delete(cache, key)
+	for _, old := range cache {
+		need += size(old)
+	}
+	if need > budget || len(cache) >= 1024 {
+		for k, old := range cache {
+			need -= size(old)
+			delete(cache, k)
+			if need <= budget*7/8 && len(cache) < 900 {
+				break
+			}
+		}
+	}
+	cache[key] = v
 }
 
 var glassCache = map[glassKey]*glassPiece{}
@@ -170,6 +205,9 @@ func gauss13once(img []float32, w, h int, sigma float64) {
 	}
 	for i := range wt {
 		wt[i] = float32(ws[i] / sum)
+	}
+	if gpuFrost(img, w, h, n, wt) {
+		return
 	}
 	tmp := scratchF(&scrTmp, len(img))
 	// The tap step is exactly one texel. Preserve centre, left, right
@@ -311,7 +349,7 @@ func (u *UI) drawGlassSource(c *mCanvas, live *fieldGlass, x, y, w, h, r float64
 		band := math.Max(1.5*s, math.Min(44*s, math.Min(w, h)*.46))
 		changed := live.backdropChanged(c, box, glassReadPad(band*1.15*gv.lensK, gv.blur*s))
 		pcached = live.piece
-		if changed || live.key != key || live.box != box {
+		if changed || live.key != key || live.box.x != box.x || live.box.w != box.w || live.box.h != box.h || live.box.y-math.Floor(live.box.y) != box.y-math.Floor(box.y) {
 			pcached = nil
 		}
 		live.key, live.box = key, box
@@ -349,7 +387,13 @@ func (u *UI) drawGlassSource(c *mCanvas, live *fieldGlass, x, y, w, h, r float64
 	X1, Y1 := int(math.Ceil(x+w))+m, int(math.Ceil(y+h))+m
 	// only what this pass has painted is read (never last frame's pixels, which hold the glass's own label):
 	// outside the repaint clip the picture is extended from its edge, and such a piece isn't kept
-	pc := u.paintClip                                                                                                       // what this pass has painted (a scroll area's own clip doesn't matter: its surroundings are fresh too)
+	pc := u.paintClip
+	// Scrolling glass follows content coordinates. Never sample the fixed
+	// navigation/search bars or cache a partially exposed button.
+	if u.page == pageSettings && u.hclip != nil && style != stFloat {
+		pc[1] = max(pc[1], int(math.Ceil(u.hclip.y)))
+		pc[3] = min(pc[3], int(math.Floor(u.hclip.y+u.hclip.h)))
+	}
 	clamped := X0 < pc[0] && pc[0] > 0 || Y0 < pc[1] && pc[1] > 0 || X1 > pc[2] && pc[2] < u.W || Y1 > pc[3] && pc[3] < u.H // (the window's own edge is no clamp)
 	if u.revealing > 0 {                                                                                                    // a row unrolling: only its own band is drawn yet (the rows round it come later): read that, keep nothing
 		pc = [4]int{max(pc[0], c.clip[0]), max(pc[1], c.clip[1]), min(pc[2], c.clip[2]), min(pc[3], c.clip[3])}
@@ -511,14 +555,7 @@ func (u *UI) drawGlassSource(c *mCanvas, live *fieldGlass, x, y, w, h, r float64
 					}
 					var nx, ny, k float64
 					if -d < bd+sw*4 { // near the rim: the soft-cornered normal and how far in (deeper in, nothing bends)
-						qx, qy := math.Abs(p0)-hbx+rad, math.Abs(p1)-hby+rad
-						ux, uy := splus(qx, sw), splus(qy, sw)
-						sgx, sgy := p0/math.Sqrt(p0*p0+sw*sw), p1/math.Sqrt(p1*p1+sw*sw)
-						ul := math.Max(math.Hypot(ux, uy), 1e-6)
-						nx, ny = sgx*ux/ul, sgy*uy/ul
-						inner := -splus(-smax2(qx, qy, sw), sw)
-						ds := math.Hypot(ux, uy) + inner - rad
-						k = clampF(1+ds/bd, 0, 1)
+						nx, ny, k = glassNormal(p0, p1, hbx, hby, rad, sw, bd)
 					}
 					var kp, mm float64
 					if k > 0 {
@@ -590,15 +627,6 @@ func (u *UI) drawGlassSource(c *mCanvas, live *fieldGlass, x, y, w, h, r float64
 				}
 			}
 		})
-		if len(glassProgs) > 400 {
-			n := 0
-			for k := range glassProgs {
-				delete(glassProgs, k)
-				if n++; n > 200 {
-					break
-				}
-			}
-		}
 		// Cache uniform, opaque spans only when every material coefficient
 		// and every offset matches. Textured glass keeps the general shader.
 		if style == stFloat && bw >= 64 {
@@ -622,7 +650,9 @@ func (u *UI) drawGlassSource(c *mCanvas, live *fieldGlass, x, y, w, h, r float64
 				}
 			}
 		}
-		glassProgs[pkey] = pg
+		retainPiece(glassProgs, pkey, pg, 24<<20, func(p *glassProg) int {
+			return 256 + cap(p.flat)*16 + 4*(cap(p.cov)+cap(p.ox)+cap(p.oy)+cap(p.mm)+cap(p.A)+cap(p.B))
+		})
 	}
 	// Unbent pixels in each column use identical source texels and fractions.
 	if cap(scrCols) < bw {
@@ -724,16 +754,7 @@ func (u *UI) drawGlassSource(c *mCanvas, live *fieldGlass, x, y, w, h, r float64
 			live.piece = nil
 		}
 	} else if !clamped && style != stFloat { // (floating glass is never read back from the cache: keeping it only filled memory)
-		if len(glassCache) > 900 { // over the limit: half go (any half), never all at once
-			n := 0
-			for k := range glassCache {
-				delete(glassCache, k)
-				if n++; n > 450 {
-					break
-				}
-			}
-		}
-		glassCache[key] = piece
+		retainPiece(glassCache, key, piece, 16<<20, pieceSize)
 	}
 	if u.grab {
 		u.grabbed = piece
@@ -1037,16 +1058,7 @@ func (u *UI) layerPiece(key string, x, y, w, h, pad float64, draw func(c *mCanva
 		oc.resetClip()
 		draw(oc, pad+fx, pad+fy)
 		p = &glassPiece{0, 0, pw, ph, buf}
-		if len(layerCache) > 500 {
-			n := 0
-			for k := range layerCache {
-				delete(layerCache, k)
-				if n++; n > 250 {
-					break
-				}
-			}
-		}
-		layerCache[k] = p
+		retainPiece(layerCache, k, p, 20<<20, pieceSize)
 	}
 	return p
 }

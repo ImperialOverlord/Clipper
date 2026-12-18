@@ -4,47 +4,72 @@ package main
 // engine's clipper.ini, exactly as before.
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"syscall"
+	"time"
 )
 
 type Settings struct {
-	SetupPending bool                     `json:"setupPending,omitempty"`
-	Sounds       [3]int                   `json:"sounds"`
-	ShowSave     bool                     `json:"showSave"`
-	SavePosition int                      `json:"savePosition"`
-	LegacyLinks  bool                     `json:"legacyLinks"`
-	PomfAll      bool                     `json:"pomfAll"`
-	InlineLive   string                   `json:"inlineLive"` // empty until the user chooses yes or no
-	AutoLink     bool                     `json:"autoLink"`
-	Theme        string                   `json:"theme"`
-	Glass        GlassSettings            `json:"glass"`
-	LiveMs       int                      `json:"liveMs"`          // live view: -1 off, 0 every newest frame, else every N ms
-	NumericProg  bool                     `json:"numericProgress"` // percentages (as the classic window) instead of the smooth bar
-	ShowPreview  bool                     `json:"showPreview"`     // the blur preview's second view stays open
-	CloseExits   bool                     `json:"closeExits"`      // the close button quits instead of going to the tray
-	StartShown   bool                     `json:"startShown"`      // started with Windows: open the window (else just the tray)
-	LiveStatus   bool                     `json:"liveStatus"`      // the status line under the Live page (hidden unless turned on)
-	Noob         bool                     `json:"noob"`
-	ClipOnly     bool                     `json:"clipOnly"` // Clipping only: no blur anywhere - a simple Home page with the screen view
-	WinX         int                      `json:"winX"`
-	WinY         int                      `json:"winY"`
-	WinW         int                      `json:"winW"`
-	WinH         int                      `json:"winH"`
-	Maximized    bool                     `json:"maximized"`
-	Page         int                      `json:"page"`
-	Custom       []CustomTheme            `json:"customThemes"`
-	BuiltinGlass *GlassSettings           `json:"builtinGlass,omitempty"` // (older versions)
-	SharedGlass  *GlassSettings           `json:"sharedGlass,omitempty"`  // every theme's glass, while one with its own is showing
-	ThemeGlass   map[string]GlassSettings `json:"themeGlass,omitempty"`   // built-in themes given their own glass (Save to theme)
-	CfgW         float64                  `json:"cfgW,omitempty"`         // the config window's size (its settings alone)
-	CfgH         float64                  `json:"cfgH,omitempty"`
-	CfgPW        float64                  `json:"cfgPW,omitempty"` // and with the preview beside them
-	CfgPH        float64                  `json:"cfgPH,omitempty"`
-	CfgX         float64                  `json:"cfgX,omitempty"` // where it sits (from the middle of the app)
-	CfgY         float64                  `json:"cfgY,omitempty"`
-	CfgPvLen     float64                  `json:"cfgPvLen,omitempty"` // the preview's length (3 or 5 s)
+	SequenceQueue bool
+	PastFolders   []string `json:"pastFolders,omitempty"`
+	BlurDir       string
+	BlurEnabled   bool
+	ShowStatus    bool
+	SortGames     bool
+	Profiles      []gameProfile
+	Gains         []deviceGain
+	ReplayKeys    [8]replayBind
+	Extend        int
+	Keys          [32]int
+	Favorites     [3]bool
+	Recent        [3]int
+	SetupPending  bool                     `json:"setupPending,omitempty"`
+	Sounds        [3]int                   `json:"sounds"`
+	ShowSave      bool                     `json:"showSave"`
+	SavePosition  int                      `json:"savePosition"`
+	LegacyLinks   bool                     `json:"legacyLinks"`
+	PomfAll       bool                     `json:"pomfAll"`
+	InlineLive    string                   `json:"inlineLive"` // empty until the user chooses yes or no
+	AutoLink      bool                     `json:"autoLink"`
+	Theme         string                   `json:"theme"`
+	Glass         GlassSettings            `json:"glass"`
+	LiveMs        int                      `json:"liveMs"`          // live view: -1 off, 0 every newest frame, else every N ms
+	NumericProg   bool                     `json:"numericProgress"` // percentages (as the classic window) instead of the smooth bar
+	ShowPreview   bool                     `json:"showPreview"`     // the blur preview's second view stays open
+	CloseExits    bool                     `json:"closeExits"`      // the close button quits instead of going to the tray
+	StartShown    bool                     `json:"startShown"`      // started with Windows: open the window (else just the tray)
+	LiveStatus    bool                     `json:"liveStatus"`      // the status line under the Live page (hidden unless turned on)
+	Noob          bool                     `json:"noob,omitempty"`  // migration only
+	MixClips      bool                     `json:"mixClips"`
+	ClipOnly      bool                     `json:"clipOnly"` // Clipping only: no blur anywhere - a simple Home page with the screen view
+	HomeFull      bool                     `json:"homeFull"` // 1.48: Home with its Recording and Audio panels (simple, without them, by default)
+	HideHome      bool                     `json:"hideHome"` // 1.48: no Home tab (it's shown beside Clips by default) // 1.48: Home without the beginner panels (recording, save folder, audio devices)
+	Yuv444        bool                     `json:"yuv444"`
+	TracksHidden  bool                     `json:"tracksHidden"` // 1.48: Library's Tracks panel closed (open by default)
+	TrimFPSOff    bool                     `json:"trimFpsOff"`   // Library exports keep the video's own frame rate
+	TrimFPS       int                      `json:"trimFps"`      // else this rate (0: 60)    // 1.48: record full-colour 4:4:4 (NVIDIA), kept through blur and export
+	WinX          int                      `json:"winX"`
+	WinY          int                      `json:"winY"`
+	WinW          int                      `json:"winW"`
+	WinH          int                      `json:"winH"`
+	Maximized     bool                     `json:"maximized"`
+	Page          int                      `json:"page"`
+	Custom        []CustomTheme            `json:"customThemes"`
+	BuiltinGlass  *GlassSettings           `json:"builtinGlass,omitempty"` // (older versions)
+	SharedGlass   *GlassSettings           `json:"sharedGlass,omitempty"`  // every theme's glass, while one with its own is showing
+	ThemeGlass    map[string]GlassSettings `json:"themeGlass,omitempty"`   // built-in themes given their own glass (Save to theme)
+	CfgW          float64                  `json:"cfgW,omitempty"`         // the config window's size (its settings alone)
+	CfgH          float64                  `json:"cfgH,omitempty"`
+	CfgPW         float64                  `json:"cfgPW,omitempty"` // and with the preview beside them
+	CfgPH         float64                  `json:"cfgPH,omitempty"`
+	CfgX          float64                  `json:"cfgX,omitempty"` // where it sits (from the middle of the app)
+	CfgY          float64                  `json:"cfgY,omitempty"`
+	CfgPvLen      float64                  `json:"cfgPvLen,omitempty"` // the preview's length (3 or 5 s)
 }
 
 func defaultSettings() Settings {
@@ -59,10 +84,54 @@ func settingsPath() string {
 	return filepath.Join(d, "Clipper", "app.json")
 }
 
+func (s *Settings) blurOutput() string {
+	if s.BlurEnabled {
+		return s.BlurDir
+	}
+	return ""
+}
+
 func loadSettings() Settings {
 	s := defaultSettings()
-	if b, err := os.ReadFile(settingsPath()); err == nil {
-		json.Unmarshal(b, &s)
+	p := settingsPath()
+	for _, name := range []string{p, p + ".bak", p + ".pre-1.48.2"} {
+		b, err := os.ReadFile(name)
+		if err != nil || !json.Valid(b) || len(bytes.TrimSpace(b)) == 0 || bytes.TrimSpace(b)[0] != '{' {
+			continue
+		}
+		// Keep compatible fields even if an unrelated legacy field changed type.
+		_ = json.Unmarshal(b, &s)
+		var old struct{ BlurEnabled *bool }
+		if s.BlurDir != "" && json.Unmarshal(b, &old) == nil && old.BlurEnabled == nil {
+			s.BlurEnabled = true
+		}
+		break
+	}
+	var lib libraryPreferences
+	if b, err := os.ReadFile(libraryPath(p)); err == nil && json.Unmarshal(b, &lib) == nil && lib.Schema == 1 {
+		s.Profiles, s.PastFolders, s.SortGames, s.BlurDir, s.BlurEnabled = lib.Profiles, lib.PastFolders, lib.SortGames, lib.BlurDir, lib.BlurEnabled
+	}
+	s.Profiles = dedupeProfiles48(s.Profiles) // 1.48: one profile (and folder) per game
+	if s.Noob {
+		if s.Page == pageRecording {
+			s.Page = pageClips
+		}
+		s.ClipOnly, s.Noob = true, false
+	}
+	if s.ClipOnly { // 1.48: Noob mode is gone - its Home is the Home tab now, beside Clips
+		if s.Page == pageClips || s.Page == pageLive {
+			s.Page = pageHome
+		}
+		s.ClipOnly, s.HideHome = false, false
+	}
+	if !s.HideHome { // 1.48: Clipper opens on Home
+		s.Page = pageHome
+	}
+	if s.Page == pageHome && (s.ClipOnly || s.HideHome) {
+		s.Page = pageClips
+	}
+	if s.ClipOnly && s.Page == pageLive {
+		s.Page = pageClips
 	}
 	if s.SharedGlass == nil && s.BuiltinGlass != nil {
 		s.SharedGlass = s.BuiltinGlass
@@ -80,36 +149,92 @@ func loadSettings() Settings {
 
 // saveSettings writes in the background: a slider dragged at full frame rate never waits on the disk
 type saveRequest struct {
+	path     string
 	settings Settings
 	done     chan error
 }
 
 var saveCh = make(chan saveRequest, 1)
 
-func writeSettings(s Settings) error {
+type libraryPreferences struct {
+	Schema      int
+	Profiles    []gameProfile
+	PastFolders []string
+	SortGames   bool
+	BlurDir     string
+	BlurEnabled bool
+}
+
+func libraryPath(p string) string { return filepath.Join(filepath.Dir(p), "library-settings.json") }
+
+func writeSettings(p string, s Settings) error {
 	b, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
 	}
-	p := settingsPath()
 	if err = os.MkdirAll(filepath.Dir(p), 0755); err != nil {
 		return err
 	}
+	old, err := os.ReadFile(p)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if len(old) > 0 && !bytes.Equal(old, b) {
+		if _, e := os.Stat(p + ".pre-1.48.2"); os.IsNotExist(e) {
+			if e = publishSettings(p+".pre-1.48.2", old); e != nil {
+				return e
+			}
+		}
+		if json.Valid(old) && bytes.HasPrefix(bytes.TrimSpace(old), []byte("{")) {
+			if err = publishSettings(p+".bak", old); err != nil {
+				return err
+			}
+		}
+	}
+	// A previous executable may rewrite app.json without these fields.
+	lp := libraryPath(p)
+	prefs, err := json.MarshalIndent(libraryPreferences{1, s.Profiles, s.PastFolders, s.SortGames, s.BlurDir, s.BlurEnabled}, "", "  ")
+	if err != nil {
+		return err
+	}
+	prior, err := os.ReadFile(lp)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if !bytes.Equal(prior, prefs) {
+		if err = publishSettings(lp, prefs); err != nil {
+			return err
+		}
+	}
+	if bytes.Equal(old, b) {
+		return nil
+	}
+	return publishSettings(p, b)
+}
+func publishSettings(p string, b []byte) (err error) {
 	if err = os.WriteFile(p+".tmp", b, 0644); err != nil {
 		return err
 	}
-	return os.Rename(p+".tmp", p)
+	// A Windows reader may briefly deny replacement. Retry on the writer
+	// goroutine, preserving the previous settings until publication succeeds.
+	for attempt := 0; ; attempt++ {
+		err = os.Rename(p+".tmp", p)
+		if err == nil || runtime.GOOS != "windows" || attempt >= 6 || (!errors.Is(err, os.ErrPermission) && !errors.Is(err, syscall.Errno(32))) {
+			return err
+		}
+		time.Sleep(time.Millisecond << attempt)
+	}
 }
 func (u *UI) saveForUpdate() error {
 	done := make(chan error, 1)
-	saveCh <- saveRequest{u.settingsSnapshot(), done}
+	saveCh <- saveRequest{settingsPath(), u.settingsSnapshot(), done}
 	return <-done
 }
 
 func init() {
 	go func() {
 		for req := range saveCh {
-			err := writeSettings(req.settings)
+			err := writeSettings(req.path, req.settings)
 			if req.done != nil {
 				req.done <- err
 			}
@@ -118,12 +243,16 @@ func init() {
 }
 
 func saveSettings(snapshot Settings) {
-	s := saveRequest{settings: snapshot}
+	s := saveRequest{path: settingsPath(), settings: snapshot}
 	select {
 	case saveCh <- s:
 	default: // a save is pending: replace it with the newest
 		select {
-		case <-saveCh:
+		case pending := <-saveCh:
+			if pending.done != nil {
+				saveCh <- pending
+				return
+			}
 		default:
 		}
 		select {

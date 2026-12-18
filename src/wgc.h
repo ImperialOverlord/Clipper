@@ -48,9 +48,12 @@ static void closeObj(IUnknown* o) {
 
 struct MonitorCapture {
     CP<WD3::IDirect3DDevice> wdev; CP<WGC::IGraphicsCaptureItem> item; CP<WGC::IDirect3D11CaptureFramePool> pool; CP<WGC::IGraphicsCaptureSession> session;
-    ABI::Windows::Graphics::SizeInt32 sz{}; int buffers = 8; bool borderOff = false, rateLifted = false; std::wstring err;
+    ABI::Windows::Graphics::SizeInt32 sz{}; int buffers = 8; bool borderOff = false, rateLifted = false, cursorOff = false; std::wstring err;
 
-    bool start(ID3D11Device* dev, HMONITOR mon, int nbuf) {
+    bool start(ID3D11Device* dev, HMONITOR mon, int nbuf) { return startOn(dev, mon, nullptr, nbuf); }
+    // 1.48 Game Capture (window): one window only - what's drawn in it, whatever covers it
+    bool startWindow(ID3D11Device* dev, HWND w, int nbuf) { return startOn(dev, nullptr, w, nbuf); }
+    bool startOn(ID3D11Device* dev, HMONITOR mon, HWND win, int nbuf) {
         stop(); err.clear(); buffers = nbuf;
         typedef HRESULT(WINAPI * CD)(IDXGIDevice*, IInspectable**);
         auto cd = (CD)(void*)GetProcAddress(GetModuleHandleW(L"d3d11.dll"), "CreateDirect3D11DeviceFromDXGIDevice");
@@ -62,13 +65,17 @@ struct MonitorCapture {
         if (FAILED(WindowsCreateStringReference(n1, (UINT32)wcslen(n1), &h1, &s1)) || FAILED(WindowsCreateStringReference(n2, (UINT32)wcslen(n2), &h2, &s2))) { err = L"WinRT strings"; return false; }
         CP<IGraphicsCaptureItemInterop> interop; CP<WGC::IDirect3D11CaptureFramePoolStatics2> st;
         if (FAILED(RoGetActivationFactory(s1, __uuidof(IGraphicsCaptureItemInterop), (void**)&interop))) { err = L"Windows Graphics Capture isn't available (Windows 10 1903 or newer)"; return false; }
-        if (FAILED(interop->CreateForMonitor(mon, __uuidof(WGC::IGraphicsCaptureItem), (void**)&item)) || !item) { item.reset(); err = L"couldn't capture this monitor"; return false; }
+        if (FAILED(win ? interop->CreateForWindow(win, __uuidof(WGC::IGraphicsCaptureItem), (void**)&item) : interop->CreateForMonitor(mon, __uuidof(WGC::IGraphicsCaptureItem), (void**)&item)) || !item) { item.reset(); err = win ? L"couldn't capture this window" : L"couldn't capture this monitor"; return false; }
         if (FAILED(item->get_Size(&sz)) || sz.Width <= 0 || sz.Height <= 0) { stop(); err = L"monitor size unknown"; return false; }
         if (FAILED(RoGetActivationFactory(s2, __uuidof(WGC::IDirect3D11CaptureFramePoolStatics2), (void**)&st)) ||
             FAILED(st->CreateFreeThreaded(wdev, ABI::Windows::Graphics::DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized, buffers, sz, &pool)) ||
             FAILED(pool->CreateCaptureSession(item, &session))) { stop(); err = L"couldn't start the capture session"; return false; }
-        // the pointer is painted into the image (the recorder finds it there, like a software pointer)
-        { CP<WGC::IGraphicsCaptureSession2> s2i; if (SUCCEEDED(session->QueryInterface(__uuidof(WGC::IGraphicsCaptureSession2), (void**)&s2i))) s2i->put_IsCursorCaptureEnabled(true); }
+        // 1.48: without the pointer - Clipper draws it into the frames itself (as with Desktop Duplication). With the pointer
+        // painted in by Windows, the desktop's composition drew it (no hardware pointer any more): with the screen view updating
+        // on another monitor, the pointer on the captured one moved only as often as that composition ran - mouse lag.
+        // (Windows 10 before 2004 can't leave it out: then it's in the image, found there like a software pointer.)
+        cursorOff = false;
+        { CP<WGC::IGraphicsCaptureSession2> s2i; if (SUCCEEDED(session->QueryInterface(__uuidof(WGC::IGraphicsCaptureSession2), (void**)&s2i))) cursorOff = SUCCEEDED(s2i->put_IsCursorCaptureEnabled(false)); }
         borderOff = false;
         { CP<ISession3> s3; if (SUCCEEDED(session->QueryInterface(__uuidof(ISession3), (void**)&s3))) borderOff = SUCCEEDED(s3->put_IsBorderRequired(false)); }   // Windows 11: no yellow frame
         rateLifted = false;                                             // (before StartCapture) every update, not 60 a second

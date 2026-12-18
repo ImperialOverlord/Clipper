@@ -451,7 +451,7 @@ struct Transcoder {
     static int CUDAAPI onSeq(void* u, CUVIDEOFORMAT* f) {
         Transcoder* s = (Transcoder*)u; int nSurf = std::max<int>(f->min_num_decode_surfaces, 1) + 4;
         if (s->dec) return nSurf;
-        if (f->bit_depth_luma_minus8 || f->chroma_format != cudaVideoChromaFormat_420) { s->err = L"Only 8-bit 4:2:0 video can be exported."; return 0; }
+        if (f->bit_depth_luma_minus8 || f->chroma_format != cudaVideoChromaFormat_420) { s->err = f->chroma_format == cudaVideoChromaFormat_444 ? L"This is a 4:4:4 recording: size exports and blur work on 4:2:0. Export trim (Library) and overlay exports keep 4:4:4; record 4:2:0 (Recording > Encoding) for clips you blur." : L"Only 8-bit 4:2:0 video can be exported."; return 0; }
         CUVIDDECODECREATEINFO ci{}; ci.CodecType = f->codec; ci.ChromaFormat = f->chroma_format; ci.OutputFormat = cudaVideoSurfaceFormat_NV12; ci.DeinterlaceMode = cudaVideoDeinterlaceMode_Weave;
         ci.ulNumOutputSurfaces = 2; ci.ulCreationFlags = cudaVideoCreate_PreferCUVID; ci.ulNumDecodeSurfaces = nSurf;
         ci.ulWidth = f->coded_width; ci.ulHeight = f->coded_height; ci.ulMaxWidth = f->coded_width; ci.ulMaxHeight = f->coded_height;

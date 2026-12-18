@@ -1,0 +1,482 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	"image/draw"
+	"image/png"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+func browsers483() []string {
+	var paths []string
+	for _, rel := range []string{`Google\Chrome\Application\chrome.exe`, `Microsoft\Edge\Application\msedge.exe`} {
+		for _, base := range []string{os.Getenv("ProgramFiles"), os.Getenv("ProgramFiles(x86)"), os.Getenv("LOCALAPPDATA")} {
+			if !filepath.IsAbs(base) {
+				continue
+			}
+			p := filepath.Join(base, rel)
+			if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+				paths = append(paths, p)
+				break
+			}
+		}
+	}
+	return paths
+}
+func browserPath48() string {
+	if paths := browsers483(); len(paths) > 0 {
+		return paths[0]
+	}
+	return ""
+}
+
+const widgetOrigin48 = "https://overlay.girlglock.com"
+
+// Only offer loopback access for a direct link to the supported widget.
+// Chromium scopes this permission to the origin, not an individual port.
+func localWidget48(raw string) bool {
+	if !validURL48(raw) || !strings.HasPrefix(raw, widgetOrigin48+"/") {
+		return false
+	}
+	u, _ := url.Parse(raw)
+	if u.Path != "/" || u.Query().Get("cfg") == "" {
+		return false
+	}
+	host, port, e := net.SplitHostPort(u.Query().Get("ws"))
+	n, err := strconv.Atoi(port)
+	return e == nil && err == nil && n > 0 && n <= 65535 && (host == "localhost" || host == "127.0.0.1" || host == "::1")
+}
+
+var errPermission48 = errors.New("Local access unavailable · Update Edge or Chrome")
+var errStorage48 = errors.New("Browser cache full · Remove and add the layer again")
+var errFrame48 = errors.New("Browser sent an invalid image")
+
+func browserMessage48(err error) string {
+	var path *os.PathError
+	switch {
+	case errors.Is(err, errStorage48), errors.Is(err, errPermission48), errors.Is(err, errFrame48):
+		return err.Error()
+	case errors.As(err, &path):
+		return "Browser storage error · Check free space and permissions"
+	case os.IsTimeout(err) || strings.Contains(err.Error(), "timed out"):
+		return "Browser timed out · Check connection and retry"
+	case strings.HasPrefix(err.Error(), "net::ERR_"):
+		code := strings.TrimPrefix(err.Error(), "net::ERR_")
+		if len(code) <= 48 && strings.IndexFunc(code, func(r rune) bool { return !(r >= 'A' && r <= 'Z' || r == '_') }) < 0 {
+			return "Widget load failed · " + code
+		}
+	case strings.HasPrefix(err.Error(), "Chrome startup"), strings.HasPrefix(err.Error(), "Edge startup"):
+		return err.Error()
+	case errors.Is(err, context.Canceled):
+		return "Browser session closed · Retry in Layers"
+	}
+	return "Browser capture interrupted · Retry in Layers"
+}
+
+func validURL48(raw string) bool {
+	u, e := url.Parse(raw)
+	return e == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != "" && u.User == nil && !strings.ContainsAny(raw, "\r\n\t\\") && len(raw) <= 8192
+}
+
+// Chromium only exposes a random loopback debugging port in a disposable
+// profile. Never attach to a user's tabs or send keyboard/mouse events.
+type page48 struct {
+	ws   *websocket.Conn
+	next int
+}
+
+func (p *page48) call(method string, params any, result any) error {
+	p.next++
+	wait := 6 * time.Second
+	if method == "Page.navigate" {
+		wait = 20 * time.Second
+	}
+	deadline := time.Now().Add(wait)
+	p.ws.SetWriteDeadline(deadline)
+	if e := p.ws.WriteJSON(map[string]any{"id": p.next, "method": method, "params": params}); e != nil {
+		return e
+	}
+	p.ws.SetReadDeadline(deadline)
+	for {
+		var r struct {
+			ID     int
+			Result json.RawMessage
+			Error  *struct{ Message string }
+		}
+		if e := p.ws.ReadJSON(&r); e != nil {
+			return e
+		}
+		if r.ID != p.next {
+			continue
+		}
+		if r.Error != nil {
+			return errors.New(r.Error.Message)
+		}
+		if result != nil {
+			return json.Unmarshal(r.Result, result)
+		}
+		return nil
+	}
+}
+func connect48(ctx context.Context, dir string) (*page48, error) {
+	cl := http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: time.Second}
+	tick := time.NewTicker(70 * time.Millisecond)
+	defer tick.Stop()
+	timeout := time.NewTimer(15 * time.Second)
+	defer timeout.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timeout.C:
+			return nil, errors.New("browser did not start")
+		case <-tick.C:
+		}
+		b, err := os.ReadFile(filepath.Join(dir, "DevToolsActivePort"))
+		if err != nil {
+			continue
+		}
+		fields := strings.Fields(string(b))
+		if len(fields) < 1 {
+			continue
+		}
+		port, err := strconv.Atoi(fields[0])
+		if err != nil || port < 1 || port > 65535 {
+			continue
+		}
+		addr := "127.0.0.1:" + itoa(port)
+		req, _ := http.NewRequestWithContext(ctx, "GET", "http://"+addr+"/json/list", nil)
+		resp, err := cl.Do(req)
+		if err != nil {
+			continue
+		}
+		var targets []struct{ Type, WebSocketDebuggerURL string }
+		err = json.NewDecoder(resp.Body).Decode(&targets)
+		resp.Body.Close()
+		if err != nil {
+			continue
+		}
+		for _, t := range targets {
+			if t.Type != "page" || !strings.HasPrefix(t.WebSocketDebuggerURL, "ws://"+addr+"/") {
+				continue
+			}
+			d := websocket.Dialer{HandshakeTimeout: 2 * time.Second}
+			ws, _, err := d.DialContext(ctx, t.WebSocketDebuggerURL, nil)
+			if err != nil {
+				continue
+			}
+			ws.SetReadLimit(12 << 20)
+			return &page48{ws: ws}, nil
+		}
+	}
+}
+func runPage48(parent context.Context, raw string, allow bool, onFrame func([]byte) error) error {
+	return runBrowser483(parent, raw, allow, onFrame, 0)
+}
+func runBrowser483(parent context.Context, raw string, allow bool, onFrame func([]byte) error, attempt int) error {
+	if !validURL48(raw) {
+		return errors.New("use an HTTP or HTTPS widget URL")
+	}
+	paths := browsers483()
+	if len(paths) == 0 {
+		return errors.New("Microsoft Edge or Chrome is required")
+	}
+	exe := paths[attempt%len(paths)]
+	name := "Edge"
+	if strings.EqualFold(filepath.Base(exe), "chrome.exe") {
+		name = "Chrome"
+	}
+	dir, err := os.MkdirTemp("", "ClipperWidget-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "--headless=new", "--user-data-dir="+dir, "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1", "--no-first-run", "--no-default-browser-check", "--mute-audio", "--disable-background-networking", "--disable-sync", "--disable-extensions", "--disable-notifications", "--disable-features=msEdgeFirstRunExperience,msEdgeStartupBoost", "--window-size=800,450", "about:blank")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if err = cmd.Start(); err != nil {
+		return errors.New(name + " startup failed · Could not launch")
+	}
+	done := make(chan struct{})
+	// A launcher may hand off to a new process (including Edge switching
+	// integrity levels). The private DevTools endpoint owns the session.
+	go func() { _ = cmd.Wait(); close(done) }()
+	defer func() { cancel(); <-done }()
+	p, err := connect48(ctx, dir)
+	if err != nil {
+		if parent.Err() != nil {
+			return parent.Err()
+		}
+		select {
+		case <-done:
+			return fmt.Errorf("%s startup failed · Exit %d", name, cmd.ProcessState.ExitCode())
+		default:
+		}
+		return errors.New(name + " startup timed out · Debug port unavailable")
+	}
+	defer p.ws.Close()
+	// Browser.close also reaches a handed-off process. Only this disposable
+	// profile is connected, never any of the user's existing browser tabs.
+	defer func() {
+		p.ws.SetWriteDeadline(time.Now().Add(250 * time.Millisecond))
+		_ = p.ws.WriteJSON(map[string]any{"id": p.next + 1, "method": "Browser.close"})
+		select {
+		case <-done:
+		case <-time.After(400 * time.Millisecond):
+		}
+	}()
+	for _, op := range []struct {
+		method string
+		args   map[string]any
+	}{
+		{"Page.enable", map[string]any{}},
+		{"Browser.setDownloadBehavior", map[string]any{"behavior": "deny"}},
+		{"Emulation.setDeviceMetricsOverride", map[string]any{"width": 800, "height": 450, "deviceScaleFactor": 1, "mobile": false}},
+		{"Emulation.setDefaultBackgroundColorOverride", map[string]any{"color": map[string]int{"r": 0, "g": 0, "b": 0, "a": 0}}},
+		{"Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": `addEventListener('DOMContentLoaded',()=>{if(self!==top)return;for(const el of [document.documentElement,document.body])if(el){el.style.setProperty('background','transparent','important');el.style.setProperty('overflow','hidden','important')}})`}},
+	} {
+		if err = p.call(op.method, op.args, nil); err != nil {
+			return fmt.Errorf("%s: %w", op.method, err)
+		}
+	}
+	if allow && localWidget48(raw) {
+		if err = p.call("Browser.setPermission", map[string]any{"origin": widgetOrigin48, "permission": map[string]string{"name": "loopback-network"}, "setting": "granted"}, nil); err != nil {
+			return errPermission48
+		}
+	}
+	var nav struct{ ErrorText string }
+	if err = p.call("Page.navigate", map[string]string{"url": raw}, &nav); err != nil {
+		return err
+	}
+	if nav.ErrorText != "" {
+		return errors.New(nav.ErrorText)
+	}
+	until := time.Now().Add(15 * time.Second)
+	for {
+		if time.Now().After(until) {
+			return errors.New("browser page timed out")
+		}
+		var ready struct{ Result struct{ Value bool } }
+		if err = p.call("Runtime.evaluate", map[string]any{"expression": "document.URL!=='about:blank' && document.readyState!=='loading'"}, &ready); err != nil {
+			return err
+		}
+		if ready.Result.Value {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if err = p.call("Emulation.setDefaultBackgroundColorOverride", map[string]any{"color": map[string]int{"r": 0, "g": 0, "b": 0, "a": 0}}, nil); err != nil {
+		return err
+	}
+	// Wait for the transparent compositor surface instead of saving the navigation flash.
+	if err = p.call("Runtime.evaluate", map[string]any{"expression": "new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))", "awaitPromise": true}, nil); err != nil {
+		return err
+	}
+	return streamPage48(ctx, p, onFrame)
+}
+
+// streamPage48 (1.48): the page's own compositor pushes every frame it draws (Page.startScreencast) - the widget's full
+// frame rate, and nothing at all while it's still (no polling). Each frame is acknowledged before the next comes, so a busy
+// PC gets fewer frames instead of a backlog. A screenshot fills in when nothing came for 2 s (a still page), and if this
+// browser's screencast frames lose the page's transparency, plain screenshots at 60 a second are used instead.
+func streamPage48(ctx context.Context, p *page48, onFrame func([]byte) error) error {
+	var base struct{ Data []byte }
+	if err := p.call("Page.captureScreenshot", map[string]any{"format": "png", "fromSurface": true}, &base); err != nil {
+		return err
+	}
+	var previous []byte
+	deliver := func(b []byte) error {
+		if len(b) == 0 || bytes.Equal(previous, b) {
+			return nil
+		}
+		if err := onFrame(b); err != nil {
+			return err
+		}
+		previous = b
+		return nil
+	}
+	if err := deliver(base.Data); err != nil {
+		return err
+	}
+	clear := hasAlpha48(base.Data)
+	if err := p.call("Page.startScreencast", map[string]any{"format": "png", "maxWidth": 800, "maxHeight": 450, "everyNthFrame": 1}, nil); err != nil {
+		return pollPage48(ctx, p, deliver)
+	}
+	var wmu sync.Mutex
+	write := func(m map[string]any) error {
+		wmu.Lock()
+		defer wmu.Unlock()
+		p.ws.SetWriteDeadline(time.Now().Add(3 * time.Second))
+		return p.ws.WriteJSON(m)
+	}
+	var lastFrame, lastMsg, asked atomic.Int64
+	var shot atomic.Int64
+	lastFrame.Store(time.Now().UnixNano())
+	lastMsg.Store(time.Now().UnixNano())
+	ids := atomic.Int64{}
+	ids.Store(int64(p.next) + 1000)
+	stop := make(chan struct{})
+	keeper := make(chan struct{})
+	go func() { // still page: a screenshot now and then; a browser that stopped answering: closed (the feed starts it again)
+		defer close(keeper)
+		t := time.NewTicker(500 * time.Millisecond)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				p.ws.Close()
+				return
+			case <-stop:
+				return
+			case <-t.C:
+			}
+			now := time.Now().UnixNano()
+			if a := asked.Load(); a != 0 && now-lastMsg.Load() > int64(10*time.Second) && now-a > int64(8*time.Second) {
+				p.ws.Close()
+				return
+			}
+			if now-lastFrame.Load() > int64(2*time.Second) && now-asked.Load() > int64(2*time.Second) {
+				id := ids.Add(1)
+				shot.Store(id)
+				asked.Store(now)
+				_ = write(map[string]any{"id": id, "method": "Page.captureScreenshot", "params": map[string]any{"format": "png", "fromSurface": true}})
+			}
+		}
+	}()
+	defer func() { close(stop); <-keeper }()
+	p.ws.SetReadDeadline(time.Time{}) // (frames come only when the page changes: no deadline - the keeper above watches)
+	first := true
+	for {
+		var m struct {
+			ID     int64
+			Method string
+			Params struct {
+				Data      []byte
+				SessionID int `json:"sessionId"`
+			}
+			Result struct{ Data []byte }
+		}
+		if err := p.ws.ReadJSON(&m); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
+		}
+		lastMsg.Store(time.Now().UnixNano())
+		switch {
+		case m.Method == "Page.screencastFrame":
+			if err := write(map[string]any{"id": ids.Add(1), "method": "Page.screencastFrameAck", "params": map[string]any{"sessionId": m.Params.SessionID}}); err != nil {
+				return err
+			}
+			if first {
+				first = false
+				if clear && !hasAlpha48(m.Params.Data) { // (frames without the page's see-through parts: not usable)
+					_ = write(map[string]any{"id": ids.Add(1), "method": "Page.stopScreencast"})
+					close(stop)
+					<-keeper
+					stop = make(chan struct{})
+					keeper = make(chan struct{})
+					close(keeper)
+					return pollPage48(ctx, p, deliver)
+				}
+			}
+			lastFrame.Store(time.Now().UnixNano())
+			asked.Store(0)
+			if err := deliver(m.Params.Data); err != nil {
+				return err
+			}
+		case m.ID != 0 && m.ID == shot.Load():
+			asked.Store(0)
+			if err := deliver(m.Result.Data); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+// hasAlpha48: the PNG has see-through pixels
+func hasAlpha48(b []byte) bool {
+	img, err := png.Decode(bytes.NewReader(b))
+	if err != nil {
+		return false
+	}
+	switch m := img.(type) {
+	case *image.NRGBA:
+		for i := 3; i < len(m.Pix); i += 4 {
+			if m.Pix[i] != 255 {
+				return true
+			}
+		}
+	case *image.RGBA:
+		for i := 3; i < len(m.Pix); i += 4 {
+			if m.Pix[i] != 255 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// pollPage48: screenshots, as fast as the page draws up to 60 a second (only changed ones are kept)
+func pollPage48(ctx context.Context, p *page48, deliver func([]byte) error) error {
+	tick := time.NewTicker(time.Second / 60)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+		var frame struct{ Data []byte }
+		if err := p.call("Page.captureScreenshot", map[string]any{"format": "png", "fromSurface": true, "optimizeForSpeed": true}, &frame); err != nil {
+			return err
+		}
+		if err := deliver(frame.Data); err != nil {
+			return err
+		}
+	}
+}
+
+func pngFrame48(data []byte, seq uint32) (*Frame, error) {
+	cfg, e := png.DecodeConfig(bytes.NewReader(data))
+	// (a compositor frame can come a pixel or two off the page's size: placed on the 800x450 picture)
+	if e != nil || cfg.Width < 784 || cfg.Width > 816 || cfg.Height < 434 || cfg.Height > 466 {
+		return nil, errFrame48
+	}
+	img, e := png.Decode(bytes.NewReader(data))
+	if e != nil {
+		return nil, e
+	}
+	pix, ok := img.(*image.NRGBA)
+	if !ok || cfg.Width != 800 || cfg.Height != 450 {
+		pix = image.NewNRGBA(image.Rect(0, 0, 800, 450))
+		draw.Draw(pix, pix.Bounds(), img, img.Bounds().Min, draw.Src)
+	}
+	for i := 0; i < len(pix.Pix); i += 4 {
+		pix.Pix[i], pix.Pix[i+2] = pix.Pix[i+2], pix.Pix[i]
+	}
+	return &Frame{W: cfg.Width, H: cfg.Height, Seq: seq, Pix: pix.Pix}, nil
+}
