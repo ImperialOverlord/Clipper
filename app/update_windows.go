@@ -143,6 +143,10 @@ func runUpdate(u *UI, startup bool) {
 		if relName == "" {
 			relName = rel.TagName
 		}
+		if olderRelease(rel.TagName, appVersion) || olderRelease(relName, appVersion) {
+			setUpd(u, "Clipper is up to date ("+appVersion+").")
+			return
+		}
 		cur, err := fileSHA(self)
 		if err != nil {
 			fail("can't read Clipper's own file (%v).", err)

@@ -313,6 +313,21 @@ func (u *UI) drawGlassSource(c *mCanvas, live *fieldGlass, x, y, w, h, r float64
 	keyFor := func(x, y, w, h float64) glassKey {
 		return glassKey{int(x), int(math.Floor(y) + u.glassDY), int(w), int(h), int(r), style, int(tint.A*64) + int(tint.R)<<8 + int(tint.G)<<16 + int(tint.B)<<24, u.page, u.staticGen} // (what's behind differs per page)
 	}
+	if u.flatGlass > 0 && style != stFloat {
+		u.layer(c, "flat|"+ftoa(r)+"|"+ftoa(tint.A)+ftoa(tint.R)+ftoa(tint.G)+ftoa(tint.B)+"|"+ftoa(gv.hl)+ftoa(gv.specTop)+ftoa(gv.specBot), x, y, w, h, 2, func(c *mCanvas, x, y float64) {
+			if h > 100*s || tint.A > .3 {
+				u.quickGlass(c, x, y, w, h, r, tint)
+				return
+			}
+			c.fill([][]mPt{roundRect(x, y, w, h, r)}, solid(surface(14))) // (as the text boxes beside it)
+			c.fill([][]mPt{roundRect(x, y, w, h, r)}, solid(tint))
+			c.outline(roundRect(x+.5, y+.5, w-1, h-1, r), true, 1, false, solid(ink(30)))
+		})
+		if hov > .01 {
+			c.fill([][]mPt{roundRect(x, y, w, h, r)}, solid(withA(c8(255, 255, 255, 255), .08*hov)))
+		}
+		return
+	}
 	key := keyFor(x, y, w, h)
 	pointerLit := hov > 0.02
 	// the pointer's light is drawn over the cached glass, so hovering never re-renders the glass itself
@@ -830,6 +845,8 @@ func blitPieceY(c *mCanvas, p *glassPiece, frac uint32) {
 			if frac != 0 && y > p.y0 {
 				prev = unsafe.Slice((*uint32)(unsafe.Pointer(&p.px[so-4*p.w])), n)
 			}
+			var ls, ld, lr uint32 // (long runs of one colour over one colour: worked out once)
+			dst = dst[:len(src)]
 			for i, sv := range src {
 				if prev != nil {
 					sv = mix32(sv, prev[i], frac)
@@ -848,8 +865,12 @@ func blitPieceY(c *mCanvas, p *glassPiece, frac uint32) {
 				if a == 0 {
 					continue
 				}
-				inv := 256 - a - a>>7
 				dv := dst[i]
+				if sv == ls && dv == ld {
+					dst[i] = lr
+					continue
+				}
+				inv := 256 - a - a>>7
 				rb := (dv&0x00FF00FF)*inv>>8&0x00FF00FF + sv&0x00FF00FF
 				ga2 := (dv>>8&0x00FF00FF)*inv>>8&0x00FF00FF + sv>>8&0x00FF00FF
 				if rb&0x01000100 != 0 { // (rounding past 255: clamp)
@@ -868,7 +889,8 @@ func blitPieceY(c *mCanvas, p *glassPiece, frac uint32) {
 						ga2 = ga2&^0x1FF0000 | 0xFF0000
 					}
 				}
-				dst[i] = rb | ga2<<8
+				ls, ld, lr = sv, dv, rb|ga2<<8
+				dst[i] = lr
 			}
 		}
 	}
@@ -907,7 +929,11 @@ func (u *UI) card(c *mCanvas, x, y, w, h, r float64, a float64, grad bool) {
 		return
 	}
 	key := "card|" + ftoa(r) + "|" + ftoa(a) + "|" + ftoa(u.set.Glass.Glass) + "|" + itoa(int(b2f(grad)))
-	if rh := u.cardRefH; rh > 0 && math.Abs(rh-h) > .5 { // growing or shrinking: its full-size picture, stretched
+	rh := u.cardRefH
+	if tall := 700 * u.s; h > tall || rh > tall { // a tall folder: one picture of it at a fixed height, its middle stretched (never a new one as it grows)
+		rh = tall
+	}
+	if rh > 0 && math.Abs(rh-h) > .5 { // growing or shrinking: its full-size picture, stretched
 		u.layerStretched(c, key, x, y, w, h, rh, 16*u.s, r+4*u.s, func(c *mCanvas, x0, y0 float64) { u.cardDraw(c, x0, y0, w, rh, r, a, grad) })
 		return
 	}
@@ -1022,7 +1048,14 @@ func (u *UI) layerStretched(c *mCanvas, key string, x, y, w, h, refH, pad, edge 
 	if e*2 > dh {
 		e = dh / 2
 	}
-	for j := 0; j < dh; j++ {
+	j0, j1 := max(0, c.clip[1]-y0), min(dh, c.clip[3]-y0)
+	if j1 <= j0 {
+		return
+	}
+	parallelRows(j0, j1, func(ja, jb int) { u.stretchRows(c, p, x0, y0, dh, e, ja, jb) })
+}
+func (u *UI) stretchRows(c *mCanvas, p *glassPiece, x0, y0, dh, e, ja, jb int) {
+	for j := ja; j < jb; j++ {
 		var sj int
 		switch {
 		case j < e:

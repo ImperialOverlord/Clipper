@@ -88,8 +88,9 @@ type shortcut struct {
 var shortcuts = []shortcut{
 	{"Tab 1", -1, 0x231}, {"Tab 2", -1, 0x232}, {"Tab 3", -1, 0x233}, {"Tab 4", -1, 0x234}, {"Tab 5", -1, 0x235}, {"Tab 6", -1, 0x236},
 	{"Play or pause", pageClips, 32}, {"Previous frame", pageClips, 37}, {"Next frame", pageClips, 39}, {"Back one second", pageClips, 0x125}, {"Forward one second", pageClips, 0x127}, {"Back ten seconds", pageClips, 0x225}, {"Forward ten seconds", pageClips, 0x227},
-	{"Jump to start", pageClips, 36}, {"Jump to end", pageClips, 35}, {"Trim start", pageClips, 'I'}, {"Trim end", pageClips, 'O'}, {"Preview", pageClips, 'P'}, {"Queue export", pageClips, 'Q'}, {"Remove from Clips", pageClips, 46}, {"Copy to Resolve", pageClips, 0x243}, {"Undo", pageClips, 0x25a}, {"Redo", pageClips, 0x259},
+	{"Jump to start", pageClips, 36}, {"Jump to end", pageClips, 35}, {"Trim start", pageClips, 'I'}, {"Trim end", pageClips, 'O'}, {"Preview", pageClips, 'P'}, {"Queue export", pageClips, 'A'}, {"Remove from Clips", pageClips, 46}, {"Copy to Resolve", pageClips, 0x243}, {"Undo", pageClips, 0x25a}, {"Redo", pageClips, 0x259},
 	{"Refresh Library", pageLibrary, 0x74}, {"Open video", pageLibrary, 13}, {"Recycle selection", pageLibrary, 46},
+	{"One frame back", pageClips, 'Q'}, {"One frame forward", pageClips, 'E'}, {"Slower playback", pageClips, 0xDB}, {"Faster playback", pageClips, 0xDD}, {"Mute playback", pageClips, 'M'},
 }
 
 func (u *UI) keyAt(i int) int {
@@ -219,6 +220,7 @@ func (a *appUI) configs(c *mCanvas, r rect) {
 	}
 }
 func (u *UI) meter(c *mCanvas, r trackRow, rr rect, id string) {
+	u.shows488(1)
 	st := u.eng.st
 	st.mu.Lock()
 	value := 0
@@ -316,18 +318,12 @@ func (u *UI) outputControls(c *mCanvas, x, y, w float64) float64 {
 }
 
 var settingWords = map[string]string{
-	"set:feedback": "sound effects preview notification saved recording clip alert position feedback mix audio separate track",
+	"set:feedback": "sound effects preview notification saved recording clip alert position feedback notifications",
 	"set:app":      "app startup start windows tray close exit quit",
-	"set:home":     "noob simple home clean layout panels status bottom text line clipping only beginner",
+	"set:home":     "noob simple home clean layout panels status bottom text line views progress show numbers blur preview open recording audio devices",
 	"set:share":    "share link links legacy catbox pomf savedly upload public",
-	"set:views":    "preview live progress status show numbers view blur open",
 	"set:engine":   "restart update settings folder files",
-	"set:keys":     "hotkeys shortcuts keys recording fps clip length resolution save start stop davinci apply",
-	"set:games":    "game profile apps desktop folder path scan custom fps quality bitrate per app",
-	"set:replay":   "multiple replay hotkeys shortcut length duration extend extension memory disk time size",
 	"set:bindings": "keyboard shortcuts keys editing undo redo tabs navigation",
-	"set:gain":     "volume device audio mixer microphone gain levels",
-	"set:blurdir":  "blurred output render export save folder path location custom",
 }
 
 func (u *UI) matchesSetting(id, title string) bool {
@@ -339,10 +335,9 @@ func (u *UI) matchesSetting(id, title string) bool {
 	}
 	return true
 }
-func (u *UI) settingsSearch(c *mCanvas, r rect) rect {
+func (u *UI) settingsSearch(c *mCanvas, r rect, w float64) rect {
 	s := u.s
 	id := "settings:search"
-	w := math.Min(r.w, 720*s)
 	x := r.cx() - w/2
 	u.placeholder = "Search settings"
 	u.textBox(c, id, rect{x, r.y, w - 44*s, 34 * s}, u.tools.query, false, true, "Filter Settings by name or feature.", func(v string) { u.tools.query = v })

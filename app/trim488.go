@@ -36,3 +36,12 @@ func trimMemory488() {
 	}
 	trim488.t = time.AfterFunc(2*time.Second, debug.FreeOSMemory)
 }
+
+// webShown48: a live web overlay is on the page the window shows
+var webShown48 atomic.Bool
+
+func (u *UI) shows488(what int) {
+	if !u.warming {
+		u.shown488 |= what
+	}
+}

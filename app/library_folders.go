@@ -2,7 +2,6 @@ package main
 
 import (
 	"math"
-	"path/filepath"
 	"strings"
 )
 
@@ -18,43 +17,14 @@ func (u *UI) keepFolder(p gameProfile) {
 	}
 	u.set.PastFolders = append(u.set.PastFolders, d)
 }
-func (u *UI) folderChoices() {
-	t := &u.tools
-	watch := u.ui.ctl(IDC_WATCHDIR).T
-	key := t.base + "|" + u.set.BlurDir + "|" + itoa(len(u.set.Profiles)) + "|" + watch
-	if t.folderKey == key {
-		return
-	}
-	t.folderKey = key
-	t.libraryDirs = []string{""}
-	t.libraryLabels = []string{"All folders"}
-	seen := map[string]bool{}
-	add := func(path, name string) {
-		if path == "" || seen[strings.ToLower(path)] {
-			return
-		}
-		seen[strings.ToLower(path)] = true
-		t.libraryDirs = append(t.libraryDirs, path)
-		t.libraryLabels = append(t.libraryLabels, name)
-	}
-	add(t.base, "Recording folder")
-	add(u.set.BlurDir, "Blur output")
-	if filepath.IsAbs(watch) {
-		add(watch, "Watch folder")
-	}
-	for _, p := range u.set.Profiles {
-		add(destination(p, t.base), p.Folder)
-	}
-	for _, d := range u.set.PastFolders {
-		add(d, filepath.Base(d)+" · Previous")
-	}
-	add(t.filter, filepath.Base(t.filter))
-}
 func (u *UI) openGameEditor() {
 	t := &u.tools
 	u.ensureDesktop()
+	if !t.libraryEditor {
+		u.frozen.take(u, 128./255)
+	}
 	for _, p := range u.set.Profiles {
-		if t.filter != "" && strings.EqualFold(destination(p, t.base), t.filter) {
+		if t.filter != "" && (t.filter == gameKey488+norm488(p.Folder) || strings.EqualFold(destination(p, t.base), t.filter)) {
 			t.selected = p.Match
 			break
 		}
@@ -69,6 +39,7 @@ func (u *UI) closeGameEditor() {
 	u.commitEdit()
 	u.closePopup()
 	u.tools.libraryEditor = false
+	u.frozen.drop()
 	u.changed = true
 	u.full = true
 }
@@ -91,14 +62,22 @@ func (u *UI) drawLibraryEditor(c *mCanvas) {
 	u.addHit("games:shade", rect{0, 0, W, H}, false, "")
 	u.mark("games:panel", rect{0, 0, W, H}, newH().s(u.tools.selected).b(u.tools.advanced).b(u.set.SortGames).b(u.tools.scan != nil).h)
 	if !c.NoDraw {
-		rrFill(c, 0, 0, W, H, 0, c8(0, 0, 0, 128), nil, 0)
+		if !u.frozen.on(u) {
+			rrFill(c, 0, 0, W, H, 0, c8(0, 0, 0, 128), nil, 0)
+		}
+		u.flatGlass++ // (frosting a panel this size took longer than everything on it)
+		c.fill([][]mPt{roundRect(x, y, w, h, 22*s)}, solid(withA(T.dialog, .9)))
 		u.menuBody(c, x, y, w, h, 22*s)
+		u.flatGlass--
 		drawGlyph(c, "folder", x+38*s, y+34*s, 21*s, u.accent, s)
 		u.textAt(c, x+60*s, y+34*s, "Game folders and profiles", 19, textC(), true)
 	}
 	panel := rect{x + 28*s, y + 68*s, w - 56*s, h - 140*s}
 	u.scrollArea(c, "game:scroll", panel, func(c *mCanvas, oy float64) float64 {
-		return u.profileControls(c, panel.x, panel.y+oy, panel.w) + 8*s
+		u.flatGlass++ // (there at once, and light to scroll)
+		h := u.profileControls(c, panel.x, panel.y+oy, panel.w) + 8*s
+		u.flatGlass--
+		return h
 	})
 	if u.rec && u.tools.scrollAdvanced {
 		u.tools.scrollAdvanced = false
@@ -115,7 +94,7 @@ func (u *UI) drawLibraryEditor(c *mCanvas) {
 }
 func (u *UI) libraryToolbar(c *mCanvas, r rect) float64 {
 	t, s := &u.tools, u.s
-	u.folderChoices()
+	u.clips488()
 	y := r.y + 4*s
 	compact := r.w < 880*s
 	width := math.Min(320*s, r.w-642*s)
@@ -131,20 +110,24 @@ func (u *UI) libraryToolbar(c *mCanvas, r rect) float64 {
 		y += 42 * s
 	}
 	selected := 0
-	for i, d := range t.libraryDirs {
+	paths, labels := u.clipIdx.dirs, u.clipIdx.labels
+	for i, d := range paths {
 		if strings.EqualFold(t.filter, d) {
 			selected = i
 			break
 		}
 	}
-	paths := t.libraryDirs
 	right := r.x + r.w
 	if !compact {
 		right -= 262 * s
 	}
-	u.dropdown(c, "lib:folder", rect{x, y, right - x - 160*s, 34 * s}, t.libraryLabels, selected, true, "Filter by the folder where clips are stored.", func(i int) {
+	u.dropdown(c, "lib:folder", rect{x, y, right - x - 160*s, 34 * s}, labels, selected, true, "Show one game's clips, wherever they are saved, or one folder.", func(i int) {
 		t.filter = paths[i]
-		u.eng.Send("libfolder", t.filter)
+		t.filterName = labels[i]
+		if k := strings.LastIndex(t.filterName, "  ·  "); k > 0 {
+			t.filterName = t.filterName[:k]
+		}
+		u.eng.Send("lsel") // (nothing out of sight stays selected)
 		delete(u.scroll, "lib")
 		u.changed = true
 		u.full = true

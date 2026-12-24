@@ -21,6 +21,7 @@ type tsec struct {
 	snapW, snapH int
 	snapX, snapY int
 	rowTop       []float64 // each row's top in the picture
+	snapOff      int       // (of a tall folder) the rows' picture starts this far down
 }
 
 type tweakRow struct {
@@ -188,6 +189,14 @@ func (a *appUI) tweakSection(c *mCanvas, id string, x, y, w float64, glyph, titl
 		}
 		u.card(c, x+6*s, y+4*s, w-12*s, H-13*s, 20*s, 18, false)
 		u.cardRefH = 0
+		if !st.open && !st.anim && fullH > 700*s+13*s && u.noPiece == 0 { // (a tall folder's body is made before it's opened, not as it opens)
+			oc := c.clip
+			c.clip = [4]int{}
+			u.noPiece++
+			u.card(c, x+6*s, y+4*s, w-12*s, fullH-13*s, 20*s, 18, false)
+			u.noPiece--
+			c.clip = oc
+		}
 		hv := u.ease(hid+"#h", b2f(u.hovered(hid)), 18)
 		if hv > .01 {
 			c.fill([][]mPt{roundRect(head.x, head.y, head.w, head.h, 14*s)}, solid(ink(10*hv)))
@@ -226,12 +235,16 @@ func (a *appUI) tweakSection(c *mCanvas, id string, x, y, w float64, glyph, titl
 			if n <= 0 {
 				continue
 			}
-			sy := int(math.Round(st.rowTop[i]))
+			sy := int(math.Round(st.rowTop[i])) - st.snapOff
+			dy := 0
+			if sy < 0 { // (above the picture)
+				dy, n, sy = -sy, n+sy, 0
+			}
 			n = min(n, st.snapH-sy)
-			if n <= 0 || sy < 0 {
+			if n <= 0 {
 				continue
 			}
-			q := glassPiece{st.snapX, int(math.Round(top + b.y0 + sep)), st.snapW, n, st.snap[sy*st.snapW*4 : (sy+n)*st.snapW*4]}
+			q := glassPiece{st.snapX, int(math.Round(top+b.y0+sep)) + dy, st.snapW, n, st.snap[sy*st.snapW*4 : (sy+n)*st.snapW*4]}
 			oa := c.Alpha
 			c.Alpha = oa * b.op
 			u.blitPiece(c, &q)
@@ -296,6 +309,15 @@ func (a *appUI) snapRows(c *mCanvas, st *tsec, rows []tweakRow, x, y, w, top, bx
 		total += h + sep
 	}
 	W, H := int(math.Ceil(bw))+2, int(math.Ceil(total))+2+2*M
+	// a tall folder: only what can come into view while it moves (what's on screen and a bit around it), never
+	// its whole length - drawing sixty games' rows for a fifth of a second of motion was the hitch on opening it
+	st.snapOff = 0
+	if v := a.secView; v.h > 0 && H > int(1.6*v.h) {
+		first := clampI(int(v.y-.2*v.h)-Y0, 0, H-1)
+		H = min(H-first, int(1.5*v.h))
+		st.snapOff = first
+		Y0 += first
+	}
 	buf := make([]byte, W*H*4)
 	// the backdrop under it (the window's, where it's on screen), then the folder's body at its full size
 	for j := 0; j < H; j++ {
@@ -439,6 +461,7 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 			{id: "watch", glyph: "eye", label: lbl(IDC_WATCH, "Auto-blur new clips in"), ctl: sw(IDC_WATCH), tog: IDC_WATCH, tip: tip(IDC_WATCH)},
 			{id: "wdir", glyph: "folder", label: "Watched folder", ctl: folder(IDC_WATCHDIR, IDC_WATCHBR), tip: tip(IDC_WATCHDIR)},
 		}, folders[1:]...)...)
+		folders = append(folders, a.bodyRow488("blurdir", u.outputControls))
 	}
 	trkH := u.anim["trk#h"]
 	trkBody := func(c *mCanvas, x, y, w float64) float64 {
@@ -461,7 +484,7 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 			u.warmAgain = true
 		}
 		return h
-	}}, a.bodyRow488("mixer", u.gainControls)} // (the capture mixer: was in Settings)
+	}}, a.bodyRow488("mix", func(c *mCanvas, x, y, w float64) float64 { return u.clipMixControl(c, x, y, w, "audio:mix") }), a.bodyRow488("mixer", u.gainControls)}
 	a.secScroll, a.secView = "rec", area
 	a.followScroll()
 	u.scrollArea(c, "rec", area, func(c *mCanvas, oy float64) float64 {
@@ -479,7 +502,7 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 			{"encode", "film", "Encoding", "Codec, rate control, quality, 4:4:4 colour and the audio format", enc},
 			{"audio", "speaker", "Audio tracks", "Each device is its own track (drag to reorder) and its capture volume", audio},
 			{"keys", "key", "Hotkeys", "Save a clip, record, send to DaVinci and extra replay lengths", keys},
-			{"folders", "folder", "Folders", map[bool]string{true: "Where your clips are saved", false: "Save folder and automatic blending"}[u.set.ClipOnly], folders},
+			{"folders", "folder", "Folders", map[bool]string{true: "Where your clips are saved", false: "Save folder, blurred videos and automatic blending"}[u.set.ClipOnly], folders},
 			{"games", "gauge", "Games", "Every detected game, its folder and its own recording settings", []tweakRow{a.bodyRow488("games", u.gameTable)}},
 		} {
 			y += a.tweakSection(c, sc.id, x, y, w, sc.glyph, sc.title, sc.sub, sc.rows) + 6*s

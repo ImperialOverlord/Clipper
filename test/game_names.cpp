@@ -11,7 +11,7 @@ int main(){
     engCommand("profile\t\t0\t0\t0\t0");
     assert(g_profileGame.empty()&&g_bufferGame==L"Apex Legends");
     auto desktop=clipBase(g_profileGame,t);
-    assert(desktop==L"Clip_2026-12-14_05-09-12");
+    assert(desktop==L"Desktop_2026-12-14_05-09-12");
     assert(clipBase(L"Game: A/B",t)==L"Game- A-B_2026-12-14_05-09-12");
     assert(clipTimeOf(desktop+L".mkv")>0);
     assert(clipTimeOf(L"Team_A_"+name+L"_before_restart.mkv")==clipTimeOf(desktop+L".mkv"));

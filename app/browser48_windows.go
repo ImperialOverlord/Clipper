@@ -188,10 +188,10 @@ func connect48(ctx context.Context, dir string) (*page48, error) {
 		}
 	}
 }
-func runPage48(parent context.Context, raw string, allow bool, onFrame func([]byte) error) error {
+func runPage48(parent context.Context, raw string, allow bool, onFrame func([]byte, bool) error) error {
 	return runBrowser483(parent, raw, allow, onFrame, 0)
 }
-func runBrowser483(parent context.Context, raw string, allow bool, onFrame func([]byte) error, attempt int) error {
+func runBrowser483(parent context.Context, raw string, allow bool, onFrame func([]byte, bool) error, attempt int) error {
 	if !validURL48(raw) {
 		return errors.New("use an HTTP or HTTPS widget URL")
 	}
@@ -301,29 +301,39 @@ func runBrowser483(parent context.Context, raw string, allow bool, onFrame func(
 // streamPage48 (1.48): the page's own compositor pushes every frame it draws (Page.startScreencast) - the widget's full
 // frame rate, and nothing at all while it's still (no polling). Each frame is acknowledged before the next comes, so a busy
 // PC gets fewer frames instead of a backlog. A screenshot fills in when nothing came for 2 s (a still page), and if this
-// browser's screencast frames lose the page's transparency, plain screenshots at 60 a second are used instead.
-func streamPage48(ctx context.Context, p *page48, onFrame func([]byte) error) error {
+// browser's screencast frames lose the page's transparency, each one that differs is followed by a screenshot instead.
+func streamPage48(ctx context.Context, p *page48, onFrame func([]byte, bool) error) error {
 	var base struct{ Data []byte }
 	if err := p.call("Page.captureScreenshot", map[string]any{"format": "png", "fromSurface": true}, &base); err != nil {
 		return err
 	}
-	var previous []byte
-	deliver := func(b []byte) error {
-		if len(b) == 0 || bytes.Equal(previous, b) {
+	// (a screenshot makes the page send its frame once more, and one of a still page is the last one again: neither is news)
+	var lastCast, lastShot []byte
+	premul, sure := false, false // the frames' see-through colours come multiplied by their opacity (Chrome), a screenshot's don't
+	deliver := func(b []byte, cast bool) error {
+		last := &lastShot
+		if cast {
+			last = &lastCast
+		}
+		if len(b) == 0 || bytes.Equal(*last, b) {
 			return nil
 		}
-		if err := onFrame(b); err != nil {
-			return err
+		*last = b
+		if cast && !sure {
+			if straight48(b) {
+				sure = true
+			} else if straight48(lastShot) {
+				premul, sure = true, true
+			}
 		}
-		previous = b
-		return nil
+		return onFrame(b, cast && premul)
 	}
-	if err := deliver(base.Data); err != nil {
+	if err := deliver(base.Data, false); err != nil {
 		return err
 	}
 	clear := hasAlpha48(base.Data)
 	if err := p.call("Page.startScreencast", map[string]any{"format": "png", "maxWidth": 800, "maxHeight": 450, "everyNthFrame": 1}, nil); err != nil {
-		return pollPage48(ctx, p, deliver)
+		return err
 	}
 	var wmu sync.Mutex
 	write := func(m map[string]any) error {
@@ -368,7 +378,13 @@ func streamPage48(ctx context.Context, p *page48, onFrame func([]byte) error) er
 	}()
 	defer func() { close(stop); <-keeper }()
 	p.ws.SetReadDeadline(time.Time{}) // (frames come only when the page changes: no deadline - the keeper above watches)
-	first := true
+	first, shots := true, false       // shots: the frames only tell when to take a screenshot
+	var own int64                     // the screenshot on its way
+	again := false
+	take := func() error {
+		own, again = ids.Add(1), false
+		return write(map[string]any{"id": own, "method": "Page.captureScreenshot", "params": map[string]any{"format": "png", "fromSurface": true, "optimizeForSpeed": true}})
+	}
 	for {
 		var m struct {
 			ID     int64
@@ -393,28 +409,62 @@ func streamPage48(ctx context.Context, p *page48, onFrame func([]byte) error) er
 			}
 			if first {
 				first = false
-				if clear && !hasAlpha48(m.Params.Data) { // (frames without the page's see-through parts: not usable)
-					_ = write(map[string]any{"id": ids.Add(1), "method": "Page.stopScreencast"})
-					close(stop)
-					<-keeper
-					stop = make(chan struct{})
-					keeper = make(chan struct{})
-					close(keeper)
-					return pollPage48(ctx, p, deliver)
-				}
+				shots = clear && !hasAlpha48(m.Params.Data) // (frames without the page's see-through parts: not usable)
 			}
 			lastFrame.Store(time.Now().UnixNano())
 			asked.Store(0)
-			if err := deliver(m.Params.Data); err != nil {
+			if shots {
+				if bytes.Equal(lastCast, m.Params.Data) {
+					continue
+				}
+				lastCast = m.Params.Data
+				if own != 0 {
+					again = true
+				} else if err := take(); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := deliver(m.Params.Data, true); err != nil {
 				return err
+			}
+		case m.ID != 0 && m.ID == own:
+			own = 0
+			if err := deliver(m.Result.Data, false); err != nil {
+				return err
+			}
+			if again {
+				if err := take(); err != nil {
+					return err
+				}
 			}
 		case m.ID != 0 && m.ID == shot.Load():
 			asked.Store(0)
-			if err := deliver(m.Result.Data); err != nil {
+			if err := deliver(m.Result.Data, false); err != nil {
 				return err
 			}
 		}
 	}
+}
+
+// straight48: see-through pixels are brighter than their opacity (more than rounding makes them), so the colours aren't
+// multiplied by it
+func straight48(b []byte) bool {
+	img, err := png.Decode(bytes.NewReader(b))
+	m, ok := img.(*image.NRGBA)
+	if err != nil || !ok {
+		return false
+	}
+	clear, bright := 0, 0
+	for i := 0; i+3 < len(m.Pix); i += 4 {
+		if a := int(m.Pix[i+3]); a > 0 && a < 255 {
+			clear++
+			if int(max(m.Pix[i], m.Pix[i+1], m.Pix[i+2])) > a+24 {
+				bright++
+			}
+		}
+	}
+	return bright > clear/50
 }
 
 // hasAlpha48: the PNG has see-through pixels
@@ -440,27 +490,8 @@ func hasAlpha48(b []byte) bool {
 	return false
 }
 
-// pollPage48: screenshots, as fast as the page draws up to 60 a second (only changed ones are kept)
-func pollPage48(ctx context.Context, p *page48, deliver func([]byte) error) error {
-	tick := time.NewTicker(time.Second / 60)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-tick.C:
-		}
-		var frame struct{ Data []byte }
-		if err := p.call("Page.captureScreenshot", map[string]any{"format": "png", "fromSurface": true, "optimizeForSpeed": true}, &frame); err != nil {
-			return err
-		}
-		if err := deliver(frame.Data); err != nil {
-			return err
-		}
-	}
-}
-
-func pngFrame48(data []byte, seq uint32) (*Frame, error) {
+// premul: its colours are multiplied by their opacity (undone here)
+func pngFrame48(data []byte, seq uint32, premul bool) (*Frame, error) {
 	cfg, e := png.DecodeConfig(bytes.NewReader(data))
 	// (a compositor frame can come a pixel or two off the page's size: placed on the 800x450 picture)
 	if e != nil || cfg.Width < 784 || cfg.Width > 816 || cfg.Height < 434 || cfg.Height > 466 {
@@ -477,6 +508,22 @@ func pngFrame48(data []byte, seq uint32) (*Frame, error) {
 	}
 	for i := 0; i < len(pix.Pix); i += 4 {
 		pix.Pix[i], pix.Pix[i+2] = pix.Pix[i+2], pix.Pix[i]
+		if a := uint32(pix.Pix[i+3]); premul && a > 0 && a < 255 {
+			for k := i; k < i+3; k++ {
+				pix.Pix[k] = uint8(min(255, (uint32(pix.Pix[k])*255+a/2)/a))
+			}
+		}
 	}
 	return &Frame{W: cfg.Width, H: cfg.Height, Seq: seq, Pix: pix.Pix}, nil
+}
+
+// framePNG48: a picture as a file (colours not multiplied by opacity)
+func framePNG48(f *Frame) ([]byte, error) {
+	m := image.NewNRGBA(image.Rect(0, 0, 800, 450))
+	for i := 0; i+3 < len(m.Pix); i += 4 {
+		m.Pix[i], m.Pix[i+1], m.Pix[i+2], m.Pix[i+3] = f.Pix[i+2], f.Pix[i+1], f.Pix[i], f.Pix[i+3]
+	}
+	var b bytes.Buffer
+	err := (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&b, m)
+	return b.Bytes(), err
 }

@@ -44,6 +44,8 @@ type enginePlat struct {
 	viewMu     sync.Mutex
 	generation uint64
 	shm        unsafe.Pointer
+	ringMu     sync.RWMutex
+	ring       unsafe.Pointer // the screen view's pictures (viewRing488)
 	alive      atomic.Bool
 	pid        atomic.Int32
 }
@@ -197,6 +199,7 @@ func (e *Engine) supervise() {
 			b := sc.Bytes()
 			if bytes.HasPrefix(b, []byte(`{"ovReady":`)) { // 1.48: the engine draws the overlays into the frames itself
 				ovEngine48.Store(bytes.Contains(b, []byte("true")))
+				go keepWeb48()
 				if e.wake != nil {
 					e.wake()
 				}
@@ -242,6 +245,7 @@ func (e *Engine) supervise() {
 		curStdin.Store(nil)
 		e.plat.alive.Store(false)
 		e.replaceView(nil)
+		e.dropRing488()
 		if e.quit.Load() {
 			return
 		}
@@ -260,6 +264,9 @@ func (e *Engine) supervise() {
 		if code == 0 { // asked to restart (Settings > Restart the engine) or closed normally
 			e.setDown("")
 			continue
+		}
+		if m := e.st.Misc(); m.Rec == 1 || m.Pending == 1 { // (what it had recorded is finished by the new engine: recoverRecordings)
+			e.resumeRec.Store(true)
 		}
 		now := time.Now()
 		crashes = append(crashes, now)
@@ -287,6 +294,7 @@ func (e *Engine) setDown(why string) {
 }
 
 func (e *Engine) openShm() {
+	e.openRing488()
 	total := 0
 	for _, b := range slotBytes {
 		total += b
@@ -375,6 +383,7 @@ func (e *Engine) frameReader() {
 	var generation uint64
 	parked := false
 	idle := 0
+	var lastRing uint32
 	poll := func() bool {
 		e.plat.viewMu.Lock()
 		defer e.plat.viewMu.Unlock()
@@ -391,7 +400,7 @@ func (e *Engine) frameReader() {
 		if parked || generation != e.plat.generation {
 			parked = false
 			generation = e.plat.generation
-			last = [3]uint32{}
+			last, lastRing = [3]uint32{}, 0
 			lastSize = [3]uint64{}
 
 			idle = 0
@@ -400,14 +409,16 @@ func (e *Engine) frameReader() {
 			return false
 		}
 		if e.reconvert.Swap(false) {
-			last, lastSize = [3]uint32{}, [3]uint64{}
+			last, lastSize, lastRing = [3]uint32{}, [3]uint64{}, 0
 		}
-		if !e.rawOn.Load() && e.rawBuf[0] != nil { // (the GPU screen view is gone: so are its pictures)
-			e.rawBuf = [3][]byte{}
-			e.raw2.Store(nil)
-		}
-		if e.want[2].Load() == 0 && (e.bgBuf[0] != nil || e.bgBuf[1] != nil || e.bgBuf[2] != nil) { // (no screen view: no pixels kept)
+		if e.want[2].Load() == 0 && e.bgBuf[0] != nil { // (no screen view in the window's own picture: no pixels kept)
 			e.bgBuf = [3][]byte{}
+		}
+		if n := e.ringNewest488(); e.want[2].Load() != 0 && n != 0 && n != lastRing && !e.surface.Load() {
+			if f := e.ringFrame488(n); f != nil {
+				idle, lastRing = 0, n
+				e.putFrame(2, f)
+			}
 		}
 		off := uintptr(0)
 		for i := 0; i < 3; i++ {
@@ -420,51 +431,13 @@ func (e *Engine) frameReader() {
 				idle = 0
 				w, h := int(hdr[2]), int(hdr[3])
 				var f *Frame
-				raw := i == 2 && e.rawOn.Load()
-				var rawF *Frame
-				if i == 2 && hdr[5] == 1 { // (in the engine's shared texture: only its handle comes)
-					if raw && w > 1 && h > 1 {
-						rawF = &Frame{W: w, H: h, Seq: seq, Shared: uint32(hdr[4]), T: int64(uint32(hdr[6])) | int64(hdr[7])<<32}
-					}
-					e.dropScreen488()
-				} else if i == 2 && hdr[5] == 2 { // 1.48: finished pixels at the view's size: copied as they are (three buffers in turn)
-					if n := w * h * 4; want != 0 && w > 1 && h > 1 && n <= slotBytes[i]-64 {
-						e.bgN = (e.bgN + 1) % len(e.bgBuf)
-						b := e.bgBuf[e.bgN]
-						if cap(b) < n {
-							b = make([]byte, n)
-						}
-						b = b[:n]
-						copy(b, unsafe.Slice((*byte)(unsafe.Add(base, off+64)), n))
-						e.bgBuf[e.bgN] = b
-						f = &Frame{W: w, H: h, SW: w, SH: h, Seq: seq, Pix: b, T: int64(uint32(hdr[6])) | int64(hdr[7])<<32}
-					}
-				} else if n := nv12Size(w, h, slotBytes[i]-64); n > 0 && (want != 0 || raw) {
+				if n := nv12Size(w, h, slotBytes[i]-64); n > 0 && want != 0 {
 					src := unsafe.Slice((*byte)(unsafe.Add(base, off+64)), n)
-					if raw { // (drawn by the GPU: copied as it is, three pictures in turn)
-						e.rawN = (e.rawN + 1) % len(e.rawBuf)
-						b := e.rawBuf[e.rawN]
-						if cap(b) < n {
-							b = make([]byte, n)
-						}
-						b = b[:n]
-						copy(b, src)
-						e.rawBuf[e.rawN] = b
-						rawF = &Frame{W: w, H: h, Seq: seq, Pix: b}
-					} else {
-						f = scaleNV12(src, w, h, int(want>>32), int(uint32(want)), seq)
-						if f != nil {
-							f.T = int64(uint32(hdr[6])) | int64(hdr[7])<<32 // (when the engine made it)
-						}
+					if f = scaleNV12(src, w, h, int(want>>32), int(uint32(want)), seq); f != nil {
+						f.T = int64(uint32(hdr[6])) | int64(hdr[7])<<32 // (when the engine made it)
 					}
 				}
 				if uint32(atomic.LoadInt32(&hdr[0])) == seq {
-					if rawF != nil { // (only a picture the engine didn't overwrite while it was copied)
-						e.raw2.Store(rawF)
-						if e.wake != nil {
-							e.wake()
-						}
-					}
 					last[i], lastSize[i] = seq, want
 					if i == 2 {
 						atomic.StoreInt32(&hdr[1], int32(seq))
@@ -485,7 +458,7 @@ func (e *Engine) frameReader() {
 		}
 		// 1.48: no view showing a picture: look 10 times a second (was 125). Pictures coming: every 2 ms (was every 1 ms
 		// for a quarter second after each one, 1000 wake-ups a second through any playback); silence: back off to 16 ms.
-		wanted := e.rawOn.Load()
+		wanted := false
 		for i := range e.want {
 			wanted = wanted || e.want[i].Load() != 0
 		}
@@ -499,15 +472,4 @@ func (e *Engine) frameReader() {
 			time.Sleep(16 * time.Millisecond)
 		}
 	}
-}
-
-// screenSeq488 (1.48): the screen view's newest picture as the engine numbered it (0: none / no mapping)
-func (e *Engine) screenSeq488() uint32 {
-	e.plat.viewMu.Lock()
-	defer e.plat.viewMu.Unlock()
-	if e.plat.shm == nil {
-		return 0
-	}
-	hdr := (*[16]int32)(unsafe.Add(e.plat.shm, slotBytes[0]+slotBytes[1]))
-	return uint32(atomic.LoadInt32(&hdr[0]))
 }

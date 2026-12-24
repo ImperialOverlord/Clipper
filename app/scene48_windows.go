@@ -4,8 +4,6 @@ import (
 	"math"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
-	"time"
 )
 
 func (s *sceneEditor) addBrowser48(u *UI, raw string, allow bool) {
@@ -85,14 +83,25 @@ func (s *sceneEditor) toolbar(a *appUI, c *mCanvas, r *rect, ed EdState) {
 	}
 	gap := 6 * k
 	w := min(116*k, (r.w-2*gap)/3)
+	if a.capOn || u.page == pageClips && !u.set.ClipOnly { // at the row's end: the preview's frame rate, or how live a blur shows here
+		w = min(116*k, (r.w-3*gap)/4)
+		rw := min(158*k, r.w-3*(w+gap))
+		if a.capOn {
+			rw = min(172*k, r.w-3*(w+gap))
+		}
+		if end := (rect{r.x + r.w - rw, r.y, rw, 30 * k}); a.capOn {
+			a.previewRate(c, end)
+		} else {
+			a.liveRate(c, end, true)
+		}
+	}
 	b := rect{r.x, r.y, w, 30 * k}
 	if u.btn(c, "scene:screen", b, label, stGlass, true, "Your screen, live: as it's captured with the buffer on, the desktop with it off") {
 		a.capOn = !a.capOn
 		u.changed = true
 		// (never an old picture when it comes back: it starts from the next one)
 		u.eng.releaseFrames()
-		u.eng.raw2.Store(nil)
-		s.frame = nil
+		a.lastScreen = nil
 	}
 	b.x += w + gap
 	if u.btn(c, "scene:add", b, "Add overlay", stPrimary, true, "Add to the open clip, or use Show screen to set up future recordings") {
@@ -286,87 +295,13 @@ func (s *sceneEditor) layerPanel(a *appUI, c *mCanvas, r rect) float64 {
 	return y - r.y + 8*k
 }
 
-var stretch48 = gdi32.NewProc("StretchBlt")
-
-func (s *sceneEditor) desktop(u *UI, r rect, f *Frame) *Frame {
-	misc := u.eng.st.Misc()
-	// 1.48: the engine's own picture whenever there is one - with the buffer off too (its view capture: the GDI read of
-	// the screen below made dragged windows lag); the desktop is only read when the engine sends nothing for 1.5 s
-	if f != nil {
-		s.liveAt, s.frame, s.called = time.Now(), nil, time.Now()
-		return f
+// tellEngine: the live layers as they are right now, for the engine to draw into the picture
+func (s *sceneEditor) tellEngine() {
+	if cur := ovSnap48.Load(); s.loaded && s.target == "" && (cur == nil || !sameLayers48(*cur, s.Layers)) {
+		snap := append([]layer48(nil), s.Layers...)
+		ovSnap48.Store(&snap)
 	}
-	// waiting for it (the view just opened, capture restarting): nothing for a moment rather than an old picture
-	if time.Since(s.called) > time.Second {
-		s.liveAt = time.Now() // (the view was hidden: a fresh wait)
-	}
-	s.called = time.Now()
-	if misc.Clip != 0 || misc.Rec != 0 || time.Since(s.liveAt) < 3*time.Second {
-		return nil
-	}
-	if !u.rec || u.warming || u.eng.hidden.Load() {
-		return s.frame
-	}
-	// (not busy: each picture wakes the window itself, about 30 a second, instead of redrawing at the monitor's refresh)
-	if f := desktopNext48.Swap(nil); f != nil {
-		s.frame = f
-	}
-	// 1.48: the desktop is read on its own thread (a GDI read of the screen took the UI thread 5-15 ms a frame)
-	if time.Since(s.last) < 32*time.Millisecond || !desktopBusy48.CompareAndSwap(false, true) {
-		return s.frame
-	}
-	s.last = time.Now()
-	wake := u.eng.wake
-	go func(rw, rh float64, at time.Time) {
-		got := false
-		defer func() { // pause to 33 ms after the last picture, then free the grab and wake the window (which asks for the next)
-			if d := 33*time.Millisecond - time.Since(at); d > 0 {
-				time.Sleep(d)
-			}
-			desktopBusy48.Store(false)
-			if got && wake != nil {
-				wake()
-			}
-		}()
-		sw, _, _ := pGetSystemMetrics.Call(0)
-		sh, _, _ := pGetSystemMetrics.Call(1)
-		if sw == 0 || sh == 0 {
-			return
-		}
-		z := min(rw/float64(sw), rh/float64(sh))
-		w, h := int(float64(sw)*z), int(float64(sh)*z)
-		if w < 2 || h < 2 {
-			return
-		}
-		dc, bmp, old, bits := newDIB(w, h)
-		if dc == 0 {
-			return
-		}
-		src, _, _ := pGetDC.Call(0)
-		pSetStretchBltMode48.Call(dc, 3) // COLORONCOLOR: HALFTONE cost the CPU several times as much at 30 a second
-		ok, _, _ := stretch48.Call(dc, 0, 0, uintptr(w), uintptr(h), src, 0, 0, sw, sh, 0x00CC0020)
-		pReleaseDC.Call(0, src)
-		gdi32.NewProc("GdiFlush").Call()
-		if ok != 0 {
-			px := append([]byte(nil), bits...)
-			for i := 3; i < len(px); i += 4 {
-				px[i] = 255 // (the screen's bits carry no alpha)
-			}
-			desktopNext48.Store(&Frame{W: w, H: h, Seq: uint32(at.UnixMilli()), Pix: px})
-			got = true
-		}
-		pSelectObject.Call(dc, old)
-		pDeleteObject.Call(bmp)
-		pDeleteDC.Call(dc)
-	}(r.w, r.h, s.last)
-	return s.frame
 }
-
-var (
-	desktopNext48        atomic.Pointer[Frame]
-	desktopBusy48        atomic.Bool
-	pSetStretchBltMode48 = gdi32.NewProc("SetStretchBltMode")
-)
 
 // paint: the overlays on a picture shown at dr (the view's rectangle for it: fitted or at its own size)
 func (s *sceneEditor) paint(a *appUI, c *mCanvas, id string, dr rect, f *Frame) {
@@ -383,10 +318,7 @@ func (s *sceneEditor) paint(a *appUI, c *mCanvas, id string, dr rect, f *Frame) 
 	// picture - painting them here as well would show them twice; their handles and outlines are still drawn here
 	engineDraws := false
 	if id == "screen48" && s.target == "" {
-		if cur := ovSnap48.Load(); cur == nil || !sameLayers48(*cur, s.Layers) {
-			snap := append([]layer48(nil), s.Layers...)
-			ovSnap48.Store(&snap)
-		}
+		s.tellEngine()
 		misc := u.eng.st.Misc()
 		engineDraws = ovEngine48.Load() && (misc.Clip == 1 || misc.Rec == 1)
 	}
@@ -451,7 +383,11 @@ func (s *sceneEditor) paint(a *appUI, c *mCanvas, id string, dr rect, f *Frame) 
 		box := rect{ox + math.Round(l.X*(vw-float64(w))), oy + math.Round(l.Y*(vh-float64(h))), float64(w), float64(h)}
 		grip := rect{box.x + box.w - 14*u.s, box.y + box.h - 14*u.s, 14 * u.s, 14 * u.s}
 		if u.rec {
-			u.mark(key, box, newH().f(box.x, box.y, box.w, box.h, float64(pic.Seq), float64(s.selected)).s(l.Path, l.Web).h)
+			seq := pic.Seq
+			if engineDraws {
+				seq = 0 // (the picture isn't drawn here)
+			}
+			u.mark(key, box, newH().f(box.x, box.y, box.w, box.h, float64(seq), float64(s.selected)).s(l.Path, l.Web).h)
 			u.addHit(key, box, true, "Drag to move. Drag the lower right corner to resize.")
 			if s.selected == i {
 				u.addHit(key+":size", grip, true, "Resize overlay")

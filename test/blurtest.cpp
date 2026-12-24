@@ -1,4 +1,4 @@
-#include "/home/claude/clipper/src/blend.h"
+#include "../src/blend.h"
 #include <cstdio>
 int main(int argc, char** argv) {
     // parse the user's config

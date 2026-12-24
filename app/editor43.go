@@ -89,20 +89,8 @@ func (a *appUI) restoreEdit(redo bool) {
 				return
 			}
 		}
-		args := []string{"ed43", "state", itoa(ed.ID), itoa(int(math.Round(ed.In * 1e6))), itoa(int(math.Round(ed.Out * 1e6)))}
-		for _, t := range ed.Tr {
-			n := strconv.FormatUint(t.N, 10)
-			if t.M == 1 {
-				args = append(args, n)
-			} else if t.Gain > 0 && t.Gain != 100 {
-				args = append(args, n+":"+itoa(t.Gain))
-			}
-			if t.Mo == 1 {
-				args = append(args, "-"+n)
-			}
-		}
 		delete(u.strs, "pending:level")
-		u.eng.Send(args...)
+		u.eng.Send(stateArgs43(ed)...)
 		if ed.CustomName != current.CustomName {
 			u.eng.Send("filename", itoa(ed.ID), "="+ed.CustomName)
 		}
@@ -276,4 +264,73 @@ func (a *appUI) sequenceRows(c *mCanvas, x, y, w float64, ed EdState, q QState) 
 		u.eng.Send(s.args(s.order)...)
 	}
 	return y - top + 38*k
+}
+
+// stateArgs43: the clip's edits as the engine takes them (op ed43 state)
+func stateArgs43(ed EdState) []string {
+	args := []string{"ed43", "state", itoa(ed.ID), itoa(int(math.Round(ed.In * 1e6))), itoa(int(math.Round(ed.Out * 1e6)))}
+	for _, t := range ed.Tr {
+		n := strconv.FormatUint(t.N, 10)
+		if t.M == 1 {
+			args = append(args, n)
+		} else if t.Gain > 0 && t.Gain != 100 {
+			args = append(args, n+":"+itoa(t.Gain))
+		}
+		if t.Mo == 1 {
+			args = append(args, "-"+n)
+		}
+	}
+	return args
+}
+
+// trimOf: the kept part of the open clip: what's being dragged, what was just set, else what the engine has
+func (a *appUI) trimOf(ed EdState) (float64, float64) {
+	if a.trimHeld != 0 || time.Now().Before(a.trimUntil) && a.trimID == ed.ID {
+		return a.trimLo, a.trimHi
+	}
+	lo, hi := math.Max(0, ed.In), ed.Out
+	if hi <= 0 || hi > ed.Dur {
+		hi = ed.Dur
+	}
+	return lo, hi
+}
+
+// setTrim: from the timeline's handles, Set start, Set end or Clear trim (Ctrl+Z takes it back)
+func (a *appUI) setTrim(ed EdState, lo, hi float64) {
+	lo, hi = clampF(lo, 0, ed.Dur), clampF(hi, 0, ed.Dur)
+	a.rememberClip(ed)
+	a.trimLo, a.trimHi, a.trimID, a.trimUntil = lo, hi, ed.ID, time.Now().Add(700*time.Millisecond)
+	ed.In, ed.Out = lo, hi
+	if lo <= .0001 {
+		ed.In = -1
+	}
+	if hi >= ed.Dur-.0001 {
+		ed.Out = -1
+	}
+	a.u.eng.Send(stateArgs43(ed)...)
+	a.u.changed = true
+}
+
+// trimAt: the shown frame becomes the first (or the last) one kept
+func (a *appUI) trimAt(ed EdState, end bool) {
+	if ed.A != 1 || ed.R <= 0 {
+		return
+	}
+	pos := float64(ed.Pos) / ed.R
+	if a.clipsSolo(ed) {
+		pos = a.clipsPos()
+	}
+	lo, hi := a.trimOf(ed)
+	if end {
+		if hi = pos + 1/ed.R; hi <= lo+.05 {
+			lo = 0
+		}
+	} else if lo = pos; hi <= lo+.05 {
+		hi = ed.Dur
+	}
+	if hi <= lo+.05 {
+		a.u.say("The kept part is too short")
+		return
+	}
+	a.setTrim(ed, lo, hi)
 }

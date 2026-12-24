@@ -3,7 +3,8 @@
 // Present / SwapBuffers (hook48.dll, loaded into the game: Direct3D 11 and OpenGL). Out of front: the screen as chosen.
 #pragma once
 #include "hook48.h"
-#include "hook48_dll.h"   // hook48_dll[], hook48_dll_len (made at build time from hook48/hook48.cpp)
+#include "hook48_dll.h"
+#include <aclapi.h>   // hook48_dll[], hook48_dll_len (made at build time from hook48/hook48.cpp)
 
 static std::atomic<int> g_gsMode{0};
 static std::atomic<uint32_t> g_gsPid{0};
@@ -32,12 +33,37 @@ static std::wstring hookDllPath48() {
     DWORD w = 0; const bool ok = WriteFile(f, hook48_dll, hook48_dll_len, &w, nullptr) && w == hook48_dll_len;
     CloseHandle(f);
     if (!ok || !MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING)) { DeleteFileW(tmp.c_str()); return L""; }
+    // (store and sandboxed games run in an app container: they can load the hook only if app packages may read it - as OBS does)
+    typedef BOOL(WINAPI * Sid_t)(LPCWSTR, PSID*); typedef DWORD(WINAPI * GetSec_t)(LPCWSTR, SE_OBJECT_TYPE, SECURITY_INFORMATION, PSID*, PSID*, PACL*, PACL*, PSECURITY_DESCRIPTOR*);
+    typedef DWORD(WINAPI * SetAcl_t)(ULONG, PEXPLICIT_ACCESS_W, PACL, PACL*); typedef DWORD(WINAPI * SetSec_t)(LPWSTR, SE_OBJECT_TYPE, SECURITY_INFORMATION, PSID, PSID, PACL, PACL);
+    HMODULE adv = LoadLibraryW(L"advapi32.dll");
+    Sid_t toSid = (Sid_t)(void*)GetProcAddress(adv, "ConvertStringSidToSidW"); GetSec_t getSec = (GetSec_t)(void*)GetProcAddress(adv, "GetNamedSecurityInfoW");
+    SetAcl_t setAcl = (SetAcl_t)(void*)GetProcAddress(adv, "SetEntriesInAclW"); SetSec_t setSec = (SetSec_t)(void*)GetProcAddress(adv, "SetNamedSecurityInfoW");
+    PACL old = nullptr, acl = nullptr; PSECURITY_DESCRIPTOR sd = nullptr; PSID s1 = nullptr, s2 = nullptr;
+    if (toSid && getSec && setAcl && setSec && toSid(L"S-1-15-2-1", &s1) && toSid(L"S-1-15-2-2", &s2) &&
+        getSec(p.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &old, nullptr, &sd) == ERROR_SUCCESS) {
+        EXPLICIT_ACCESS_W ea[2]{};
+        for (int i = 0; i < 2; i++) { ea[i].grfAccessPermissions = GENERIC_READ | GENERIC_EXECUTE; ea[i].grfAccessMode = GRANT_ACCESS; ea[i].grfInheritance = NO_INHERITANCE;
+            ea[i].Trustee.TrusteeForm = TRUSTEE_IS_SID; ea[i].Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP; ea[i].Trustee.ptstrName = (LPWSTR)(i ? s2 : s1); }
+        if (setAcl(2, ea, old, &acl) == ERROR_SUCCESS) setSec((LPWSTR)p.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, acl, nullptr);
+    }
+    if (acl) LocalFree(acl); if (sd) LocalFree(sd); if (s1) LocalFree(s1); if (s2) LocalFree(s2);
     return p;
 }
 // load hook48.dll into the game (on its own thread: the capture loop never waits for it)
 static std::shared_ptr<HookConn48> hookConn48(uint32_t pid, int fps) {
     std::shared_ptr<HookConn48> c;
-    { std::lock_guard<std::mutex> l(g_hookM); auto& e = g_hooks[pid]; if (!e) e = std::make_shared<HookConn48>(); c = e; }
+    { std::lock_guard<std::mutex> l(g_hookM); auto& e = g_hooks[pid];
+        if (!e) {
+            e = std::make_shared<HookConn48>();
+            for (auto it = g_hooks.begin(); it != g_hooks.end();) {   // (games closed since: their headers go - Windows gives a process number out again, and a crashed game's still said "loaded")
+                HANDLE p = it->first == pid || it->second->state.load() == 1 ? nullptr : OpenProcess(SYNCHRONIZE, FALSE, it->first);
+                const bool gone = it->first != pid && it->second->state.load() != 1 && (p ? WaitForSingleObject(p, 0) == WAIT_OBJECT_0 : GetLastError() == ERROR_INVALID_PARAMETER);
+                if (p) CloseHandle(p);
+                if (gone && it->second.use_count() == 1) { if (it->second->hdr) UnmapViewOfFile(it->second->hdr); if (it->second->map) CloseHandle(it->second->map); it = g_hooks.erase(it); } else ++it;
+            }
+        }
+        c = g_hooks[pid]; }
     if (c->hdr) c->hdr->maxFps = (uint32_t)std::max(1, fps);
     int z = 0;
     if (c->hdr && c->hdr->dllAlive == 0 && c->state.load() == 2) c->state = 0;   // (unloaded meanwhile: loaded again)
@@ -66,10 +92,12 @@ static std::shared_ptr<HookConn48> hookConn48(uint32_t pid, int fps) {
         if (mem && WriteProcessMemory(p, mem, dll.c_str(), bytes, nullptr))
             t = CreateRemoteThread(p, nullptr, 0, (LPTHREAD_START_ROUTINE)(void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW"), mem, 0, nullptr);
         DWORD code = 0;
-        if (t) { WaitForSingleObject(t, 5000); GetExitCodeThread(t, &code); CloseHandle(t); }
-        if (mem) VirtualFreeEx(p, mem, 0, MEM_RELEASE);
+        bool done = !t;                                                // (a game still loading can take longer: its thread is reading this memory until then)
+        if (t) { done = WaitForSingleObject(t, 15000) == WAIT_OBJECT_0; GetExitCodeThread(t, &code); CloseHandle(t); }
+        if (mem && done) VirtualFreeEx(p, mem, 0, MEM_RELEASE);
         CloseHandle(p);
         if (!t) return fail(fmt(L"couldn't load into the game (error %lu)", GetLastError()));
+        if (!done) return fail(L"the game took too long to load hook48.dll");
         if (!code) return fail(L"the game didn't load hook48.dll (blocked by anti-cheat or antivirus?)");
         for (int i = 0; i < 40 && !c->hdr->dllAlive; i++) Sleep(50);
         if (!c->hdr->dllAlive) return fail(L"hook48.dll didn't start in the game");

@@ -21,6 +21,7 @@
 #include <shellapi.h>
 #include <commdlg.h>
 #include <d3d11.h>
+#include <d3d11_1.h>
 #include <dxgi1_2.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
@@ -82,10 +83,21 @@ static void setGpuPriority(bool high) {
 }
 static int g_restarts = 0; static std::wstring g_lastRestart; static ULONGLONG g_lastRestartT = 0;   // capture restarts (WM_RESTART), for diag()
 static bool g_mixClips = false;
-static std::atomic<int> g_pvHz{60}, g_pvMaxW{1280}, g_pvMaxH{720};
+static std::atomic<int> g_pvHz{60}, g_pvMhz{60000}, g_pvMaxW{1280}, g_pvMaxH{720};   // (pictures a second; the same in thousandths, as a monitor's 59.94)
 static std::atomic<bool> g_yuv444{false};
-static std::atomic<bool> g_pvShare{false};                             // 1.48: the app draws the screen view from a shared texture (op pvshare)
-static void engPublishShared(int i, uint32_t handle, int w, int h, int64_t t); static void engPublishBgra(int i, const uint8_t* px, int pitch, int w, int h, int64_t t);                              // 1.48: record 4:4:4 (NVENC, when the GPU and its video processor can)                    // 1.48: the screen view's refresh (its monitor's Hz) and widest picture
+static std::atomic<bool> g_pvReset{false};                            // the app opened the view or saw it stand still: its copies start afresh
+static void engPublishView(const uint8_t* px, int pitch, int w, int h, int64_t t); static int viewDue(int64_t t, int64_t& last, int64_t period, int64_t frame);
+// Which of the captured pictures the view takes: evenly spaced at its rate, whatever theirs is (144 a second shown at 60: two
+// or three apart, never one or four), and every one of them when the view is as fast.
+struct PvGate {
+    int64_t due = 0;
+    bool take(int64_t t, int64_t period) {
+        if (due && t < due - period / 4) return false;
+        due = due && t - due < period ? due + period : t + period;
+        return true;
+    }
+};
+static int64_t pvPeriod() { return g_freq * 1000 / std::max(1000, g_pvMhz.load(std::memory_order_relaxed)); }
 static std::atomic<bool> g_capView{false};                            // the app's Home shows the screen (op capview): the recorder copies its picture out
 static std::atomic<int64_t> g_rawX{0}, g_rawY{0}; static std::atomic<bool> g_rawSeen{false};   // raw mouse counts (startRawMouse)
 // the pointer at every mouse report (screen pixels, QPC time): saved with clips so the cursor's path between frames is known,
@@ -224,7 +236,7 @@ static void loadSettings(Settings& s) {
     s.rev = I(L"settings_rev", 0);
     if (s.rev < 2) { s.autoBlur = true; s.autoConfig = true; s.rev = 2; }
     s.capMethod = I(L"capture_method", 1) == 1 ? 1 : 0;
-    if (s.rev < 4) { s.capMethod = 1; s.rev = 4; }   // (back to Graphics Capture: the build that switched to Desktop Duplication)
+    if (s.rev < 5) { s.capMethod = 1; s.rev = 5; }   // Graphics Capture is the default: once more for anyone left on Desktop Duplication without choosing it. Picked after this, it stays
     PWSTR vid = nullptr; std::wstring def;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Videos, 0, nullptr, &vid))) { def = std::wstring(vid) + L"\\Clips"; CoTaskMemFree(vid); }
     g_defaultDir = def;
@@ -468,6 +480,8 @@ struct AudioTrack {
     std::thread th;
 };
 
+static bool g_capFlip = false;                                        // this session uses the other capture method (the chosen one kept failing)
+#include "preview48.h"
 struct Recorder {
     Settings s;
     std::atomic<bool> run{false};
@@ -482,11 +496,17 @@ struct Recorder {
     CP<ID3D11Texture2D> bgra, nv12[NP];                // (AYUV when fmt444: full-colour 4:4:4)
     bool fmt444 = false, asked444 = false; int pvW = 0, pvH = 0; CP<ID3D11Texture2D> pvNv; CP<ID3D11VideoProcessorOutputView> pvOV;   // 4:4:4: the screen view's own NV12 copy
     ID3D11Texture2D* previewScaled();
+    // Every conversion of the captured picture goes through here: the video processor scales it into its place, then the bars
+    // round it (a source of another shape than the output) are painted black by us. The driver's own background colour isn't
+    // enough: it is given as Y'CbCr black, and once the screen view has used the same processor for an RGB picture some drivers
+    // read it as RGB - (16, 127, 127), teal bars, in the clips too.
+    void convert(ID3D11VideoProcessorOutputView* out, ID3D11Texture2D* tex, int w, int h, const RECT& pic, bool rgb = false);
+    std::map<ID3D11Texture2D*, std::pair<CP<ID3D11RenderTargetView>, CP<ID3D11RenderTargetView>>> barRTV; CP<ID3D11DeviceContext1> ctx1;
     // 1.48: the screen view as finished pixels: BGRA at exactly the view's size, made by the GPU's video processor and read
     // back a frame later (never waited for) - the app copies it onto its window like any picture: no swap chain of its own
-    bool previewBgra(); CP<ID3D11Texture2D> pvBg, pvSt2[2]; CP<ID3D11VideoProcessorOutputView> pvBgOV; bool pvStPend[2] = {false, false}; int64_t pvStT[2] = {0, 0};
-    int pvBW = 0, pvBH = 0, pvBi = 0; bool pvBgraBad = false;
-    bool previewShared(); CP<IDXGIKeyedMutex> pvKm; CP<ID3D11Texture2D> pvRgb; CP<ID3D11VideoProcessorOutputView> pvRgbOV; HANDLE pvRgbH = nullptr; int pvRW = 0, pvRH = 0; bool pvShareBad = false;
+    bool previewBgra(int64_t at, bool& work); std::shared_ptr<PvWork> pvw; bool pvAlone = true; PvGate pvGate; int64_t pvDueLast = 0; void pvDrop(); static const int PVN = 6; CP<ID3D11Texture2D> pvBg, pvSt2[PVN]; CP<ID3D11VideoProcessorOutputView> pvBgOV;
+    std::atomic<int> pvSt[PVN] = {}; int64_t pvStT[PVN] = {};           // each copy: 0 free, 1 being made, 2 being sent, 3 sent
+    int pvBW = 0, pvBH = 0; int64_t pvVer = -1, pvSentAt = 0; bool pvBgraBad = false;
     CP<ID3D11VideoProcessorInputView> inV; CP<ID3D11VideoProcessorOutputView> outV[NP];
     int npool = 1, bframes = 0; int64_t nSent = 0, nGot = 0, nReady = 0, ver = 0, slotVer[NP] = {};
     std::shared_ptr<DiskRing> ring;
@@ -603,14 +623,23 @@ bool Recorder::start(const Settings& st) {
     if (FAILED(dev->QueryInterface(__uuidof(ID3D11VideoDevice), (void**)&vdev)) || FAILED(ctx->QueryInterface(__uuidof(ID3D11VideoContext), (void**)&vctx))) { err = L"D3D11 video processor unavailable."; return false; }
     // Ask for the GPU first: a game using the whole GPU delays DWM's desktop updates and our copies of them (fewer new desktop
     // images reach the recording). Clipper's own GPU work is a copy and the encoder, tiny next to a game.
-    { CP<IDXGIDevice> xd; if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&xd))) xd->SetGPUThreadPriority(7); }
+    { CP<IDXGIDevice> xd; if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&xd))) xd->SetGPUThreadPriority(g_gameFront.load() ? 7 : 0); }
     setGpuPriority(!g_blendRunning);
     if (HMODULE dwm = LoadLibraryW(L"dwmapi.dll")) {                   // DWM's composition thread scheduled by MMCSS while Clipper runs
         typedef HRESULT(WINAPI * EM)(BOOL);
         if (auto em = (EM)(void*)GetProcAddress(dwm, "DwmEnableMMCSS")) em(TRUE);
     }
-    if (FAILED(openDup())) { err = L"Desktop Duplication failed (is another app using it, or is this a hybrid-GPU laptop?)."; return false; }
-    DXGI_OUTDUPL_DESC dd; dup->GetDesc(&dd);
+    DXGI_OUTDUPL_DESC dd{};
+    if (s.capMethod == 1) {                                           // Graphics Capture: the screen's mode from Windows (Desktop Duplication isn't even opened: it can be taken by another app)
+        DXGI_OUTPUT_DESC od{}; output->GetDesc(&od); MONITORINFOEXW mi{}; mi.cbSize = sizeof mi; DEVMODEW dm{}; dm.dmSize = sizeof dm;
+        if (GetMonitorInfoW(od.Monitor, &mi) && EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmPelsWidth && dm.dmPelsHeight) {
+            dd.ModeDesc.Width = dm.dmPelsWidth; dd.ModeDesc.Height = dm.dmPelsHeight; dd.ModeDesc.RefreshRate = {dm.dmDisplayFrequency, 1}; dd.Rotation = od.Rotation;
+        }
+    }
+    if (!dd.ModeDesc.Width || (dd.Rotation != DXGI_MODE_ROTATION_IDENTITY && dd.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED)) {
+        if (FAILED(openDup())) { err = L"Desktop Duplication failed (is another app using it, or is this a hybrid-GPU laptop?)."; return false; }
+        dup->GetDesc(&dd);
+    }
     srcW = dd.ModeDesc.Width; srcH = dd.ModeDesc.Height;
     { DXGI_OUTPUT_DESC od{}; output->GetDesc(&od); outOrg = {od.DesktopCoordinates.left, od.DesktopCoordinates.top};
       liveOk = (od.Rotation == DXGI_MODE_ROTATION_IDENTITY || od.Rotation == DXGI_MODE_ROTATION_UNSPECIFIED) && dd.Rotation != DXGI_MODE_ROTATION_ROTATE90 && dd.Rotation != DXGI_MODE_ROTATION_ROTATE270;
@@ -683,8 +712,8 @@ void Recorder::stop() {
     enc = nullptr; ring.reset();
     { std::lock_guard<std::mutex> l(vm); vq.clear(); }
     inV.reset(); vp.reset(); vpe.reset(); bgra.reset();
-    for (int i = 0; i < NP; i++) { outV[i].reset(); nv12[i].reset(); }
-    pvOV.reset(); pvNv.reset(); pvRgbOV.reset(); pvKm.reset(); pvRgb.reset(); pvBgOV.reset(); pvBg.reset(); pvSt2[0].reset(); pvSt2[1].reset(); pvStPend[0] = pvStPend[1] = false; pvBW = pvBH = 0; pvRgbH = nullptr;
+    barRTV.clear(); ctx1.reset(); for (int i = 0; i < NP; i++) { outV[i].reset(); nv12[i].reset(); }
+    pvOV.reset(); pvNv.reset(); pvDrop();
     bgraRTV.reset(); bgraSRV.reset(); patch.reset(); curSRV.reset(); invSRV.reset(); cvs.reset(); cps.reset(); cpsDown.reset(); cbDown.reset(); pvBgRTV.reset(); csm.reset(); cbAlpha.reset(); cbInvert.reset(); crs.reset();
     curOn = false; ptrVisible = false; patchValid = false; patchW = patchH = curW = curH = 0;
     { std::lock_guard<std::mutex> l(cm); curQ.clear(); curShapes.clear(); curShapeId = 0; }
@@ -703,7 +732,7 @@ void Recorder::releaseNvenc() {
         nv.nvEncDestroyEncoder(enc);
     }
     enc = nullptr;
-    for (int i = 0; i < NP; i++) nv12[i].reset();
+    barRTV.clear(); for (int i = 0; i < NP; i++) nv12[i].reset();
     hvcc.clear(); bframes = 0; npool = 1;
 }
 bool Recorder::initMf() {
@@ -859,50 +888,88 @@ bool Recorder::initNvenc() {
 // 1.48: the screen view on the GPU, nothing copied: the picture is drawn into a texture the app opens itself
 // (a shared handle in the slot's header, fmt 1). No read-back, no upload - the capture never waits on it. False when
 // the app hasn't asked for it or this GPU can't (then the copied picture as before).
-static std::atomic<bool> g_pvReset{false};                            // 1.48: the app saw the view stand still: start the view's copies afresh
-bool Recorder::previewBgra() {
-    if (g_pvReset.exchange(false)) {
-        pvBgOV.reset(); pvBgRTV.reset(); pvBg.reset(); pvSt2[0].reset(); pvSt2[1].reset(); pvStPend[0] = pvStPend[1] = false;
-        pvBW = pvBH = 0; pvLast = 0; pvBgraBad = false; pvShareBad = false;
+// The picture read back for the screen view goes to the app's memory on a thread of its own: at a high recording rate a big
+// view's copy took longer than a whole frame, on the thread that captures.
+struct PvSend {
+    std::mutex m; std::condition_variable cv; bool up = false;
+    struct Job { const uint8_t* px; int pitch, w, h; int64_t t; std::atomic<int>* st; }; std::deque<Job> q;
+    void add(const Job& j) {
+        std::lock_guard<std::mutex> l(m);
+        if (!up) { up = true; std::thread([this] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);   // (a millisecond or two a picture: waiting for its turn on a busy CPU was longer)
+            for (;;) {
+                Job j; { std::unique_lock<std::mutex> l(m); cv.wait(l, [&] { return !q.empty(); }); j = q.front(); q.pop_front(); }
+                engPublishView(j.px, j.pitch, j.w, j.h, j.t); j.st->store(3);
+            } }).detach(); }
+        q.push_back(j); cv.notify_one();
     }
-    if (!g_capView.load(std::memory_order_relaxed) || !inV || pvBgraBad) return false;
-    // 1.48: steady pacing - due every 1/hz from the last one (a frame came a little early: taken, not skipped to the next one,
-    // which halved it to 30 a second when capture itself ran at 60); at or below the view's rate: every frame
-    const int hz = std::max(1, g_pvHz.load(std::memory_order_relaxed));
-    const int64_t now = qpc(), period = g_freq / hz;
-    if (pvBg && hz < s.fps) {
-        if (now < pvLast - period / 4) return true;
-        pvLast = now - pvLast > period ? now + period : pvLast + period;
-    } else pvLast = now;
+};
+static PvSend& pvSend() { static PvSend* p = new PvSend; return *p; }   // (never destroyed: its thread outlives everything)
+void Recorder::pvDrop() {                                             // the view's textures go (a picture being sent first: a millisecond or two)
+    for (int i = 0; i < PVN; i++) {
+        while (pvSt[i].load() == 2) Sleep(0);
+        if (pvSt[i].load() == 3 && ctx && pvSt2[i]) ctx->Unmap(pvSt2[i], 0);
+        pvSt[i] = 0; pvSt2[i].reset();
+    }
+    pvBgOV.reset(); pvBgRTV.reset(); pvBg.reset(); pvBW = pvBH = 0; pvVer = -1;
+    if (pvw) { pvw->quit = true; SetEvent(pvw->ev); pvw.reset(); }     // (its thread ends by itself)
+}
+// at: the time of the frame that's in bgra. work: something was given to the GPU (it goes out with the frame's own work)
+bool Recorder::previewBgra(int64_t at, bool& work) {
+    if (g_pvReset.exchange(false)) { if (pvBg) pvDrop(); pvVer = -1; pvLast = 0; pvBgraBad = false; }
+    if (!g_capView.load(std::memory_order_relaxed)) { if (pvBg || pvw) pvDrop(); pvAlone = true; return false; }
+    const int64_t now = qpc();
+    const auto due = [&] {                                              // is this frame one that's shown?
+        if (pvVer < 0) return true;
+        if (pvVer == ver && now - pvSentAt < g_freq / 2) return false;   // (nothing changed: no picture to make; one twice a second says it's alive)
+        if ((int64_t)g_pvMhz.load(std::memory_order_relaxed) >= (int64_t)s.fps * 985) return true;
+        const int d = viewDue(at, pvDueLast, pvPeriod(), g_freq / std::max(1, s.fps));
+        return d > 0 || (d < 0 && pvGate.take(at, pvPeriod()));
+    };
+    if (pvAlone && bgra) {                                               // on its own thread and device: one GPU copy here, nothing else
+        if (pvw && pvw->stuck()) { pvDrop(); pvAlone = false; fprintf(stderr, "screen view: this graphics card can't share the picture - copied by the recorder\n"); fflush(stderr); }
+        else if (!pvw && !(pvw = PvWork::make(dev, adapter, bgra))) pvAlone = false;
+        if (pvw) {
+            if (pvw->ready.load(std::memory_order_acquire) && due() && pvw->give(ctx, bgra, at)) { pvVer = ver; pvSentAt = now; work = true; }
+            return true;
+        }
+    }
+    if (!inV || pvBgraBad) return false;
+    // copies made earlier: read once they're done (never waited for), sent by pvSend, then free again
+    for (int i = 0; i < PVN; i++) if (pvSt[i].load() == 3) { ctx->Unmap(pvSt2[i], 0); pvSt[i] = 0; }
+    for (;;) {                                                          // (oldest first: never an older picture after a newer one)
+        int i = -1; for (int k = 0; k < PVN; k++) if (pvSt[k].load() == 1 && (i < 0 || pvStT[k] < pvStT[i])) i = k;
+        if (i < 0) break;
+        D3D11_MAPPED_SUBRESOURCE m{};
+        const HRESULT hr = ctx->Map(pvSt2[i], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING) break;
+        if (hr != S_OK) { pvSt[i] = 0; continue; }
+        pvSt[i] = 2; pvSend().add({(const uint8_t*)m.pData, (int)m.RowPitch, pvBW, pvBH, pvStT[i], &pvSt[i]});
+    }
+    if (pvBg && !due()) return true;
     const bool shader = cpsDown && cbDown && bgraSRV && ovSm && cvs;   // (the GPU's own filter; the video processor otherwise)
     const int sw = shader ? srcW : encW, sh = shader ? srcH : encH;
     const int mw = std::max(64, g_pvMaxW.load(std::memory_order_relaxed)), mh = std::max(36, g_pvMaxH.load(std::memory_order_relaxed));
-    const double k = std::min({1.0, (double)mw / sw, (double)mh / sh});
+    const double k = std::min({shader ? 2.0 : 1.0, (double)mw / sw, (double)mh / sh});   // (a view bigger than the screen too: enlarged here, on the GPU, not by the app)
     const int pw = std::max(2, (int)(sw * k) & ~1), ph = std::max(2, (int)(sh * k) & ~1);
     if (!pvBg || pvBW != pw || pvBH != ph) {
-        pvBgOV.reset(); pvBgRTV.reset(); pvBg.reset(); pvSt2[0].reset(); pvSt2[1].reset(); pvStPend[0] = pvStPend[1] = false;
+        pvDrop();
         D3D11_TEXTURE2D_DESC td{}; td.Width = pw; td.Height = ph; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET;
         D3D11_TEXTURE2D_DESC sd = td; sd.Usage = D3D11_USAGE_STAGING; sd.BindFlags = 0; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        bool ok = SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &pvBg)) && SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, &pvSt2[0])) && SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, &pvSt2[1]));
+        bool ok = SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &pvBg));
+        for (auto& t : pvSt2) ok = ok && SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, &t));
         if (ok && shader) ok = SUCCEEDED(dev->CreateRenderTargetView(pvBg, nullptr, &pvBgRTV));
         else if (ok) {
             UINT vf = 0; D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ov{}; ov.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
             ok = vp && vpe && SUCCEEDED(vpe->CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM, &vf)) && (vf & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT) &&
                  SUCCEEDED(vdev->CreateVideoProcessorOutputView(pvBg, vpe, &ov, &pvBgOV));
         }
-        if (!ok) { pvBgOV.reset(); pvBgRTV.reset(); pvBg.reset(); pvSt2[0].reset(); pvSt2[1].reset(); pvBgraBad = true; return false; }
-        pvBW = pw; pvBH = ph; pvBi = 0;
+        if (!ok) { pvDrop(); pvBgraBad = true; return false; }
+        pvBW = pw; pvBH = ph;
     }
-    // the copy made last time is done by now: read it without waiting (still busy: read next time)
-    const int rd = pvBi ^ 1;
-    if (pvStPend[rd]) {
-        D3D11_MAPPED_SUBRESOURCE m{};
-        const HRESULT hr = ctx->Map(pvSt2[rd], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
-        if (hr == S_OK) { engPublishBgra(2, (const uint8_t*)m.pData, (int)m.RowPitch, pw, ph, pvStT[rd]); ctx->Unmap(pvSt2[rd], 0); pvStPend[rd] = false; }
-        else if (hr != DXGI_ERROR_WAS_STILL_DRAWING) pvStPend[rd] = false;
-    }
-    if (pvStPend[pvBi]) return true;                                    // (both still on their way: this one's skipped)
+    int fr = -1; for (int i = 0; i < PVN && fr < 0; i++) if (pvSt[i].load() == 0) fr = i;
+    if (fr < 0) return true;                                            // (all still on their way: this one's skipped)
     if (shader) {
         // the desktop as captured (pointer and overlays in it), filtered down by the GPU - the encoder's video processor isn't
         // touched (switching its settings back and forth 60 times a second for the view slowed the encoder's own work)
@@ -925,62 +992,41 @@ bool Recorder::previewBgra() {
         D3D11_VIDEO_PROCESSOR_COLOR_SPACE rgb{}, ycc{}; rgb.RGB_Range = 0;
         ycc.YCbCr_Matrix = 1; ycc.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
         vctx->VideoProcessorSetOutputColorSpace(vp, &rgb);
-        D3D11_VIDEO_PROCESSOR_STREAM st{}; st.Enable = TRUE; st.pInputSurface = inV;
-        vctx->VideoProcessorBlt(vp, pvBgOV, 0, 1, &st);
+        convert(pvBgOV, pvBg, pw, ph, d, true);
         vctx->VideoProcessorSetOutputColorSpace(vp, &ycc);
         RECT d0{dx, dy, dx + dw, dy + dh}, f0{0, 0, encW, encH};
         vctx->VideoProcessorSetStreamDestRect(vp, 0, TRUE, &d0); vctx->VideoProcessorSetOutputTargetRect(vp, TRUE, &f0);
     }
-    ctx->CopyResource(pvSt2[pvBi], pvBg);
-    pvStPend[pvBi] = true; pvStT[pvBi] = now; pvBi ^= 1;
+    ctx->CopyResource(pvSt2[fr], pvBg);
+    work = true;                                                         // (on its way now: it waited for the next change of the screen otherwise)
+    pvSt[fr] = 1; pvStT[fr] = at; pvVer = ver; pvSentAt = now;
     return true;
 }
-bool Recorder::previewShared() {
-    if (!g_capView.load(std::memory_order_relaxed) || !g_pvShare.load(std::memory_order_relaxed) || !vp || !vpe || !inV || pvShareBad) return false;
-    const int hz = std::max(1, std::min(g_pvHz.load(std::memory_order_relaxed) > 0 ? g_pvHz.load(std::memory_order_relaxed) : 30, std::max(1, s.fps)));
-    const int64_t now = qpc();
-    if (pvRgb && now - pvLast < g_freq / hz - g_freq / 4000) return true;
-    const int maxW = std::max(320, g_pvMaxW.load(std::memory_order_relaxed));
-    int pw = encW, ph = encH;
-    if (encW > maxW) { pw = maxW & ~1; ph = std::max(2, (int)((int64_t)encH * pw / encW) & ~1); }
-    if (!pvRgb || pvRW != pw || pvRH != ph) {
-        pvRgbOV.reset(); pvKm.reset(); pvRgb.reset(); pvRgbH = 0;
-        UINT vf = 0;
-        if (FAILED(vpe->CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM, &vf)) || !(vf & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT)) { pvShareBad = true; return false; }
-        D3D11_TEXTURE2D_DESC td{}; td.Width = pw; td.Height = ph; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE; td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ov{}; ov.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        CP<IDXGIResource> res; HANDLE h = nullptr;
-        if (FAILED(dev->CreateTexture2D(&td, nullptr, &pvRgb)) || FAILED(vdev->CreateVideoProcessorOutputView(pvRgb, vpe, &ov, &pvRgbOV)) ||
-            FAILED(pvRgb->QueryInterface(__uuidof(IDXGIResource), (void**)&res)) || FAILED(res->GetSharedHandle(&h)) || !h ||
-            FAILED(pvRgb->QueryInterface(__uuidof(IDXGIKeyedMutex), (void**)&pvKm))) {
-            pvRgbOV.reset(); pvKm.reset(); pvRgb.reset(); pvShareBad = true; return false;
-        }
-        pvRgbH = h; pvRW = pw; pvRH = ph;
-    }
-    // 1.48 (like OBS keeps its preview apart from its output): the picture is handed over with a keyed mutex - written only
-    // once the app has drawn the last one (key 0), never waited for on either side (timeout 0: busy -> this frame's view is
-    // skipped). Before, the app's draw and this copy could wait on each other inside the GPU - and the recorder's queue is
-    // ahead of the desktop's, so the pointer on the main monitor waited too.
-    if (pvKm->AcquireSync(0, 0) != S_OK) return true;
-    pvLast = now;
-    int dx, dy, dw, dh;
-    { std::lock_guard<std::mutex> l(cm); dx = dstX; dy = dstY; dw = dstW; dh = dstH; }
-    RECT d{(LONG)((int64_t)dx * pw / encW), (LONG)((int64_t)dy * ph / encH), (LONG)((int64_t)(dx + dw) * pw / encW), (LONG)((int64_t)(dy + dh) * ph / encH)}, f{0, 0, pw, ph};
-    vctx->VideoProcessorSetStreamDestRect(vp, 0, TRUE, &d); vctx->VideoProcessorSetOutputTargetRect(vp, TRUE, &f);
-    D3D11_VIDEO_PROCESSOR_COLOR_SPACE rgb{}, ycc{}; rgb.RGB_Range = 0;               // (RGB out for this one; the encoder's YCbCr after)
-    ycc.YCbCr_Matrix = 1; ycc.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
-    vctx->VideoProcessorSetOutputColorSpace(vp, &rgb);
+void Recorder::convert(ID3D11VideoProcessorOutputView* out, ID3D11Texture2D* tex, int w, int h, const RECT& pic, bool rgb) {
+    D3D11_VIDEO_COLOR bg{};
+    if (rgb) { bg.RGBA.A = 1.f; vctx->VideoProcessorSetOutputBackgroundColor(vp, FALSE, &bg); }
     D3D11_VIDEO_PROCESSOR_STREAM st{}; st.Enable = TRUE; st.pInputSurface = inV;
-    vctx->VideoProcessorBlt(vp, pvRgbOV, 0, 1, &st);
-    vctx->VideoProcessorSetOutputColorSpace(vp, &ycc);
-    RECT d0{dx, dy, dx + dw, dy + dh}, f0{0, 0, encW, encH};
-    vctx->VideoProcessorSetStreamDestRect(vp, 0, TRUE, &d0); vctx->VideoProcessorSetOutputTargetRect(vp, TRUE, &f0);
-    pvKm->ReleaseSync(1);
-    engPublishShared(2, (uint32_t)(uintptr_t)pvRgbH, pw, ph, now);
-    return true;
+    vctx->VideoProcessorBlt(vp, out, 0, 1, &st);
+    if (rgb) { bg = {}; bg.YCbCr.Y = 16.f / 255.f; bg.YCbCr.Cb = bg.YCbCr.Cr = 0.5f; bg.YCbCr.A = 1.f; vctx->VideoProcessorSetOutputBackgroundColor(vp, TRUE, &bg); }
+    if (pic.left <= 0 && pic.top <= 0 && pic.right >= w && pic.bottom >= h) return;   // the picture fills the frame
+    if (!ctx1 && FAILED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void**)&ctx1))) return;
+    D3D11_TEXTURE2D_DESC td{}; tex->GetDesc(&td); const bool nv = td.Format == DXGI_FORMAT_NV12;
+    if (barRTV.size() > 16) barRTV.clear();
+    auto& v = barRTV[tex];
+    if (!v.first) {
+        D3D11_RENDER_TARGET_VIEW_DESC rd{}; rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        rd.Format = nv ? DXGI_FORMAT_R8_UNORM : td.Format == DXGI_FORMAT_AYUV ? DXGI_FORMAT_R8G8B8A8_UNORM : td.Format;
+        if (FAILED(dev->CreateRenderTargetView(tex, &rd, &v.first))) { barRTV.erase(tex); return; }
+        if (nv) { rd.Format = DXGI_FORMAT_R8G8_UNORM; if (FAILED(dev->CreateRenderTargetView(tex, &rd, &v.second))) { barRTV.erase(tex); return; } }
+    }
+    const D3D11_RECT bars[4] = {{0, 0, pic.left, h}, {pic.right, 0, w, h}, {pic.left, 0, pic.right, pic.top}, {pic.left, pic.bottom, pic.right, h}};
+    D3D11_RECT full[4], half[4]; UINT n = 0;
+    for (auto& b : bars) if (b.right > b.left && b.bottom > b.top) { full[n] = b; half[n] = {(b.left + 1) / 2, (b.top + 1) / 2, b.right / 2, b.bottom / 2}; n++; }
+    // black: video range Y 16, U and V 128 (in a 4:4:4 AYUV texture red is V, green U, blue Y)
+    const float y[4] = {16.f / 255.f, 0, 0, 1}, uv[4] = {128.f / 255.f, 128.f / 255.f, 0, 1}, ay[4] = {128.f / 255.f, 128.f / 255.f, 16.f / 255.f, 1}, k[4] = {0, 0, 0, 1};
+    ctx1->ClearView(v.first, nv ? y : td.Format == DXGI_FORMAT_AYUV ? ay : k, full, n);
+    if (nv) { UINT m = 0; D3D11_RECT q[4]; for (UINT i = 0; i < n; i++) if (half[i].right > half[i].left && half[i].bottom > half[i].top) q[m++] = half[i]; if (m) ctx1->ClearView(v.second, uv, q, m); }
 }
-
 // 1.48: the screen view's picture, made on the GPU at the size the app shows it (its width, from pvhz) - the copy read
 // back and sent to the app is then a fraction of the recording's frame. 4:4:4 needs its own NV12 copy at any size.
 // Null when the encoder's own NV12 picture serves (no view, or already small enough).
@@ -1009,8 +1055,7 @@ ID3D11Texture2D* Recorder::previewScaled() {
         RECT d{(LONG)((int64_t)dx * pw / encW), (LONG)((int64_t)dy * ph / encH), (LONG)((int64_t)(dx + dw) * pw / encW), (LONG)((int64_t)(dy + dh) * ph / encH)}, f{0, 0, pw, ph};
         vctx->VideoProcessorSetStreamDestRect(vp, 0, TRUE, &d); vctx->VideoProcessorSetOutputTargetRect(vp, TRUE, &f);
     }
-    D3D11_VIDEO_PROCESSOR_STREAM st{}; st.Enable = TRUE; st.pInputSurface = inV;
-    vctx->VideoProcessorBlt(vp, pvOV, 0, 1, &st);
+    convert(pvOV, pvNv, pw, ph, RECT{(LONG)((int64_t)dx * pw / encW), (LONG)((int64_t)dy * ph / encH), (LONG)((int64_t)(dx + dw) * pw / encW), (LONG)((int64_t)(dy + dh) * ph / encH)});
     if (scaled) {
         RECT d{dx, dy, dx + dw, dy + dh}, f{0, 0, encW, encH};
         vctx->VideoProcessorSetStreamDestRect(vp, 0, TRUE, &d); vctx->VideoProcessorSetOutputTargetRect(vp, TRUE, &f);
@@ -1021,9 +1066,9 @@ ID3D11Texture2D* Recorder::previewScaled() {
 // (Re)build the source copy texture + video processor when the desktop format/size changes.
 bool Recorder::ensureSrc(const D3D11_TEXTURE2D_DESC& d) {
     if (bgra && (int)d.Width == srcW && (int)d.Height == srcH && d.Format == srcFmt) return true;
-    inV.reset(); for (auto& o : outV) o.reset(); pvOV.reset(); pvNv.reset(); pvRgbOV.reset(); pvKm.reset(); pvRgb.reset(); pvBgOV.reset(); pvBg.reset(); pvSt2[0].reset(); pvSt2[1].reset(); pvStPend[0] = pvStPend[1] = false; pvBW = pvBH = 0; pvRgbH = nullptr; vp.reset(); vpe.reset(); bgra.reset(); bgraRTV.reset(); bgraSRV.reset(); pvBgRTV.reset(); patch.reset(); patchW = patchH = 0; patchValid = false;
+    barRTV.clear(); inV.reset(); for (auto& o : outV) o.reset(); pvOV.reset(); pvNv.reset(); pvDrop(); vp.reset(); vpe.reset(); bgra.reset(); bgraRTV.reset(); bgraSRV.reset(); pvBgRTV.reset(); patch.reset(); patchW = patchH = 0; patchValid = false;
     srcW = d.Width; srcH = d.Height; srcFmt = d.Format;
-    pvBgraBad = pvShareBad = false; pvLast = 0;                       // 1.48: a new source (game / screen): the view tries again
+    pvBgraBad = false; pvLast = 0;                       // 1.48: a new source (game / screen): the view tries again
     D3D11_TEXTURE2D_DESC td{}; td.Width = srcW; td.Height = srcH; td.MipLevels = 1; td.ArraySize = 1; td.Format = srcFmt;
     td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     if (FAILED(dev->CreateTexture2D(&td, nullptr, &bgra))) return false;
@@ -1476,9 +1521,39 @@ void Recorder::drawCursor() {
     ctx->OMSetRenderTargets(0, nullptr, nullptr);   // free bgra for the video processor
 }
 
+// Where each captured frame's time goes, with the screen view and without, in engine.log when capture stops: a frame has to be
+// done with before the next is due, or it costs one.
+struct LoopTimes {
+    enum { Draw, View, Submit, Encode, Drain, Parts };
+    struct Side { double sum[Parts] = {}, worst[Parts] = {}, total = 0, most = 0; int64_t n = 0, skipped = 0, by[Parts + 1] = {}; } side[2]; int on = 0, slow = Parts;
+    double now[Parts] = {}; int64_t last = 0, from = 0;
+    void begin(int64_t t, bool view) { on = view; last = from = t; for (auto& x : now) x = 0; }
+    void waited(int64_t t) { last = from = t; }
+    void mark(int part) { const int64_t t = qpc(); now[part] += (double)(t - last); last = t; }
+    void end() {
+        auto& s = side[on]; const double all = (double)(qpc() - from); s.n++; s.total += all; s.most = std::max(s.most, all); slow = 0;
+        for (int i = 0; i < Parts; i++) { s.sum[i] += now[i]; s.worst[i] = std::max(s.worst[i], now[i]); if (now[i] > now[slow]) slow = i; }
+        if (now[slow] * 2 < all) slow = Parts;                        // (none of them: the thread wasn't running)
+    }
+    void skipped(int64_t k) { side[on].skipped += k; side[on].by[slow] += k; }
+    void report() const {
+        const double ms = 1000.0 / g_freq;
+        for (int v = 0; v < 2; v++) if (const auto& s = side[v]; s.n > 200)
+            fprintf(stderr, "capture %s the screen view: %lld frames, %lld skipped (%.2f%%); ms a frame %.2f, most %.1f: pointer %.2f/%.1f, view %.3f/%.1f, submit %.2f/%.1f, encode %.2f/%.1f, collect %.2f/%.1f; "
+                "skipped after pointer %lld, view %lld, submit %lld, encode %lld, collect %lld, other %lld\n", v ? "with" : "without", (long long)s.n, (long long)s.skipped, 100.0 * s.skipped / (double)(s.n + s.skipped),
+                s.total / s.n * ms, s.most * ms, s.sum[0] / s.n * ms, s.worst[0] * ms, s.sum[1] / s.n * ms, s.worst[1] * ms, s.sum[2] / s.n * ms, s.worst[2] * ms, s.sum[3] / s.n * ms, s.worst[3] * ms, s.sum[4] / s.n * ms, s.worst[4] * ms,
+                (long long)s.by[0], (long long)s.by[1], (long long)s.by[2], (long long)s.by[3], (long long)s.by[4], (long long)s.by[5]);
+        fflush(stderr);
+    }
+};
 void Recorder::videoLoop() {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-    const int fps = s.fps;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    // Windows' own class for this kind of thread: well under a millisecond of work a frame, never behind a busy program
+    struct Mm { DWORD task = 0; HANDLE h = AvSetMmThreadCharacteristicsW(L"Capture", &task); Mm() { if (h) AvSetMmThreadPriority(h, AVRT_PRIORITY_HIGH); } ~Mm() { if (h) AvRevertMmThreadCharacteristics(h); } } mm;
+    LoopTimes lt;
+    const int fps = s.fps; int gpuPrio = -100;
+    wg.every = std::max(11000, 10000000 / (fps * 5));                 // (never under a millisecond: Windows then gives about 50 a second)
+    // (five updates a frame at most: each still nearest its own time, without a copy of all 360 a second for a 60 fps clip)
     const int64_t keep = (int64_t)(s.clipSec + 1) * fps + 16;  // clip + half a keyframe interval (the save starts at the nearest keyframe) + B-frame slack
     int64_t n = 0, lastRetry = 0, dupFailSince = 0, fpsWin = qpc(), fpsCount = 0, loopCount = 0;
     bool have = false, dirty = false, curDirty = false, srcErr = false, encErr = false, restartAsked = false; int encStall = 0;
@@ -1500,8 +1575,20 @@ void Recorder::videoLoop() {
         DXGI_OUTPUT_DESC od{}; output->GetDesc(&od);
         if (!wg.start(dev, od.Monitor, 8)) {
             postStatus(L"Windows Graphics Capture: " + wg.err + L" - using Desktop Duplication instead.");
+            fprintf(stderr, "capture: Graphics Capture won't start: %s\n", utf8(wg.err).c_str());
             useWgc = false;
-        } else if (!wg.rateLifted) postStatus(L"Windows Graphics Capture: this Windows version gives it at most 60 updates a second (lifting that needs Windows 11 24H2 or newer) - use Desktop Duplication for high fps.");
+        } else if (!wg.rateLifted && fps > 60) {
+            // 1.48: this Windows gives Graphics Capture at most 60 updates a second (lifting it needs Windows 11 24H2): a 360 fps
+            // recording came out near 60. Desktop Duplication takes every update the screen makes.
+            wPend.reset(); wg.stop(); useWgc = false;
+            postStatus(L"Windows Graphics Capture is limited to 60 fps on this Windows version (24H2 lifts it) - using Desktop Duplication for " + std::to_wstring(fps) + L" fps.");
+        }
+    }
+    {
+        typedef LONG(WINAPI * Ver)(OSVERSIONINFOW*); OSVERSIONINFOW os{}; os.dwOSVersionInfoSize = sizeof os;
+        if (auto v = (Ver)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")) v(&os);
+        fprintf(stderr, "capture: %s (chosen: %s%s), %d fps, screen %dx%d at %.2f Hz, Windows build %lu%s\n", useWgc ? "Graphics Capture" : "Desktop Duplication", (s.capMethod == 1) != g_capFlip ? "Graphics Capture" : "Desktop Duplication",
+                g_capFlip ? ", it had stopped twice" : "", fps, srcW, srcH, refreshHz, os.dwBuildNumber, s.capMethod == 1 && !useWgc && !wg.rateLifted ? " (its Graphics Capture gives 60 updates a second at most)" : ""); fflush(stderr);
     }
     // ---- 1.48 Game Capture (gamesrc48.h): while the opted-in game is in front, only the game is captured - its window
     // (gsCur 1) or its own frames (gsCur 2, hook48.dll); otherwise the screen, as chosen. One capture at a time: the screen's
@@ -1512,6 +1599,7 @@ void Recorder::videoLoop() {
     bool gsHook = false, gsHookWait = false; std::shared_ptr<HookConn48> gsConn; long gsSeq = -1;
     uint32_t gsPxGen = 0; HANDLE gsPxMap = nullptr; uint8_t* gsPx = nullptr; size_t gsPxSize = 0;
     std::map<uint64_t, CP<ID3D11Texture2D>> gsTex;
+    bool gsWinCapped = false;
     int64_t gsWinFrameAt = 0, gsFullAt = 0; bool gsFullVal = false; HWND gsFullWin = nullptr; RECT gsBadRect{};
     // the game's window covers this monitor (borderless or exclusive fullscreen): then the screen IS the game - and window
     // capture of such a window can stop getting new pictures (Windows shows it without composing the desktop): frozen
@@ -1552,7 +1640,14 @@ void Recorder::videoLoop() {
         if (gsHook || gsHookWait) gsHookOff();
         RoInitialize(RO_INIT_MULTITHREADED);
         gsScreenOff();
-        if (wg.startWindow(dev, w, 8)) { useWgc = true; gsCur = 1; gsWin = w; gsOrigin(); gsWinFrameAt = qpc(); g_pvReset = true; return; }
+        if (wg.startWindow(dev, w, 8)) {
+            if (!wg.rateLifted && fps > 60) {                          // (60 a second at most on this Windows: the screen's capture records more)
+                wPend.reset(); wg.stop(); gsWinCapped = true; gsCur = 1; gsToScreen();
+                postStatus(L"Game Capture (window): Windows limits window capture to 60 fps here (24H2 lifts it) - capturing the screen for " + std::to_wstring(fps) + L" fps.");
+                return;
+            }
+            useWgc = true; gsCur = 1; gsWin = w; gsOrigin(); gsWinFrameAt = qpc(); g_pvReset = true; return;
+        }
         postStatus(L"Game Capture (window): " + wg.err + L" - capturing the screen instead.");
         gsBadWin = w; gsCur = 1; gsToScreen();
     };
@@ -1616,6 +1711,7 @@ void Recorder::videoLoop() {
             postStatus(L"Game Capture (window): the game's window stopped updating - capturing the screen while it's like this.");
         }
         if (want == 2 && gsConn && gsPid == gp && gsConn->state.load() == 3) want = 1;   // (its hook failed: its window)
+        if (want == 1 && gsWinCapped) want = 0;                // (window capture is held to 60 fps on this Windows)
         if (want != gsWant) { gsWant = want; gsWantAt = now; }
         if (gsHookWait) {                                      // loading the hook: the screen stays until its first frame
             Hook48Hdr* h = gsConn->hdr;
@@ -1717,7 +1813,10 @@ void Recorder::videoLoop() {
     };
     while (run) {
         int64_t now = qpc();
-        { int64_t slot = (now - t0) * fps / g_freq; if (slot > n) n = slot; }   // running late: skip missed slots so every frame keeps its true time
+        // Running late: with Graphics Capture nothing is lost yet - Windows keeps the last eight updates with their times - so the
+        // frames are caught up on. With Desktop Duplication they're gone: those slots are skipped, every other keeps its true time.
+        { int64_t slot = (now - t0) * fps / g_freq; const int64_t wait = useWgc ? std::min<int64_t>(7, std::max(1, fps / 50)) : 0; if (slot - n > wait) { lt.skipped(slot - n); n = slot; } }
+        lt.begin(now, g_capView.load(std::memory_order_relaxed));
         bool gpuWork = false;
         gsTick(now);
         { const int ga = gsHookWait ? 3 : gsCur; if (g_gsActive.load(std::memory_order_relaxed) != ga) g_gsActive.store(ga); }
@@ -1739,6 +1838,7 @@ void Recorder::videoLoop() {
         if (useWgc && !have && now - t0 > 2 * g_freq) {
             wPend.reset(); wg.stop(); useWgc = false; lastRetry = 0;
             postStatus(L"Windows Graphics Capture delivered no image - using Desktop Duplication for this session.");
+            fprintf(stderr, "capture: no image from Graphics Capture in 2 s, Desktop Duplication for now\n"); fflush(stderr);
         }
         // this slot is final half a slot after its time, or as soon as an image for a later slot arrives
         const int64_t dl = t0 + n * g_freq / fps + g_freq / (2 * fps);
@@ -1763,7 +1863,13 @@ void Recorder::videoLoop() {
         if (!useWgc && !dup) sleepUntil(dl);
         if (gsHook) takeHook(gpuWork);
         now = qpc();
+        lt.waited(now);
         loopCount++;
+        // ahead of everything on the GPU only while a game is in front; on the desktop as any app: ahead of Windows' own drawing
+        // of the screen, a pointer that Windows draws itself (big or custom pointers, HDR) waited for Clipper and lagged
+        if (const int gp = g_gameFront.load(std::memory_order_relaxed) ? 7 : 0; gp != gpuPrio) {
+            gpuPrio = gp; CP<IDXGIDevice> xd; if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&xd))) xd->SetGPUThreadPriority(gp);
+        }
         if (now - fpsWin >= g_freq) { liveFps = (int)(fpsCount * g_freq / (now - fpsWin)); dgLoop = (int)(loopCount * g_freq / (now - fpsWin)); mergedPerS = (int)(dgMerged.exchange(0) * g_freq / (now - fpsWin)); fpsCount = 0; loopCount = 0; fpsWin = now; } // new frames Windows gave us
         // software pointer (see swMode): Windows says the pointer is showing on this screen, Desktop Duplication never shows one
         if (curOn && swMode) {                                  // the pointer's image can change every frame (WacOS grows it when shaken)
@@ -1818,6 +1924,7 @@ void Recorder::videoLoop() {
                 else curQ.push_back({n, (int)ptrPos.x, (int)ptrPos.y, curShapeId, ptrVisible && curSRV, g_rawX.load(), g_rawY.load(), (int)lp.x, (int)lp.y, lt, (int)sp.x, (int)sp.y});
                 while (!curQ.empty() && curQ.front().n < n - keep) curQ.pop_front();
             }
+            lt.mark(LoopTimes::Draw);
             if (mfe) {                                          // Windows' hardware encoder (AMD / Intel)
                 int sl = (int)(nSent % npool);
                 // this slot's texture is free once the frame it held last has come out of the encoder, and the encoder takes a frame
@@ -1831,11 +1938,10 @@ void Recorder::videoLoop() {
                                       && (mfe->wantsInput() || mfe->waitInput(msLeft()));
                 if (slotFree) {
                     if (slotVer[sl] != ver) {
-                        D3D11_VIDEO_PROCESSOR_STREAM st{}; st.Enable = TRUE; st.pInputSurface = inV;
-                        vctx->VideoProcessorBlt(vp, outV[sl], 0, 1, &st);
+                        convert(outV[sl], nv12[sl], encW, encH, RECT{dstX, dstY, dstX + dstW, dstY + dstH});
                         slotVer[sl] = ver; gpuWork = true;
                     }
-                    if (!previewBgra() && !previewShared()) { ID3D11Texture2D* pv = previewScaled(); capPreview(pv ? pv : nv12[sl]); }
+                    if (!previewBgra(t0 + n * g_freq / fps, gpuWork)) { ID3D11Texture2D* pv = previewScaled(); capPreview(pv ? pv : nv12[sl]); }
                     if (gpuWork) ctx->Flush();
                     if (mfe->encode(nv12[sl], n)) { nSent++; dgSent++; }
                     else if (dev->GetDeviceRemovedReason() != S_OK) askRestart(L"GPU driver was reset - restarting capture.");
@@ -1845,15 +1951,18 @@ void Recorder::videoLoop() {
             } else {
             int sl = (int)(nSent % npool);
             if (mapped[sl]) drain(tmp, keep, nSent - npool + 1);    // collect the oldest output to free this slot
+            lt.mark(LoopTimes::Drain);
             bool took = false; NVENCSTATUS mapErr = NV_ENC_SUCCESS;
             if (!mapped[sl]) {
                 if (slotVer[sl] != ver) {                       // only convert if this slot holds an older image
-                    D3D11_VIDEO_PROCESSOR_STREAM st{}; st.Enable = TRUE; st.pInputSurface = inV;
-                    vctx->VideoProcessorBlt(vp, outV[sl], 0, 1, &st);
+                    convert(outV[sl], nv12[sl], encW, encH, RECT{dstX, dstY, dstX + dstW, dstY + dstH});
                     slotVer[sl] = ver; gpuWork = true;
                 }
-                if (!previewBgra() && !previewShared()) { ID3D11Texture2D* pv = previewScaled(); capPreview(pv ? pv : fmt444 ? nullptr : nv12[sl]); }
+                lt.mark(LoopTimes::Submit);
+                if (!previewBgra(t0 + n * g_freq / fps, gpuWork)) { ID3D11Texture2D* pv = previewScaled(); capPreview(pv ? pv : fmt444 ? nullptr : nv12[sl]); }
+                lt.mark(LoopTimes::View);
                 if (gpuWork) ctx->Flush();                      // submit now; also lets D3D free released objects
+                lt.mark(LoopTimes::Submit);
                 NV_ENC_MAP_INPUT_RESOURCE mp{}; mp.version = NV_ENC_MAP_INPUT_RESOURCE_VER; mp.registeredResource = reg[sl];
                 if ((mapErr = nv.nvEncMapInputResource(enc, &mp)) == NV_ENC_SUCCESS) {
                     mapped[sl] = mp.mappedResource;
@@ -1872,6 +1981,7 @@ void Recorder::videoLoop() {
                     }
                 }
             }
+            lt.mark(LoopTimes::Encode);
             // NVENC refusing every frame (a slot it never gives back, or mapping failing) used to go unnoticed: the buffer stayed
             // empty while capture looked fine. Half a second of that: say why and start the encoder over.
             if (took) encStall = 0;
@@ -1884,8 +1994,10 @@ void Recorder::videoLoop() {
             }
             }
         } else if (gpuWork) ctx->Flush();
+        lt.end();
         n++;
     }
+    lt.report();
     gsHookOff(); g_gsActive = 0;
     if (useWgc) { wPend.reset(); wg.stop(); }                  // ends on the thread it ran on
     if (enc && nSent > nGot) {                                 // flush frames still held for B-frame reordering
@@ -2432,7 +2544,7 @@ static void applyAndStart() {
     s.audioPcm = SendMessageW(H(IDC_AFMT), CB_GETCURSEL, 0, 0) == 1;
     s.rc = SendMessageW(H(IDC_RC), CB_GETCURSEL, 0, 0) == 1 ? 1 : 0;
     s.h264 = SendMessageW(H(IDC_CODEC), CB_GETCURSEL, 0, 0) == 1;
-    s.capMethod = SendMessageW(H(IDC_CAPMETHOD), CB_GETCURSEL, 0, 0) == 1 ? 1 : 0;
+    if (const LRESULT m = SendMessageW(H(IDC_CAPMETHOD), CB_GETCURSEL, 0, 0); m == 0 || m == 1) s.capMethod = (int)m;   // (nothing picked: as it was, never the first in the list)
     s.cq = std::min(51, std::max(1, getInt(IDC_CQ)));
     wchar_t db[MAX_PATH]; GetWindowTextW(H(IDC_DIR), db, MAX_PATH); s.dir = normDir(db);
     if (s.dir.empty()) s.dir = g_defaultDir;
@@ -2451,6 +2563,7 @@ static std::wstring hotkeyText(WORD hk) {
     return t;
 }
 static bool g_recPending=false, g_saveKeyOK=false, g_recordKeyOK=false;
+static std::atomic<int> g_keyWatch{0};                                // (see watchKeys)
 // Distinguish a user request from a segment rollover. The UI thread owns
 // transitions, the encoder only publishes lastPacket when a packet is stored.
 static bool g_resuming=false;
@@ -2459,7 +2572,7 @@ static int g_failures=0;
 static std::atomic<bool> g_lowSpace{false};
 static bool canResume(ULONGLONG now){
     if(!g_failures || now-g_failureAt>45000){g_failures=0; g_failureAt=now;}
-    return ++g_failures<=2;
+    return ++g_failures<=10;                                          // (a lock screen, a UAC prompt or a driver update can take several tries: the recording carries on after)
 }
 static bool recordReady(ULONGLONG now){
     if(!g_rec.run || g_rec.lastPacket.load()+1500<now) return false;
@@ -2500,13 +2613,15 @@ static std::wstring g_profileDir,g_profileGame;
 // 1.48: the buffer is sized for the longest clip any profile asks for (switching games never restarts it for a length),
 // an encoder change waits for the game to stay in front 2 s, and FFmpeg (from the app) stitches a restart's two parts
 static int g_profileMaxLen = 0; static std::wstring g_ffmpeg48;
-static std::wstring clipBase(const std::wstring& game,const SYSTEMTIME& t) {
-    std::wstring prefix=game.empty()?L"Clip":game;
+// A clip is named after its game, or "Desktop"; a full recording says so after it ("Overwatch 2 recording_2026-...")
+static std::wstring clipBase(const std::wstring& game,const SYSTEMTIME& t,bool recording=false) {
+    std::wstring prefix=game.empty()?L"Desktop":game;
     for(auto& ch:prefix) if(ch<32||wcschr(L"<>:\"/\\|?*",ch)) ch=L'-';
     if(prefix.size()>90) {
         prefix.resize(90);
         if(IS_HIGH_SURROGATE(prefix.back()))prefix.pop_back();
     }
+    if(recording) prefix+=L" recording";
     return prefix+fmt(L"_%04d-%02d-%02d_%02d-%02d-%02d", t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond);
 }
 static void rememberBufferProfile(){
@@ -2552,7 +2667,7 @@ static void applyCaptureProfile(){
     startRecorder(false);
 }
 static void stopRecorder() {
-    extraKeys(false);
+    extraKeys(false); g_keyWatch = 0;
     clearRequest(); g_clipWant=0;
     if (recOn()) recStop(L"clipping was turned off",true);
     KillTimer(g_wnd, 3); KillTimer(g_wnd, 11); KillTimer(g_wnd, 62); g_rec.stop(); UnregisterHotKey(g_wnd, 1); UnregisterHotKey(g_wnd, 2);
@@ -2597,7 +2712,9 @@ static void hwCheckAsync() {
         if (g_wnd) PostMessageW(g_wnd, WM_HWINFO, 0, 0);
         if (h.cudaUsable) {                               // the blur kernels compiled for this GPU now, not at the first blur
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-            Sleep(4000);                                              // (after Clipper has settled)
+            // (well after start-up, and never while the screen is captured: starting CUDA holds the driver, and a capture or the
+            // screen view started meanwhile waited for it)
+            for (int i = 0; i < 30 || ((g_rec.run.load() || g_capView.load()) && i < 600); i++) Sleep(1000);
             gpuPrewarm();
         }
     }).detach();
@@ -2642,7 +2759,6 @@ static void rescueBuffer() {
 }
 static int g_deadRestarts = 0;
 static ULONGLONG g_liveSince = 0;                                     // when the current capture's frames started coming                                        // watchdog restarts in a row that brought no frames back
-static bool g_capFlip = false;                                        // this session uses the other capture method (the chosen one kept failing)
 static void saveClip(int seconds=0);
 // 1.48: Exit means gone. Clipper used to wait for everything (a capture that wouldn't stop, a save still encoding) and
 // stayed in Task Manager with no window. In-flight saves and a recording get their time; then the process ends, whatever
@@ -2671,9 +2787,41 @@ static bool registerReplay487(unsigned key){
     const UINT mods=MOD_NOREPEAT | ((m&HOTKEYF_ALT)?MOD_ALT:0) | ((m&HOTKEYF_CONTROL)?MOD_CONTROL:0) | ((m&HOTKEYF_SHIFT)?MOD_SHIFT:0);
     return RegisterHotKey(g_wnd,1,mods,LOBYTE(key))!=FALSE;
 }
+// A shortcut another program has taken (Windows gives it to one program only): the keys are watched directly until it's free, so a
+// press still saves the clip. bit 0: Save clip, bit 1: Record.
+static std::atomic<WORD> g_keyOf[2];
+static void watchKeys() {
+    g_keyOf[0] = g_set.hotkey; g_keyOf[1] = g_set.recordKey;
+    g_keyWatch = !g_set.clipping ? 0 : (!g_saveKeyOK && LOBYTE(g_set.hotkey) ? 1 : 0) | (!g_recordKeyOK && LOBYTE(g_set.recordKey) ? 2 : 0);
+    static bool started = false;
+    if (!g_keyWatch || started) return;
+    started = true;
+    std::thread([] {
+        bool was[2] = {true, true};
+        for (;;) {
+            const int on = g_keyWatch;
+            if (!on) { was[0] = was[1] = true; Sleep(500); continue; }
+            auto down = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
+            for (int i = 0; i < 2; i++) {
+                const WORD k = g_keyOf[i]; const BYTE m = HIBYTE(k);
+                const bool d = (on >> i & 1) && down(LOBYTE(k)) && down(VK_MENU) == ((m & HOTKEYF_ALT) != 0) && down(VK_CONTROL) == ((m & HOTKEYF_CONTROL) != 0) && down(VK_SHIFT) == ((m & HOTKEYF_SHIFT) != 0);
+                if (d && !was[i]) PostMessageW(g_wnd, WM_HOTKEY, i + 1, 0);
+                was[i] = d;
+            }
+            Sleep(8);
+        }
+    }).detach();
+}
 static void recWatch() {
     if (!g_set.clipping) return;
     static ULONGLONG nextKeyTry=0;
+    if(!g_recordKeyOK && LOBYTE(g_set.recordKey) && GetTickCount64()>=nextKeyTry){   // (tried again like the other one)
+        const BYTE m=HIBYTE(g_set.recordKey);
+        const UINT mods=MOD_NOREPEAT | ((m&HOTKEYF_ALT)?MOD_ALT:0) | ((m&HOTKEYF_CONTROL)?MOD_CONTROL:0) | ((m&HOTKEYF_SHIFT)?MOD_SHIFT:0);
+        g_recordKeyOK=RegisterHotKey(g_wnd,2,mods,LOBYTE(g_set.recordKey))!=FALSE;
+        if(!g_recordKeyOK && g_saveKeyOK) nextKeyTry=GetTickCount64()+2000;
+    }
+    watchKeys();
     if(!g_saveKeyOK && LOBYTE(g_set.hotkey) && GetTickCount64()>=nextKeyTry){
         nextKeyTry=GetTickCount64()+2000;
         if((g_saveKeyOK=registerReplay487(g_set.hotkey))){
@@ -2689,7 +2837,7 @@ static void recWatch() {
     if (g_clipWant) {
         if (now - g_clipWant > 120000) { g_clipWant = 0; status(L"Gave up on the clip you asked for 2 minutes ago - capture never delivered. " + g_rec.diag()); captureSignal(5); }
         // (what was kept from before: at once; only a new buffer: once it holds a few seconds - the time right after the press)
-        else if (g_saving <= 8 && (!g_rescues.empty() || (n >= 0 && g_liveSince && now - g_liveSince > 5000))) saveClip(g_pendingSeconds);
+        else if (g_saving <= 32 && (!g_rescues.empty() || (n >= 0 && g_liveSince && now - g_liveSince > 5000))) saveClip(g_pendingSeconds);
     }
     if (n != g_watchIdx) { if (n >= 0) { if (g_watchIdx < 0 || !g_liveSince) g_liveSince = now; else if(now-g_liveSince>=5000)g_deadRestarts=0; } else g_liveSince = 0; g_watchIdx = n; g_watchT = now; return; }
     if (now - g_watchT > 3000 && (!g_saving || now - g_watchT > 15000)) {                         // 3 s without a new frame (the encoder repeats the last one on a still screen): capture has stopped
@@ -2722,6 +2870,7 @@ static void startRecorder(bool autoRetry) {
         if(autoRetry && !g_recPending)
             postStatus(L"Recording stopped after repeated capture or storage failures. Check the saved segments and start again manually.");
     }
+    if (!autoRetry) { g_capFlip = false; }                            // (turned on, applied or another game: the chosen method again)
     rescueBuffer();                                                   // (whatever was buffered survives the restart: see RescueBuf)
     g_rec.stop();
     g_watchIdx = -1; g_watchT = GetTickCount64(); g_liveSince = 0;                      // the watchdog starts counting from now (a stale count stopped a fresh capture - and its recording - at once)
@@ -2731,18 +2880,19 @@ static void startRecorder(bool autoRetry) {
     if (LOBYTE(s.recordKey)) {
         BYTE m2 = HIBYTE(s.recordKey); UINT mods2 = MOD_NOREPEAT;
         if (m2 & HOTKEYF_ALT) mods2 |= MOD_ALT; if (m2 & HOTKEYF_CONTROL) mods2 |= MOD_CONTROL; if (m2 & HOTKEYF_SHIFT) mods2 |= MOD_SHIFT;
-        if (!(g_recordKeyOK=RegisterHotKey(g_wnd, 2, mods2, LOBYTE(s.recordKey))!=FALSE)) postStatus(L"Recording hotkey unavailable. Choose another shortcut in Settings.");
+        if (!(g_recordKeyOK=RegisterHotKey(g_wnd, 2, mods2, LOBYTE(s.recordKey))!=FALSE)) postStatus(L"Another program uses the recording shortcut too - it still works here.");
     }
     std::wstring hkMsg;
     if (LOBYTE(s.hotkey)) {
-        if (!(g_saveKeyOK=registerReplay487(s.hotkey))) hkMsg = L"  [hotkey is taken by another app]";
+        if (!(g_saveKeyOK=registerReplay487(s.hotkey))) hkMsg = L"  [another program uses this shortcut too]";
     } else hkMsg = L"  [no hotkey set]";
     extraKeys(true);
+    watchKeys();
     Settings sc = s; if (g_capFlip) sc.capMethod ^= 1;                // (the other method when the chosen one kept failing - see recWatch)
     rawMouse(true);
     rememberBufferProfile();
     if (!g_rec.start(sc)) {
-        if (!autoRetry || ++g_deadRestarts >= 2) { g_capFlip = !g_capFlip; g_deadRestarts = 0; }   // won't start: the other method next try
+        if (sc.capMethod == 0 && (!autoRetry || ++g_deadRestarts >= 2)) { g_capFlip = !g_capFlip; g_deadRestarts = 0; }   // Desktop Duplication won't start: Graphics Capture next try (which doesn't fail here: see videoLoop)
         status(L"ERROR: " + g_rec.err + (autoRetry ? L" (retrying...)" : L""));
         g_rec.stop(); updateClipButton();
         SetTimer(g_wnd, 3, autoRetry ? 5000 : 2000, nullptr);   // clipping is on: it keeps trying until capture runs (never left off)
@@ -2782,6 +2932,31 @@ static bool ensureDir(const std::wstring& d) {
     SHCreateDirectoryExW(nullptr, d.c_str(), nullptr);
     DWORD a = GetFileAttributesW(d.c_str());
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+// Somewhere a file of this size fits, when its own folder is full, gone or can't be written: the default folder, then a "Clipper"
+// folder on the fixed drive with the most room. Empty: nowhere. avoid: a folder whose drive has just failed.
+static uint64_t freeOn(const std::wstring& d) { ULARGE_INTEGER f{}; return GetDiskFreeSpaceExW(d.c_str(), &f, nullptr, nullptr) ? f.QuadPart : 0; }
+static bool canWriteIn(const std::wstring& d) {
+    if (!ensureDir(d)) return false;
+    static std::atomic<unsigned> seq{0};
+    const std::wstring p = joinPath(d, fmt(L".clipper-probe-%lu-%u", GetCurrentProcessId(), ++seq));
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD n = 0; const bool ok = WriteFile(h, "x", 1, &n, nullptr) && n == 1 && FlushFileBuffers(h); CloseHandle(h); return ok;
+}
+static std::wstring roomyDir(uint64_t need, const std::wstring& avoid) {
+    auto root = [](const std::wstring& d) { wchar_t v[MAX_PATH]{}; return GetVolumePathNameW(d.c_str(), v, MAX_PATH) ? std::wstring(v) : d.substr(0, 3); };
+    const std::wstring bad = avoid.empty() ? std::wstring() : root(avoid);
+    if ((bad.empty() || _wcsicmp(root(g_defaultDir).c_str(), bad.c_str())) && ensureDir(g_defaultDir) && freeOn(g_defaultDir) >= need && canWriteIn(g_defaultDir)) return g_defaultDir;
+    std::vector<std::pair<uint64_t, std::wstring>> at;
+    for (DWORD m = GetLogicalDrives(), i = 0; i < 26; i++) if (m >> i & 1) {
+        const std::wstring r = std::wstring(1, (wchar_t)(L'A' + i)) + L":\\";
+        if (GetDriveTypeW(r.c_str()) != DRIVE_FIXED || (!bad.empty() && !_wcsicmp(r.c_str(), bad.c_str()))) continue;
+        const uint64_t f = freeOn(r); if (f >= need) at.push_back({f, r + L"Clipper"});
+    }
+    std::sort(at.rbegin(), at.rend());
+    for (auto& a : at) if (canWriteIn(a.second)) return a.second;
+    return {};
 }
 static std::wstring uniqueSaveId() {
     static std::atomic<unsigned> seq{0};
@@ -2873,12 +3048,25 @@ static bool sameClip(const ReplayChain& chain) {
 static std::wstring publishClip(MkvJob& job, const std::wstring& dir, const std::wstring& base, std::wstring& msg, std::shared_ptr<RingPin>& pin, ReplayChain* chain=nullptr, bool* extended=nullptr) {
     wchar_t tp[MAX_PATH]{};
     DWORD len = GetTempPathW(MAX_PATH, tp);
-    const auto name = L"Clipper28_" + uniqueSaveId() + L".mkv.part";
+    const auto name = L"Clipper28_" + uniqueSaveId() + L"~" + base + L".mkv.part";
     std::wstring stage;
     for (const auto& folder : {dir, len && len < MAX_PATH ? std::wstring(tp) : std::wstring(), g_defaultDir}) {
         if (!ensureDir(folder)) continue;
         auto path = joinPath(folder, name);
         if (writeClip(job, path)) { stage = path; break; }
+    }
+    // Not one of them: another drive with room, then all of them again a few times - a drive waking up or a network folder coming
+    // back takes some seconds, and the clip's data is held in the buffer until then
+    if (stage.empty()) {
+        uint64_t need = 64ull << 20; for (auto& v : job.video) need += v->size + v->d.size();
+        for (int k = 0; k < 4 && stage.empty(); k++) {
+            if (k) Sleep(1000 * k);
+            for (const auto& folder : {roomyDir(need + need / 10, dir), dir, g_defaultDir}) {
+                if (folder.empty() || !ensureDir(folder)) continue;
+                auto path = joinPath(folder, name);
+                if (writeClip(job, path)) { stage = path; break; }
+            }
+        }
     }
     if (stage.empty()) { msg = L"SAVE FAILED. Cannot read the replay buffer or write the clip. Check free space."; return {}; }
     job.load = {}; job.video.clear(); job.audio.clear(); job.cursorBlob.clear(); pin.reset();
@@ -2894,6 +3082,8 @@ static std::wstring publishClip(MkvJob& job, const std::wstring& dir, const std:
     auto dst = placeFile(stage, dir, base);
     if (!dst.empty()) msg = L"Saved: " + dst;
     else if (_wcsicmp(dir.c_str(), g_defaultDir.c_str()) && !(dst = placeFile(stage, g_defaultDir, base)).empty())
+        msg = L"Save folder unavailable. Saved to: " + dst;
+    else if (!(dst = placeFile(stage, dirOf48(stage), base)).empty())
         msg = L"Save folder unavailable. Saved to: " + dst;
     else {
         auto keep = stage.substr(0,stage.rfind(L'.'));
@@ -2988,7 +3178,7 @@ static std::wstring workDir48(const std::wstring& dir) {
             const uint64_t n = ((uint64_t)now.dwHighDateTime << 32) | now.dwLowDateTime;
             if (h != INVALID_HANDLE_VALUE) { do {
                 const uint64_t w = ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
-                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && n - w > 30ull * 60 * 10000000) DeleteFileW(joinPath(d, fd.cFileName).c_str());
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && n - w > 30ull * 60 * 10000000 && wcsncmp(fd.cFileName, L".clipper-main-", 14)) DeleteFileW(joinPath(d, fd.cFileName).c_str());
             } while (FindNextFileW(h, &fd)); FindClose(h); }
         }
         return d;
@@ -3100,7 +3290,7 @@ static void saveClip(int seconds) {
     if (!seconds) seconds=clipLength();
     if (!g_set.clipping) { status(L"Clipping is off - press \"Start clipping\" first."); captureSignal(5); return; }
     // (1.48: 8 - a save now also encodes to the game's settings and joins restart parts, so it stays busy a few seconds)
-    if (g_saving > 8) { status(L"Clip not saved. Eight saves are in progress. Try again when one finishes."); captureSignal(5); return; }
+    if (g_saving > 32) { status(L"Clip not saved. 32 saves are in progress. Try again when one finishes."); captureSignal(5); return; }
     auto job = std::make_shared<MkvJob>();
     std::shared_ptr<DiskRing> rg;
     auto pin = std::make_shared<RingPin>(g_rec.ring);    // nothing this save reads can be freed until it's done
@@ -3200,9 +3390,13 @@ static void saveClip(int seconds) {
             // replaced up to a minute later: saved twice, by the look of it, and an overlay that never seemed to come.)
             chain->last.clear(); chain->frames = frames;                // (never extended in place)
             const std::wstring wd = workDir48(dir);
-            std::wstring m0; const std::wstring main = publishClip(*job, wd, L".clipper-main-" + uniqueSaveId(), m0, pin);
+            std::wstring m0; const std::wstring main = publishClip(*job, wd, L".clipper-main-" + uniqueSaveId() + L"~" + base, m0, pin);
             if (main.empty()) msg = m0;
             else {
+                // (the clip is safe on disk now. Joining and encoding: three at a time, however many are saved in a row)
+                struct Gate { std::mutex m; std::condition_variable cv; int n = 0; }; static Gate gate;
+                { std::unique_lock<std::mutex> l(gate.m); gate.cv.wait(l, [] { return gate.n < 3; }); gate.n++; }
+                struct Leave { Gate& g; ~Leave() { { std::lock_guard<std::mutex> l(g.m); g.n--; } g.cv.notify_one(); } } leave{gate};
                 std::vector<std::wstring> ins, temps; double joinedSec = (double)frames / std::max(1, clipFps);
                 for (size_t k = use.size(); k-- > 0;) {                // oldest first
                     auto& p = parts[use[k]];
@@ -3267,6 +3461,8 @@ struct RecSession {
     std::atomic<bool> on{false}, stopReq{false}; std::thread th;
     std::mutex m;                                            // guards the counters the header reads
     std::vector<uint8_t> scratch;
+    SYSTEMTIME began{}; ULONGLONG seenAt = 0;                // whose recording it is: the game in front the longest (UI thread)
+    std::map<std::wstring, std::pair<ULONGLONG, std::wstring>> seen;   // its name: how long, its folder
     std::wstring dir, base, spill; FILE* wf = nullptr; ULONGLONG lastSync = 0; bool needKey = false; uint64_t fpos = 0;
     std::vector<std::shared_ptr<VPkt>> video; std::vector<MkvAudioTrack> audio;
     std::shared_ptr<VPkt> lastV; std::vector<std::shared_ptr<APkt>> lastA;
@@ -3390,6 +3586,15 @@ static bool recPoll(RecSession& r) {
     }
     return true;
 }
+// what's in front now is counted for the recording: called as it starts, before the game in front changes, and as it ends
+static void recSeen() {
+    if (!g_rs.on) return;
+    const ULONGLONG now = GetTickCount64();
+    auto& s = g_rs.seen[g_profileGame];
+    s.first += now - g_rs.seenAt; s.second = g_profileDir;
+    g_rs.seenAt = now;
+}
+static std::wstring g_recAvoid;                                         // the folder a recording has just been stopped in: its drive is full or failed
 static void recStart() {
     if (g_rs.on) return;
     if (!g_set.clipping) { g_set.clipping = true; g_recTurnedOn = true; saveSettings(g_set); startRecorder(false); }   // capture has to run to record (turned off again when it ends: recToggle)
@@ -3403,31 +3608,35 @@ static void recStart() {
     if (g_rs.th.joinable()) g_rs.th.join();
     SYSTEMTIME t; GetLocalTime(&t);
     g_rs.dir = ensureDir(g_set.dir) ? g_set.dir : g_defaultDir; ensureDir(g_rs.dir);
-    ULARGE_INTEGER avail{};
-    if(GetDiskFreeSpaceExW(g_rs.dir.c_str(), &avail,nullptr,nullptr) && avail.QuadPart<(256ull<<20)){
-        updateClipButton();status(L"Recording cannot start. Free at least 256 MiB in the recording folder.");return;
+    // the save folder's drive is nearly full, failed a moment ago or can't be written: another one with room
+    if (!g_recAvoid.empty() || freeOn(g_rs.dir) < (1ull << 30) || !canWriteIn(g_rs.dir)) {
+        const std::wstring other = roomyDir(2ull << 30, g_recAvoid.empty() ? g_rs.dir : g_recAvoid);
+        if (!other.empty()) g_rs.dir = other;
+        else if (!g_recAvoid.empty() || freeOn(g_rs.dir) < (256ull << 20)) {
+            updateClipButton(); status(L"Recording cannot start. No drive has room for it: free at least 256 MiB in the recording folder."); captureSignal(6); return;
+        }
     }
-    g_rs.base = fmt(L"Recording_%04d-%02d-%02d_%02d-%02d-%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    g_rs.base = clipBase(g_profileGame, t, true); g_rs.began = t; g_rs.seen.clear(); g_rs.seenAt = GetTickCount64();
     g_rs.spill = joinPath(g_rs.dir, g_rs.base + L"_" + uniqueSaveId() + L".cp28.recording");
     g_rs.wf = newOutput(g_rs.spill);
-    if (!g_rs.wf) { updateClipButton(); status(L"Can't record: can't write to " + g_rs.dir); return; }
+    if (!g_rs.wf) { updateClipButton(); status(L"Can't record: can't write to " + g_rs.dir); captureSignal(6); return; }
     reserveRecordingSpace(g_rs.spill);
     setvbuf(g_rs.wf,nullptr,_IOFBF,256*1024);
     g_rs.lastSync=0; g_rs.needKey=false;
     g_rs.fpos = 0; g_rs.video.clear(); g_rs.audio.clear(); g_rs.lastV = nullptr; g_rs.lastA.clear(); g_rs.v0 = -1; g_rs.lastCurN = INT64_MIN; g_rs.hasAnchor = false; g_rs.lastPathT = INT64_MIN;
     g_rs.shapeSeen.clear(); g_rs.cd = CursorData(); g_rs.gap = g_rs.ioErr = false; g_rs.stopReq = false;
     g_rs.startTick = qpc(); g_rs.tgt = clipTarget48(); g_rs.capMbps = g_rec.s.mbps; g_rs.capCq = g_rec.s.cq; g_rs.on = true;
-    g_rs.th = std::thread([] {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    g_rs.th = std::thread([] {                                        // (at normal priority: a game using every core could keep it from copying in time)
         while (!g_rs.stopReq && !g_rs.ioErr) { recPoll(g_rs); for (int i = 0; i < 5 && !g_rs.stopReq; i++) Sleep(50); }
         recPoll(g_rs);                                        // the last packets, up to the moment of Stop
     });
     SetTimer(g_wnd, 10, 1000, nullptr);
     updateClipButton();
     if(!resumed) captureSignal(2);
-    status(L"Recording to " + joinPath(g_rs.dir, g_rs.base + L".mkv") + L" - press Stop recording" + (g_recordKeyOK ? L" or " + hotkeyText(g_set.recordKey) : std::wstring()) + L" to finish. Clips still save as usual.");
+    status(L"Recording " + (g_profileGame.empty() ? std::wstring(L"the desktop") : g_profileGame) + L" - press Stop recording" + (g_recordKeyOK ? L" or " + hotkeyText(g_set.recordKey) : std::wstring()) + L" to finish. Clips still save as usual.");
 }
 // stops and saves; the poll thread is joined right here (capture may be stopped right after), the .mkv is written in the background
+static std::atomic<bool> g_recoverLater{false};                         // a recording's data is waiting to be finished (no room): tried again now and then
 static void recStop(const wchar_t* why, bool endingCapture) {
     if (!g_rs.on) return;
     // Let delayed B-frames reach the ring without ending the shared replay session.
@@ -3447,6 +3656,7 @@ static void recStop(const wchar_t* why, bool endingCapture) {
     g_rs.stopReq = true; if (g_rs.th.joinable()) g_rs.th.join();
     if (shortTail || (endingCapture && g_rec.stored < g_rec.dgSent)) g_rs.gap=true;
     if(g_headroom!=INVALID_HANDLE_VALUE){CloseHandle(g_headroom);g_headroom=INVALID_HANDLE_VALUE;}
+    recSeen();
     g_rs.on = false; KillTimer(g_wnd, 10);
     if (fflush(g_rs.wf) || ferror(g_rs.wf) || _commit(_fileno(g_rs.wf))) g_rs.ioErr=true;
     if (fclose(g_rs.wf)) g_rs.ioErr=true;
@@ -3455,7 +3665,14 @@ static void recStop(const wchar_t* why, bool endingCapture) {
     job->w = g_rs.w; job->h = g_rs.h; job->fps = g_rs.fps; job->hvcc = g_rs.hvcc; job->avc = g_rs.avc; job->video.swap(g_rs.video); job->audio.swap(g_rs.audio);
     if (g_rs.curOn && !g_rs.cd.samples.empty() && g_rs.cd.dstW > 0) job->cursorBlob = g_rs.cd.serialize();
     g_rs.cd = CursorData();
-    const std::wstring dir = g_rs.dir, base = g_rs.base, spill = g_rs.spill; const bool gap = g_rs.gap, ioErr = g_rs.ioErr;
+    std::wstring dir = g_rs.dir, base = g_rs.base; const std::wstring home = g_rs.dir, spill = g_rs.spill;
+    ULONGLONG most = 0;
+    for (auto& s : g_rs.seen) if (s.second.first > most) {           // saved with that game's clips, under its name
+        most = s.second.first; base = clipBase(s.first, g_rs.began, true);
+        dir = s.second.second.empty() ? g_rs.dir : s.second.second;
+    }
+    g_rs.seen.clear();
+    const bool gap = g_rs.gap, ioErr = g_rs.ioErr;
     updateClipButton();
     if (job->video.empty() && ioErr) { status(L"Drive error. Check recording data at " + spill); captureSignal(6); return; }
     if (job->video.empty()) { DeleteFileW(spill.c_str()); status(L"Recording stopped - nothing was recorded. " + g_rec.diag() + L" - please send me this line."); return; }
@@ -3466,7 +3683,7 @@ static void recStop(const wchar_t* why, bool endingCapture) {
     const bool segment=g_resuming && !ioErr && !g_lowSpace;
     const Target48 tgt = g_rs.tgt; const int capFps = g_rec.s.fps, capMbps = g_rs.capMbps, capCq = g_rs.capCq;
     const bool sceneToo = g_layersOn.load() && !g_ovOk.load();       // (the overlays aren't in the frames: kept beside it)
-    std::thread([job, dir, base, spill, gap, ioErr, capInfo,segment, first48=frameTime48(*job,false), last48=frameTime48(*job,true), tgt, capFps, capMbps, capCq, sceneToo]() mutable {
+    std::thread([job, dir, base, home, spill, gap, ioErr, capInfo,segment, first48=frameTime48(*job,false), last48=frameTime48(*job,true), tgt, capFps, capMbps, capCq, sceneToo]() mutable {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         const std::wstring dropNote = missingFramesNote(*job);
         HANDLE rf = CreateFileW(spill.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
@@ -3474,12 +3691,19 @@ static void recStop(const wchar_t* why, bool endingCapture) {
         if (rf == INVALID_HANDLE_VALUE) msg = L"RECORDING FAILED: its data file is gone (" + spill + L").";
         else {
             job->load = [rf](uint64_t off, uint32_t n, void* d) { OVERLAPPED o{}; o.Offset = (DWORD)off; o.OffsetHigh = (DWORD)(off >> 32); DWORD got = 0; return ReadFile(rf, d, n, &got, &o) && got == n; };
-            const std::wstring part = spill + L".part";
+            std::wstring part = spill + L".part";
             job->comment=utf8(dropNote + L"\r\n" + capInfo);
-            const bool ok = writeClip(*job, part);
+            bool ok = writeClip(*job, part);
+            for (int k = 0; k < 3 && !ok; k++) {                       // no room beside it: on another drive
+                LARGE_INTEGER sz{}; GetFileSizeEx(rf, &sz);
+                const std::wstring other = roomyDir((uint64_t)sz.QuadPart + (256ull << 20), home);
+                if (!other.empty()) { part = joinPath(other, L"Clipper28_" + uniqueSaveId() + L"~" + base + L".mkv.part"); ok = writeClip(*job, part); }
+                if (!ok) { Sleep(2000); part = spill + L".part"; ok = writeClip(*job, part); }
+            }
             job.reset(); CloseHandle(rf);
-            if (ok && !(dst = placeFile(part, dir, base)).empty()) { if (ioErr) MoveFileExW(spill.c_str(), (spill+L".damaged").c_str(), MOVEFILE_WRITE_THROUGH); else DeleteFileW(spill.c_str()); msg = L"Recording saved: " + dst; }
-            else { msg = L"RECORDING SAVE FAILED. Free space and restart Clipper to recover " + spill; }
+            if (ok) { dst = placeFile(part, dir, base); if (dst.empty() && _wcsicmp(dir.c_str(), home.c_str())) dst = placeFile(part, home, base); if (dst.empty()) dst = placeFile(part, dirOf48(part), base); }   // (the game's folder can't be written: the save folder)
+            if (!dst.empty()) { if (ioErr) MoveFileExW(spill.c_str(), (spill+L".damaged").c_str(), MOVEFILE_WRITE_THROUGH); else DeleteFileW(spill.c_str()); msg = L"Recording saved: " + dst; }
+            else { g_recoverLater = true; msg = L"RECORDING NOT FINISHED YET: no room for it. Free some space - Clipper tries again by itself every 2 minutes. Its data is safe in " + spill; }
             if (!dst.empty()) msg += dropNote;
             if (!dst.empty() && gap) msg += L" (capture or audio gap detected, or the encoder did not finish in time)";
             if (!dst.empty() && ioErr) msg += L" (the drive stopped taking data partway - it ends early: disk full?)";
@@ -3496,18 +3720,55 @@ static void recStop(const wchar_t* why, bool endingCapture) {
     }).detach();
 }
 static void recoverRecordings() {
+    g_recoverLater = false;
     std::vector<std::wstring> dirs{g_set.dir};
     if (_wcsicmp(g_set.dir.c_str(),g_defaultDir.c_str())) dirs.push_back(g_defaultDir);
     wchar_t tp[MAX_PATH]{};
     DWORD len=GetTempPathW(MAX_PATH,tp);
     if (len && len<MAX_PATH) dirs.emplace_back(tp);
+    std::vector<std::wstring> more;                                    // the games' own folders, and where other drives were used
+    for (DWORD m = GetLogicalDrives(), i = 0; i < 26; i++) if (m >> i & 1) {
+        const std::wstring r = std::wstring(1, (wchar_t)(L'A' + i)) + L":\\";
+        if (GetDriveTypeW(r.c_str()) == DRIVE_FIXED) more.push_back(r + L"Clipper");
+    }
+    for (auto& d : g_profileDirs) more.push_back(d);
+    for (const auto& root : {g_set.dir, g_defaultDir}) {
+        WIN32_FIND_DATAW fd{}; HANDLE h = FindFirstFileW(joinPath(root, L"*").c_str(), &fd); int n = 0;
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && fd.cFileName[0] != L'.') more.push_back(joinPath(root, fd.cFileName));
+        while (++n < 1000 && FindNextFileW(h, &fd));
+        FindClose(h);
+    }
     const auto scanStart=[] { FILETIME ft; GetSystemTimeAsFileTime(&ft); return ft; }();
     ++g_saving;
-    std::thread([dirs,scanStart] {
+    std::thread([dirs,more,scanStart]() mutable {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        for (auto& dir:dirs) {
+        const size_t own = dirs.size();
+        for (auto& d : more) if (std::none_of(dirs.begin(), dirs.end(), [&](auto& e) { return !_wcsicmp(e.c_str(), d.c_str()); })) dirs.push_back(d);
+        // the name a clip was to have: after the "~" ("Clipper28_12_34~Overwatch 2_2026-....mkv.ready")
+        auto named = [](const std::wstring& f, const wchar_t* tail) {
+            const size_t a = f.rfind(L'~'), b = f.rfind(tail);
+            return a != std::wstring::npos && b != std::wstring::npos && b > a + 1 ? f.substr(a + 1, b - a - 1) + L"_recovered" : std::wstring(L"Recovered_clip");
+        };
+        for (size_t at = 0; at < dirs.size(); at++) {
+            const std::wstring dir = dirs[at];
             if (dir.empty()) continue;
             WIN32_FIND_DATAW fd{};
+            // clips that were whole and only being joined, encoded or given their overlays when Clipper or the PC stopped
+            const std::wstring wd = joinPath(dir, L".clipper-tmp");
+            for (const wchar_t* like : {L".clipper-main-*.mkv", L"Clipper28_*~.clipper-main-*.mkv.ready"}) {
+            HANDLE mains = FindFirstFileW(joinPath(wd, like).c_str(), &fd);
+            if (mains != INVALID_HANDLE_VALUE) {
+                do {
+                    if ((fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) || CompareFileTime(&fd.ftLastWriteTime,&scanStart)>=0) continue;
+                    const auto path = joinPath(wd, fd.cFileName);
+                    double rate=0,seconds=0; clipFpsLen(path,rate,seconds);
+                    if (rate<=0 || seconds<=0) continue;
+                    const auto dst = placeFile(path, dir, named(fd.cFileName, L".mkv"));   // (rfind: also before ".ready")
+                    if (!dst.empty()) postStatus(L"Recovered clip: " + dst);
+                } while (FindNextFileW(mains, &fd));
+                FindClose(mains);
+            } }
             HANDLE clips=FindFirstFileW(joinPath(dir,L"Clipper28_*.mkv.ready").c_str(),&fd);
             if (clips!=INVALID_HANDLE_VALUE) {
                 do {
@@ -3517,14 +3778,14 @@ static void recoverRecordings() {
                     double rate=0,seconds=0;
                     clipFpsLen(path,rate,seconds);
                     if (rate<=0 || seconds<=0) { postStatus(L"Unverified clip retained at "+path); continue; }
-                    auto dst=placeFile(path,dirs.front(),L"Recovered_clip");
-                    if (dst.empty()) dst=placeFile(path,g_defaultDir,L"Recovered_clip");
+                    const auto base=named(fd.cFileName,L".mkv.ready");
+                    auto dst=placeFile(path,at<own?dirs.front():dir,base);
+                    if (dst.empty()) dst=placeFile(path,g_defaultDir,base);
                     postStatus(dst.empty() ? L"Clip retained at "+path : L"Recovered clip: "+dst);
                 } while (FindNextFileW(clips,&fd));
                 FindClose(clips);
             }
-            if (dir!=dirs.front() && dir!=g_defaultDir) continue;
-            HANDLE h=FindFirstFileW(joinPath(dir,L"Recording_*.cp28.recording").c_str(),&fd);
+            HANDLE h=FindFirstFileW(joinPath(dir,L"*.cp28.recording").c_str(),&fd);
             if (h==INVALID_HANDLE_VALUE) continue;
             do {
                 if ((fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) || CompareFileTime(&fd.ftLastWriteTime,&scanStart)>=0) continue;
@@ -3538,12 +3799,22 @@ static void recoverRecordings() {
                     auto base=std::wstring(fd.cFileName);
                     dst=placeFile(part,dir,base.substr(0,base.size()-wcslen(L".cp28.recording"))+L"_recovered");
                 }
+                if (dst.empty() && !job.video.empty()) {              // (no room beside it: on another drive)
+                    LARGE_INTEGER sz{}; WIN32_FILE_ATTRIBUTE_DATA fa{};
+                    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) { sz.LowPart = fa.nFileSizeLow; sz.HighPart = (LONG)fa.nFileSizeHigh; }
+                    const auto other = roomyDir((uint64_t)sz.QuadPart + (256ull << 20), dir);
+                    if (!other.empty()) {
+                        part = joinPath(other, uniqueSaveId() + L".part");
+                        auto base = std::wstring(fd.cFileName);
+                        if (writeClip(job, part)) dst = placeFile(part, other, base.substr(0, base.size() - wcslen(L".cp28.recording")) + L"_recovered");
+                    }
+                }
                 fclose(f);
                 if (!dst.empty()) {
                     if (torn) MoveFileExW(path.c_str(),(path+L".damaged").c_str(),MOVEFILE_WRITE_THROUGH);
                     else DeleteFileW(path.c_str());
                     postStatus((torn ? L"Recovered up to the last complete packet: " : L"Recovered recording: ")+dst);
-                } else postStatus(L"Recovery failed. Original recording data retained at "+path);
+                } else { g_recoverLater = true; postStatus(L"Recovery failed. Original recording data retained at "+path+L" - tried again every 2 minutes."); }
             } while (FindNextFileW(h,&fd));
             FindClose(h);
         }
@@ -3551,6 +3822,7 @@ static void recoverRecordings() {
     }).detach();
 }
 static void recToggle() {
+    g_recAvoid.clear();
     if (g_rs.on) {
         recStop();
         // 1.48: the replay buffer goes back to how it was - Record switched it on (a recording needs capture) and it stayed on
@@ -3943,7 +4215,7 @@ static void drawQueueItem(const DRAWITEMSTRUCT* di) {
     if (!sel) { RECT ln{r.left + S(16), r.bottom - 1, r.right, r.bottom}; FillRect(dc, &ln, GetSysColorBrush(COLOR_3DLIGHT)); }
     if (di->itemState & ODS_FOCUS) DrawFocusRect(dc, &r);
 }
-// When a clip was recorded: from Clipper's name ("Clip_2026-11-20_00-47-45...", local time) if it has one, else the file's
+// When a clip was recorded: from Clipper's name ("Desktop_2026-11-20_00-47-45...", local time) if it has one, else the file's
 // last-write time (kept when files are copied). UTC, 100 ns units.
 static int64_t clipTimeOf(const std::wstring& path) {
     std::wstring n = baseName(path); int Y, Mo, D, h, mi, se; size_t q=std::wstring::npos;
@@ -4879,7 +5151,7 @@ static void edLabels() {
     SetWindowTextW(H(IDE_PLAY), g_ed.play ? L"Pause (Space)" : L"Play (Space)");
     for (int id : {IDE_IN, IDE_OUT, IDE_CLEAR, IDE_BLUR, IDE_TRIMONLY, IDE_QUEUE, IDE_TRKLIST}) EnableWindow(H(id), have && !running);
     { bool queued = false; std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.id == g_ed.itemId && q.state == Q_WAIT && !q.now) queued = true;
-      SetWindowTextW(H(IDE_QUEUE), queued ? L"Remove from queue (Q)" : L"Add to queue (Q)"); }
+      SetWindowTextW(H(IDE_QUEUE), queued ? L"Remove from queue (A)" : L"Add to queue (A)"); }
     for (int id : {IDE_SLIDER, IDE_PREV, IDE_NEXT, IDE_PLAY, IDE_QUARTER}) EnableWindow(H(id), have);
     EnableWindow(H(IDE_PREVIEW), have && !g_ed.rendering);
     InvalidateRect(H(IDE_WAVE), nullptr, FALSE);
@@ -4894,6 +5166,8 @@ static void edSetPos(int p, bool fromSlider) {
     if (!fromSlider) SendMessageW(H(IDE_SLIDER), TBM_SETPOS, TRUE, g_ed.pos);
     edLabels(); edRepaint();
 }
+static double g_edSpeed = 1;                                          // the app's playback speed (op speed)
+static double edRate() { return g_ed.quarter ? 0.25 : g_edSpeed; }
 static void edStop() { if (g_ed.play) { g_ed.play = 0; KillTimer(g_wnd, 8); edLabels(); edRepaint(); } }
 static bool g_pvSolo = false;                                         // the app's config window previews (op pvsolo): only pane 1 is played / published
 static void edPlay() {                                               // the preview if it covers the slider, else the clip itself
@@ -4910,7 +5184,7 @@ static void edPlay() {                                               // the prev
 }
 static void edTick() {                                               // playback: frame from the elapsed time (steady speed, whatever the timer does)
     if (!g_ed.play) return;
-    double el = ((int64_t)GetTickCount64() - g_ed.playStartMs) / 1000.0 * (g_ed.quarter ? 0.25 : 1.0);
+    double el = ((int64_t)GetTickCount64() - g_ed.playStartMs) / 1000.0 * edRate();
     if (g_ed.play == 2) {
         int n = (int)g_ed.pv->blurred.size(); int f = ((int)std::floor(g_ed.playStartAt + el * g_ed.pv->outFps)) % std::max(1, n);
         if (f != g_ed.pvFrame) { g_ed.pvFrame = f; double t = g_ed.pv->t0 + f / g_ed.pv->outFps; g_ed.pos = std::max(0, std::min((int)g_ed.thumbs.size() - 1, (int)std::lround(t * g_ed.R)));
@@ -5022,6 +5296,12 @@ static void openEditor(int itemId) {
         auto post = [](EdThumbs* r) { if (!PostMessageW(g_wnd, WM_ED_THUMBS, 0, (LPARAM)r)) delete r; };
         if (!sc.open(path)) { EdThumbs* r = new EdThumbs(); r->gen = gen; r->end = true; r->err = sc.err; post(r); return; }
         // Reserve at most 96 MiB of timeline pixels, including the scanner's extra slots.
+        // The app shows full-size pictures of its own: nobody sees the small ones, and making them decoded the whole clip every
+        // time one was opened (up to 96 MB of them). There the timeline just has a place for every frame.
+        if (g_engine) {
+            EdThumbs* r = new EdThumbs(); r->gen = gen; r->dur = sc.dur; r->fps = (int)std::lround(sc.fps); r->end = true;
+            r->R = std::min(std::max(1.0, sc.fps), std::max(0.5, 200000.0 / std::max(0.1, sc.dur))); post(r); return;
+        }
         const double R = std::min({30.0, std::max(1.0, sc.fps), std::max(0.5, 1000.0 / std::max(0.1, sc.dur))});
         const double slots=std::ceil(sc.dur*R)+2;
         int thumbWidth=std::min(416,sc.W)&~1;
@@ -5142,7 +5422,7 @@ static void edExportPreview() {
     edExport(true);
     g_ed.tIn = i0; g_ed.tOut = o0; edLabels();
 }
-// "Add to queue" (Q): the open clip goes into the queue with its trim and tracks, and the next clip that isn't queued yet opens -
+// "Add to queue" (A): the open clip goes into the queue with its trim and tracks, and the next clip that isn't queued yet opens -
 // go through your clips one by one, then press Blend queue. On a queued clip: takes it back out.
 static void edQueue() {
     if (!g_ed.active) return;
@@ -5289,6 +5569,17 @@ static std::wstring g_libFolder;
     SendMessageW(lv, WM_SETREDRAW, TRUE, 0); InvalidateRect(lv, nullptr, TRUE);
     SetWindowTextW(H(IDL_INFO), (fmt(L"%d clip%s", n, n == 1 ? L"" : L"s") + (ql.empty() ? L"" : L" matching") + L".  Double-click to open in the editor (trim, mute tracks, Discord export). Ctrl+C copies, Delete recycles.").c_str());
 }
+// a name with Clipper's date in it: 2026-11-20_00-47-45
+static bool clipperNamed(const wchar_t* s) {
+    static const wchar_t* pat = L"0000-00-00_00-00-00";
+    const size_t n = wcslen(s);
+    for (size_t i = 0; i + 19 <= n; i++) {
+        size_t j = 0;
+        for (; j < 19; j++) if (pat[j] == L'0' ? !(s[i + j] >= L'0' && s[i + j] <= L'9') : s[i + j] != pat[j]) break;
+        if (j == 19) return true;
+    }
+    return false;
+}
 static std::vector<int> g_requested;
 static std::map<int,bool> g_delivered;
 static void libRequest(std::vector<int> indices);
@@ -5302,13 +5593,28 @@ static void libScan() {
     if(!g_profileDir.empty()) dirs.push_back(g_profileDir);
     if(!g_blurDir.empty()) dirs.push_back(g_blurDir);
     std::map<std::wstring,bool> scanned;
-    for (auto& d : dirs) {
+    // the save folder's own subfolders too: clips saved for a game that has no profile (any more) still show. Only files
+    // named by Clipper count there - it may hold anything.
+    const size_t listed = dirs.size(), roots = (dirs.size() > 1 && dirs[1] == g_set.watchDir && !g_set.watchDir.empty()) ? 2 : 1;
+    for (size_t k = 0; k < roots; k++) {
+        WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileExW((dirs[k] + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchLimitToDirectories, nullptr, 0);
+        if (fh == INVALID_HANDLE_VALUE) continue;
+        int n = 0; const std::wstring root = dirs[k];
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (fd.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) || fd.cFileName[0] == L'.') continue;
+            dirs.push_back(root + L"\\" + fd.cFileName);
+        } while (++n < 400 && FindNextFileW(fh, &fd));
+        FindClose(fh);
+    }
+    for (size_t k = 0; k < dirs.size(); k++) {
+        const std::wstring& d = dirs[k];
         auto key=normDir(d);
         for(auto& c:key)c=(wchar_t)towlower(c);
         if(key.empty() || !scanned.emplace(key,true).second)continue;
         WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((d + L"\\*").c_str(), &fd); if (fh == INVALID_HANDLE_VALUE) continue;
         do {
             if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !isVideoExt(fd.cFileName) || !wcsncmp(fd.cFileName,L".clipper-",9)) continue;
+            if (k >= listed && !clipperNamed(fd.cFileName)) continue;
             LibItem it; it.path = d + L"\\" + fd.cFileName; it.size = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow; it.mt = fd.ftLastWriteTime; g_lib.all.push_back(it);
         } while (FindNextFileW(fh, &fd));
         FindClose(fh);
@@ -5532,9 +5838,11 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         if(wp==63){
             if(!g_recPending || recOn() || !g_set.clipping){clearRequest();return 0;}
             ULONGLONG now=GetTickCount64();
-            if(now-g_requestAt>=12000){
-                clearRequest();updateClipButton();
-                status(L"Recording stopped. Capture did not recover within 12 seconds. "+g_rec.diag());
+            // a recording that was running waits as long as it takes (the PC locked, a full-screen prompt, a driver update); one just
+            // asked for waits a minute
+            if(now-g_requestAt>=(g_resuming?4u*3600000u:60000u)){
+                clearRequest();updateClipButton();captureSignal(6);
+                status(L"Recording stopped. Capture did not come back. "+g_rec.diag());
             }else if(recordReady(now) && (!g_resuming || (g_rec.stored>1 && now-g_requestAt>=300))) recStart();
             return 0;
         }
@@ -5544,8 +5852,12 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (wp == 61) { engTick(); return 0; }                        // engine mode: state to the app
         if (wp == 8) { edTick(); return 0; }                          // editor playback
-        if (wp == 10) { if (recOn() && g_rs.ioErr) recStop(L"storage error");
-            else if(recOn() && g_lowSpace) recStop(L"low storage, preserving space for finalization");
+        if (wp == 10) {
+            if (recOn() && (g_rs.ioErr || g_lowSpace)) {               // the drive is full or failed: finished there, carried on on another one
+                g_recAvoid = g_rs.dir;
+                recStop(g_rs.ioErr ? L"storage error" : L"low storage, preserving space for finalization");
+                if (!roomyDir(2ull << 30, g_recAvoid).empty()) { recStart(); if (recOn()) status(L"That drive is full or stopped responding - the recording carries on in " + g_rs.dir); }
+            }
             updateClipButton(); return 0; }              // the recording's clock in the header
         if (wp == 9) { KillTimer(hw, 9); park(); return 0; }         // 2 minutes in another app
         if (wp == 3) { KillTimer(hw, 3); startRecorder(true); return 0; }
@@ -5567,8 +5879,23 @@ static LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (wp == 1) KillTimer(hw, 1);
+        if (wp == 2 && g_recoverLater && !g_saving && !recOn()) recoverRecordings();
         SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1); // hand unused pages back to Windows
         return 0;
+    case WM_QUERYENDSESSION:                                           // Windows is shutting down or signing out: the recording is finished now
+        if (recOn()) recStop(L"Windows is shutting down");
+        return TRUE;
+    case WM_ENDSESSION:                                                // (what isn't done in the time Windows gives is finished at the next start)
+        if (wp) for (int i = 0; i < 45 && g_saving > 0; i++) Sleep(100);
+        return 0;
+    case WM_POWERBROADCAST:
+        if (wp == PBT_APMSUSPEND && recOn()) { awaitCapture(true); recStop(L"the PC is going to sleep"); }   // (else it went on as one frozen picture for as long as the PC slept)
+        else if ((wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) && g_set.clipping && GetTickCount64() - g_lastRestartT > 5000) {
+            g_restarts++; g_lastRestart = L"the PC woke up"; g_lastRestartT = GetTickCount64();
+            if (g_recPending && g_resuming) g_requestAt = GetTickCount64();
+            g_forceRestart = true; startRecorder(true);
+        }
+        return TRUE;
     case WM_RESTART: {
         std::wstring* p = (std::wstring*)lp;
         if(wp!=g_rec.generation || !g_rec.run){delete p;return 0;}
@@ -6003,7 +6330,7 @@ static void buildUI() {
     tip(ctl(L"BUTTON", L"Keep progress", 0, -2000, 0, 100, 22, IDC_BLENDKEEP), L"Stops the blur here and keeps what's done: the file is finished as it is (\"... (partial)\"), ready to watch. Waiting clips stay in the list.");
     tip(ctl(L"BUTTON", L"Date exports now", C, -2000, 0, 212, 22, IDC_NOWDATE), L"On: an export is dated when it was made (newest exports sort first). Off: it keeps the original clip's dates (plus the trim start), so exports sort in the order they were recorded.");
     tip(ctl(L"BUTTON", L"Delete original after export", C, ex + 12, GY + 96, GW3 - 24, 22, IDC_DELORIG), L"After an export is checked (it opens, has the full length and the kept audio), the original is moved to the Recycle Bin - never deleted for good. If Windows can't recycle it (too big for the Recycle Bin, or a drive without one) it asks before anything is deleted, and you can say no.");
-    tip(boldCtl(ctl(L"BUTTON", L"Add to queue (Q)", B, ex + 12, GH + GY - 68, GW3 - 24, 28, IDE_QUEUE)), L"Puts the open clip in the queue with its trim and audio levels, and opens the next clip that isn't queued yet. Go through your clips like that, then press Blend queue (bottom left) to blur them all in one go. On a queued clip it takes it back out.");
+    tip(boldCtl(ctl(L"BUTTON", L"Add to queue (A)", B, ex + 12, GH + GY - 68, GW3 - 24, 28, IDE_QUEUE)), L"Puts the open clip in the queue with its trim and audio levels, and opens the next clip that isn't queued yet. Go through your clips like that, then press Blend queue (bottom left) to blur them all in one go. On a queued clip it takes it back out.");
     tip(ctl(L"BUTTON", L"Blur now", B, ex + 12, GH + GY - 38, 96, 28, IDE_BLUR), L"Blur only this clip using its trim and track volumes. Choose the destination in Settings under Blur output.");
     tip(ctl(L"BUTTON", L"Export without blur", B, ex + 112, GH + GY - 38, GW3 - 124, 28, IDE_TRIMONLY), L"Export this clip with its trim and volume settings. Original quality copies video from the previous keyframe. A size target re-encodes from the exact frame.");
 
@@ -6223,6 +6550,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int show) {
     syncOpts(); refreshQueue(); updateClipButton(); updateExplorerButton(); edTrackBoxes(); edLabels();
     if (!g_engine) ShowWindow(g_wnd, show);
     applyAndStart();
+    if (auto f = (HPOWERNOTIFY(WINAPI*)(HANDLE, DWORD))(void*)GetProcAddress(GetModuleHandleW(L"user32.dll"), "RegisterSuspendResumeNotification")) f(g_wnd, 0);   // (modern standby tells only those who ask)
     if (g_engine) engStart();
     recoverRecordings();
     watchStart();
@@ -6233,6 +6561,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int show) {
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
+        if (g_engine) engHeard(m);
         if (resolveKey(m)) continue;                                   // the "To DaVinci" shortcut (Clipper in front only)
         if (edKey(m)) continue;                                        // editor shortcuts
         if (!IsDialogMessageW(g_wnd, &m)) { TranslateMessage(&m); DispatchMessageW(&m); }
@@ -6242,6 +6571,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int show) {
     g_view48.stop();                                                   // (however it closes: done within seconds)
     g_blendCancel = true; if (g_blendThread.joinable()) g_blendThread.join();   // stops within a frame, removes the partial file
     if (recOn()) recStop(L"Clipper was closed",true);                     // saved below (g_saving) before Clipper exits
+    g_meterMon.stop();
     g_rec.stop();
     for (int i = 0; i < 72000 && g_saving > 0; i++) Sleep(50);  // let in-flight saves finish (even to a slow drive; a long recording: up to an hour)
     if (devEnum) devEnum->UnregisterEndpointNotificationCallback(notify);

@@ -92,6 +92,15 @@ func TestLibraryFolders43(t *testing.T) {
 	if u.tools.query != "blur output" {
 		t.Fatal("search", u.tools.query)
 	}
+	u.frame(c, .016)
+	press36(t, u, c, "rec:found:folders") // (it's on Recording: the search leads there)
+	for i := 0; i < 6; i++ {
+		u.frame(c, .1)
+	}
+	u.scrollTo("rec", 100000)
+	for i := 0; i < 20; i++ {
+		u.frame(c, .1)
+	}
 	press36(t, u, c, "output:custom")
 	if !u.set.BlurEnabled || u.set.BlurDir != "" {
 		t.Fatal("switch opened picker")

@@ -62,6 +62,7 @@ struct ICBackend {
     virtual bool bgUpdate(uint64_t F, uint64_t bg, int p, int w, int h, const ic_rect2& ex) = 0;
     virtual bool finalq(uint64_t accY, uint64_t accUV, uint64_t out, int p, int w, int h, int filt, float b, float c, float s) = 0;
     virtual bool meanDiff(uint64_t A, uint64_t B, int p, int w, int h, const ic_rect2& ex, double& mean, bool side) = 0;
+    virtual bool copy(uint64_t dst, uint64_t src, size_t bytes) = 0;   // on the main queue
     // GPU backends: a marker after all work queued so far; waiting on it before reusing a buffer from another queue
     virtual uint64_t fence() { return 0; }
     virtual void waitFence(uint64_t) {}
@@ -306,6 +307,7 @@ struct InterpEngine {
         for (int d = 0; d < 2; d++) for (int i = 0; i <= L; i++) be->release(tmpF[d][i]);
         for (int d = 0; d < 2; d++) be->release(tmpW[d]);
         be->release(accY); be->release(accUV); be->release(bgBuf); be->release(ovlC);
+        for (uint64_t h : {edgeTmp, edgeTmp2, objTmp, stillA, stillB}) be->release(h);
     }
     bool fail(const char* m) { err = m; return false; }
     // caller fills this NV12 buffer (pitch P) and hands it back with pushFrame()
@@ -611,8 +613,8 @@ struct InterpEngine {
                 if (!getenv("NOFLATFILL")) {
                     const size_t fb = (size_t)bw[0] * bh[0] * 4;
                     if ((!edgeTmp && !be->alloc(edgeTmp, fb))) return fail("out of GPU memory");
-                    if (!be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 11, vp) || !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fab, bw[0], bh[0], 1, vp) ||
-                        !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, edgeTmp, bw[0], bh[0], 11, vp) || !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fba, bw[0], bh[0], 1, vp)) return fail("motion cleanup failed");
+                    if (!be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 11, vp) || !be->copy(pr.fab, edgeTmp, fb) ||
+                        !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, edgeTmp, bw[0], bh[0], 11, vp) || !be->copy(pr.fba, edgeTmp, fb)) return fail("motion cleanup failed");
                 }
                 // Copy this pair before the object/overlay passes so the transfer can overlap host submission.
                 if (!getenv("NOEDGEFIX")) {
@@ -626,14 +628,10 @@ struct InterpEngine {
                     if ((!edgeTmp && !be->alloc(edgeTmp, fb)) || (!edgeTmp2 && !be->alloc(edgeTmp2, fb)) || (!objTmp && !be->alloc(objTmp, fb))) return fail("out of GPU memory");
                     if (!be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 8, vp) ||
                         !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, edgeTmp2, bw[0], bh[0], 8, vp) ||
-                        !be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, objTmp, bw[0], bh[0], 9, vp, edgeTmp2) ||
-                        !be->edgeFix(0, 0, P, W, H, objTmp, pr.fab, bw[0], bh[0], 1, vp) ||
+                        !be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, objTmp, bw[0], bh[0], 9, vp, edgeTmp2) ||   // (twice, there and back: spreads over the thing)
+                        !be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, objTmp, pr.fab, bw[0], bh[0], 9, vp, edgeTmp2) ||
                         !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, objTmp, bw[0], bh[0], 9, vp, edgeTmp) ||
-                        !be->edgeFix(0, 0, P, W, H, objTmp, pr.fba, bw[0], bh[0], 1, vp) ||
-                        !be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, objTmp, bw[0], bh[0], 9, vp, edgeTmp2) ||   // (twice: spreads over the thing)
-                        !be->edgeFix(0, 0, P, W, H, objTmp, pr.fab, bw[0], bh[0], 1, vp) ||
-                        !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, objTmp, bw[0], bh[0], 9, vp, edgeTmp) ||
-                        !be->edgeFix(0, 0, P, W, H, objTmp, pr.fba, bw[0], bh[0], 1, vp)) return fail("motion cleanup failed");
+                        !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, objTmp, pr.fba, bw[0], bh[0], 9, vp, edgeTmp)) return fail("motion cleanup failed");
                 }
                 if (!be->tiles(pr.fab, pr.fba, bw[0], bh[0])) return fail("motion candidates failed");
                 if (st.overlay && (!be->overlay(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, bw[0], bh[0], ovlC) ||
@@ -646,64 +644,44 @@ struct InterpEngine {
                 // in from the edges or the area's steadiness all spread the turn's motion over them, and the crosshair smeared
                 const size_t sfb = (size_t)bw[0] * bh[0] * 4;
                 if ((!stillA && !be->alloc(stillA, sfb)) || (!stillB && !be->alloc(stillB, sfb))) return fail("out of GPU memory");
-                if (!be->edgeFix(0, 0, P, W, H, pr.fab, stillA, bw[0], bh[0], 1, vp) || !be->edgeFix(0, 0, P, W, H, pr.fba, stillB, bw[0], bh[0], 1, vp)) return fail("motion cleanup failed");                         // the picture's edges: the motion just inside carried on (ic_edge_fix_block)
-                if (!edgeTmp && !be->alloc(edgeTmp, (size_t)bw[0] * bh[0] * 4)) return fail("out of GPU memory");
+                if (!be->copy(stillA, pr.fab, sfb) || !be->copy(stillB, pr.fba, sfb)) return fail("motion cleanup failed");
+                if ((!edgeTmp && !be->alloc(edgeTmp, sfb)) || (!edgeTmp2 && !be->alloc(edgeTmp2, sfb))) return fail("out of GPU memory");
                 const Fr& fa = frames.back();
                 vpFast = 0; vp[4] = vp[5] = 0; viewport();
                 pr.gx = (float)vp[4]; pr.gy = (float)vp[5];             // the picture's overall motion (for ic_cf_init where nothing matches)
-                // repeating textures first (ic_alias_fix_block): each field decided again with the other one's help. Both read
-                // the fields as they were: the forward one into the scratch, the backward one into the forward's old place is
-                // not possible, so: forward -> scratch, backward -> (a second scratch), then both copied back
+                // Every fix reads both fields as they were and writes new ones: they go back and forth between the pair's own buffers
+                // and the scratch pair (no copying in between), and end up in the pair's own
+                uint64_t cur[2] = {pr.fab, pr.fba}, alt[2] = {edgeTmp, edgeTmp2};
+                auto fix = [&](int mode, const int* va, const int* vb, uint64_t oa, uint64_t ob, bool pics = true) -> bool {
+                    const uint64_t a0 = pics ? lvl(fa, 0) : 0, b0 = pics ? lvl(f, 0) : 0;
+                    if (!be->edgeFix(a0, b0, P, W, H, cur[0], alt[0], bw[0], bh[0], mode, va, oa) || !be->edgeFix(b0, a0, P, W, H, cur[1], alt[1], bw[0], bh[0], mode, vb, ob)) return fail("motion cleanup failed");
+                    std::swap(cur[0], alt[0]); std::swap(cur[1], alt[1]); return true;
+                };
+                // repeating textures first (ic_alias_fix_block): each field decided again with the other one's help
                 if (!getenv("NOALIASFIX")) {
-                    if (!edgeTmp2 && !be->alloc(edgeTmp2, (size_t)bw[0] * bh[0] * 4)) return fail("out of GPU memory");
                     if (st.srcFps <= 150.0 && getenv("GLOBALSHIFT")) globalShift(fa, f);   // (off: on repeating ground it found far look-alikes - kept to try)   // the whole picture's real motion (big flicks)
                     const int vq[6] = {vp[0], vp[1], vp[2], vp[3], -vp[4], -vp[5]};
-                    if (st.srcFps <= IC_LOWFPS && !getenv("NOFBFILL") && (    // low frame rates: plain stretches first (ic_fb_fill_block)
-                        !be->edgeFix(0, 0, P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 3, vp, pr.fba) ||
-                        !be->edgeFix(0, 0, P, W, H, pr.fba, edgeTmp2, bw[0], bh[0], 3, vq, pr.fab) ||
-                        !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fab, bw[0], bh[0], 1, vp) || !be->edgeFix(0, 0, P, W, H, edgeTmp2, pr.fba, bw[0], bh[0], 1, vp))) return fail("motion cleanup failed");
-                    if (!be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 2, vp, pr.fba) ||
-                        !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, edgeTmp2, bw[0], bh[0], 2, vq, pr.fab) ||
-                        !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fab, bw[0], bh[0], 1, vp) || !be->edgeFix(0, 0, P, W, H, edgeTmp2, pr.fba, bw[0], bh[0], 1, vp)) return fail("motion cleanup failed");
+                    if (st.srcFps <= IC_LOWFPS && !getenv("NOFBFILL") && !fix(3, vp, vq, cur[1], cur[0], false)) return false;   // low frame rates: plain stretches first (ic_fb_fill_block)
+                    if (!fix(2, vp, vq, cur[1], cur[0])) return false;
                 }
                 // The coarse outer 10% band replaces individual blocks with a single
                 // interior translation. HQ already fits perspective and protects the HUD.
-                if (!(st.hq && camActive() && st.srcFps<=IC_LOWFPS) && !getenv("NOEDGECAM")) {                              // the screen's edges follow the camera (ic_edge_cam_block)
-                    if (!edgeTmp2 && !be->alloc(edgeTmp2, (size_t)bw[0] * bh[0] * 4)) return fail("out of GPU memory");
-                    if (!be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 4, vp) ||
-                        !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, edgeTmp2, bw[0], bh[0], 4, vp) ||
-                        !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fab, bw[0], bh[0], 1, vp) || !be->edgeFix(0, 0, P, W, H, edgeTmp2, pr.fba, bw[0], bh[0], 1, vp)) return fail("motion cleanup failed");
-                }
+                if (!(st.hq && camActive() && st.srcFps<=IC_LOWFPS) && !getenv("NOEDGECAM") && !fix(4, vp, vp, 0, 0)) return false;   // the screen's edges follow the camera (ic_edge_cam_block)
                 // steady over time (ic_temporal_block): against the previous pair's fields, when it's the pair just before
-                if (!getenv("NOTEMPORAL") && !pairs.empty() && pairs.back().p1 == pr.p0 && !pairs.back().cut && pairs.back().fab && pairs.back().fba) {
-                    if (!edgeTmp2 && !be->alloc(edgeTmp2, (size_t)bw[0] * bh[0] * 4)) return fail("out of GPU memory");
-                    const Pr& pv = pairs.back();
-                    if (!be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 6, vp, pv.fab) || !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fab, bw[0], bh[0], 1, vp) ||
-                        !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, edgeTmp2, bw[0], bh[0], 6, vp, pv.fba) || !be->edgeFix(0, 0, P, W, H, edgeTmp2, pr.fba, bw[0], bh[0], 1, vp)) return fail("motion check failed");
-                }
-                // small things moving on their own get their motion in both fields (ic_proj_fill_block): each field from the other's
-                // view. Both read the fields as they were (scratch, then copied back)
-                if (!getenv("NOPROJFILL")) {
-                    if (!edgeTmp2 && !be->alloc(edgeTmp2, (size_t)bw[0] * bh[0] * 4)) return fail("out of GPU memory");
-                    if (!be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 7, vp, pr.fba) ||
-                        !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, edgeTmp2, bw[0], bh[0], 7, vp, pr.fab) ||
-                        !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fab, bw[0], bh[0], 1, vp) || !be->edgeFix(0, 0, P, W, H, edgeTmp2, pr.fba, bw[0], bh[0], 1, vp)) return fail("motion check failed");
-                }
+                if (!getenv("NOTEMPORAL") && !pairs.empty() && pairs.back().p1 == pr.p0 && !pairs.back().cut && pairs.back().fab && pairs.back().fba &&
+                    !fix(6, vp, vp, pairs.back().fab, pairs.back().fba)) return false;
+                // small things moving on their own get their motion in both fields (ic_proj_fill_block): each field from the other's view
+                if (!getenv("NOPROJFILL") && !fix(7, vp, vp, cur[1], cur[0])) return false;
                 // "Never show blocks" (ic_box_smooth_block): how far, for this pair
                 pr.smk = smoothK();
                 if (pr.smk > 0.f) {
-                    if (!edgeTmp2 && !be->alloc(edgeTmp2, (size_t)bw[0] * bh[0] * 4)) return fail("out of GPU memory");
                     const int kv[6] = {(int)(pr.smk * 1000.f), 0, 0, 0, 0, 0};
-                    for (int pass = 0; pass < 2; pass++)                   // twice: a 9x9 block bell, no jumps left
-                        if (!be->edgeFix(0, 0, P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 5, kv) || !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fab, bw[0], bh[0], 1, vp) ||
-                            !be->edgeFix(0, 0, P, W, H, pr.fba, edgeTmp2, bw[0], bh[0], 5, kv) || !be->edgeFix(0, 0, P, W, H, edgeTmp2, pr.fba, bw[0], bh[0], 1, vp)) return fail("motion smoothing failed");
+                    for (int pass = 0; pass < 2; pass++) if (!fix(5, kv, kv, 0, 0, false)) return false;   // twice: a 9x9 block bell, no jumps left
                 }
-                if (!getenv("NOSTILLKEEP") && (
-                    !be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 10, vp, stillA) || !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fab, bw[0], bh[0], 1, vp) ||
-                    !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, edgeTmp, bw[0], bh[0], 10, vp, stillB) || !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fba, bw[0], bh[0], 1, vp))) return fail("motion cleanup failed");
-                if (!be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 0, vp) || !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fab, bw[0], bh[0], 1, vp) ||
-                    !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, edgeTmp, bw[0], bh[0], 0, vp) || !be->edgeFix(0, 0, P, W, H, edgeTmp, pr.fba, bw[0], bh[0], 1, vp) ||
-                    !be->tiles(pr.fab, pr.fba, bw[0], bh[0])) return fail("edge motion failed");
+                if (!getenv("NOSTILLKEEP") && !fix(10, vp, vp, stillA, stillB)) return false;
+                if (!fix(0, vp, vp, 0, 0)) return false;                   // the picture's edges: the motion just inside carried on (ic_edge_fix_block)
+                if (cur[0] != pr.fab && (!be->copy(pr.fab, cur[0], sfb) || !be->copy(pr.fba, cur[1], sfb))) return fail("motion cleanup failed");
+                if (!be->tiles(pr.fab, pr.fba, bw[0], bh[0])) return fail("edge motion failed");
             }
             if (getenv("FIELDDUMP") && !cut) {                         // (debugging: both fields of each pair to /tmp/fd_<p0>.bin)
                 size_t nb = (size_t)bw[0] * bh[0]; std::vector<short> fa2(nb * 2), fb2(nb * 2);
@@ -2095,6 +2073,7 @@ struct CpuBackend : ICBackend {
         return true;
     }
     bool upload(uint64_t dst, const void* src, size_t bytes) override { memcpy((void*)(uintptr_t)dst, src, bytes); return true; }
+    bool copy(uint64_t dst, uint64_t src, size_t bytes) override { memcpy((void*)(uintptr_t)dst, (const void*)(uintptr_t)src, bytes); return true; }
     bool occFill(uint64_t F, uint64_t G, uint64_t T, uint64_t TG, int bw, int bh, float sc) override {
         par(bh, [&](int by) { for (int bx = 0; bx < bw; bx++) ic_occ_fill_block((short*)(uintptr_t)F, (const short*)(uintptr_t)G, (const short*)(uintptr_t)T, (const short*)(uintptr_t)TG, bw, bh, bx, by, sc); });
         return true;

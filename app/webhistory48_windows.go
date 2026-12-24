@@ -4,11 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,15 +23,21 @@ type shot48 struct {
 }
 type webFeed48 struct {
 	sync.Mutex
-	frames  []shot48
-	pic     *Frame
-	failure error
-	raw     string
-	allow   bool
-	cancel  context.CancelFunc
-	done    chan struct{}
-	files   map[string]bool // a saved scene owns this image
-	owners  map[string]int  // 1.48: how many saved clips still use it (released once drawn into them)
+	frames        []shot48
+	pic           *Frame
+	failure       error
+	raw           string
+	allow         bool
+	cancel        context.CancelFunc
+	done          chan struct{}
+	files         map[string]bool // a saved scene owns this image
+	disk          sync.Mutex      // (taken before the feed's own) what's written: unsaved, stored
+	unsaved       []byte          // the picture showing, not in the history yet
+	stored        int
+	unsavedPremul bool
+	flush         func()
+	until         atomic.Int64   // the browser stays open until then (unix ns)
+	owners        map[string]int // 1.48: how many saved clips still use it (released once drawn into them)
 }
 
 var feeds48 sync.Map
@@ -39,6 +48,11 @@ func hexID48(id string, n int) bool {
 	return err == nil && len(id) == n
 }
 func newFeed48(raw string, e *Engine, allow bool) (string, error) {
+	return openFeed48(raw, e, allow, 20*time.Second) // (just added: opened at once, so a link that doesn't work says so)
+}
+
+// openFeed48: keep is how long its browser stays open with nothing showing or recording it
+func openFeed48(raw string, e *Engine, allow bool, keep time.Duration) (string, error) {
 	if !validURL48(raw) {
 		return "", errors.New("Enter an HTTP or HTTPS widget URL")
 	}
@@ -48,7 +62,8 @@ func newFeed48(raw string, e *Engine, allow bool) (string, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	id := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprint(time.Now().UnixNano()))))[:24]
 	f := &webFeed48{raw: raw, allow: allow, cancel: cancel, done: make(chan struct{}), files: map[string]bool{}}
-	feeds48.Store(id, f)
+	f.until.Store(time.Now().Add(keep).UnixNano())
+	ready := make(chan struct{})
 	go func() {
 		defer close(f.done)
 		defer cancel()
@@ -61,50 +76,88 @@ func newFeed48(raw string, e *Engine, allow bool) (string, error) {
 				e.wake()
 			}
 		}
-		save := func(b []byte) error {
-			t := now48()
-			seq++
-			pic, err := pngFrame48(b, seq)
-			if err != nil {
-				return err
+		// the history a clip's overlays are drawn from afterwards: only while there's something to record and the engine
+		// isn't drawing them into the frames itself (then nothing is hashed, written or kept)
+		store := func(b []byte, premul bool) error { // (f.disk held)
+			if premul {
+				pic, err := pngFrame48(b, 0, true)
+				if err == nil {
+					b, err = framePNG48(pic)
+				}
+				if err != nil {
+					return err
+				}
 			}
+			t := now48()
 			key := fmt.Sprintf("%x", sha256.Sum256(b))
 			f.Lock()
 			_, exists := f.files[key]
 			f.Unlock()
 			if !exists {
-				if seq == 1 {
-					if err = os.MkdirAll(dir, 0700); err != nil {
-						return err
-					}
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					return err
 				}
-				if err = os.WriteFile(filepath.Join(dir, key+".png"), b, 0600); err != nil {
+				if err := os.WriteFile(filepath.Join(dir, key+".png"), b, 0600); err != nil {
 					return err
 				}
 				used += int64(len(b))
 				sizes[key] = int64(len(b))
 			}
 			f.Lock()
+			defer f.Unlock()
 			if !exists {
 				f.files[key] = false
 			}
 			refs[key]++
 			f.frames = append(f.frames, shot48{t, key})
-			if seq%30 == 0 || used > 384<<20 {
+			if f.stored++; f.stored%30 == 0 || used > 384<<20 {
 				pruneFeed48(f, dir, t, &used, refs, sizes)
 			}
-			f.pic = pic
-			f.Unlock()
-			wake()
 			return nil
 		}
-		// 1.48: the browser runs while its frames can be recorded (the buffer or a recording on) or Clipper's window is
-		// open (adding, editing and seeing the overlay); minimized with nothing recording, it's closed entirely (no process,
-		// no memory) after a few seconds, and opened again the moment it's wanted
+		f.flush = func() { // recording began: the picture showing now is the history's first
+			f.disk.Lock()
+			defer f.disk.Unlock()
+			if b := f.unsaved; b != nil && keepsWeb48() && ctx.Err() == nil {
+				f.unsaved = nil
+				if err := store(b, f.unsavedPremul); err != nil {
+					f.unsaved = b // (tried again with the next picture, which reports it)
+				}
+			}
+		}
+		close(ready)
+		save := func(b []byte, premul bool) error {
+			seq++
+			pic, err := pngFrame48(b, seq, premul)
+			if err != nil {
+				return err
+			}
+			f.disk.Lock()
+			f.unsaved, f.unsavedPremul = b, premul
+			if keepsWeb48() {
+				f.unsaved = nil
+				err = store(b, premul)
+			}
+			f.disk.Unlock()
+			if err != nil {
+				return err
+			}
+			f.Lock()
+			first := f.pic == nil || f.pic.W != pic.W || f.pic.H != pic.H
+			f.pic = pic
+			f.Unlock()
+			if webShown48.Load() && (first || !(webNeeded48.Load() && ovEngine48.Load())) { // (the engine's picture has it already)
+				wake()
+			}
+			return nil
+		}
+		// The browser runs while its frames can be recorded (the buffer or a recording on) or the overlay is on the page the
+		// window shows; otherwise it's closed entirely (no process, no memory) after a few seconds, and opened again the
+		// moment it's wanted - its last picture stands in until the page is back
 		var err error
 		var retry time.Duration
 		for ctx.Err() == nil {
-			for !feedWanted48(e) {
+			for !f.wanted(e) {
 				select {
 				case <-ctx.Done():
 					return
@@ -120,7 +173,7 @@ func newFeed48(raw string, e *Engine, allow bool) (string, error) {
 						return
 					case <-time.After(250 * time.Millisecond):
 					}
-					if !feedWanted48(e) {
+					if !f.wanted(e) {
 						close(paused)
 						stopRun()
 						return
@@ -141,10 +194,11 @@ func newFeed48(raw string, e *Engine, allow bool) (string, error) {
 			stopRun()
 			select {
 			case <-paused: // (not wanted any more: closed, not failed)
-				f.Lock()
-				f.pic = nil
-				f.Unlock()
-				wake()
+				if e.hidden.Load() {
+					f.Lock()
+					f.pic = nil
+					f.Unlock()
+				}
 				continue
 			default:
 			}
@@ -172,26 +226,40 @@ func newFeed48(raw string, e *Engine, allow bool) (string, error) {
 		f.Unlock()
 		wake()
 	}()
+	<-ready
+	feeds48.Store(id, f)
 	return id, nil
 }
 
-// feedWanted48: capture can record the overlay, or Clipper's window is open (minimized for 5 s with nothing recording: not)
-// (1.48: it used to also need a live layer already showing this browser - a just-added link has none yet, so its
-// browser never started and the layer stayed on "Connecting to browser…")
-func feedWanted48(e *Engine) bool {
-	if webNeeded48.Load() || e == nil {
-		return true
-	}
-	if !e.hidden.Load() {
-		hiddenSince48.Store(0)
-		return true
-	}
+// wanted: capture can record the overlay, or it's on the page being shown (or was a moment ago; or the link was just added)
+func (f *webFeed48) wanted(e *Engine) bool {
 	now := time.Now().UnixNano()
-	hiddenSince48.CompareAndSwap(0, now)
-	return now-hiddenSince48.Load() < int64(5*time.Second)
+	if webNeeded48.Load() || e == nil || !e.hidden.Load() && webShown48.Load() {
+		f.until.Store(now + int64(20*time.Second))
+		return true
+	}
+	if e.hidden.Load() {
+		if t := now + int64(5*time.Second); f.until.Load() > t {
+			f.until.Store(t)
+		}
+	}
+	return now < f.until.Load()
 }
 
-var hiddenSince48 atomic.Int64
+// keepsWeb48: clips saved now get their overlays from the history
+func keepsWeb48() bool { return webNeeded48.Load() && !ovEngine48.Load() }
+
+// keepWeb48: call when that may have begun
+func keepWeb48() {
+	if keepsWeb48() {
+		feeds48.Range(func(_, v any) bool {
+			if f := v.(*webFeed48); f.flush != nil {
+				f.flush()
+			}
+			return true
+		})
+	}
+}
 
 // pruneFeed48 (1.48): frames older than any clip can reach, and the oldest ones past the disk budget, are let go of
 // (their images deleted unless a saved scene uses them) - the history used to only grow, and the overlay stopped for
@@ -212,6 +280,67 @@ func pruneFeed48(f *webFeed48, dir string, now float64, used *int64, refs map[st
 		cut++
 	}
 	f.frames = f.frames[cut:] // (the dropped front is freed when the slice next grows)
+}
+
+// sweepWeb48: overlay pictures that a Clipper which was closed the hard way left behind - every one that no saved clip's
+// layout uses. If any layout can't be read, nothing is touched.
+func sweepWeb48(age time.Duration) {
+	root := filepath.Join(sceneDir48(), "browser")
+	dirs, _ := os.ReadDir(root)
+	var old []string
+	for _, d := range dirs {
+		info, err := d.Info()
+		if _, live := feeds48.Load(d.Name()); err == nil && d.IsDir() && hexID48(d.Name(), 24) && !live && time.Since(info.ModTime()) > age {
+			old = append(old, d.Name())
+		}
+	}
+	if len(old) == 0 {
+		return
+	}
+	scenes, err := filepath.Glob(filepath.Join(sceneDir48(), "*.json"))
+	if err != nil {
+		return
+	}
+	used := map[string]bool{}
+	for _, name := range scenes {
+		if strings.HasPrefix(filepath.Base(name), "burn-") {
+			continue
+		}
+		b, err := os.ReadFile(name)
+		var sc scene48
+		if err != nil || json.Unmarshal(b, &sc) != nil {
+			return
+		}
+		for id, shots := range sc.Web {
+			for _, s := range shots {
+				used[id+"/"+s.File] = true
+			}
+		}
+	}
+	gone := 0
+	for _, id := range old {
+		f, err := os.Open(filepath.Join(root, id))
+		if err != nil {
+			continue
+		}
+		names, _ := f.Readdirnames(-1)
+		f.Close()
+		for _, n := range names {
+			key, png := strings.CutSuffix(n, ".png")
+			if !png || !hexID48(key, 64) || used[id+"/"+key] {
+				continue
+			}
+			if os.Remove(filepath.Join(root, id, n)) == nil {
+				if gone++; gone%50 == 0 {
+					time.Sleep(20 * time.Millisecond) // (in the background, a little at a time)
+				}
+			}
+		}
+		os.Remove(filepath.Join(root, id)) // (only when it's empty)
+	}
+	if gone > 0 {
+		log.Printf("%d leftover overlay pictures removed", gone)
+	}
 }
 func stopWeb48(id string) {
 	if v, ok := feeds48.Load(id); ok {
@@ -325,7 +454,7 @@ func (v *webPreview48) frame(path string, wake func()) (*Frame, bool) {
 				data, err := os.ReadFile(name)
 				var p *Frame
 				if err == nil {
-					p, _ = pngFrame48(data, seq)
+					p, _ = pngFrame48(data, seq, false)
 				}
 				v.Lock()
 				v.pic, v.loaded = p, name
@@ -345,6 +474,7 @@ func (v *webPreview48) frame(path string, wake func()) (*Frame, bool) {
 }
 func (s *sceneEditor) browserFrame(u *UI, id string) (*Frame, string) {
 	if s.target == "" {
+		u.shows488(4)
 		if v, ok := feeds48.Load(id); ok {
 			f := v.(*webFeed48)
 			f.Lock()

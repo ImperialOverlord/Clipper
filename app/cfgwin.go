@@ -2191,10 +2191,7 @@ func (a *appUI) cfgSeekPos(ed EdState) float64 {
 		if pos != w.phPos {
 			w.phPos, w.phT = pos, u.t
 		}
-		sp := 1.0
-		if ed.Q == 1 {
-			sp = .25
-		}
+		sp := a.clipSpeed()
 		pos = math.Min(w.phPos+(u.t-w.phT)*sp, math.Min(w.phPos+.1, ed.Dur))
 		u.busy = true
 	} else {

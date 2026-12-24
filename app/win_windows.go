@@ -39,6 +39,7 @@ var (
 	pSetForegroundWindow = user32.NewProc("SetForegroundWindow")
 	pGetClientRect       = user32.NewProc("GetClientRect")
 	pGetDC               = user32.NewProc("GetDC")
+	pGetDCEx             = user32.NewProc("GetDCEx")
 	pReleaseDC           = user32.NewProc("ReleaseDC")
 	pValidateRect        = user32.NewProc("ValidateRect")
 	pLoadCursorW         = user32.NewProc("LoadCursorW")
@@ -70,6 +71,7 @@ var (
 	pAllowSetFg         = user32.NewProc("AllowSetForegroundWindow")
 	pGetWindowPlacement = user32.NewProc("GetWindowPlacement")
 	pBitBlt             = gdi32.NewProc("BitBlt")
+	pGdiFlush           = gdi32.NewProc("GdiFlush")
 	pCreateCompatibleDC = gdi32.NewProc("CreateCompatibleDC")
 	pCreateDIBSection   = gdi32.NewProc("CreateDIBSection")
 	pSelectObject       = gdi32.NewProc("SelectObject")
@@ -120,8 +122,9 @@ type msgT struct {
 func u16(s string) *uint16 { p, _ := syscall.UTF16PtrFromString(s); return p }
 
 type win struct {
-	hidden             bool // minimized or in the tray
-	inFrame            bool // a frame is being drawn: anything that would start another (a resize) waits for it
+	pace               refresh488 // its monitor's refreshes (nextRefresh)
+	hidden             bool       // minimized or in the tray
+	inFrame            bool       // a frame is being drawn: anything that would start another (a resize) waits for it
 	hwnd               uintptr
 	ui                 *UI
 	dc, bmp, old       uintptr
@@ -407,7 +410,7 @@ func runWindow(u *UI, e *Engine) {
 			u.idleTrim488()
 		}
 		if u.ui.watch.display.visible {
-			if ok, _ := e.st.Up(); !ok || u.page != pageLibrary {
+			if ok, _ := e.st.Up(); !ok || u.page != pageLibrary && !(u.ui.watch.clips && u.page == pageClips) {
 				u.ui.watch.display.hide()
 			}
 		}
@@ -419,15 +422,28 @@ func runWindow(u *UI, e *Engine) {
 			// New video frames wake this loop. Avoid an additional DwmFlush after Present.
 			pMsgWaitForMultiple.Call(0, 0, 4, 0x04FF, 0x0004)
 		} else if u.busy || time.Since(u.lastInput) < 120*time.Millisecond { // (input wakes the loop at once anyway)
-			if r, _, _ := pDwmFlush.Call(); r != 0 {
-				pMsgWaitForMultiple.Call(0, 0, 1, 0x04FF, 0x0004)
-			}
+			w.nextRefresh()
 		} else if u.ambient { // only the recording light breathes: ~60 frames a second, still on the refresh
-			pMsgWaitForMultiple.Call(0, 0, 12, 0x04FF, 0x0004)
-			pDwmFlush.Call()
+			// (beside the screen view 15: each of its own is one more composition of the monitor, and it's a dot)
+			rest := uintptr(12)
+			if u.ui.scr.visible {
+				rest = 66
+			}
+			pMsgWaitForMultiple.Call(0, 0, rest, 0x04FF, 0x0004)
+			w.nextRefresh()
 		} else {
 			pMsgWaitForMultiple.Call(0, 0, min(quietWait, 250), 0x04FF, 0x0004) // QS_ALLINPUT, MWMO_INPUTAVAILABLE
 		}
+	}
+}
+
+// nextRefresh: until the window's own monitor refreshes. Windows' composition runs at the fastest monitor's rate: a window on a
+// slower one that drew at that pace gave it several frames for each it can show, and everything on both waited for it.
+func (w *win) nextRefresh() {
+	if mon, _, _ := pMonitorFromWindow.Call(w.hwnd, 2); monitorHz488(mon) < monitorHz488(primaryMonitor488())*.9 {
+		w.pace.wait(w.hwnd)
+	} else if r, _, _ := pDwmFlush.Call(); r != 0 {
+		pMsgWaitForMultiple.Call(0, 0, 1, 0x04FF, 0x0004)
 	}
 }
 
@@ -492,6 +508,8 @@ func (w *win) frame() {
 			pReleaseDC.Call(w.hwnd, dc)
 		}
 	}
+	w.ui.ui.watch.display.leaveNow()
+	w.ui.ui.scr.leaveNow()
 }
 
 func mods() uintptr {
@@ -547,6 +565,14 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		return 0
 	case 0x0011, 0x0016: // WM_QUERYENDSESSION, WM_ENDSESSION: Windows is shutting down - the tray icon goes
 		trayRemove(hwnd)
+		if msg == 0x0016 && wp != 0 { // (the engine finishes a recording first: it ends with this window)
+			for i := 0; i < 42; i++ {
+				if m := u.eng.st.Misc(); m.Rec == 0 && i > 3 && !strings.HasPrefix(m.Status, "Finishing the recording") {
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
 	case 0x0010: // WM_CLOSE: Clipper goes to the tray and keeps running (Exit in the tray's menu closes it)
 		if u.set.CloseExits {
 			quitApp(hwnd)
@@ -599,6 +625,8 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		if wp != 1 {
 			w.frame()
 		}
+	case 0x007E: // WM_DISPLAYCHANGE
+		displayChanged488()
 	case 0x0231: // WM_ENTERSIZEMOVE
 		u.resizing = true
 	case 0x0232: // WM_EXITSIZEMOVE

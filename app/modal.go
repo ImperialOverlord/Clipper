@@ -32,6 +32,39 @@ type modalTransition struct {
 	piece              glassPiece
 }
 
+// frozen488: the page under a full-window menu, as it was when the menu opened - plain, and with the menu's shade over it.
+// While the menu is up nothing behind it is laid out or drawn: the menu costs what it shows, whatever page it's over.
+type frozen488 struct {
+	pix, dim []byte
+	w, h     int
+}
+
+func (f *frozen488) on(u *UI) bool {
+	return f.w > 0 && f.w == u.W && f.h == u.H && u.tools.libraryEditor && !u.warming
+}
+func (f *frozen488) take(u *UI, shade float64) {
+	*f = frozen488{pix: f.pix, dim: f.dim}
+	n := u.W * u.H * 4
+	if u.back == nil || len(u.back.Pix) != n || u.pfx != nil || u.wipe != nil || u.intro != nil {
+		return // (nothing to show yet: the page is drawn under it as usual)
+	}
+	if cap(f.pix) < n {
+		f.pix, f.dim = make([]byte, n), make([]byte, n)
+	}
+	f.pix, f.dim = f.pix[:n], f.dim[:n]
+	copy(f.pix, u.back.Pix)
+	dimCopy(f.dim, f.pix, u.W, u.H, shade)
+	f.w, f.h = u.W, u.H
+}
+func (f *frozen488) drop() { *f = frozen488{} }
+func (f *frozen488) restore(c *mCanvas, r rect) {
+	x0, x1 := int(r.x)*4, min(int(r.x+r.w), f.w)*4
+	for y := int(r.y); y < min(int(r.y+r.h), f.h); y++ {
+		o := y * f.w * 4
+		copy(c.Pix[o+x0:o+x1], f.dim[o+x0:o+x1])
+	}
+}
+
 // In layout record the topmost panel. In paint take the background before
 // its shade is drawn. The modal's controls always run at normal size.
 func (u *UI) trackModal(key string, box rect, shade float64) {
@@ -44,7 +77,11 @@ func (u *UI) trackModal(key string, box rect, shade float64) {
 		return
 	}
 	if m.animating && !m.closing && m.current.key == key && m.under == nil {
-		m.under = append([]byte{}, u.back.Pix...)
+		if u.frozen.on(u) {
+			m.under = u.frozen.pix
+		} else {
+			m.under = append([]byte{}, u.back.Pix...)
+		}
 	}
 }
 

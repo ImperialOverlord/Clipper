@@ -37,19 +37,15 @@ type sceneEditor struct {
 	scene48
 	cached    map[string]*webPreview48
 	addingWeb bool
-	panel     bool      // 1.48: the Layers list (a switch per overlay) is open
-	anim      bool      // it's unrolling or rolling up (the view below is resized every frame then)
-	editWeb   int       // the browser layer whose address is being changed (-1 none)
-	liveAt    time.Time // 1.48: the last live picture of the screen view (desktop)
-	called    time.Time // 1.48: the view last asked (over a second ago: it was hidden)
+	panel     bool // 1.48: the Layers list (a switch per overlay) is open
+	anim      bool // it's unrolling or rolling up (the view below is resized every frame then)
+	editWeb   int  // the browser layer whose address is being changed (-1 none)
 	address   string
 	target    string
 	loaded    bool
 	selected  int
 	dx, dy    float64
 	dirty     bool
-	frame     *Frame
-	last      time.Time
 	clock     float64
 	dec       map[string]*decoder48
 }

@@ -74,6 +74,19 @@ struct SincResampler {
 };
 
 enum { AC_F32 = 0, AC_S16 = 1, AC_S24 = 2, AC_S32 = 3 };
+// The loudest sample of a device packet, 0..1 (for level meters)
+static inline double meterPeak(const uint8_t* p, size_t n, int fmt) {
+    double k = 0;
+    for (size_t i = 0; i < n; i++) {
+        double v = 0;
+        if (fmt == AC_F32) { float f; memcpy(&f, p + i * 4, 4); v = std::isfinite(f) ? f : 0; }
+        else if (fmt == AC_S16) { int16_t s; memcpy(&s, p + i * 2, 2); v = s / 32768.0; }
+        else if (fmt == AC_S24) { v = (double)(int32_t)((uint32_t)p[i * 3] << 8 | (uint32_t)p[i * 3 + 1] << 16 | (uint32_t)p[i * 3 + 2] << 24) / 2147483648.0; }
+        else { int32_t s; memcpy(&s, p + i * 4, 4); v = s / 2147483648.0; }
+        k = std::max(k, std::fabs(v));
+    }
+    return k;
+}
 struct AudioConverter {
     int inRate = 48000, inCh = 2, fmt = AC_F32, outRate = 48000, outCh = 2;
     bool resample = false;

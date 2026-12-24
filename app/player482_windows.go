@@ -228,13 +228,12 @@ func (p *watchRun482) decode(ctx context.Context, path string, at float64, mute,
 	// 1.48: always Windows' default output (it followed the device a track was recorded from: a clip recorded from your
 	// headphones played on them even with the speakers as the default)
 	dev := uint32(0xffffffff) // WAVE_MAPPER
-	var clock0 atomic.Int64   // the picture's clock (1.48): audio that opens late skips to it instead of holding the picture
 	play := func(ctx context.Context, in io.Reader, start chan<- time.Time) error {
-		return playPCMDev482(ctx, &catchUp488{src: in, clock: &clock0}, start, dev)
+		return playPCMDev482(ctx, &stretch488{src: in, clk: p.clk, at: at}, start, dev) // (follows the picture's clock, at any speed)
 	}
 	p.mu.Lock()
 	p.duration = dur
-	p.fps = meta.fps
+	p.fps, p.variable = meta.fps, meta.variable
 	if p.levels == nil || len(p.levels.gain) != tracks {
 		p.levels = newLevels483(meta.names)
 		p.levels.muted.Store(p.initialMute)
@@ -250,6 +249,7 @@ func (p *watchRun482) decode(ctx context.Context, path string, at float64, mute,
 
 			ready := make(chan time.Time, 1)
 			audioDone = make(chan struct{})
+			p.clk.start(clock, at)
 			go func() {
 				defer close(audioDone)
 				if audioWatch482(audioCtx, path, at, tracks, ready, play, l) != nil && audioCtx.Err() == nil {
@@ -260,7 +260,6 @@ func (p *watchRun482) decode(ctx context.Context, path string, at float64, mute,
 				}
 			}()
 			// (the picture starts now; the sound joins it as soon as its device is open, at the same point)
-			clock0.Store(clock.UnixNano())
 			go func() {
 				select {
 				case <-ready:
@@ -276,9 +275,16 @@ func (p *watchRun482) decode(ctx context.Context, path string, at float64, mute,
 		}
 		return clock
 	}
-	frames, e := p.video483(ctx, path, at, w, h, meta.fps, true, still, begin, wake)
+	p.clk.mu.Lock()
+	div := divide488(meta.fps, p.clk.speed)
+	p.clk.mu.Unlock()
+	p.mu.Lock()
+	p.div = div
+	p.mu.Unlock()
+	fps := meta.fps / float64(div)
+	frames, e := p.video483(ctx, path, at, w, h, fps, true, still, begin, wake)
 	if frames == 0 && ctx.Err() == nil {
-		frames, e = p.video483(ctx, path, at, w, h, meta.fps, false, still, begin, wake)
+		frames, e = p.video483(ctx, path, at, w, h, fps, false, still, begin, wake)
 	}
 	if ctx.Err() == nil && (e != nil || frames == 0) {
 		issue = "Playback interrupted or file unavailable"

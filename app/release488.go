@@ -1,0 +1,30 @@
+package main
+
+import "regexp"
+
+const appVersion = "1.49" // (the same as in app.rc)
+
+var versionIn = regexp.MustCompile(`(\d+)\.(\d+(?:\.\d+)*)`)
+
+// olderRelease: the release's name has a version, and it comes before own. What follows the first dot reads as decimals,
+// with further dots only marking places: 1.48 < 1.48.1 = 1.481 < 1.482 < 1.49.
+func olderRelease(name, own string) bool {
+	parts := func(s string) (major int, rest string, ok bool) {
+		m := versionIn.FindStringSubmatch(s)
+		if m == nil {
+			return 0, "", false
+		}
+		for _, c := range m[2] {
+			if c != '.' {
+				rest += string(c)
+			}
+		}
+		for _, c := range m[1] {
+			major = major*10 + int(c-'0')
+		}
+		return major, rest, true
+	}
+	a, ar, ok := parts(name)
+	b, br, ok2 := parts(own)
+	return ok && ok2 && (a < b || a == b && ar < br)
+}

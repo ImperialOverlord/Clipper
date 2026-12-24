@@ -29,9 +29,9 @@ func TestBrowserTransparency48(t *testing.T) {
 		red, blue := false, false
 		done := errors.New("done")
 		var calls int
-		err := runBrowser483(ctx, srv.URL, false, func(b []byte) error {
+		err := runBrowser483(ctx, srv.URL, false, func(b []byte, premul bool) error {
 			calls++
-			p, e := pngFrame48(b, 1)
+			p, e := pngFrame48(b, 1, premul)
 			if e != nil {
 				return e
 			}

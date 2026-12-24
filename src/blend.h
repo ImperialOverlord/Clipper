@@ -614,7 +614,7 @@ static inline int bl_mbps(const std::string& v) {                      // "300M"
     return (int)std::lround(x / 1e6);
 }
 static inline BlurSettings parseBlurConfig(const std::string& text) {
-    BlurSettings s; std::string boundStr;
+    BlurSettings s; std::string boundStr; double advStd = 1.0, advMean = 2.0;
     size_t pos = 0;
     while (pos < text.size()) {
         size_t e = text.find('\n', pos); if (e == std::string::npos) e = text.size();
@@ -627,8 +627,8 @@ static inline BlurSettings parseBlurConfig(const std::string& text) {
         else if (k == "blur output fps") s.outFps = std::max(1, (int)bl_num(v, 60));
         else if (k == "blur weighting") s.weighting = bl_lower(v);
         else if (k == "blur gamma") s.gamma = bl_num(v, 1);
-        else if (k == "blur weighting gaussian std dev") s.gStd = bl_num(v, 1);
-        else if (k == "blur weighting gaussian mean") s.gMean = bl_num(v, 2);
+        else if (k == "blur weighting gaussian std dev") advStd = bl_num(v, 1);
+        else if (k == "blur weighting gaussian mean") advMean = bl_num(v, 2);
         else if (k == "blur weighting gaussian bound" || k == "blur weighting bound") boundStr = v;
         else if (k == "blur weighting triangle reverse") s.triangleReverse = bl_bool(v);
         else if (k == "filters") s.filters = bl_bool(v);
@@ -674,6 +674,10 @@ static inline BlurSettings parseBlurConfig(const std::string& text) {
             }
         }
     }
+    // Blur reads the gaussian's std dev, mean and bound only with "advanced: true" (config_blur.cpp); otherwise 1, 2, [0,2]
+    // whatever the file says - a config with leftover advanced values gave other weights here than in Blur
+    if (!s.advanced) boundStr.clear();
+    else { s.gStd = advStd; s.gMean = advMean; }
     if (!boundStr.empty()) {                                           // "[0,2]"
         std::string b = boundStr; for (auto& ch : b) if (ch == '[' || ch == ']' || ch == ',') ch = ' ';
         char* e = nullptr; double x0 = strtod(b.c_str(), &e); double x1 = strtod(e, nullptr); s.gB0 = x0; s.gB1 = x1;
@@ -873,6 +877,11 @@ static inline bool cudaUsable() {
 #define CLIPPER_HIPFB 1
 __asm__(".section .rdata,\"dr\"\n.balign 16\n.globl kHipFb\nkHipFb:\n.incbin \"kernels.hipfb\"\n.globl kHipFbEnd\nkHipFbEnd:\n.byte 0\n.text\n");
 extern "C" const unsigned char kHipFb[], kHipFbEnd[];
+// The kernels ready-made for each NVIDIA generation (gen_ptx.py): nothing to compile on the user's PC
+#define CLIPPER_CUBIN 1
+#define CUBIN(n) __asm__(".section .rdata,\"dr\"\n.balign 64\n.globl kCubin" #n "\nkCubin" #n ":\n.incbin \"kernels_sm" #n ".cubin\"\n.byte 0\n.text\n"); extern "C" const unsigned char kCubin##n[];
+CUBIN(61) CUBIN(75) CUBIN(86) CUBIN(89) CUBIN(120)
+#undef CUBIN
 #endif
 struct HipRt {
     HMODULE dll = nullptr; bool ok = false; int dev = 0; std::string name; size_t mem = 0; std::string why;   // why: not usable (for the summary)
@@ -896,13 +905,13 @@ static HipRt& hipRt() {
         CudaFunctions& c = R.fn;
 #define HIPF(m, n) c.m = (decltype(c.m))f(n)
         HIPF(cuMemAlloc, "hipMalloc"); HIPF(cuMemFree, "hipFree"); HIPF(cuMemsetD8Async, "hipMemsetD8Async");
-        HIPF(cuMemcpyDtoHAsync, "hipMemcpyDtoHAsync"); HIPF(cuMemcpyHtoDAsync, "hipMemcpyHtoDAsync");
+        HIPF(cuMemcpyDtoDAsync, "hipMemcpyDtoDAsync"); HIPF(cuMemcpyDtoHAsync, "hipMemcpyDtoHAsync"); HIPF(cuMemcpyHtoDAsync, "hipMemcpyHtoDAsync");
         HIPF(cuModuleLoadData, "hipModuleLoadData"); HIPF(cuModuleGetFunction, "hipModuleGetFunction"); HIPF(cuModuleGetGlobal, "hipModuleGetGlobal"); HIPF(cuModuleUnload, "hipModuleUnload");
         HIPF(cuStreamCreate, "hipStreamCreateWithFlags"); HIPF(cuStreamDestroy, "hipStreamDestroy"); HIPF(cuStreamSynchronize, "hipStreamSynchronize");
         HIPF(cuEventCreate, "hipEventCreateWithFlags"); HIPF(cuEventDestroy, "hipEventDestroy"); HIPF(cuEventRecord, "hipEventRecord");
         HIPF(cuEventSynchronize, "hipEventSynchronize"); HIPF(cuEventQuery, "hipEventQuery"); HIPF(cuLaunchKernel, "hipModuleLaunchKernel");
 #undef HIPF
-        if (!init || !count || !get || !R.setDev || !c.cuMemAlloc || !c.cuMemFree || !c.cuMemsetD8Async || !c.cuMemcpyDtoHAsync || !c.cuMemcpyHtoDAsync || !c.cuModuleLoadData
+        if (!init || !count || !get || !R.setDev || !c.cuMemAlloc || !c.cuMemFree || !c.cuMemsetD8Async || !c.cuMemcpyDtoDAsync || !c.cuMemcpyDtoHAsync || !c.cuMemcpyHtoDAsync || !c.cuModuleLoadData
             || !c.cuModuleGetFunction || !c.cuModuleGetGlobal || !c.cuModuleUnload || !c.cuStreamCreate || !c.cuStreamDestroy || !c.cuStreamSynchronize || !c.cuEventCreate
             || !c.cuEventDestroy || !c.cuEventRecord || !c.cuEventSynchronize || !c.cuEventQuery || !c.cuLaunchKernel) { R.why = "the AMD HIP runtime is incomplete (update the AMD driver)"; return; }
         int n = 0;
@@ -1044,7 +1053,31 @@ static inline std::vector<uint8_t> av1_build_av1c(const uint8_t* p, size_t n) {
 struct BlendTimes { double gpu = 0, enc = 0, total = 0; };
 struct ScopedTime { double& d; std::chrono::steady_clock::time_point s = std::chrono::steady_clock::now();
                     ~ScopedTime() { d += std::chrono::duration<double>(std::chrono::steady_clock::now() - s).count(); } };
+// The kernels on this NVIDIA GPU: the ready-made code for its generation, or - a GPU there's none for, or a driver that won't take
+// it - compiled from PTX by the driver (up to a minute the first time; it keeps the result).
+// (null: none for this one)
+static inline const unsigned char* readyKernels(CudaFunctions* cu) {
+#ifdef CLIPPER_CUBIN
+    CUdevice dev = 0; int major = 0, minor = 0;
+    if (!getenv("CLIPPER_PTX") && cu->cuDeviceGetAttribute && cu->cuDeviceGet(&dev, 0) == CUDA_SUCCESS &&
+        cu->cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev) == CUDA_SUCCESS && cu->cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev) == CUDA_SUCCESS) {
+        const int sm = major * 10 + minor;              // (code for x.y runs on every x.z with z >= y)
+        const unsigned char* k = sm == 61 ? kCubin61 : sm == 75 ? kCubin75 : sm == 89 ? kCubin89 : major == 8 && sm >= 86 && sm != 87 ? kCubin86 : sm == 120 ? kCubin120 : nullptr;
+        return k;
+    }
+#endif
+    return nullptr;
+}
+static inline CUresult loadKernels(CudaFunctions* cu, CUmodule* mod) {
+    if (const unsigned char* k = readyKernels(cu)) { if (cu->cuModuleLoadData(mod, k) == CUDA_SUCCESS && *mod) return CUDA_SUCCESS; *mod = nullptr; }
+    return cu->cuModuleLoadData(mod, kKernelsPtx);
+}
+// The two big blending kernels exist twice: as compiled, and held to fewer registers (more of the picture in flight at once, more
+// memory traffic). Which is faster depends on the GPU, so the first launches take turns, timed, and the faster one stays.
+struct KernelRace { int pick = -1, turn = 0, n[2] = {}; double ms[2] = {}; };
+inline KernelRace g_kernelRace[2];                       // (for as long as Clipper runs: every later blur starts decided)
 struct CudaBackend : ICBackend {
+    CUfunction fRace[2][2] = {};                         // [k_synth_fast, k_synth][as compiled, fewer registers]
     CudaFunctions* cu = nullptr; CUmodule mod = nullptr; CUdeviceptr sharpPtr = 0; int sharpSet = -1;   // ic_g_sharp in the module
     CUfunction fDown = nullptr, fMe = nullptr, fMed = nullptr, fSynth = nullptr, fFinal = nullptr, fDiff = nullptr, fBg = nullptr, fTiles = nullptr, fOccFill = nullptr, fDragSad = nullptr, fDragMask = nullptr, fWideClean = nullptr, fDragExt = nullptr, fCamFix = nullptr, fBlkTex = nullptr, fConf = nullptr, fSmooth = nullptr, fRefine = nullptr, fOvlC = nullptr, fOvlM = nullptr, fOvlF = nullptr, fOvlX = nullptr, fOvlFill = nullptr, fOvlCommit = nullptr, fOvlMerge = nullptr, fOvlDil = nullptr, fOvlMerge2 = nullptr, fBox = nullptr, fSynthF = nullptr, fOvlSelf = nullptr, fOvlScat = nullptr, fOvlBlk = nullptr, fBox2 = nullptr, fOvlLink = nullptr, fOvlScat3 = nullptr, fOvlBlk3 = nullptr, fOvlSharp = nullptr, fEdge = nullptr;
     CUdeviceptr diffBuf = 0; size_t diffCap = 0; std::vector<unsigned> diffHost;
@@ -1057,10 +1090,10 @@ struct CudaBackend : ICBackend {
     bool load(CudaFunctions* c, bool hip = false) {
         cu = c; amd = hip;
 #ifdef CLIPPER_HIPFB
-        CUresult r = cu->cuModuleLoadData(&mod, hip ? (const void*)kHipFb : (const void*)kKernelsPtx);
+        CUresult r = hip ? cu->cuModuleLoadData(&mod, (const void*)kHipFb) : loadKernels(cu, &mod);
 #else
         if (hip) { err = "this build has no AMD GPU kernels (built with MSVC: use build.sh)"; return false; }
-        CUresult r = cu->cuModuleLoadData(&mod, kKernelsPtx);
+        CUresult r = loadKernels(cu, &mod);
 #endif
         if (r != CUDA_SUCCESS) { err = hip ? "the GPU kernels don't load on this Radeon (error " + std::to_string((int)r) + ": an older generation, or update the AMD driver)"
                                            : "GPU kernels failed to load (error " + std::to_string((int)r) + ") - update your NVIDIA driver"; return false; }
@@ -1073,6 +1106,7 @@ struct CudaBackend : ICBackend {
             allocHost = (PAllocHost)(void*)GetProcAddress(nm, "cuMemAllocHost_v2"); freeHost = (PFreeHost)(void*)GetProcAddress(nm, "cuMemFreeHost"); }
         if (!get(fDown, "k_down") || !get(fMe, "k_me") || !get(fMed, "k_median") || !get(fSynth, "k_synth") || !get(fFinal, "k_final") || !get(fDiff, "k_rowdiff") || !get(fBg, "k_bg") || !get(fTiles, "k_tiles") || !get(fOccFill, "k_occfill") || !get(fDragSad, "k_drag_sad") || !get(fDragMask, "k_drag_mask") || !get(fWideClean, "k_wide_clean") || !get(fDragExt, "k_drag_ext") || !get(fCamFix, "k_cam_fix") || !get(fBlkTex, "k_blk_tex") || !get(fConf, "k_conf") || !get(fSmooth, "k_smooth") || !get(fRefine, "k_refine") || !get(fOvlC, "k_ovl_count") || !get(fOvlM, "k_ovl_mask") || !get(fOvlF, "k_ovl_flag") || !get(fOvlX, "k_ovl_ctx") || !get(fOvlFill, "k_ovl_fill") || !get(fOvlCommit, "k_ovl_commit") || !get(fOvlMerge, "k_ovl_merge") || !get(fOvlDil, "k_ovl_dil") || !get(fOvlMerge2, "k_ovl_merge2") || !get(fBox, "k_box") || !get(fSynthF, "k_synth_fast") || !get(fOvlSelf, "k_ovl_self") || !get(fOvlScat, "k_ovl_scatter") || !get(fOvlBlk, "k_ovl_blkdil") || !get(fBox2, "k_box2") || !get(fOvlLink, "k_ovl_link") || !get(fOvlScat3, "k_ovl_scatter3") || !get(fOvlBlk3, "k_ovl_blkdil3") || !get(fOvlSharp, "k_ovl_sharp") || !get(fEdge, "k_edge_fix")) { err = "GPU kernels missing"; return false; }
         { size_t sz = 0; if (cu->cuModuleGetGlobal(&sharpPtr, &sz, mod, "ic_g_sharp") != CUDA_SUCCESS || sz != sizeof(int)) sharpPtr = 0; }   // sharp detail switch (0 at load)
+        if (!hip && evEl && get(fRace[0][1], "k_synth_fast_lo") && get(fRace[1][1], "k_synth_lo")) { fRace[0][0] = fSynthF; fRace[1][0] = fSynth; }
         return true;
     }
     CUstream side = nullptr;                             // decoder input + dedup check: doesn't wait for the blending queue
@@ -1080,13 +1114,18 @@ struct CudaBackend : ICBackend {
     ~CudaBackend() { harvest(true); for (auto e : fEv) if (e) { cu->cuEventSynchronize(e); cu->cuEventDestroy(e); } for (auto h : fHost) if (h && freeHost) freeHost(h); for (auto e : evPool) cu->cuEventDestroy(e); if (statEv) cu->cuEventDestroy(statEv); if (statHost && freeHost) freeHost(statHost); if (side) cu->cuStreamDestroy(side); if (slRing) cu->cuMemFree(slRing); if (doneBuf) cu->cuMemFree(doneBuf); if (diffBuf) cu->cuMemFree(diffBuf); if (mod) cu->cuModuleUnload(mod); }
     // GPU time per stage (timed with GPU events around each launch, collected as they complete: no waiting), shown after a blend
     typedef CUresult (CUDAAPI* PEvEl)(float*, CUevent, CUevent); PEvEl evEl = nullptr;
-    struct TEv { CUevent a, b; int cat; }; std::deque<TEv> tq; double stage[8] = {}; std::vector<CUevent> evPool;
+    struct TEv { CUevent a, b; int cat, race; double k; }; unsigned tick = 1; std::deque<TEv> tq; double stage[8] = {}; std::vector<CUevent> evPool;
     CUevent getEv() { if (!evPool.empty()) { CUevent e = evPool.back(); evPool.pop_back(); return e; } CUevent e = nullptr; return cu->cuEventCreate(&e, 0) == CUDA_SUCCESS ? e : nullptr; }
     void harvest(bool all) {
         while (!tq.empty()) {
             TEv& t = tq.front();
             if (all) cu->cuEventSynchronize(t.b); else if (cu->cuEventQuery(t.b) != CUDA_SUCCESS) break;
-            float ms = 0; if (evEl && evEl(&ms, t.a, t.b) == CUDA_SUCCESS) stage[t.cat] += ms * 0.001;
+            float ms = 0;
+            if (evEl && evEl(&ms, t.a, t.b) == CUDA_SUCCESS) {
+                stage[t.cat] += ms * 0.001 * t.k;
+                if (t.race >= 0) { KernelRace& r = g_kernelRace[t.race >> 1]; if (r.pick < 0) { r.n[t.race & 1]++; r.ms[t.race & 1] += ms;
+                    if (r.n[0] >= 32 && r.n[1] >= 32) r.pick = r.ms[1] / r.n[1] < r.ms[0] / r.n[0]; } }
+            }
             evPool.push_back(t.a); evPool.push_back(t.b); tq.pop_front();       // reused (creating events per launch costs CPU time)
         }
     }
@@ -1103,9 +1142,16 @@ struct CudaBackend : ICBackend {
     bool launch(CUfunction f, int nx, int ny, void** args) {
         unsigned gx = (unsigned)((nx + 15) / 16), gy = (unsigned)((ny + 15) / 16);
         CUevent e0 = nullptr, e1 = nullptr;
-        if (evEl) { if (tq.size() > 64) harvest(false); e0 = getEv(); if (e0) cu->cuEventRecord(e0, 0); }
+        // one launch in eight is timed (picked at random, so every kind gets its share), the race's all: two events round every launch
+        // kept the CPU busy and held the GPU back between kernels
+        int race = -1; const int cat = catOf(f);
+        for (int k = 0; k < 2; k++) if (fRace[k][1] && f == fRace[k][0]) { KernelRace& r = g_kernelRace[k];
+            if (r.pick >= 0) f = fRace[k][r.pick];
+            else { const int t = r.turn++ & 3, w = t == 1 || t == 2; f = fRace[k][w]; if (r.turn > 8) race = 2 * k + w; } }   // (A B B A: neither always goes first)
+        tick = tick * 1664525u + 1013904223u; const bool timed = race >= 0 || (tick >> 29) == 0;
+        if (evEl && timed) { if (tq.size() > 64) harvest(false); e0 = getEv(); if (e0) cu->cuEventRecord(e0, 0); }
         bool ok = cu->cuLaunchKernel(f, gx ? gx : 1, gy ? gy : 1, 1, 16, 16, 1, 0, 0, args, nullptr) == CUDA_SUCCESS;
-        if (e0) { e1 = getEv(); if (e1) { cu->cuEventRecord(e1, 0); tq.push_back({e0, e1, catOf(f)}); } else evPool.push_back(e0); }
+        if (e0) { e1 = getEv(); if (e1) { cu->cuEventRecord(e1, 0); tq.push_back({e0, e1, cat, race, race >= 0 ? 1. : 8.}); } else evPool.push_back(e0); }
         return ok;
     }
     bool alloc(uint64_t& h, size_t bytes) override {
@@ -1118,6 +1164,7 @@ struct CudaBackend : ICBackend {
         return true;
     }
     void release(uint64_t h) override { if (h) cu->cuMemFree((CUdeviceptr)h); }
+    bool copy(uint64_t dst, uint64_t src, size_t bytes) override { return cu->cuMemcpyDtoDAsync((CUdeviceptr)dst, (CUdeviceptr)src, bytes, 0) == CUDA_SUCCESS; }
     bool zero(uint64_t h, size_t bytes) override { return cu->cuMemsetD8Async((CUdeviceptr)h, 0, bytes, 0) == CUDA_SUCCESS; }
     // field readback for frame timing: pinned host slots, copied on the main queue right after the field, read when needed
     std::vector<uint8_t*> fHost; std::vector<CUevent> fEv; std::vector<size_t> fSize;
@@ -1556,8 +1603,8 @@ inline void gpuPrewarm() {
     CudaFunctions* cu = nullptr;
     if (cuda_load_functions(&cu, nullptr) < 0) return;
     CUdevice dev = 0; CUcontext ctx = nullptr;
-    if (cu->cuInit(0) == CUDA_SUCCESS && cu->cuDeviceGet(&dev, 0) == CUDA_SUCCESS && cu->cuCtxCreate(&ctx, 0x04, dev) == CUDA_SUCCESS) {
-        { CUmodule mod = nullptr; if (cu->cuModuleLoadData(&mod, kKernelsPtx) == CUDA_SUCCESS && mod) cu->cuModuleUnload(mod); }
+    if (cu->cuInit(0) == CUDA_SUCCESS && cu->cuDeviceGet(&dev, 0) == CUDA_SUCCESS && !readyKernels(cu) /* (nothing to compile) */ && cu->cuCtxCreate(&ctx, 0x04, dev) == CUDA_SUCCESS) {
+        { CUmodule mod = nullptr; if (loadKernels(cu, &mod) == CUDA_SUCCESS && mod) cu->cuModuleUnload(mod); }
         cu->cuCtxDestroy(ctx);
     }
     cuda_free_functions(&cu);
@@ -2174,7 +2221,7 @@ struct BlendRun {
         if (cu->cuInit(0) != CUDA_SUCCESS || cu->cuDeviceGet(&dev, 0) != CUDA_SUCCESS) { err = L"No CUDA device."; return false; }
         if (cu->cuCtxCreate(&ctx, 0x04 /*CU_CTX_SCHED_BLOCKING_SYNC: no busy-waiting*/, dev) != CUDA_SUCCESS) { err = L"CUDA context failed."; return false; }
         cb.reset(new CudaBackend());
-        if (g_blendNote) g_blendNote(L"Preparing the GPU blur (the first blur after an update has the driver build it for your GPU - up to a minute, once)...");
+        if (g_blendNote) g_blendNote(L"Preparing the GPU blur (on some GPUs the driver builds it the first time - up to a minute, once)...");
         if (!cb->load(cu)) { err = std::wstring(cb->err.begin(), cb->err.end()); return false; }
         }
         // auto config: blur amount, interpolation, dedup from the clip (AutoAnalysis); the rest of the config as it is

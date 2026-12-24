@@ -19,8 +19,7 @@ type Frame struct {
 	SH   int
 	Pix  []byte // BGRA
 	// 1.48: the picture is in the engine's shared texture (its handle), not in Pix
-	Shared uint32
-	T      int64 // (shared) when the engine made it: QPC ticks
+	T int64 // (shared) when the engine made it: QPC ticks
 }
 
 type Engine struct {
@@ -33,15 +32,15 @@ type Engine struct {
 	wake           func() // nudges the UI loop (a new state or picture)
 	fmu            sync.Mutex
 	frames         [3]*Frame
-	want           [3]atomic.Uint64      // target view size per slot (w<<32 | h)
-	raw2           atomic.Pointer[Frame] // 1.48: the screen view's newest NV12 picture, unscaled (Show screen on the GPU)
-	rawOn          atomic.Bool
-	rawBuf         [3][]byte
-	bgBuf          [3][]byte // 1.48: the screen view's finished pixels (three in turn)
+	want           [3]atomic.Uint64 // target view size per slot (w<<32 | h)
+	bgBuf          [3][]byte        // the screen view's pictures for the window's own drawing (three in turn)
 	bgN            int
-	rawN           int
-	reconvert      atomic.Bool // 1.48: the pictures were let go on a page switch: convert the newest again when asked
+	bgMu           sync.Mutex
+	ringFloor      atomic.Uint32 // pictures up to this one are from before the view was opened
+	surface        atomic.Bool   // the screen view is on its own surface: the window needs none of its pictures
+	reconvert      atomic.Bool   // 1.48: the pictures were let go on a page switch: convert the newest again when asked
 	quit           atomic.Bool
+	resumeRec      atomic.Bool // the engine stopped while recording: it goes on recording once it's back
 	sendErrorUntil atomic.Int64
 	// platform: the shared memory reader (engine_windows.go) or a stand-in (engine_other.go)
 	plat      enginePlat
@@ -104,17 +103,6 @@ func (e *Engine) Frame(slot, w, h int) *Frame {
 	return e.frames[slot]
 }
 
-// dropScreen488 (1.48): the live view's last CPU picture is out of date - the GPU is drawing the newer ones. It was drawn
-// whenever the GPU view stepped aside for a moment (a page's entrance, a popup over it, the Layers list moving): the
-// preview flicked back to an old picture, at the size that one had.
-func (e *Engine) dropScreen488() {
-	e.fmu.Lock()
-	if e.frames[2] != nil {
-		e.frames[2] = nil
-	}
-	e.fmu.Unlock()
-}
-
 // releaseFrames lets go of every converted picture and every view's request (a page switch: the new page asks again
 // for what it shows; the engine's own copy stays, so nothing has to be decoded again)
 func (e *Engine) releaseFrames() {
@@ -166,14 +154,14 @@ func scaleNV12(px []byte, sw, sh, tw, th int, seq uint32) *Frame {
 				r0 := clampI(int(fy), 0, sh-2)
 				ty := int32(min(max(fy-float64(r0), 0), 1) * 256)
 				a, b := yP[r0*sw:], yP[(r0+1)*sw:]
-				cr := uvP[((r0+int(ty>>7))/2)*sw:]
+				cr := uvP[(min(r0+int(ty>>7), sh-1)/2)*sw:]
 				o := y * dw * 4
 				for x := 0; x < dw; x++ {
 					x0, t := xs[x], xf[x]
 					l0 := int32(a[x0])*(256-t) + int32(a[x0+1])*t
 					l1 := int32(b[x0])*(256-t) + int32(b[x0+1])*t
 					Y := float32(((l0*(256-ty)+l1*ty)>>16)-16) * 1.164
-					ci := int(x0+t>>7) &^ 1
+					ci := min(int(x0+t>>7), sw-2) &^ 1 // (never into the next row)
 					U, V := float32(cr[ci])-128, float32(cr[ci+1])-128
 					out[o+2] = clamp8(Y + 1.793*V)
 					out[o+1] = clamp8(Y - .213*U - .533*V)

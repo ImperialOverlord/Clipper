@@ -69,7 +69,7 @@ func (u *UI) finishQuestion(yes bool) {
 	}
 }
 func (u *UI) liveQuestion(c *mCanvas) {
-	q := question{id: "live", title: "Show live renders in Clips?", body: "Watch the blur in the player while it renders.\nYou can change this in Settings under Views.", no: "No, keep the editor", yes: "Yes, show preview"}
+	q := question{id: "live", title: "Show live renders in Clips?", body: "Watch the blur in the player while it renders.\nYou can change this with the list beside Layers.", no: "No, keep the editor", yes: "Yes, show preview"}
 	if u.dialog != nil {
 		q = *u.dialog
 	}

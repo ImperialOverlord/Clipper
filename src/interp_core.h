@@ -3588,6 +3588,9 @@ IC_HD void ic_synth_quad(const ic_u8* A, const ic_u8* B, int p, int w, int h, co
     #undef IC_WARP
     #undef IC_WARP0
     #undef IC_L
+    // gamma blending has added everything already, to full-size R, G, B planes: adding the (zero) sums here would write into other
+    // quads' green while they add to it - lost additions, speckles
+    if (sl->rgbGamma) return;
     for (int i = 0; i < 4; i++) { int x = 2 * qx + (i & 1), y = 2 * qy + (i >> 1); if (x < w && y < h) accY[y * w + x] += ay[i]; }
     accUV[qy * w + 2 * qx] += ac[0]; accUV[qy * w + 2 * qx + 1] += ac[1];
 }

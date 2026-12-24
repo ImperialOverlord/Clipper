@@ -116,12 +116,10 @@ type deviceGain struct {
 	Percent int
 }
 type studioState struct {
-	libraryEditor              bool
-	filter                     string
-	libraryDirs, libraryLabels []string
-	folderKey                  string
-	advanced                   bool
-	scrollAdvanced             bool
+	libraryEditor      bool
+	filter, filterName string // the Library: "" all, "game:…", or a folder
+	advanced           bool
+	scrollAdvanced     bool
 
 	selected                                            string
 	scan                                                chan []gameProfile
@@ -141,10 +139,11 @@ type studioState struct {
 	disk                                                chan int64
 	free                                                int64
 	hello                                               int
+	helloAt                                             time.Time
 	query                                               string
 	manualScan                                          bool
 	keyIndex                                            int
-	meters                                              bool
+	meters                                              int
 }
 
 var foregroundPath = func() string { return "" }
@@ -325,7 +324,6 @@ func (u *UI) gainFor(key string) int {
 	return 100
 }
 func (u *UI) profileChanged() {
-	u.tools.folderKey = ""
 	u.tools.profileCmd = ""
 	u.tools.nextPoll = time.Time{}
 	u.changed = true
@@ -357,6 +355,9 @@ func (u *UI) studioTick() {
 	}
 	// (a window coming to the front polls at once - fgHook488; this is the fallback. Minimized with nothing to record:
 	// every 2 s - next to nothing runs while Clipper sits in the tray)
+	if !u.eng.hidden.Load() {
+		u.readIcons488()
+	}
 	if u.eng.hidden.Load() && !webNeeded48.Load() {
 		t.nextPoll = now.Add(2 * time.Second)
 	} else {
@@ -369,13 +370,14 @@ func (u *UI) studioTick() {
 	}
 	if h != t.hello {
 		t.hello = h
+		t.helloAt = now
 		t.profileCmd = ""
 		t.trackCmd = ""
 		u.sendBindings()
 		u.eng.Send("blurdir", u.set.blurOutput())
-		u.eng.Send("libfolder", t.filter)
+		u.eng.Send("libfolder", "")
 		u.eng.Send("yuv444", itoa(int(b2f(u.set.Yuv444))))
-		t.meters = false
+		t.meters = 0
 		t.layersOn = -1
 		go func(e *Engine) {
 			if p := ffmpegForEngine(); p != "" {
@@ -388,14 +390,27 @@ func (u *UI) studioTick() {
 		u.eng.Send("layerson", itoa(on))
 	}
 	misc := st.Misc()
+	if u.eng.resumeRec.Load() && now.Sub(t.helloAt) > 2*time.Second && misc.Starting == 0 {
+		u.eng.resumeRec.Store(false)
+		if misc.Rec == 0 && misc.Pending == 0 {
+			u.eng.Click(IDC_RECORD)
+			u.say("The engine restarted - the recording carries on in a new file")
+		}
+	}
 	need := misc.Clip == 1 || misc.Rec == 1 || misc.Pending == 1
 	// 1.48: the buffer just went off while Clipper is hidden (the tray's menu): the memory capture used goes back at once
-	if webNeeded48.Swap(need) && !need && u.eng.hidden.Load() {
+	if was := webNeeded48.Swap(need); was && !need && u.eng.hidden.Load() {
 		trimHidden488()
+	} else if !was && need {
+		go keepWeb48()
+		t.nextProcScan = time.Time{}
 	}
-	meters := !u.eng.hidden.Load() && (u.page == pageRecording || u.page == pageSettings || u.setup == 6 || u.onHome())
+	meters := 0 // what's on the page right now: level meters (1), the buffer's memory in use (2)
+	if !u.eng.hidden.Load() {
+		meters = u.shown488
+	}
 	if meters != t.meters {
-		u.eng.Send("meters", itoa(int(b2f(meters))))
+		u.eng.Send("meters", itoa(meters))
 		t.meters = meters
 	}
 	st.mu.Lock()
@@ -435,6 +450,9 @@ func (u *UI) studioTick() {
 			i = matchGame(u.set.Profiles, t.foreground)
 			u.profileChanged()
 		}
+	}
+	if i >= 0 && !u.eng.hidden.Load() {
+		u.playedIcon488(u.set.Profiles[i], t.foreground)
 	}
 	p := gameProfile{Folder: "Desktop"}
 	if desktop := u.profile(""); desktop != nil {
@@ -498,9 +516,12 @@ func (u *UI) studioTick() {
 		}
 	}
 	// 1.48: and whether it's in front or not - a game is found the moment its process starts (the running programs are
-	// looked at once a second: Clipper opened while Roblox runs, or Roblox launched, uses its settings at once)
+	// looked at once a second while capturing, every 3 s otherwise and the moment capture starts: Clipper opened while Roblox runs, or Roblox launched, uses its settings at once)
 	if now.After(t.nextProcScan) {
-		t.nextProcScan = now.Add(time.Second)
+		t.nextProcScan = now.Add(3 * time.Second)
+		if need {
+			t.nextProcScan = now.Add(time.Second)
+		}
 		u.scanGames488(t)
 	}
 	if t.lockPID != 0 && now.After(t.lockCheck) {
@@ -566,6 +587,7 @@ func (u *UI) sortToggle(c *mCanvas, id string, x, y, w float64) float64 {
 func (u *UI) profileControls(c *mCanvas, x, y, w float64) float64 {
 	t, s, top := &u.tools, u.s, y
 	y += u.sortToggle(c, "games:sort", x, y, w)
+	y += u.colorToggle488(c, "games:colors", x, y, w)
 	y += u.para(c, "games:explain", x, y, w, "Pick a game or add its .exe. Clips from other apps go in Desktop. Changing a folder affects future saves only.", 13, muted()) + 8*s
 	bw := (w - 8*s) / 2
 	label := "Scan installed games"
@@ -574,6 +596,7 @@ func (u *UI) profileControls(c *mCanvas, x, y, w float64) float64 {
 	}
 	if u.btn(c, "games:scan", rect{x, y, bw, 34 * s}, label, stGlass, t.scan == nil, "Scan Roblox, Steam, Epic and common game folders.") {
 		t.manualScan = true
+		u.retryIcons488()
 		u.startScan()
 	}
 	if u.btn(c, "games:add", rect{x + bw + 8*s, y, bw, 34 * s}, "Add app…", stGlass, true, "Choose the game's running executable.") {
@@ -619,6 +642,21 @@ func (u *UI) profileControls(c *mCanvas, x, y, w float64) float64 {
 			u.profileChanged()
 		}
 		y += 36 * s
+	}
+	if !u.set.PlainCards {
+		ck := colorKey488(p)
+		_, picked := u.gameColor488(ck)
+		u.mark("games:color", rect{x, y, w, 34 * s}, newH().h)
+		if !c.NoDraw {
+			u.textAt(c, x, y+17*s, "Clip color", 13.5, textC(), false)
+		}
+		u.gameSwatch488(c, "games:swatch", rect{x + 140*s, y + 3*s, 56 * s, 28 * s}, ck)
+		if u.btn(c, "games:autocolor", rect{x + 208*s, y, w - 208*s, 34 * s}, "Use the icon's color", stGlass, picked, "Back to the color of the game's own icon.") {
+			u.set.IconColors = with488(u.set.IconColors, ck, "") // (read again: the icon may have changed)
+			delete(u.iconTried, ck)
+			u.setGameColor488(ck, "")
+		}
+		y += 42 * s
 	}
 	if u.toggle(c, "games:default", rect{x, y, w, 32 * s}, "Use default save location", p.UseDefault, true, "Save directly in the main recording folder without a game subfolder. Your custom location is remembered.") {
 		u.keepFolder(*p)
@@ -749,6 +787,7 @@ func (u *UI) estimate() string {
 	s := "About " + fmtSize(bytes*60) + "/min  ·  " + fmtSize(bytes*int64(secs)) + " replay data"
 	st := u.eng.st
 	st.mu.Lock()
+	u.shows488(2)
 	mem := st.ramBytes
 	st.mu.Unlock()
 	if mem > 0 {

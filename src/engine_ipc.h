@@ -69,23 +69,52 @@ static void engPublish(int i, const uint8_t* y, const uint8_t* uv, int pitch, in
     MemoryBarrier();
     InterlockedIncrement(&s->seq);                                  // even: complete
 }
-static void engPublishBgra(int i, const uint8_t* src, int pitch, int w, int h, int64_t t) {   // finished pixels (fmt 2): BGRA rows
-    EngSlot* s = engSlot(i); if (!s || w <= 0 || h <= 0) return;
-    const size_t need = (size_t)w * h * 4; if (need > s->cap) return;
-    uint8_t* px = (uint8_t*)(s + 1);
-    VirtualAlloc(s, sizeof(EngSlot) + need, MEM_COMMIT, PAGE_READWRITE);
-    InterlockedIncrement(&s->seq);
-    for (int r = 0; r < h; r++) memcpy(px + (size_t)r * w * 4, src + (size_t)r * pitch, (size_t)w * 4);
-    s->w = w; s->h = h; s->pitch = w * 4; s->fmt = 2; s->t = t;
-    MemoryBarrier();
-    InterlockedIncrement(&s->seq);
+// The screen view's pictures (finished pixels, at the view's size) have a memory of their own: the last eight, each with the time
+// its frame was captured. The app shows them by those times, one per refresh of its monitor.
+#pragma pack(push, 4)
+struct ViewBuf { volatile LONG seq, n; int32_t w, h; int64_t t, done; int32_t pad[8]; };   // seq odd: being written; n: which picture (1, 2, 3...); done: when it was ready
+// locked: pictures are being taken for the app's refreshes. at / every (written by the app): when a frame must be captured to be ready
+// just as the monitor needs it, and the time from one refresh to the next
+struct ViewShm { volatile LONG n, locked; volatile int64_t at, every; int32_t pad[10]; ViewBuf b[8]; };
+#pragma pack(pop)
+static_assert(sizeof(ViewBuf) == 64 && sizeof(ViewShm) == 576, "shared with the app");
+static const size_t kViewHead = 4096, kViewBuf = 3840u * 2160 * 4;
+static ViewShm* g_viewShm = nullptr;
+// The frame to take for the next refresh the app shows: 1 this one, 0 not yet, -1 the app's refreshes don't say (another rate,
+// no preview on its surface): evenly spaced ones then (PvGate).
+static int viewDue(int64_t t, int64_t& last, int64_t period, int64_t frame) {
+    if (!g_viewShm) return -1;
+    const int64_t at = g_viewShm->at, every = g_viewShm->every;
+    const int64_t steps = every > 0 ? (period + every / 2) / every : 0;
+    const bool can = steps > 0 && period * 2 >= frame * 3 && std::llabs(steps * every - period) * 33 < period && std::llabs(t - at) < g_freq / 2;
+    if (g_viewShm->locked != (LONG)can) InterlockedExchange(&g_viewShm->locked, can);
+    if (!can) { last = 0; return -1; }
+    if (!last || t - last > g_freq / 2) { last = t; return 1; }
+    const int64_t want = last + steps * every, off = want - at;       // (the refresh nearest to one step after the last)
+    const int64_t due = at + (off >= 0 ? (off + every / 2) / every : -((-off + every / 2) / every)) * every;
+    if (t + frame <= due) return 0;                                    // (the last one before it: the next would come too late)
+    last = t - due < steps * every / 2 ? due : t;
+    return 1;
 }
-static void engPublishShared(int i, uint32_t handle, int w, int h, int64_t t) {   // the picture is in a shared texture (fmt 1)
-    EngSlot* s = engSlot(i); if (!s || !handle || w <= 0 || h <= 0) return;
-    InterlockedIncrement(&s->seq);
-    s->w = w; s->h = h; s->pitch = (int32_t)handle; s->fmt = 1; s->t = t;
-    MemoryBarrier();
-    InterlockedIncrement(&s->seq);
+static void engViewOpen() {
+    const size_t total = kViewHead + 8 * kViewBuf;                    // (reserved; memory is used only for pictures as big as they are)
+    HANDLE m = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE, 0, (DWORD)total, (L"Local\\ClipperView-" + g_engToken).c_str());
+    void* p = m ? MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, total) : nullptr;
+    if (p && VirtualAlloc(p, kViewHead, MEM_COMMIT, PAGE_READWRITE)) g_viewShm = (ViewShm*)p;
+}
+static void engPublishView(const uint8_t* src, int pitch, int w, int h, int64_t t) {
+    static std::mutex mu; std::lock_guard<std::mutex> l(mu);          // (the recorder's sender and the view's own capture take over from each other)
+    const size_t need = (size_t)w * h * 4; if (!g_viewShm || w <= 0 || h <= 0 || need > kViewBuf) return;
+    // enough of them for the time the app holds pictures back to show them evenly, no more memory than that
+    const int keep = std::clamp(4 + g_pvMhz.load(std::memory_order_relaxed) / 30000, 5, 8);
+    const LONG n = g_viewShm->n + 1; const int i = (int)(n % keep); ViewBuf& b = g_viewShm->b[i];
+    uint8_t* px = (uint8_t*)g_viewShm + kViewHead + (size_t)i * kViewBuf;
+    if (!VirtualAlloc(px, need, MEM_COMMIT, PAGE_READWRITE)) return;
+    InterlockedIncrement(&b.seq);
+    for (int r = 0; r < h; r++) memcpy(px + (size_t)r * w * 4, src + (size_t)r * pitch, (size_t)w * 4);
+    b.n = n; b.w = w; b.h = h; b.t = t; b.done = qpc();
+    InterlockedIncrement(&b.seq);
+    InterlockedExchange(&g_viewShm->n, n);
 }
 static void engPublishSmall(int i, const SmallFrame* f) {
     EngSlot* s = engSlot(i); if (!s) return;
@@ -160,7 +189,7 @@ static std::string engQueue() {
 static std::wstring engPaneHint(int i) {                             // the same words the classic panes show
     const int k = g_ed.play == 2 ? g_ed.pvFrame : edPvIndexAt(edPosT());
     if (!g_ed.active) return i == 0 ? L"Drop a video anywhere on this window, or pick a clip in the list." : L"";
-    if (i == 0) return edThumbNear(g_ed.pos) ? L"" : L"Loading...";
+    if (i == 0) return g_ed.dur > 0 ? L"" : g_ed.loading ? L"Loading..." : L"This clip can't be opened.";
     if (k >= 0) return L"";
     if (g_ed.rendering) return fmt(L"Rendering the preview... %d%%", g_ed.prevPct);
     if (g_ed.pv && !g_ed.pv->blurred.empty()) return fmt(L"The preview covers %.2f - %.2f s. Press Preview blur (P) to render this spot.", g_ed.pv->t0, g_ed.pv->t0 + g_ed.pv->blurred.size() / g_ed.pv->outFps);
@@ -249,26 +278,102 @@ static void pruneMissing() {
     refreshQueue();
     status(fmt(L"Took %d clip%s off the list - the file is gone (deleted or moved).", (int)gone.size(), gone.size() == 1 ? L"" : L"s"));
 }
-static bool g_meters=false;
-// 1.48: the app hears from the engine every 33 ms while anything happens (capture, a recording, a save, a blur, the
-// editor playing, meters, Library, or a command in the last 1.5 s) and every 250 ms when nothing does: building the
-// state (every control, read back from its window) 30 times a second was most of an idle Clipper's CPU
-static ULONGLONG g_engHot = 0; static UINT g_engEvery = 33;
+static bool g_meters=false, g_ramShown=false;                          // the app is showing: level meters; the buffer's memory in use
+// Meters for tracks that aren't being captured yet (just added, reordered or not applied, or the buffer is off): their devices are
+// listened to directly while the app shows meters, so a microphone's level is there before Apply. Nothing is kept, and the devices
+// are let go as soon as the page closes or the recorder takes over.
+struct MeterMon {
+    std::mutex m; std::vector<std::wstring> want; std::map<std::wstring,int> lvl; std::thread th; std::atomic<bool> live{false};
+    void set(std::vector<std::wstring> w) {
+        { std::lock_guard<std::mutex> l(m); want=std::move(w); if(want.empty()) lvl.clear(); if(want.empty()||live) return; live=true; }
+        if(th.joinable()) th.join();
+        th=std::thread([this]{ loop(); });
+    }
+    int level(const std::wstring& s) { std::lock_guard<std::mutex> l(m); auto it=lvl.find(s); return it==lvl.end()?0:it->second; }
+    void stop() { set({}); if(th.joinable()) th.join(); }
+    void loop() {
+        CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+        {
+            struct Dev { CP<IAudioClient> ac; CP<IAudioCaptureClient> cc; int fmt=AC_F32,ch=2,bits=32; ULONGLONG retry=0; unsigned gen=0; };
+            std::map<std::wstring,Dev> devs; CP<IMMDeviceEnumerator> en;
+            CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,__uuidof(IMMDeviceEnumerator),(void**)&en);
+            for(;;){
+                std::vector<std::wstring> w;
+                { std::lock_guard<std::mutex> l(m); if(want.empty()||!en){ live=false; break; } w=want; }
+                for(auto it=devs.begin();it!=devs.end();) if(std::find(w.begin(),w.end(),it->first)==w.end()) it=devs.erase(it); else ++it;
+                for(auto& spec:w){
+                    Dev& d=devs[spec];
+                    const int flow=spec==L"out:default"?0:spec==L"in:default"?1:-1;
+                    if(flow>=0&&d.cc&&d.gen!=g_defGen[flow].load()){ d.cc.reset(); d.ac.reset(); d.retry=0; }   // Windows' default changed
+                    if(!d.cc&&GetTickCount64()>=d.retry){
+                        d.retry=GetTickCount64()+1000; if(flow>=0) d.gen=g_defGen[flow].load();
+                        bool loop=false; std::wstring name; CP<IMMDevice> dev; dev.p=openAudioDevice(en,spec,loop,name); WAVEFORMATEX* wf=nullptr;
+                        if(dev&&SUCCEEDED(dev->Activate(__uuidof(IAudioClient),CLSCTX_ALL,nullptr,(void**)&d.ac))&&SUCCEEDED(d.ac->GetMixFormat(&wf))&&
+                           SUCCEEDED(d.ac->Initialize(AUDCLNT_SHAREMODE_SHARED,loop?AUDCLNT_STREAMFLAGS_LOOPBACK:0,2000000,0,wf,nullptr))){
+                            const bool f=wf->wFormatTag==WAVE_FORMAT_IEEE_FLOAT||(wf->wFormatTag==WAVE_FORMAT_EXTENSIBLE&&((WAVEFORMATEXTENSIBLE*)wf)->SubFormat.Data1==3);
+                            d.bits=wf->wBitsPerSample; d.ch=std::max<int>(1,wf->nChannels); d.fmt=f?AC_F32:d.bits==16?AC_S16:d.bits==24?AC_S24:AC_S32;
+                            if(FAILED(d.ac->GetService(__uuidof(IAudioCaptureClient),(void**)&d.cc))||FAILED(d.ac->Start())) d.cc.reset();
+                        }
+                        if(wf) CoTaskMemFree(wf);
+                        if(!d.cc) d.ac.reset();
+                    }
+                    double peak=0; UINT32 pk=0; HRESULT hr=S_OK;
+                    if(d.cc) while(SUCCEEDED(hr=d.cc->GetNextPacketSize(&pk))&&pk){
+                        BYTE* b; UINT32 fr; DWORD fl; if(FAILED(hr=d.cc->GetBuffer(&b,&fr,&fl,nullptr,nullptr))) break;
+                        if(!(fl&AUDCLNT_BUFFERFLAGS_SILENT)) peak=std::max(peak,meterPeak(b,(size_t)fr*d.ch,d.fmt));
+                        d.cc->ReleaseBuffer(fr);
+                    }
+                    if(FAILED(hr)){ d.cc.reset(); d.ac.reset(); }
+                    std::lock_guard<std::mutex> l(m); int& v=lvl[spec]; v=std::max(v*9/16,(int)std::min(300.0,peak*100));   // (before the track's own volume; up to 3x of it)
+                }
+                Sleep(80);                                                    // (the app is told every 80 ms: a reading for each)
+            }
+        }
+        CoUninitialize();
+    }
+};
+static MeterMon g_meterMon;
+// The app hears from the engine every 33 ms while something's going on (a save, a blur, the editor playing, or
+// anything the engine was told or found out in the last 1.5 s), every 80 ms while it only captures or shows levels, and
+// every 250 ms when nothing does. Building the state means reading every control back from its window, so that's only done
+// when a message could have changed one (engHeard), or now and then to be sure.
+static ULONGLONG g_engHot = 0; static UINT g_engEvery = 33; static bool g_engDirty = true, g_engBusy = true;
+static void engHeard(const MSG& m) {                                 // the message loop: something other than the tick itself ran
+    if (m.message == WM_TIMER && m.wParam == 61) return;
+    g_engDirty = true;
+    if (m.message == WM_TIMER || !g_wnd) return;                       // (the clockwork: sent with the next tick)
+    g_engHot = GetTickCount64();
+    if (g_engEvery > 33) { g_engEvery = 1; SetTimer(g_wnd, 61, 1, nullptr); }
+}
 static void engPace() {
-    bool hot = GetTickCount64() - g_engHot < 1500 || g_set.clipping || recOn() || g_recPending || g_meters || g_lib.active || g_ed.play || g_saving > 0;
+    bool hot = GetTickCount64() - g_engHot < 1500 || g_recPending || g_ed.play || g_saving > 0;
     if (!hot) { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.state == Q_RUN || q.state == Q_WAIT) { hot = true; break; } }
-    const UINT every = hot ? 33 : 250;
+    g_engBusy = hot;
+    const UINT every = hot ? 33 : g_set.clipping || recOn() || g_meters || g_ramShown ? 80 : 250;
     if (every != g_engEvery) { g_engEvery = every; SetTimer(g_wnd, 61, every, nullptr); }
 }
-static void engTick() {                                              // on the engine's UI thread, every 33 ms (250 when idle)
+// the recorder's track for row i of the track list (the list can be ahead of it until Apply); null: not being captured
+static AudioTrack* recTrackFor(size_t i) {
+    if(!g_rec.run) return nullptr;
+    size_t nth=0; for(size_t k=0;k<i;k++) if(g_trackSpecs[k]==g_trackSpecs[i]) nth++;   // (the same device listed twice)
+    for(auto& t:g_rec.tracks) if(t->spec==g_trackSpecs[i]&&nth--==0) return t.get();
+    return nullptr;
+}
+static void engTick() {                                              // on the engine's UI thread (engPace: how often)
     if (!g_engine) return;
     engPace();
-    viewTick48(g_capView.load() && !g_set.clipping && !g_rec.run.load(), g_set.monitor);   // 1.48: the screen view with the buffer off
-    { static int k = 0; if (++k >= 30) { k = 0; pruneMissing(); } }
+    viewTick48(g_capView.load() && !g_rec.run.load(), g_set.monitor);   // the screen view while the recorder isn't capturing
+    const ULONGLONG now = GetTickCount64();
+    { static ULONGLONG at = 0; if (now >= at) { at = now + (g_engBusy ? 1000 : 5000); pruneMissing(); } }
     static ULONGLONG meterAt;
-    if(GetTickCount64()>=meterAt){
-        meterAt=GetTickCount64()+80;
-        if(g_meters) {
+    if(now>=meterAt){
+        meterAt=now+70;                                                 // (a hair under the tick's 80)
+        {   // the tracks as the app lists them: each one's level from the recorder where it's being captured, else from MeterMon
+            std::vector<std::wstring> want;
+            if(g_meters) for(size_t i=0;i<g_trackSpecs.size();i++) if(!recTrackFor(i)) want.push_back(g_trackSpecs[i]);
+            g_meterMon.set(want);
+        }
+        if(g_meters||g_ramShown) {
         auto ring=g_rec.ring;
         int64_t ram=ring?(ring->inRam()?(int64_t)ring->ramBytes():-1):0;
         if(!ring && g_rec.run){
@@ -276,10 +381,13 @@ static void engTick() {                                              // on the e
             for(auto& t:g_rec.tracks){std::lock_guard<std::mutex> lock(t->m);for(auto& p:t->q)ram+=2*p->d.capacity();}
         }
         engSection(6,"ramBytes",std::to_string(ram));
+        }
+        if(g_meters) {
         std::string levels="[";
-        for(auto& t:g_rec.tracks){
+        for(size_t i=0;i<g_trackSpecs.size();i++){
             if(levels.size()>1) levels+=',';
-            levels+=std::to_string(t->level.load());
+            AudioTrack* t=recTrackFor(i);
+            levels+=std::to_string(t?t->level.load():std::min(100,g_meterMon.level(g_trackSpecs[i])*(i<g_audioGains.size()?g_audioGains[i]:100)/100));
         }
         engSection(5,"levels",levels+"]");
         }
@@ -290,13 +398,17 @@ static void engTick() {                                              // on the e
             engWrite("{\"baseDir\":"+jS(lastDir)+",\"baseFPS\":"+std::to_string(lastFPS)+"}");
         }
     }
+    static ULONGLONG sureAt = 0;                                       // (a control set straight from another thread: seen within a second)
+    if (g_engDirty || g_engBusy || now >= sureAt) {
+    g_engDirty = false; sureAt = now + 1000;
     engSection(0, "ctl", engControls());
     engSection(1, "q", engQueue());
     engSection(2, "ed", engEditor());
     if (g_page == 1 || g_lib.active) engSection(3, "lib", engLibrary());
-    engSection(4, "misc", engMisc());
     engWave();
     engSharpTick();
+    }
+    engSection(4, "misc", engMisc());
 }
 // ---- the clip in the app's view, always at full sharpness (up to 1920 px wide; the editor's 416 px pictures are
 // for the classic window only): wherever the playhead goes, the frame there is decoded on a thread of its own - a
@@ -311,6 +423,10 @@ static struct {
     std::mutex m; std::condition_variable cv; bool started = false, job = false;
     int gen = -1, pos = -1, mode = 0; double t = 0, jobT = -1, speed = 1; std::wstring path; std::atomic<bool> cancel{false};
 } g_sharp;
+static bool g_edExt = false;                                          // the app plays the open clip itself (op edext): nothing is decoded for it here
+// Set while a clip plays and until the exact frame it was paused on is in: the pictures from before (the last one shown standing
+// still, the keyframe a jump starts from) flashed up for a moment on every pause.
+static bool g_sharpHold = false; static int g_sharpHoldPos = -1;
 static std::deque<EdSharp> g_sharpCache;                              // newest last (UI thread)
 static EdSharp g_sharpLast;                                           // what's showing (any position)
 static int g_sharpAskGen = -1, g_sharpAskPos = -1; static bool g_sharpOpen = false; static std::atomic<bool> g_sharpPlaying{false};
@@ -357,25 +473,34 @@ static void engSharpAsk(const std::wstring& path, int gen, int pos, double t, in
 }
 static void engSharpTick() {
     if (!g_ed.active) {
-        if (g_sharpOpen) { g_sharpOpen = false; g_sharpCache.clear(); g_sharpLast = EdSharp(); g_sharpAskGen = g_sharpAskPos = -1; g_sharpPlaying = false; engSharpAsk(L"", -1, -1, 0); }
+        if (g_sharpOpen) { g_sharpOpen = false; g_sharpCache.clear(); g_sharpLast = EdSharp(); g_sharpAskGen = g_sharpAskPos = -1; g_sharpPlaying = false; g_sharpHold = false; engSharpAsk(L"", -1, -1, 0); }
         return;
     }
+    { static int gen = -1; if (gen != g_ed.gen) { gen = g_ed.gen; g_sharpHold = false; } }
+    if (g_ed.play == 2) { g_sharpHold = true; g_sharpHoldPos = -1; g_sharpAskGen = -1; }   // (the preview plays its own pictures)
     if (g_ed.dur <= 0 || g_ed.play == 2) return;
     if (!g_sharpCache.empty() && g_sharpCache.back().gen != g_ed.gen) { g_sharpCache.clear(); }
     if (g_sharpLast.gen != g_ed.gen && g_sharpLast.f.w > 0) { g_sharpLast = EdSharp(); engPublishSmall(0, nullptr); }   // another clip: nothing of the last one
+    if (g_edExt && !g_ed.play) {                                        // the app has it: the file and the kept frames go
+        if (g_sharpOpen) { g_sharpOpen = false; g_sharpCache.clear(); g_sharpLast = EdSharp(); g_sharpAskGen = g_sharpAskPos = -1; g_sharpPlaying = false; g_sharpHold = false; engSharpAsk(L"", -1, -1, 0); }
+        return;
+    }
     g_sharpOpen = true;
     if (g_ed.play == 1) {                                               // playing: the player has it
-        if (!g_sharpPlaying) { g_sharpPlaying = true; g_sharpAskGen = -1; engSharpAsk(g_ed.path, g_ed.gen, g_ed.pos, edPosT(), 1, g_ed.quarter ? 0.25 : 1.0); }
+        if (!g_sharpPlaying) { g_sharpPlaying = true; g_sharpHold = true; g_sharpHoldPos = -1; g_sharpAskGen = -1; engSharpAsk(g_ed.path, g_ed.gen, g_ed.pos, edPosT(), 1, edRate()); }
         return;
     }
     if (g_sharpPlaying) { g_sharpPlaying = false; g_sharpAskGen = -1; { std::lock_guard<std::mutex> l(g_sharp.m); g_sharp.cancel = true; } }
     if (g_sharpAskGen == g_ed.gen && g_sharpAskPos == g_ed.pos) return;
+    if (g_sharpHold) { if (g_sharpHoldPos < 0) g_sharpHoldPos = g_ed.pos; else if (g_sharpHoldPos != g_ed.pos) g_sharpHold = false; }   // (moved since: jumps show at once again)
     g_sharpAskGen = g_ed.gen; g_sharpAskPos = g_ed.pos;
     if (const SmallFrame* f = engSharpFor(g_ed.pos)) { (void)f; engEdPublish(); return; }   // already kept
     engSharpAsk(g_ed.path, g_ed.gen, g_ed.pos, edPosT());
 }
 static void engOnSharp(EdSharp* r) {
-    if (r->gen == g_ed.gen && g_ed.active && !g_sharpPlaying) {
+    if (r->prov && g_sharpHold) { delete r; return; }
+    if (r->gen == g_ed.gen && g_ed.active && !g_sharpPlaying && !g_edExt) {
+        if (!r->prov && r->pos == g_ed.pos) g_sharpHold = false;
         if (!r->prov) { size_t bytes=r->f.y.size()+r->f.uv.size();
             for(auto& e:g_sharpCache) bytes+=e.f.y.capacity()+e.f.uv.capacity();
             while(!g_sharpCache.empty() && (bytes>(16u<<20)||g_sharpCache.size()>=16)){
@@ -397,16 +522,17 @@ static void engEdPublish() {
         return;
     }
     const int k = g_ed.play == 2 ? g_ed.pvFrame : edPvIndexAt(edPosT());
-    const SmallFrame* f0 = nullptr; const SmallFrame* f1 = nullptr;
+    const SmallFrame* f0 = nullptr; const SmallFrame* f1 = nullptr; bool keep = g_edExt;   // keep: what's showing stays
     if (g_ed.active) {
         if (g_ed.play == 2 && k >= 0) f0 = &g_ed.pv->orig[(size_t)k];
         else if (g_sharpPlaying) f0 = nullptr;                           // the player puts its own frames up
         else if (const SmallFrame* sf = engSharpFor(g_ed.pos)) f0 = sf;
+        else if (g_sharpHold) keep = true;
         else if (g_sharpLast.gen == g_ed.gen && g_sharpLast.f.w > 0) f0 = &g_sharpLast.f;   // the nearest sharp one until the exact one is in
         else f0 = nullptr;
         if (k >= 0) f1 = &g_ed.pv->blurred[(size_t)k];
     }
-    if (!(g_sharpPlaying && g_ed.play != 2)) engPublishSmall(0, f0);
+    if (!(g_sharpPlaying && g_ed.play != 2) && !(keep && !f0)) engPublishSmall(0, f0);
     engPublishSmall(1, f1);
 }
 // a library thumbnail, as NV12 in a line of its own (base64)
@@ -515,14 +641,19 @@ static void engCommand(const std::string& line) {
     else if (op == L"step") { if (g_ed.active) { edStop(); edSetPos(g_ed.pos + I(1), false); } }
     else if (op == L"play") { if (g_ed.active) edPlay(); }
     else if (op == L"stop") edStop();
+    else if (op == L"edext") { g_edExt = I(1) != 0; if (g_edExt) edStop(); g_sharpAskGen = -1; }   // the app's own player has the open clip (or gives it back)
+    else if (op == L"edpos") { if (g_ed.active) { edStop(); edSetPos((int)std::lround(D(1) * g_ed.R), false); } }
+    else if (op == L"speed") { const double v = std::clamp(D(1), 0.05, 8.0); if (v != g_edSpeed) { g_edSpeed = v; if (g_ed.play) { const int k = g_ed.pvFrame; const bool pv = g_ed.play == 2; edStop(); edPlay(); if (pv && g_ed.play == 2) { g_ed.pvFrame = k; g_ed.playStartAt = k; } } } }
     else if (op == L"preview") { if (g_ed.active) edPreview(a.size() > 1 && D(1) > 0 ? D(1) : 2.5); }
     else if (op == L"pvexport") edExportPreview();
     else if (op == L"mixclips") g_mixClips = I(1) != 0;
-    else if (op == L"capview") { const bool on = I(1) != 0; if (on && !g_capView.load()) g_pvReset = true; g_capView = on; }
+    else if (op == L"capview") { const bool on = I(1) != 0; if (on && !g_capView.load()) g_pvReset = true; g_capView = on;
+        viewTick48(on && !g_rec.run.load(), g_set.monitor); }              // (at once, not at the next tick)
     else if (op == L"pvreset") g_pvReset = true;                      // 1.48: the app's view stood still while capture ran
-    else if (op == L"pvshare") g_pvShare = I(1) != 0;
-    else if (op == L"pvhz") { g_pvHz = std::clamp(I(1) > 0 ? I(1) : 60, 1, 60);   // 1.48: the screen view: 60 a second at most, whatever the monitors
-        g_pvMaxW = std::clamp(I(2) > 0 ? I(2) : 1280, 64, 16384); g_pvMaxH = std::clamp(I(3) > 0 ? I(3) : 16384, 36, 16384); }               // the app's Home shows the screen (Recorder::capPreview)
+    else if (op == L"pvhz") {                                         // the screen view: pictures a second (thousandths), at most how big
+        const int mhz = std::clamp(I(1) > 0 ? I(1) : 60000, 1000, 1000000); g_pvMhz = mhz; g_pvHz = (mhz + 999) / 1000;
+        const int w = std::clamp(I(2) > 0 ? I(2) : 1280, 64, 16384), h = std::clamp(I(3) > 0 ? I(3) : 16384, 36, 16384);
+        if (g_pvMaxW.exchange(w) != w | g_pvMaxH.exchange(h) != h) g_pvReset = true; }   // (another size: a picture made for it at once, on a still screen too)
     else if (op == L"cliponly") {
         bool only = I(1) != 0;
         if (g_clipOnly != only) {
@@ -541,9 +672,10 @@ static void engCommand(const std::string& line) {
         std::lock_guard<std::mutex> guard(g_qMtx);
         g_blurDir=a.size()>1?a[1]:L"";
     }
-    else if (op==L"meters"){g_meters=I(1)!=0;g_engLast[5].clear();g_engLast[6].clear();}
+    else if (op==L"meters"){g_meters=(I(1)&1)!=0;g_ramShown=(I(1)&2)!=0;g_engLast[5].clear();g_engLast[6].clear();}
     else if (op == L"ed43") editor43(a);
     else if (op == L"profile") {
+        recSeen();                                                     // (a full recording belongs to the game in front the longest)
         g_profileDir=a.size()>1?a[1]:L"";
         g_profileGame=a.size()>6?a[6]:L"";
         g_gameFront = !g_profileGame.empty();                          // 1.48: high GPU priority only while a game is in front
@@ -617,7 +749,7 @@ static void engCommand(const std::string& line) {
         SendMessageW(H(IDC_TRACKS), LB_SETCURSEL, I(1), 0);
         SendMessageW(H(IDC_TRKMONO), BM_SETCHECK, I(2) ? BST_CHECKED : BST_UNCHECKED, 0); engNotify(IDC_TRKMONO, BN_CLICKED);
     }
-    else if (op == L"quit") { { std::lock_guard<std::mutex> l(g_burnM); g_appGone = true; } g_burnCv.notify_all(); engQuitWatch48(); DestroyWindow(g_wnd); }
+    else if (op == L"quit") { g_meterMon.stop(); { std::lock_guard<std::mutex> l(g_burnM); g_appGone = true; } g_burnCv.notify_all(); engQuitWatch48(); DestroyWindow(g_wnd); }
     else if (op == L"gamesrc") { g_gsPid = (uint32_t)I(2); g_gsMode = std::clamp(I(1), 0, 2); }   // 1.48 Game Capture: 0 off, 1 window, 2 hook
     else if (op == L"burned") { { std::lock_guard<std::mutex> l(g_burnM); if (g_burnRes.count(a.size() > 1 ? a[1] : L"")) g_burnRes[a[1]] = I(2) == 1 ? 1 : 2; } g_burnCv.notify_all(); }
     else if (op == L"layerson") g_layersOn = I(1) != 0;
@@ -637,7 +769,7 @@ static LONG WINAPI engCrash(EXCEPTION_POINTERS* x) {
 }
 static void engStart() {
     SetUnhandledExceptionFilter(engCrash);
-    engShmOpen();
+    engShmOpen(); engViewOpen();
     g_liveTap.wanted = []() { EngSlot* s = engSlot(2); return s && s->taken == s->seq; };   // the app took the last one
     g_liveTap.publish = [](const uint8_t* y, int pitch, int w, int h, int64_t k) { if(!g_capView) engPublish(2, y, y + (size_t)pitch * h, pitch, w, h, k); };
     SetTimer(g_wnd, 61, 33, nullptr);

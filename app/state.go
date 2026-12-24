@@ -238,6 +238,7 @@ func (st *EngineState) apply(line []byte) {
 						continue
 					}
 					st.thumbBytes += n
+					blankTeal488(raw, t.W, t.H)
 					st.thumbs[t.X] = &Thumb{t.W, t.H, nv12ToBGRA(raw[:t.W*t.H], raw[t.W*t.H:], t.W, t.W, t.H)}
 				}
 			}

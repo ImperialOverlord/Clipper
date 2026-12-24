@@ -1,4 +1,4 @@
-#include "/home/claude/clipper/src/blend.h"
+#include "../src/blend.h"
 #include <cstdlib>
 // 1) Blend math vs. brute-force reference with exact real-valued box weights.
 static int test(double src, int W, int H, int frames, int dropAt) {

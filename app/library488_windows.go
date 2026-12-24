@@ -2,14 +2,12 @@ package main
 
 import (
 	"context"
-	"io"
 	"math"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -104,27 +102,6 @@ func probeWatchCached488(ctx context.Context, path string, meta *details483) (in
 		probeCache488.Store(path, probed488{fi.ModTime(), fi.Size(), w, h, n, dur, *meta})
 	}
 	return w, h, dur, n, err
-}
-
-// catchUp488: on its first read, skips the sound already due by the picture's clock (s16 stereo, 48 kHz)
-type catchUp488 struct {
-	src     io.Reader
-	clock   *atomic.Int64
-	started bool
-}
-
-func (c *catchUp488) Read(b []byte) (int, error) {
-	if !c.started {
-		c.started = true
-		if t0 := c.clock.Load(); t0 != 0 {
-			if late := time.Since(time.Unix(0, t0)); late > 20*time.Millisecond {
-				if _, err := io.CopyN(io.Discard, c.src, int64(late.Seconds()*48000)*4); err != nil {
-					return 0, err
-				}
-			}
-		}
-	}
-	return c.src.Read(b)
 }
 
 // ---- keyframes: a seek that starts on one shows its picture at once (one between would be decoded to first)

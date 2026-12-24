@@ -165,7 +165,7 @@ func (u *UI) drawSetup(c *mCanvas) {
 			a.cBtn(c, IDC_BROWSE, rect{left, yy, wide, 38 * s}, stGlass, "Choose folder…")
 			yy += 52 * s
 			yy += u.sortToggle(c, "guide:games", left, yy, wide)
-			yy += u.para(c, "guide:gameshint", left, yy, wide, "Recognized games get their own folders. Other clips go into Desktop. Set custom locations and recording profiles in Settings.", 13, muted())
+			yy += u.para(c, "guide:gameshint", left, yy, wide, "Recognized games get their own folders. Other clips go into Desktop. Set custom locations and recording profiles under Recording, Games.", 13, muted())
 		case 2:
 			a.cCombo(c, IDC_MON, field(IDC_MON, "Screen"))
 			a.cCombo(c, IDC_CAPMETHOD, field(IDC_CAPMETHOD, "Capture method"))

@@ -488,7 +488,7 @@ func main() {
 			u.openPicker("sw:acc", rect{float64(w)/2 - 14, 300, 28, 28}, "#6f9cff", func(string) {})
 		}
 		if os.Getenv("POPUP") != "" && p == pageSettings {
-			u.openPopup(&popup{id: "set:live", r: rect{float64(w)/2 - 100, 140, 300, 34}, opts: []string{"Off", "Every 1 second", "Every 0.5 seconds", "Every newest frame"}, sel: 1, speed: 2.2})
+			u.openPopup(&popup{id: "liverate", r: rect{float64(w)/2 - 100, 140, 300, 34}, opts: []string{"Off", "Every 1 second", "Every 0.5 seconds", "Every newest frame"}, sel: 1, speed: 2.2})
 			u.mx, u.my = float64(w)/2, 160
 		}
 		if os.Getenv("SECT") != "" && p == pageRecording {
@@ -657,7 +657,7 @@ func sample(e *Engine) {
 	ctl(IDE_K4, "k", "Export at 4K", "k", 0)
 	ctl(IDE_COPY, "k", "Copy when done", "k", 1)
 	ctl(IDC_DELORIG, "k", "Delete original after export", "k", 0)
-	ctl(IDE_QUEUE, "b", "Add to queue (Q)")
+	ctl(IDE_QUEUE, "b", "Add to queue (A)")
 	ctl(IDE_BLUR, "b", "Blur now")
 	ctl(IDE_TRIMONLY, "b", "Export without blur")
 	ctl(IDE_PREVIEW, "b", "Preview blur (P)")

@@ -41,8 +41,7 @@ var gameCols488 = []struct {
 // gameTable: every game Clipper knows (and Desktop for everything else) with its own FPS, clip length, bitrate and
 // quality; blank uses the Recording defaults
 // gameBox488: one of a game's own settings (column j of gameCols488: FPS, clip length, bitrate, quality), blank = the default
-func (u *UI) gameBox488(c *mCanvas, id, key, name string, j int, r rect) {
-	p := u.profile(key)
+func (u *UI) gameBox488(c *mCanvas, id string, p *gameProfile, key, name string, j int, r rect) {
 	if p == nil {
 		return
 	}
@@ -156,7 +155,7 @@ func (a *appUI) gameCard488(c *mCanvas, x, y, w float64) float64 {
 		if !c.NoDraw {
 			u.textAt(c, bx+2*s, y+56*s, col.head, 11.5, muted(), false)
 		}
-		u.gameBox488(c, "home:game:"+itoa(j), key, p.Folder, j, rect{bx, y + 66*s, colW, 30 * s})
+		u.gameBox488(c, "home:game:"+itoa(j), p, key, p.Folder, j, rect{bx, y + 66*s, colW, 30 * s})
 	}
 	// Game Capture: on/off, and how
 	ry := y + 106*s
@@ -186,6 +185,7 @@ func (a *appUI) gameCard488(c *mCanvas, x, y, w float64) float64 {
 func (u *UI) gameTable(c *mCanvas, x, y, w float64) float64 {
 	s, top := u.s, y
 	y += u.sortToggle(c, "rec:sort", x, y, w)
+	y += u.colorToggle488(c, "rec:colors", x, y, w)
 	u.ensureDesktop()
 	if !u.tools.scanned && u.rec && !u.warming {
 		u.startScan()
@@ -203,7 +203,25 @@ func (u *UI) gameTable(c *mCanvas, x, y, w float64) float64 {
 		u.textAt(c, x+nameW+gap+4*(colW+gap)+6*s, y+10*s, "Game Capture", 12, muted(), true)
 	}
 	y += 24 * s
+	// only the rows on screen are laid out and drawn (a hundred games scroll like ten)
+	seen0, seen1 := math.Inf(-1), math.Inf(1)
+	if u.hclip != nil {
+		seen0, seen1 = u.hclip.y-40*s, u.hclip.y+u.hclip.h
+	}
+	if !c.NoDraw {
+		seen0, seen1 = math.Max(seen0, float64(c.clip[1])-40*s), math.Min(seen1, float64(c.clip[3]))
+	}
+	u.flatGlass++ // (dozens of glass menus moving at once: their plain look)
+	defer func() { u.flatGlass-- }()
+	lead := 30 * s // (the clip colour, left of the name)
+	if u.set.PlainCards {
+		lead = 0
+	}
 	for i := range u.set.Profiles {
+		if y < seen0 || y > seen1 {
+			y += 40 * s
+			continue
+		}
 		p := u.set.Profiles[i]
 		name := p.Folder
 		if i == 0 {
@@ -218,10 +236,13 @@ func (u *UI) gameTable(c *mCanvas, x, y, w float64) float64 {
 			if front {
 				col = u.accent
 			}
-			u.textFit(c, x, y+17*s, nameW-10*s, name, 13.5, col, front)
+			u.textFit(c, x+lead, y+17*s, nameW-lead-10*s, name, 13.5, col, front)
+		}
+		if lead > 0 {
+			u.gameSwatch488(c, "rec:g:"+itoa(i)+":color", rect{x, y + 7*s, 20 * s, 20 * s}, colorKey488(&u.set.Profiles[i]))
 		}
 		for j := range gameCols488 {
-			u.gameBox488(c, "rec:g:"+itoa(i)+":"+itoa(j), p.Match, name, j, rect{x + nameW + gap + float64(j)*(colW+gap), y, colW, 34 * s})
+			u.gameBox488(c, "rec:g:"+itoa(i)+":"+itoa(j), &u.set.Profiles[i], p.Match, name, j, rect{x + nameW + gap + float64(j)*(colW+gap), y, colW, 34 * s})
 		}
 		if i > 0 { // (Desktop is the screen: no Game Capture)
 			key := p.Match

@@ -1,145 +1,279 @@
 package main
 
 import (
+	"math"
 	"runtime/debug"
+	"sync/atomic"
 	"syscall"
 	"time"
-	"unsafe"
 )
 
-// 1.48 Show screen on the GPU. The capture's NV12 picture goes straight to a flip-model surface (the Library player's,
-// display483): no BGRA conversion, CPU scaling or repaint of the page per frame, so it runs at the recording's own frame
-// rate - limited to the refresh rate of the monitor the window is on, followed as the window moves between monitors.
-// Anything the CPU draws over it (menus, dialogs, transitions, overlay layers being placed) puts the CPU picture back.
+// Show screen: the engine's finished pictures (made on the GPU at the view's size, read back a frame late, so the capture never
+// waits for the app) are shown by a thread of their own on a small flip-model surface (present488), in step with the monitor it's
+// on. Windows composes a texture that's already on the graphics card; copied onto the window with GDI instead, the desktop's
+// composition had to upload up to 8 MB for each: every monitor waited, and with them a pointer that Windows draws.
+// Anything drawn over it (menus, dialogs, transitions, layers being placed) puts the window's own picture back.
 type screen488 struct {
-	disp     display483
-	shown    uint64 // the UI frame it was last laid out in (not laid out: hidden)
-	hz       int
-	maxW     int
-	maxH     int
-	gpu      bool
-	nextHz   time.Time
-	hiddenAt time.Time
-	retryAt  time.Time
-	seq      uint32
-	seqAt    time.Time
-	kick     time.Time
-	share    bool // the engine was told to draw into its shared texture
-	noShare  bool // opening it failed here
+	p         *present488
+	old       []*present488 // ending: their windows go once their threads are done
+	area      rect
+	visible   bool
+	way       int            // how pictures get to the screen (present488)
+	scores    [ways488]int32 // each way, measured
+	wayFor    string         // for these refresh rates
+	settled   bool
+	measuring bool
+	alone     bool // the desktop was measured without the preview too (for the log)
+	restart   bool // another way: the surface is made again after this frame
+	seenAt    time.Time
+	leaving   bool   // the window's own picture takes over once it's drawn (display483.leave)
+	shown     uint64 // the UI frame it was last laid out in (not laid out: hidden)
+	mhz, w, h int    // what the engine was told
+	cpu       bool
+	nextHz    time.Time
+	hiddenAt  time.Time
+	retryAt   time.Time
+	monAt     time.Time
+	mon       int // the monitor's rate, as Windows names it (thousandths)
+	seq       uint32
+	seqAt     time.Time
+	kick      time.Time
 }
 
-var (
-	pMonitorFromWindow  = user32.NewProc("MonitorFromWindow")
-	pEnumDisplaySetting = user32.NewProc("EnumDisplaySettingsW")
-	pSetWindowRgn       = user32.NewProc("SetWindowRgn")
-	pCreateRoundRectRgn = gdi32.NewProc("CreateRoundRectRgn")
-)
+var pGetForeground488 = user32.NewProc("GetForegroundWindow")
+var pMonitorFromWindow = user32.NewProc("MonitorFromWindow")
 
-// monitorHz488: the refresh rate of the monitor showing hwnd (0 when Windows doesn't say)
-func monitorHz488(hwnd uintptr) int {
-	mon, _, _ := pMonitorFromWindow.Call(hwnd, 2)
-	if mon == 0 {
-		return 0
+// monitorRate488: the refresh rate of the monitor Clipper's window is on, in thousandths
+func (a *appUI) monitorRate488() int {
+	g := &a.scr
+	if theWin != nil && time.Since(g.monAt) > 500*time.Millisecond && (!a.u.resizing || g.mon == 0) { // (being dragged: once it's let go)
+		g.monAt = time.Now()
+		mon, _, _ := pMonitorFromWindow.Call(theWin.hwnd, 2)
+		g.mon = int(math.Round(monitorHz488(mon) * 1000))
 	}
-	var mi [104]byte // MONITORINFOEXW
-	*(*uint32)(unsafe.Pointer(&mi[0])) = uint32(len(mi))
-	if ok, _, _ := pGetMonitorInfo.Call(mon, uintptr(unsafe.Pointer(&mi[0]))); ok == 0 {
-		return 0
+	if g.mon == 0 {
+		return 60000
 	}
-	var dm [220]byte // DEVMODEW
-	*(*uint16)(unsafe.Pointer(&dm[68])) = uint16(len(dm))
-	if ok, _, _ := pEnumDisplaySetting.Call(uintptr(unsafe.Pointer(&mi[40])), ^uintptr(0), uintptr(unsafe.Pointer(&dm[0]))); ok == 0 {
-		return 0
+	if g.p != nil && g.p.mhz.Load() != 0 && math.Abs(float64(int(g.p.mhz.Load())-g.mon)) < float64(g.mon)*.03 {
+		return int(g.p.mhz.Load())
 	}
-	hz := int(*(*uint32)(unsafe.Pointer(&dm[184])))
-	if hz <= 1 || hz > 1000 {
-		return 0
-	}
-	return hz
+	return g.mon
 }
 
-// gpuScreen draws the screen view on the GPU surface when nothing the CPU draws needs to be over it; true while it shows.
+func (g *screen488) leave() {
+	if g.p != nil && g.p.on.Swap(false) || g.visible {
+		g.hiddenAt = time.Now()
+	}
+	if g.visible {
+		g.visible, g.leaving = false, true
+	}
+}
+func (g *screen488) leaveNow() {
+	if g.leaving {
+		g.leaving = false
+		if g.p != nil {
+			under488(g.area)
+			pShowWindow.Call(g.p.hwnd, 0)
+		}
+	}
+}
+
+// end: the surface goes, without waiting for its thread
+func (g *screen488) end() {
+	g.leave()
+	g.leaveNow()
+	if g.p != nil {
+		g.p.quit.Store(true)
+		g.old = append(g.old, g.p)
+		g.p = nil
+	}
+}
+
+// gpuScreen shows the screen view on its surface when nothing the window draws needs to be over it; true while it shows.
 func (a *appUI) gpuScreen(id string, r rect) bool {
 	u := a.u
 	g := &a.scr
-	if g.disp.failed && !g.retryAt.IsZero() && time.Now().After(g.retryAt) {
-		g.disp.failed, g.retryAt = false, time.Time{}
+	if g.p != nil && g.p.failed.Load() { // (tried again later: a passing failure never leaves it off)
+		g.scores[g.p.way] = 1
+		g.end()
+		g.settled, g.retryAt = false, time.Now().Add(30*time.Second)
+		for w, s := range g.scores { // (or another way, now)
+			if s == 0 {
+				g.way, g.retryAt = w, time.Time{}
+				break
+			}
+		}
 	}
 	// (clicks, typing and menus elsewhere leave it alone: only what's drawn over the view itself takes it away)
 	over := func(b rect) bool { return b.w > 0 && b.inter(r) }
-	ok := theWin != nil && theWin.ui == u && !g.disp.failed && !u.warming && !u.eng.hidden.Load() && u.eng.st.Misc().Clip+u.eng.st.Misc().Rec > 0 &&
+	ok := theWin != nil && theWin.ui == u && time.Now().After(g.retryAt) && !u.warming && !u.eng.hidden.Load() && a.capOn &&
 		u.dialog == nil && (u.pop == nil || !over(u.pop.box) && !over(u.pop.r)) && u.picker == nil && u.pfx == nil && u.intro == nil && u.wipe == nil &&
 		!u.modal.animating && !u.cfgComp && !u.ui.cfgOpen() && u.setup == 0 && !u.tools.libraryEditor && !u.ui.askLive
-	if a.layers.anim { // (the Layers list moving: the CPU picture follows it, the window would show bands as it's moved)
+	if a.layers.anim { // (the Layers list moving: the window's own picture follows it, a surface would show bands as it's moved)
 		ok = false
 	}
-	// 1.48: never a swap chain of its own - the engine hands over finished pixels at the view's size, copied onto the window
-	// like any picture. A swap chain presenting on a 60 Hz monitor tied the desktop's composition to it: dragging a window
-	// on a 360 Hz one lagged while the screen view was on.
-	ok = false
-	if ok && id == "screen48" && a.layers.panel { // (editing the layers: their handles are drawn over the picture by the CPU)
+	if ok && id == "screen48" && a.layers.panel { // (editing the layers: their handles are drawn over the picture)
 		ok = false
 	}
-	if ok && id == "screen48" && !ovEngine48.Load() { // (1.48: the engine draws them into the picture itself: GPU view as well)
+	if misc := u.eng.st.Misc(); ok && id == "screen48" && !(ovEngine48.Load() && misc.Clip+misc.Rec > 0) { // (while it captures, the engine draws them into the picture itself)
 		for _, l := range a.layers.Layers {
 			if !l.Off {
-				ok = false // (layers are drawn and placed over the picture by the CPU)
+				ok = false // (layers are drawn and placed over the picture by the window)
 				break
 			}
 		}
 	}
 	if !u.rec {
-		return g.disp.visible
+		return g.visible
 	}
-	u.eng.rawOn.Store(ok)
-	if share := ok && !g.noShare; share != g.share { // the engine's own texture while the GPU draws it (nothing copied)
-		g.share = share
-		u.eng.Send("pvshare", itoa(int(b2f(share))))
+	a.layers.tellEngine()
+	if a.capOn {
+		u.shows488(4) // (its browser opens with the view, not with the first picture)
 	}
-	if now := time.Now(); now.After(g.nextHz) || ok != g.gpu {
-		g.nextHz, g.gpu = now.Add(500*time.Millisecond), ok
+	if now := time.Now(); now.After(g.nextHz) || ok == g.cpu {
+		g.nextHz, g.cpu = now.Add(250*time.Millisecond), !ok
 		// the picture at the size it's shown (the engine shrinks it on the GPU before it's copied out: a fraction of
 		// the recording's frame crosses to the app, whatever the recording's resolution or frame rate)
-		hz, maxW, maxH := 0, int(r.w), int(r.h)
-		if theWin != nil {
-			hz = monitorHz488(theWin.hwnd)
+		mhz, w, h := previewRate488(u.set.PreviewFPS, a.monitorRate488()), int(r.w), int(r.h)
+		if !ok {
+			mhz = min(mhz, 30000) // (the window's own picture stands in: each one costs far more)
 		}
-		if hz == 0 || hz > 60 {
-			hz = 60 // 1.48: the screen view never updates more than 60 times a second
-		}
-		if hz != g.hz || maxW != g.maxW || maxH != g.maxH {
-			g.hz, g.maxW, g.maxH = hz, maxW, maxH
-			u.eng.Send("pvhz", itoa(hz), itoa(maxW), itoa(maxH))
+		if mhz != g.mhz || w != g.w || h != g.h {
+			g.mhz, g.w, g.h = mhz, w, h
+			u.eng.Send("pvhz", itoa(mhz), itoa(w), itoa(h))
 		}
 	}
-	f := u.eng.raw2.Load()
-	if !ok || f == nil || f.W < 2 {
-		g.disp.hide()
+	if !ok {
+		g.leave()
 		return false
 	}
-	g.disp.stretch = a.layers.anim
-	g.disp.lowPri = true
-	if !g.disp.draw(theWin.hwnd, r, nil, *f) {
-		if f.Shared != 0 { // (this GPU won't share it: copied pictures from now on)
-			g.noShare, g.share = true, false
-			u.eng.Send("pvshare", "0")
+	if g.p == nil {
+		a.chooseWay488()
+		hw := bareWindow488(0x08000000, 0x40000000, theWin.hwnd, max(2, int(r.w)), max(2, int(r.h)))
+		if hw == 0 {
+			g.retryAt = time.Now().Add(30 * time.Second)
 			return false
 		}
-		g.disp.close()
-		g.disp.failed = true
-		g.retryAt = time.Now().Add(5 * time.Second) // (tried again then: a passing failure never leaves it off)
-		u.eng.rawOn.Store(false)
-		return false
+		g.p, g.area = &present488{e: u.eng, hwnd: hw, way: g.way}, rect{}
+		g.measuring = false
+		go g.p.run()
 	}
-	if g.disp.rgnW != g.disp.area.w || g.disp.rgnH != g.disp.area.h {
-		g.disp.rgnW, g.disp.rgnH = g.disp.area.w, g.disp.area.h
-		// rounded only where the picture reaches the card's own rounded corners; a letterboxed picture stays square
-		// (rounding it left odd corners inside the card)
-		pSetWindowRgn.Call(g.disp.hwnd, 0, 1) // (square: the picture sits inside its card's rounded edge)
+	p := g.p
+	if !p.on.Load() {
+		p.gen.Add(1)
+		p.on.Store(true)
 	}
 	g.shown = u.frameNo
-	return true
+	size := p.size.Load()
+	if p.ready.Load() != p.gen.Load() || size == 0 { // (shown once it has a picture: the window's own stays until then)
+		return g.visible
+	}
+	at := frameRect488(r, &Frame{W: int(size >> 32), H: int(uint32(size))}, true) // (exactly where the window's own picture would be)
+	at = rect{math.Round(at.x), math.Round(at.y), math.Round(at.w), math.Round(at.h)}
+	if g.leaving || !g.visible || at != g.area {
+		pSetWindowPos.Call(p.hwnd, 0, uintptr(at.x), uintptr(at.y), uintptr(at.w), uintptr(at.h), 0x10|0x40) // SWP_NOACTIVATE, SWP_SHOWWINDOW
+		p.box.Store(uint64(at.w)<<32 | uint64(at.h))
+		if !g.visible {
+			p.again.Store(true)
+			g.seenAt = time.Now()
+		}
+		g.leaving, g.visible, g.area = false, true, at
+	}
+	u.eng.surface.Store(true)
+	a.tryWays488()
+	return g.visible
 }
+
+// chooseWay488: the way that measured best with these monitors, or the first to try
+func (a *appUI) chooseWay488() {
+	g := &a.scr
+	mon, _, _ := pMonitorFromWindow.Call(theWin.hwnd, 2)
+	rates := itoa(int(monitorHz488(primaryMonitor488())+.5)) + "/" + itoa(int(monitorHz488(mon)+.5))
+	if rates == g.wayFor {
+		return
+	}
+	g.wayFor, g.scores, g.way, g.settled = rates, [ways488]int32{}, 0, false
+	if w, ok := a.u.set.PreviewWays[rates]; ok && w >= 0 && w < ways488 {
+		g.way, g.settled = w, true
+	}
+}
+
+// tryWays488: once the preview has been up for a moment, with Clipper in front and nothing going on, what it costs the
+// desktop is measured; too much, and the next way is tried. The best is remembered for these monitors.
+func (a *appUI) tryWays488() {
+	u := a.u
+	g := &a.scr
+	p := g.p
+	if g.settled && g.scores[p.way] != 0 { // (measured already since Clipper started)
+		return
+	}
+	if s := p.score.Load(); s == 0 {
+		front, _, _ := pGetForeground488.Call()
+		if !g.measuring && front == theWin.hwnd && !u.resizing && !u.down && time.Since(g.seenAt) > 800*time.Millisecond && time.Since(u.lastInput) > 300*time.Millisecond {
+			g.measuring = true
+			go p.measure()
+		}
+		if !g.measuring || p.busy.Load() {
+			u.wakeIn488(250 * time.Millisecond)
+		}
+		return
+	}
+	if g.scores[p.way] != 0 {
+		return
+	}
+	g.scores[p.way] = p.score.Load()
+	if g.settled && g.scores[p.way] >= 850 {
+		return
+	}
+	g.settled = false
+	best, next := p.way, -1
+	for w, s := range g.scores {
+		if s == 0 && next < 0 {
+			next = w
+		}
+		if s > g.scores[best]+30 || s != 0 && w < best && s >= g.scores[best]-30 {
+			best = w
+		}
+	}
+	if g.scores[p.way] < 950 && next >= 0 {
+		g.way = next
+	} else {
+		g.way, g.settled = best, true
+		if u.set.PreviewWays == nil {
+			u.set.PreviewWays = map[string]int{}
+		}
+		u.set.PreviewWays[g.wayFor] = best
+		u.save()
+	}
+	if g.way != p.way {
+		g.restart = true
+		g.leave() // (the window's own picture meanwhile, from this frame on)
+	}
+}
+
+// wakeIn488: the window looks again after a while, though nothing happens
+func (u *UI) wakeIn488(d time.Duration) {
+	if w := u.eng.wake; w != nil && u.waking488.CompareAndSwap(false, true) {
+		time.AfterFunc(d, func() { u.waking488.Store(false); w() })
+	}
+}
+
+// catchUp488: the surface just stepped aside: the window's own picture carries on from the newest one, at once
+func (a *appUI) catchUp488(f *Frame) *Frame {
+	e := a.u.eng
+	e.surface.Store(false)
+	if n := e.ringNewest488(); a.u.rec && n != 0 && (f == nil || int32(n-f.Seq) > 2) {
+		if nf := e.ringFrame488(n); nf != nil {
+			e.fmu.Lock()
+			e.frames[2] = nf
+			e.fmu.Unlock()
+			return nf
+		}
+	}
+	return f
+}
+
+func (a *appUI) screenSeq488() uint32 { return a.u.eng.ringNewest488() }
 
 // screenWatch488: with capture running, the screen view gets a new picture many times a second; none for 1.5 s and
 // the engine is asked again (it once stayed on an old picture after a page or mode change)
@@ -156,15 +290,15 @@ func (a *appUI) screenWatch488(seq uint32) {
 	// page switch did. It has none: the engine's view copies are started afresh (pvreset), and the view asked for again.
 	if now.Sub(g.seqAt) > time.Second && now.Sub(g.kick) > 2*time.Second {
 		g.kick = now
-		if es := u.eng.screenSeq488(); es != 0 && es&1 == 0 && es != seq {
-			u.eng.releaseFrames()
-			a.lastScreen = nil
-		} else {
+		if a.screenSeq488() == seq || seq == 0 {
 			u.eng.Send("pvreset")
 			u.eng.Send("capview", "0")
 			a.capSent = -1 // (told again at once: capview 1)
+		} else {
+			u.eng.releaseFrames()
+			a.lastScreen = nil
 		}
-		g.hz, g.maxW = -1, -1
+		g.mhz = -1
 		u.changed = true
 	}
 }
@@ -174,34 +308,37 @@ func (a *appUI) screenWatch488(seq uint32) {
 // make them again)
 func (a *appUI) screenTick() {
 	g := &a.scr
-	if g.disp.visible && g.shown != a.u.frameNo {
-		g.disp.hide()
-		a.u.eng.rawOn.Store(false)
-		if g.share {
-			g.share = false
-			a.u.eng.Send("pvshare", "0")
-		}
-		g.hiddenAt = time.Now()
+	if g.p != nil && g.p.on.Load() && g.shown != a.u.frameNo {
+		g.leave()
+		g.leaveNow()
 	}
-	if g.disp.hwnd != 0 && !g.disp.visible && !g.hiddenAt.IsZero() && time.Since(g.hiddenAt) > 3*time.Second {
-		g.disp.close()
-		g.hiddenAt = time.Time{}
-		g.hz, g.maxW = -1, -1 // (told again when it comes back)
+	if g.restart {
+		g.restart = false
+		g.end()
+	}
+	if g.p != nil && !g.p.on.Load() && time.Since(g.hiddenAt) > 3*time.Second {
+		g.end()
+		g.mhz = -1 // (told again when it comes back)
+		if front, _, _ := pGetForeground488.Call(); !g.alone && theWin != nil && front == theWin.hwnd {
+			g.alone = true
+			go desktopRate488("without the preview", new(atomic.Bool))
+		}
+	}
+	for i := len(g.old) - 1; i >= 0; i-- {
+		if g.old[i].done.Load() {
+			pDestroyWindow.Call(g.old[i].hwnd)
+			g.old = append(g.old[:i], g.old[i+1:]...)
+		}
 	}
 }
 
 // unloadPage488: a page switch lets go of what only the page you leave was showing
 func (a *appUI) unloadPage488(next int) {
 	u := a.u
-	if a.scr.disp.visible {
-		a.scr.disp.hide()
-		a.scr.hiddenAt = time.Now()
-	}
-	u.eng.rawOn.Store(false)
+	a.scr.leave()
+	u.eng.surface.Store(false)
 	u.eng.releaseFrames()
-	if next != pageClips {
-		a.layers.frame = nil // (the desktop picture used while the buffer is off)
-	}
+	a.lastScreen = nil
 	trimMemory488()
 }
 
@@ -209,16 +346,9 @@ func (a *appUI) unloadPage488(next int) {
 // them is reused when the window comes back (a reused surface came back blank)
 func (a *appUI) releaseScreen488() {
 	a.lastScreen = nil // (back from the tray or minimized: never an old picture first)
-	g := &a.scr
-	g.disp.close()
-	if g.share {
-		a.u.eng.Send("pvshare", "0")
-	}
-	*g = screen488{hz: -1, maxW: -1}
-	a.u.eng.rawOn.Store(false)
-	a.u.eng.raw2.Store(nil)
-	a.layers.frame = nil
-	desktopNext48.Store(nil)
+	a.scr.end()
+	a.scr = screen488{old: a.scr.old, mhz: -1, way: a.scr.way, scores: a.scr.scores, wayFor: a.scr.wayFor, settled: a.scr.settled}
+	a.u.eng.surface.Store(false)
 }
 
 var pSetWorkingSet488 = syscall.NewLazyDLL("kernel32.dll").NewProc("SetProcessWorkingSetSize")

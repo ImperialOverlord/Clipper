@@ -267,7 +267,7 @@ func (a *appUI) slideSeg(c *mCanvas, id string, r rect, opts []string, sel int, 
 		hov[i] = u.ease(cid+"#h", b2f(enabled && u.hovered(cid)), 16)
 		prs[i] = u.ease(cid+"#p", b2f(enabled && u.pressed(cid) && u.hovered(cid)), 32)
 		vals = append(vals, hov[i], prs[i])
-		if enabled && u.clicked == cid && i != sel {
+		if enabled && (u.pressedNow(cid) || u.clicked == cid) && i != sel { // (on the press, like the page tabs)
 			picked = i
 			u.changed = true
 		}

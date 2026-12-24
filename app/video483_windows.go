@@ -49,6 +49,9 @@ func framePipe483(cmd *exec.Cmd, size int) (*os.File, error) {
 // Keep decoding independent of display waits. Buffer about 50 ms, bounded
 // by 48 MiB at HD, and recycle the same surfaces until playback stops.
 func (p *watchRun482) present484(ctx context.Context, rd io.Reader, w, h int, fps, at float64, still bool, begin func() time.Time, wake func()) int {
+	if p.clk == nil {
+		p.clk = newClock488(1)
+	}
 	size := w * h * 3 / 2
 	slots := max(3, min(int(math.Ceil(fps*.05))+2, (48<<20)/size))
 	if still {
@@ -96,30 +99,33 @@ func (p *watchRun482) present484(ctx context.Context, rd io.Reader, w, h int, fp
 		return 0
 	case <-primed:
 	}
-	var clock time.Time
 	i := 0
 	for data := range ready {
 		if ctx.Err() != nil {
 			break
 		}
 		if i == 0 {
-			clock = begin()
+			p.clk.start(begin(), at)
 		}
-		stamp := float64(i) / fps
-		if !waitFrame483(ctx, time.Until(clock.Add(time.Duration(stamp*1e9)))) {
+		if i > 0 && !p.waitMedia488(ctx, at+float64(i)/fps) {
 			break
 		}
 		// Present only the newest due frame. Never replay a backlog in a burst.
-		due := int(time.Since(clock).Seconds() * fps)
+		due := int((p.clk.at(time.Now())-at)*fps + 1e-6)
 		for i < due && len(ready) > 0 {
 			free <- data
 			data = <-ready
 			i++
 		}
 		p.mu.Lock()
+		if ctx.Err() != nil { // (paused just now, on the picture before this one)
+			p.mu.Unlock()
+			break
+		}
 		prev := p.frame.Pix
 		p.frame = Frame{Seq: uint32(i + 1), W: w, H: h, Pix: data}
 		p.pos = at + float64(i)/fps
+		p.trackBars(data, w, h)
 		p.mu.Unlock()
 		if prev != nil {
 			free <- prev
@@ -128,6 +134,40 @@ func (p *watchRun482) present484(ctx context.Context, rd io.Reader, w, h int, fp
 		i++
 	}
 	return i
+}
+
+// waitMedia488: until the clip's clock reaches a moment; a new speed is followed right away
+func (p *watchRun482) waitMedia488(ctx context.Context, media float64) bool {
+	for {
+		d, turn := p.clk.until(media)
+		if d <= 0 {
+			return ctx.Err() == nil
+		}
+		t := time.NewTimer(d)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return false
+		case <-turn:
+			t.Stop()
+		case <-t.C:
+			return true
+		}
+	}
+}
+
+// trackBars (locked): the clip's bars, found on its first picture that shows them and dropped if the game changes shape
+func (p *watchRun482) trackBars(px []byte, w, h int) {
+	if p.bars.any() {
+		if p.bars.holds(px, w, h) {
+			return
+		}
+		p.noBlack = !p.bars.teal
+		p.bars = bars488{}
+	}
+	if b := findBars488(px, w, h); b.any() && (b.teal || !p.noBlack) {
+		p.bars = b
+	}
 }
 
 func waitFrame483(ctx context.Context, d time.Duration) bool {

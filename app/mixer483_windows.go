@@ -65,6 +65,7 @@ func (m *mixer483) Read(dst []byte) (int, error) {
 	for j := range m.gains {
 		m.gains[j] = int(m.l.gain[j].Load())
 	}
+	master := int(master488.Load())
 	for i := 0; i < size; i += 4 {
 		left, right := 0, 0
 		for j, g := range m.gains {
@@ -72,8 +73,8 @@ func (m *mixer483) Read(dst []byte) (int, error) {
 			left += int(int16(binary.LittleEndian.Uint16(m.buf[k:]))) * g
 			right += int(int16(binary.LittleEndian.Uint16(m.buf[k+2:]))) * g
 		}
-		binary.LittleEndian.PutUint16(dst[i:], uint16(left/(100*n)))
-		binary.LittleEndian.PutUint16(dst[i+2:], uint16(right/(100*n)))
+		binary.LittleEndian.PutUint16(dst[i:], uint16(loud488(left/(100*n), master)))
+		binary.LittleEndian.PutUint16(dst[i+2:], uint16(loud488(right/(100*n), master)))
 	}
 	return size, e
 }
@@ -98,7 +99,26 @@ func (a *appUI) watchMixer483(c *mCanvas, r rect, l *levels483) {
 		u.textC(c, rect{r.x, r.y + 5*s, r.w, 30 * s}, "Audio tracks", 14, textC(), true)
 	}
 	ctlH := 120 * s // 1.48: file size and frame rate, under the tracks
-	box := rect{r.x + 12*s, r.y + 40*s, r.w - 24*s, max(20*s, r.h-48*s-ctlH)}
+	// 1.48: the master volume, for every clip
+	mh := 60 * s
+	line := rect{r.x + 12*s, r.y + 38*s, r.w - 24*s, 24 * s}
+	vol := int(master488.Load())
+	label := itoa(vol) + "%"
+	if vol == 0 {
+		label = "Off"
+	}
+	u.mark("watch:mastername", rect{line.x, line.y, line.w, mh}, newH().s(label).f(r.w).h)
+	if !c.NoDraw {
+		u.textFit(c, line.x+4*s, line.cy(), line.w-64*s, "Master volume · every clip", 12.5, textC(), true)
+		u.textC(c, rect{line.x + line.w - 54*s, line.y, 54 * s, line.h}, label, 12, muted(), true)
+		rrFill(c, line.x+4*s, line.y+mh-5*s, line.w-8*s, 1, 0, ink(22), nil, 0)
+	}
+	u.slider(c, "watch:master", rect{line.x, line.y + 23*s, line.w, 28 * s}, float64(vol), 0, 200, true, "Playback, exported and shared trims of every clip · 100% is the clip as recorded", func(x float64) {
+		a.setMaster488(x)
+		a.watch.result = ""
+	})
+	a.saveMaster488()
+	box := rect{r.x + 12*s, r.y + 40*s + mh, r.w - 24*s, max(20*s, r.h-48*s-ctlH-mh)}
 	a.trimControls488(c, rect{box.x, box.y + box.h + 8*s, box.w, ctlH - 8*s})
 	u.scrollArea(c, "watch:levels", box, func(c *mCanvas, oy float64) float64 {
 		for i, name := range l.names {

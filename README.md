@@ -1,4 +1,4 @@
-# Clipper 1.48
+# Clipper 1.49
 
 Clipper records your Windows desktop or a single game, keeps a replay buffer for instant clips, and lets you trim, blend
 (motion blur), export and share videos. It runs without an installer: one executable holds the Go interface and the C++
@@ -31,7 +31,7 @@ capture, encoding and rendering engine.
 
 ## Quick start
 1. Start `Clipper.exe`. Clipper unpacks its engine under `%LOCALAPPDATA%\Clipper\engine` and checks for updates.
-2. On first launch, choose **Simple setup**, or open **Settings → Run simple setup** at any time. Pick a save folder,
+2. On first launch, choose **Simple setup**, or open **Settings → Simple setup** (at the top right) at any time. Pick a save folder,
    display, capture method, resolution, frame rate, replay length, shortcuts, audio devices and recording quality. Use
    **Back** and **Next** to review your choices.
 3. Press **Apply** to save capture settings. This restarts an enabled replay buffer, so save any replay you want to keep
@@ -77,23 +77,39 @@ first, then the tabs switch to icons.
 | Steady green | Replay buffer running |
 | Dim | Idle |
 
-The bottom status line is hidden by default. In Settings, turn off **Hide the bottom status line** to see the latest
+The bottom status line is hidden by default. In Settings, turn on **Status line at the bottom** to see the latest
 engine message. Hover over a control for help.
 
 ### Home
 Home is the page Clipper opens on: the replay buffer's state, **Save clip** and **Record**, and the screen view with the
-overlay toolbar (**Show screen**, **Add overlay**, **Layers**). Turn off **Clean Home** (Settings → Interface) to also show
-the Recording and Audio devices panels there, or turn off **Home page** to hide the tab.
+overlay toolbar (**Show screen**, **Add overlay**, **Layers**). Turn on **Recording and audio panels on Home** (Settings →
+Interface) to have those there too, or turn off **Home page** to hide the tab.
 
 While a game with its own settings is running, a card under the screen shows its name and its own **FPS**, **Clip s**,
 **Mbps** and **CQ**, editable right there, plus **Use Game Capture** with its method and a status light (see
 [Game Capture](#game-capture)). **All games…** opens the full list on the Recording page.
 
-**Show screen** previews what's being captured:
+**Show screen** previews what's being captured. It's off each time Clipper starts; capture and live overlays work the same
+either way:
 - With the replay buffer or a recording running, it shows the capture itself (game, pointer and live overlays as they're
-  recorded), up to 60 times a second, filtered down on the GPU.
-- With the buffer off, Clipper captures the chosen monitor just for the view with Windows Graphics Capture (no encoder),
-  at up to 60 frames a second. It runs only while the view is shown.
+  recorded).
+- With the buffer off, Clipper captures the chosen monitor just for the view with Windows Graphics Capture (Desktop
+  Duplication where that isn't available), without an encoder. It runs only while the view is shown.
+- The list at the right end of the toolbar sets the preview's frame rate. **Match monitor** (the default) follows the refresh
+  rate of the monitor Clipper's window is on, also when you move it to another one. Or pick 30 to 360 fps, or **Custom…** to
+  type any number. The preview never goes above that monitor's refresh rate or the frame rate you record at: recording at
+  144 fps, it runs at 144 on a 360 Hz monitor and at 60 on a 60 Hz one. It doesn't change what's recorded.
+- Watching doesn't take frames from the recording. The capture thread makes one copy on the GPU for each picture shown, and
+  a thread with its own GPU device does the rest: scaling to the view's size, reading back and handing over. If the GPU is
+  too busy for the preview, the preview skips pictures, not the recording. A still screen sends nothing new.
+- A separate thread in the app draws the preview in step with the monitor's refresh. When you record at one and a half times
+  the preview's rate or more, each frame is taken just in time for the refresh that shows it, so the preview is as close to
+  live as copying a picture allows. The higher the recording rate, the shorter the delay.
+- With monitors of different refresh rates, drawing on the slow one can make windows on the fast one stutter, depending on
+  Windows and the graphics driver. Clipper has two ways to draw the preview (Direct3D, or a plain Windows copy).
+  The first time you use it with a pair of refresh rates, it measures for half a second what one costs the desktop, tries
+  the other if that's too much, and remembers the best. `app.log` has the measurements.
+- While a menu, a dialog or the **Layers** list is over the preview, it runs at up to 30 fps.
 - If the picture ever stops updating while capture runs, the view restarts itself within about a second.
 
 ### Clips
@@ -107,8 +123,8 @@ of its file at once.
 **The list (left):**
 - Bar colours: grey not queued, amber waiting, accent working, green done, red failed.
 - A clip whose file is gone (deleted or recycled from the Library, or in Explorer) comes off the list within a second.
-- Drag a selection box or Ctrl+click to pick several clips. Right-click a clip for *Open file*, *Open export* (done clips only), *Show in folder* and
-  *Copy file*.
+- Drag a selection box or Ctrl+click to pick several clips. Right-click a clip for *Open file*, *Open export* (done clips only), *Show in folder*,
+  *Copy file* and *Create link*.
 - **Sequence queue** under **Export** joins two or more successful exports from the current **Blend queue** run in queue order. It saves an additional `Sequence_….mkv` beside the first output and keeps every individual export. Compatible outputs join without re-encoding. Mixed formats use H.264 at the first output’s dimensions and stereo audio, with silence for clips without sound. Cancelled or failed batches skip the join. The separate Sequence editor still works independently.
 - **Blend queue** blurs every queued clip. While a blur runs it splits in two: **Cancel** (stops it and deletes the
   unfinished file) and **Keep progress** (stops it where it is and finishes the file properly as `... (partial)`, audio cut
@@ -119,12 +135,14 @@ of its file at once.
 - **Remove**, **Clear done** and **DaVinci** (To DaVinci).
 
 **The view (middle):**
-- One view of the clip. Press **Preview blur** (or **P**) and a second view opens with 2.5 s of blur rendered around the
+- One view of the clip, played by the same player as the Library's: with sound at your track levels, every speed, zoom
+  (scroll to zoom into the spot under the pointer, drag to move) and single frames (Q and E). Press **Preview blur** (or **P**) and a second view opens with 2.5 s of blur rendered around the
   playhead. The two views sit side by side in a wide window and stacked in a tall one. Close the second view with its ×,
   or keep it open from Settings.
-- Under the view is the timeline: each audio track's waveform (dimmed when left out), the trim, the blur preview's range
-  and the playhead. Click or drag on it to seek.
-- Under that are the transport buttons: step, play, 1/4 speed, set start, set end, clear trim.
+  Zooming the original or its blur preview zooms both into the same spot.
+- Under the view is the timeline: the clip's filmstrip, each audio track's waveform (dimmed when left out), the blur
+  preview's range and the playhead. Click or drag on it to seek; drag the handles at its ends to trim.
+- Under that are play, mute, the master volume, the playback speeds, set start, set end, clear trim and the blur preview.
 
 **The column (right):**
 - **Output filename** shows the suggested name. Enter a custom name or clear the field to restore automatic naming. The format determines the extension.
@@ -139,12 +157,15 @@ of its file at once.
 
 | Key | Action |
 |---|---|
-| Left / Right | Step one frame. Hold Shift for 1 s steps, Ctrl for 10 s |
+| Q / E | One frame back / forward |
+| Left / Right | The same. Hold Shift for 1 s steps, Ctrl for 10 s |
+| [ / ] | Slower / faster playback |
 | Home / End | Jump to the start / end |
-| Space | Play |
+| Space | Play or pause |
+| M | Mute |
 | I / O | Set start / end |
 | P | Preview blur |
-| Q | Add to queue |
+| A | Add to queue |
 | Delete | Remove |
 | Ctrl+C | Copy file |
 
@@ -152,9 +173,9 @@ The keys work whenever you aren't typing in a box.
 
 ### Live
 
-Watch an active blur and its progress in **Live**. Under **Settings → Views**, set the preview refresh rate to Off, Every 1 second, Every 0.5 seconds or Every newest frame. Lower rates reduce preview work. You can also show progress as numbers.
+Watch an active blur and its progress in **Live**. The list above the picture sets how often it refreshes: Off, every 1 s, every 0.5 s or every frame. Lower rates reduce preview work. **Settings → Interface** can also show progress as numbers.
 
-**Live preview in Clips** shows the render in the clip player. Choose Yes, No or Ask on first export. Clipper remembers your choice across updates.
+Clips can show the render in the clip player too; Clipper asks the first time. The list beside **Layers** on the Clips page turns it on or off and sets how often it refreshes; off there leaves the Live page on. Clipper remembers your choice across updates.
 
 ### Clip alerts and sounds
 
@@ -180,17 +201,19 @@ recorded audio devices and every game's own settings. Changes take effect with *
 devices; each one you pick becomes a track, and the **+** moves below it. Drag a track by its handle to reorder; each has
 a Mono switch and a **×** to remove it.
 
-In Settings or Simple setup, **Mix replay clips into one audio track** combines the devices so you hear them together in
+In **Audio tracks** or Simple setup, **Mix replay clips into one audio track** combines the devices so you hear them together in
 any player that supports the clip. Leave it off to edit each device separately. Full recordings keep separate tracks.
 
 ### Themes and Settings
 See [Themes and liquid glass](#themes-and-liquid-glass).
 
-**Settings** is grouped under Interface, Alerts, Output and App, and its search also finds Recording items.
+**Settings** holds the app itself, grouped under General, Alerts, Interface and Shortcuts, with **Simple setup** at the top right. Its search also finds Recording items.
 
 Search Settings by feature. Choose **Keyboard shortcuts** to reassign navigation, playback, trim, queue and Library commands. Global capture shortcuts are separate.
 
-**Blur output** lets you select a folder for future blurred videos. Choose a location before or after enabling the switch. Until you choose a folder, or while the switch is off, videos save beside their sources. Turning it off keeps the folder choice. Plain exports retain their usual locations.
+**Startup and tray:** **Start Clipper with Windows** has the replay buffer and hotkeys ready from sign-in. It starts in the tray unless **Open the window when it starts with Windows** is on.
+
+**Recording → Folders → Save blurred videos to a custom folder** lets you select a folder for future blurred videos. Choose a location before or after enabling the switch. Until you choose a folder, or while the switch is off, videos save beside their sources. Turning it off keeps the folder choice. Plain exports retain their usual locations.
 
 **Recording → Hotkeys → Replay shortcuts and extension** lets you bind up to eight extra replay lengths in seconds. The longest requested length plus the extension window determines buffer duration. Set extension to 0 for separate saves. With extension enabled, repeating the same length inside the window from the first press can extend that file if its beginning is still buffered and the file hasn’t changed. A successful extension uses the Clip extended alert and a variation of your chosen sound when enabled.
 
@@ -203,6 +226,8 @@ Menus with more choices than fit show a scrollbar. Use the wheel over the list, 
   - **Windows Graphics Capture** is the default. It queues every update with the time Windows made it, so none are lost
     when Clipper is a moment late. The pointer is left out of Windows' picture and drawn by Clipper into each frame, so
     the mouse never lags while capturing.
+  - Above 60 fps, Graphics Capture needs Windows 11 24H2 or newer: before that, Windows gives it 60 updates a second at most,
+    so Clipper records with Desktop Duplication there and says so. Graphics Capture stays selected.
   - **Desktop Duplication** uses DXGI. Try it if Graphics Capture is unavailable or unreliable on your system.
   - **Game Capture** takes only one game, per game: see [Game Capture](#game-capture).
 - **Frame rate:**
@@ -215,11 +240,11 @@ Menus with more choices than fit show a scrollbar. Use the wheel over the list, 
     monitor.
   - A busy encoder can still miss frames. A saved clip's message says how many are missing and which rate would keep every
     frame.
-- **Recording codec:** HEVC or H.264, in Matroska (`.mkv`). NVIDIA GPUs that encode 4:4:4 can record **Full colour 4:4:4**.
+- **Recording codec:** HEVC or H.264, in Matroska (`.mkv`). NVIDIA GPUs that encode 4:4:4 can record **Full colour (4:4:4)**.
 - **Rate control:**
-  - *Constant quality* (CQ 1-51, default 24) uses the bitrate as a cap.
-  - *Constant bitrate* records at exactly the bitrate.
-  - On AMD / Intel, constant quality becomes capped VBR.
+  - *Quality* (constant quality, CQ 1-51, default 24) uses the bitrate as a cap.
+  - *CBR* (constant bitrate) records at exactly the bitrate.
+  - On AMD / Intel, Quality becomes capped VBR.
 - **Replay buffer:**
   - The replay buffer keeps recent encoded video and audio in RAM by default; the temporary file option reduces RAM use.
     RAM use follows what's actually buffered (bitrate × length), not a fixed worst case.
@@ -229,26 +254,36 @@ Menus with more choices than fit show a scrollbar. Use the wheel over the list, 
     past it is joined into one file at the active game's settings; the parts are prepared in the background as soon as
     they're kept, so the save is quick.
 - **Clips:**
-  - Saved as `Clip_YYYY-MM-DD_HH-MM-SS.mkv` (or the game's name, see [Games](#games)). If that name exists, `_2`, `_3`
-    and so on are added; nothing is overwritten.
+  - Named after the game in front, e.g. `Overwatch 2_YYYY-MM-DD_HH-MM-SS.mkv`, or `Desktop_…` outside a game (see
+    [Games](#games)). If that name exists, `_2`, `_3` and so on are added; nothing is overwritten.
   - The start snaps to a keyframe. Clipper records one every 2 s.
   - A clip that needs joining or overlays drawn in is finished in a hidden `.clipper-tmp` folder on the same drive, then
     moved into place complete, so a half-made file never appears. A file briefly held open by antivirus or the indexer is
     retried for up to 15 s.
   - Pressing **Save clip** again soon after extends the same clip when nothing else changed.
-  - If the save folder isn't available (drive unplugged, full, read-only), the clip goes to `Videos\Clips` and the status
-    line says so.
+  - If the save folder isn't available (drive unplugged, full, read-only), the clip goes to `Videos\Clips`, or to a
+    `Clipper` folder on the drive with the most room, and the status line says so. While no drive takes it, Clipper keeps
+    trying for several seconds with the clip held in memory.
+  - Many clips can be saved in a row: each is safe on disk at once, and joining or encoding them takes turns.
+  - A shortcut that another program has taken still works: Clipper watches the keys itself until it's free.
 - **Record:**
   - Records from the moment you press it until you press it again. The replay buffer keeps running, so you can still save
     clips during a recording.
-  - The result is `Recording_YYYY-MM-DD_HH-MM-SS.mkv`, a normal clip in every other way.
+  - The result is `Overwatch 2 recording_YYYY-MM-DD_HH-MM-SS.mkv` (`Desktop recording_…` outside a game), a normal clip in
+    every other way. It belongs to the game that was in front the longest while it ran.
   - It starts at the last keyframe, up to 2 s before you press.
   - Until the recording is finished, the save drive needs about twice the recording's size free.
+  - If the drive fills up or stops responding, the recording is finished there and carries on in a new file on another
+    drive. If capture is interrupted (the PC locked, a driver update, Clipper's engine restarting) or the PC sleeps, it is
+    saved up to that point and carries on in a new file as soon as capture is back.
+  - When Windows shuts down, the recording is finished first; what doesn't fit in the time Windows gives is finished the
+    next time Clipper starts. The same goes for clips and recordings cut off by a crash or a power cut.
 - **Audio:**
   - Any number of tracks, each from an output (loopback) or an input, each named after its device inside the file.
   - Saved as 48 kHz, 16-bit, lossless FLAC (or PCM).
   - A track can be recorded as mono, so both ears get the same sound.
   - The **Capture mixer** (Recording → Audio tracks) sets each device's level from 0 to 300% for new recordings and replays.
+    Its meters show every listed device's level right away, before **Apply** and with the buffer off.
 - **Cursor** controls whether the pointer appears in captured footage. Clipper also records the pointer's exact path, which
   the blender uses to draw clean pointer streaks.
 - **GPU priority:** while a game is in front, Clipper's GPU work runs at high priority so frames aren't dropped; on the
@@ -268,9 +303,12 @@ Menus with more choices than fit show a scrollbar. Use the wheel over the list, 
 - **Where a clip goes** follows what's in front when you save: the game's folder when you press the key in game, the
   Desktop folder when you save from the desktop or Clipper.
 - **Footage from before a game started** is joined into its clips at the game's settings, as one file.
-- **Organize clips by game** saves replays in each game's own folder. Recognized games use names like
-  `Apex Legends_2026-12-14_05-09-12.mkv`, even in the default folder; custom apps use their folder name; Desktop clips keep
-  the `Clip_` prefix. Full recordings stay in the recording folder.
+- **Organize clips by game** saves clips and full recordings in each game's own folder. Recognized games use names like
+  `Apex Legends_2026-12-14_05-09-12.mkv`, even in the default folder; custom apps use their folder name; everything
+  outside a game is `Desktop_…`.
+- **Color clips by game** puts a faint background behind each clip in the Library in its game's color, taken from the
+  icon of the game's `.exe`. It works for every scanned, detected or added game. Click a game's color in the list, or
+  right-click a clip, to pick another with the color wheel; **Use the icon's color** goes back.
 - **Scan, add apps and choose folders…** finds installed games (Roblox, Steam, Epic and common folders) or adds an app's
   `.exe`. Exact executable matches take priority over installation folders. Use the game process, not its launcher. Pick a
   game to rename its folder, choose its location, use the default save location, or set **Use Desktop settings for this
@@ -316,7 +354,7 @@ audio muted. Video and GIF overlays preview at their own frame rate in up to 128
 
 **Live layers** (added with **Show screen** on) are part of what's captured: the engine draws them into the frames on the
 GPU as they're recorded, so every clip and recording has them in place. If the GPU can't, they're drawn into each clip
-right after it's saved. Live layers last until removed; Clipper restores their positions, sizes and sources on startup
+right after it's saved. Live layers are recorded with **Show screen** on or off and last until removed; Clipper restores their positions, sizes and sources on startup
 (Windows protects the layout and browser URLs for your account in `scenes48/live-layout.dat`). Moving or resizing a live
 layer commits the new placement when you release the mouse.
 
@@ -326,15 +364,16 @@ re-encodes video and copies audio; size targets are approximate. The final filen
 recycling wait for the overlay pass. A failed pass leaves the base available and writes diagnostics to
 `%APPDATA%\Clipper\scenes48\render-error.txt`. Layout, media references and timestamped transparent browser images live
 under `%APPDATA%\Clipper\scenes48`, keyed to the source path; keep that folder, the source and any linked media in place
-until export. Each browser layer allows up to 512 MiB of distinct PNGs per session.
+until export. Browser images are only written while the overlays can't be drawn as they're recorded, and ones no saved layout
+uses are removed when Clipper starts.
 
 ### Web browser
 
 1. In **Clips → Add overlay → Web browser**, paste a trusted HTTPS or local HTTP widget URL and click **Add**. Clipper opens the live screen preview for future captures. Wait for the widget to load before saving a clip.
-2. Drag it into place and resize it with the lower-right handle. Choose **Layers → Remove selected** to stop that browser. Hiding the preview keeps the layer running.
+2. Drag it into place and resize it with the lower-right handle. Press **×** on its row in **Layers** to stop that browser. Hiding the preview keeps the layer: it's still recorded. Its browser runs only while the replay buffer or a recording is on, or the preview is on screen; otherwise it closes after a few seconds and is back about a second after it's needed.
 3. Record or save a replay. Open the resulting clip and choose **Blur now** or **Export only**. Share the exported video to include the widget.
 
-For [GirlGlock Input Overlay](https://overlay.girlglock.com/), start **input-overlay-ws** on the same PC and copy the generated browser source URL with its local port. When Clipper asks, choose **Allow & remember** only if you trust the site. This lets that origin reach services on this PC for this layer, including the input server. The permission is scoped to that site and layer and restored when Clipper starts. Remove the layer to revoke access. Each browser session uses a temporary profile. Cancel leaves your URL in the editor. If a browser layer fails, select it and choose **Layers → Retry browser**. A failed initial connection retries once automatically.
+For [GirlGlock Input Overlay](https://overlay.girlglock.com/), start **input-overlay-ws** on the same PC and copy the generated browser source URL with its local port. When Clipper asks, choose **Allow & remember** only if you trust the site. This lets that origin reach services on this PC for this layer, including the input server. The permission is scoped to that site and layer and restored when Clipper starts. Remove the layer to revoke access. Each browser session uses a temporary profile. Cancel leaves your URL in the editor. If a browser layer fails, press **↻** (Retry browser) on its row in **Layers**. A failed initial connection retries once automatically.
 
 The browser is a muted, isolated Chrome session with Edge as a fallback. One of those browsers must be installed in its standard Windows location. Clipper clears the page and body backgrounds. Elements drawn by the widget itself can still be opaque. The browser viewport is 800 × 450 and its picture refreshes up to 60 times a second. Use a URL intended for browser sources. A keyboard display needs a service that supplies its own input. Clipper does not forward game keypresses, mouse input or your normal browser cookies to the page. Pages requiring focus or a login may not work. Only load pages you trust.
 
@@ -386,9 +425,10 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
   with **Preview blur** before rendering a long video.
 - **Advanced config** includes `drag lock` for moving windows, `blend as light` for highlights and `pixel debug view` to
   visualize motion processing (under `- clipper` in the config).
-- **First blur after an update:** the NVIDIA driver compiles the blur for your GPU once. Clipper does that in the
-  background a few seconds after it starts; if a blur starts first, the status line says "Preparing the GPU blur...".
-- **Output:** next to the original, e.g. `Clip_... (blur).mkv` or `(blur, trimmed).mkv`, or in the **Blur output** folder.
+- **First blur:** the GPU code for GTX 10 to RTX 50 cards comes ready-made, so a blur starts at once. On any other NVIDIA GPU
+  the driver compiles it once, in the background a few seconds after Clipper starts. The first blur after Clipper starts also
+  tries two builds of its main step and keeps the one your GPU runs faster.
+- **Output:** next to the original, e.g. `Overwatch 2_... (blur).mkv` or `(blur, trimmed).mkv`, or in the folder chosen for blurred videos.
 - **Delete original after export:** the original is moved to the Recycle Bin only after the output is checked: it opens,
   has video, every kept audio track, and the full length.
 - **Watch folder:** new clips in a folder are blurred as they arrive. Files already there, and blurred outputs, are left
@@ -419,6 +459,8 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
   whole desktop.
 - **Show screen** costs nothing when hidden: the view's capture and copies stop with it. Out of sight and with the buffer
   off, Clipper uses very little memory.
+- **Only what's on the page is kept up to date.** Your audio devices are listened to for level meters only while meters are
+  showing, an overlay's browser runs only while it's recorded or in view, and an unchanged page does next to no work.
 - **Clipper's helpers** (FFmpeg, ffprobe, overlay browsers) run at below-normal priority and end with Clipper.
 
 ## Exports
@@ -456,7 +498,8 @@ The default host is SAVEDLY. Settings also offers Catbox for files up to 200 MB 
 
 ## Library
 
-Library lists videos from the save, watch, blur and configured game folders. Choose **All folders** to filter by location,
+Library lists videos from the save, watch, blur and configured game folders. The **All clips** menu shows one game's clips,
+found by their name or folder wherever they are saved, clips from outside games (**Desktop**), or one folder;
 or search by filename. Refresh or F5 rescans. Thumbnails load near the viewport.
 
 ### Watch, trim and share
@@ -471,6 +514,14 @@ and kept in a small cache (`%LOCALAPPDATA%\Clipper\strips`, the 300 most recentl
 shows them instantly. A click on the timeline while playing seeks and keeps playing. Audio plays on Windows' default
 output device.
 
+- **One frame at a time:** E goes one frame forward and Q one back. If the video is playing, it pauses there first.
+- **Speed:** 0.1×, 0.25×, 0.5×, 1×, 1.5× and 2×, beside the playback buttons, or [ and ] for slower and faster. A new speed
+  applies at once, and voices keep their pitch.
+- **Zoom:** scroll over the video to zoom into the spot under the pointer, up to 16×, playing or paused. Drag to move the
+  picture; scroll out for the whole picture again.
+- **Side bars:** when a game ran at another shape than the recording, the bars at its sides aren't shown: the picture stands on
+  the theme.
+
 Drag the ends of the filmstrip or press I and O at the playhead to set the start and end. **Reset trim** selects the whole
 recording. **Export trim** creates a separate H.264 MP4 beside the source, with saved overlays applied and audio mixed to
 stereo (4:4:4 recordings stay 4:4:4). Mute affects playback only. **Share trim** exports the selected range and uploads
@@ -478,8 +529,9 @@ that copy publicly using Create link. After export, **Create link** shares the f
 Anyone with the link can access the file. The player uses the original resolution and targets the source frame rate, with
 Direct3D 11 hardware decoding where available and a software fallback.
 
-The **Tracks** panel stays open beside the video (Tracks hides it). Use it to adjust individual audio tracks from 0 (off)
-to 100%; it also holds **Custom file size** and **Custom FPS** (on, 60 FPS by default) for trims and links. Levels affect
+The **Tracks** panel stays open beside the video (Tracks hides it). **Master volume** (0 to 200%) sets the loudness of every
+clip in the Library: playback, trims and shared links. Above 100%, loud parts are held back so they don't distort. The panel also adjusts individual audio tracks from 0 (off)
+to 100% and holds **Custom file size** and **Custom FPS** (on, 60 FPS by default) for trims and links. Levels affect
 playback and new trim exports and stay with each video while you cycle through. The original files are unchanged. A file
 recorded as one mixed track has one slider.
 
@@ -584,13 +636,14 @@ picker are floating glass: frosted all through, bent only at the rim.
 
 ## How the app stays smooth
 
-- **The interface** tracks changed regions and redraws only those into a bitmap. It uses the Windows compositor for
-  animation timing, caches reusable shapes and refreshes glass only when the pixels behind it change. Menus are drawn once
+- **The interface** tracks changed regions and redraws only those into a bitmap. Animations follow the refresh of the monitor
+  the window is on. It caches reusable shapes and refreshes glass only when the pixels behind it change. Menus are drawn once
   into their own layer, so opening, hovering and ripples never repaint the page underneath. Direct3D 11 accelerates theme
   wipes and large glass blur passes, with CPU paths as a fallback.
 - **The engine** runs in a separate process. Commands travel through a queue; pictures come through shared memory.
-- **Capture never waits:** the screen view, overlays and pointer are drawn on the GPU and read back a frame late; nothing
-  on the capture path waits for the interface.
+- **Capture comes first:** its thread runs in Windows' own priority class for capture. Overlays and the pointer are drawn
+  on the GPU, the screen view has a thread and a GPU device of its own, and nothing on the capture path waits for the
+  interface. With Windows Graphics Capture, a late moment is caught up on from the updates Windows kept.
 - **Memory:** leaving a page lets go of its pictures, screen surface and player, and the memory goes back to Windows once
   you stop switching. Timeline and preview images use bounded memory.
 - **Blur:** Smart Blur checks for scene changes, and repeated renders reuse Auto config scan summaries.
@@ -604,7 +657,7 @@ picker are floating glass: frosted all through, bent only at the rim.
 | Game profiles, folder history and blur destination | `%APPDATA%\Clipper\library-settings.json` |
 | Backup of the app's settings | `%APPDATA%\Clipper\app.json.bak` |
 | Overlay layouts and saved overlay images | `%APPDATA%\Clipper\scenes48` |
-| Logs (each saved clip, where it went and why, is in `engine.log`) | `%APPDATA%\Clipper\app.log`, `engine.log` |
+| Logs (each saved clip, where it went and why, and what each captured frame cost with and without the preview, are in `engine.log`) | `%APPDATA%\Clipper\app.log`, `engine.log` |
 | The unpacked engine | `%LOCALAPPDATA%\Clipper\engine\ClipperEngine-<version>.exe` (older versions are removed) |
 | FFmpeg and ffprobe | `%LOCALAPPDATA%\Clipper\media` |
 | Game Capture's hook | `%LOCALAPPDATA%\Clipper\hook48_<id>.dll` |
@@ -614,9 +667,9 @@ picker are floating glass: frosted all through, bent only at the rim.
 
 ## Interrupted saves
 
-**Starting…** waits for a fresh capture keyframe. Press again to cancel. Recording requires at least 256 MiB available at startup and attempts to reserve 64 MiB for finalization. If capture stalls, Clipper can switch capture methods and save separate recovery segments. Automatic recording recovery allows two retries in 45 seconds, with a 12-second timeout per start request. Disk errors and critically low space stop automatic resumption. Check the status line and the saved segments before continuing.
+**Starting…** waits for a fresh capture keyframe. Press again to cancel. Recording requires at least 256 MiB available at startup and attempts to reserve 64 MiB for finalization. If capture stalls, Clipper can switch capture methods and save separate recovery segments. A recording that was running waits up to 4 hours for capture to come back; one just asked for waits a minute. Check the status line for what was saved where.
 
-Leave unfinished recording files ending in `.recording` in place. Free enough space for another copy and restart Clipper. It checks the save folder and `Videos\Clips` for recoverable data. Look for `_recovered.mkv` and verify playback before discarding any `.damaged` files. A `.mkv.ready` file is awaiting publication. A `.part` file may be incomplete.
+Leave unfinished recording files ending in `.recording` in place. Free enough space for another copy: Clipper tries again every 2 minutes, and whenever it starts. It checks the save folder, the games' folders, `Videos\Clips` and the `Clipper` folder of each drive. Look for `_recovered.mkv` and verify playback before discarding any `.damaged` files. A `.mkv.ready` file is awaiting publication. A `.part` file may be incomplete.
 
 ## Closing Clipper
 **Exit** in the tray menu (or closing the window, if set to exit) ends everything: in-flight clips get up to 15 seconds to
@@ -624,7 +677,7 @@ finish (a recording being written gets up to 10 minutes), then the engine, Game 
 all end. Nothing stays behind in Task Manager.
 
 ## Updating
-Clipper checks GitHub for updates on startup. You can also open **Settings → Engine and files → Check for updates**. If you accept an update, Clipper verifies the downloaded executable and restarts. Your settings carry over. A separate prompt asks whether to remove the previous executable.
+Clipper checks GitHub for updates on startup. You can also open **Settings → Updates and files → Check for updates**. If you accept an update, Clipper verifies the downloaded executable and restarts. A release older than the Clipper you're running is never offered. Your settings carry over. A separate prompt asks whether to remove the previous executable.
 
 ## Troubleshooting
 - **"The classic Clipper window is open":** the engine and the classic `ClipperEngine.exe` window can't run at the same
@@ -639,10 +692,9 @@ Clipper checks GitHub for updates on startup. You can also open **Settings → E
 
 ## Building from source
 
-For a Windows x64 build, put LLVM-MinGW and Go on PATH and run ./build-windows.ps1 in PowerShell. It writes Clipper.exe in this directory.
 *For the author and people with written permission only - see [LICENSE](LICENSE).*
 
-On Windows, run `build-windows.ps1` with x64 UCRT LLVM-MinGW and Go 1.24 or newer. Keep `app/ffmpeg48.zip.part0` to `part3` (the FFmpeg archive in parts under 25 MB, embedded and read as one) and `app/vendor` with the source. The script rebuilds the native engine, packs it, runs tests and builds the GUI. Set `CLIPPER_BROWSER_TEST=1` to include the local headless browser tests.
+On Windows, run `build-windows.ps1` with x64 UCRT LLVM-MinGW and Go 1.24 or newer. Keep `app/ffmpeg48.zip.part0` to `part3` (the FFmpeg archive in parts under 25 MB, embedded and read as one) and `app/vendor` with the source. The script rebuilds the native engine, packs it, runs tests and writes `Clipper.exe` in this folder. Set `CLIPPER_BROWSER_TEST=1` to include the local headless browser tests.
 
 **Engine** (`src/`, C++17)
 - Linux: `sh build.sh` with [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on the `PATH`. It builds the engine, `ClipperEngine.exe`,
@@ -652,6 +704,8 @@ On Windows, run `build-windows.ps1` with x64 UCRT LLVM-MinGW and Go 1.24 or newe
 
 **GPU kernels:**
 - `python3 gen_ptx.py` regenerates `src/kernels_ptx.h`. It needs clang with the NVPTX backend; no CUDA toolkit.
+  With `PTXAS=<path to ptxas>` (pip package `nvidia-cuda-nvcc-cu12`) it also makes `src/kernels_sm*.cubin`, the ready-made
+  code for each NVIDIA generation.
 - `python3 gen_hip.py` regenerates `src/kernels.hipfb`. It needs clang 18+ with the AMDGPU target.
 - Run both after changing `kernels.cu` or `interp_core.h`. Both outputs are checked in.
 

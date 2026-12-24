@@ -156,6 +156,7 @@ type textEdit struct {
 }
 
 type UI struct {
+	shown488      int         // what the page has on it, so only that is kept up to date: level meters (1), the buffer's memory (2), a live web overlay (4)
 	waking488     atomic.Bool // 1.48: a countdown dialog wakes the window to tick
 	tools         studioState
 	feedbackGlass [4]fieldGlass
@@ -222,6 +223,8 @@ type UI struct {
 	tipID                    string
 	tipStart                 time.Time
 	tipText                  string
+	tipX, tipY               float64     // where the pointer rested: it stays there
+	tipTimer                 *time.Timer // wakes the window when it's due
 	tipAt                    [2]float64
 	toast                    string
 	toastT                   float64
@@ -248,9 +251,14 @@ type UI struct {
 	noPiece                  int
 	hclip                    *rect   // hits are kept inside this (a scroll area's view)
 	cardRefH                 float64 // > 0: the next card is drawn stretched from one this tall
-	noBudget                 int     // glass is always drawn in full (pictures taken once)
-	opaque                   []rect  // parts of the window something opaque covers whole (the video views)
-	revealing                int     // drawing rows that are unrolling (their glass is never rendered then)
+	flatGlass                int     // glass in its plain look (long lists of it)
+	frozen                   frozen488
+	clipIdx                  clipIndex488
+	iconCh                   chan colorFound488
+	iconTried                map[string]bool
+	noBudget                 int    // glass is always drawn in full (pictures taken once)
+	opaque                   []rect // parts of the window something opaque covers whole (the video views)
+	revealing                int    // drawing rows that are unrolling (their glass is never rendered then)
 	picker                   *colorPicker
 	winMin, winMax, winClose func()           // (Windows) the title bar's buttons
 	reshown                  bool             // back from minimized or the tray: the engine is told the page again
@@ -503,8 +511,16 @@ func (u *UI) layout(c *mCanvas) {
 	u.opaque = u.opaque[:0]
 	u.hits = u.hits[:0]
 	u.cursorHand = false
-	u.ui.draw(c)
+	if !u.frozen.on(u) {
+		if !u.warming {
+			u.shown488 = 0
+		}
+		u.ui.draw(c)
+	}
 	u.drawOverlays(c)
+	if !u.warming {
+		webShown48.Store(u.shown488&4 != 0)
+	}
 	c.NoDraw = false
 	u.rec = false
 	u.prevHits = append(u.prevHits[:0], u.hits...)
@@ -512,8 +528,15 @@ func (u *UI) layout(c *mCanvas) {
 	u.ev = nil
 	// tooltips: after a still moment over something that has one
 	if h := u.hitAt(u.mx, u.my); h != nil && h.tip != "" && !u.down && (u.pop == nil || u.pop.closing) {
-		if u.tipID != h.id {
-			u.tipID, u.tipStart, u.tipText = h.id, time.Now(), h.tip
+		if u.tipID != h.id || !u.tipDue() && math.Hypot(u.mx-u.tipX, u.my-u.tipY) > 3*u.s {
+			u.tipID, u.tipStart, u.tipText, u.tipX, u.tipY = h.id, time.Now(), h.tip, u.mx, u.my
+			if u.eng.wake != nil { // (nothing runs meanwhile: the window used to draw every refresh until a tip was due)
+				if u.tipTimer == nil {
+					u.tipTimer = time.AfterFunc(tipDelay+10*time.Millisecond, u.eng.wake)
+				} else {
+					u.tipTimer.Reset(tipDelay + 10*time.Millisecond)
+				}
+			}
 		}
 	} else {
 		u.tipID = ""
@@ -549,7 +572,7 @@ func (u *UI) shiftSettings(c *mCanvas) (rect, rect) {
 	if !u.flatRows || dy == 0 || r.w <= 0 || u.full || u.resizing || len(u.redo) > 0 ||
 		u.pfx != nil || u.wipe != nil || u.intro != nil || u.setup != 0 || u.dialog != nil ||
 		u.pop != nil || u.picker != nil || u.ui.cfgOpen() || u.ui.askLive || u.toastT > 0 ||
-		u.tipID != "" && time.Since(u.tipStart) > 600*time.Millisecond || len(u.items) != len(u.prevItems) {
+		u.tipDue() || len(u.items) != len(u.prevItems) {
 		return rect{}, rect{}
 	}
 	half := math.Min(r.w/2, 386*u.s)
@@ -690,10 +713,17 @@ func (u *UI) paint(c *mCanvas) []rect {
 		if r.w <= 0 || r.h <= 0 {
 			continue
 		}
-		u.restoreBG(c, r)
+		frozen := u.frozen.on(u)
+		if frozen {
+			u.frozen.restore(c, r)
+		} else {
+			u.restoreBG(c, r)
+		}
 		c.setClip(r.x, r.y, r.x+r.w, r.y+r.h)
 		u.paintClip = c.clip
-		u.ui.draw(c)
+		if !frozen {
+			u.ui.draw(c)
+		}
 		u.drawOverlays(c)
 		c.resetClip()
 		shown = append(shown, r)
@@ -918,6 +948,9 @@ func (u *UI) handle(e event) {
 				p.scroll -= e.d * 3
 				u.mx, u.my = e.x, e.y
 			}
+			return
+		}
+		if u.ui.watchWheel(e) || u.ui.pairWheel(e) {
 			return
 		}
 		for i := len(u.prevHits) - 1; i >= 0; i-- {
@@ -1923,8 +1956,15 @@ func (u *UI) textBox(c *mCanvas, id string, r rect, val string, numeric, enabled
 			c.Alpha = old * .45
 		}
 		rad := 10 * u.s
-		c.fill([][]mPt{roundRect(r.x, r.y, r.w, r.h, rad)}, solid(surface(14+8*hv)))
-		c.outline(roundRect(r.x+.5, r.y+.5, r.w-1, r.h-1, rad), true, 1, false, solid(mixC(ink(30), withA(u.accent, .9), f)))
+		box := func(c *mCanvas, x, y float64) {
+			c.fill([][]mPt{roundRect(x, y, r.w, r.h, rad)}, solid(surface(14+8*hv)))
+			c.outline(roundRect(x+.5, y+.5, r.w-1, r.h-1, rad), true, 1, false, solid(mixC(ink(30), withA(u.accent, .9), f)))
+		}
+		if hv == 0 && f == 0 { // at rest every box of a size looks the same: one picture for all
+			u.layer(c, "tbox", r.x, r.y, r.w, r.h, 2, box)
+		} else {
+			box(c, r.x, r.y)
+		}
 		tx := r.x + 10*u.s
 		disp := u.fit(shown, 13, r.w-20*u.s, false)
 		if shown == "" && ph != "" && !editing {
@@ -2232,6 +2272,10 @@ func (u *UI) scrollTo(id string, y float64) {
 	}
 }
 
+const tipDelay = 600 * time.Millisecond
+
+func (u *UI) tipDue() bool { return u.tipID != "" && time.Since(u.tipStart) > tipDelay }
+
 // overlays: the popup list, tooltips, the toast
 func (u *UI) drawOverlays(c *mCanvas) {
 	u.ui.drawConfig(c)
@@ -2274,7 +2318,7 @@ func (u *UI) drawOverlays(c *mCanvas) {
 		return
 	}
 	// tooltip after 600 ms still
-	if u.tipID != "" && time.Since(u.tipStart) > 600*time.Millisecond && u.tipText != "" {
+	if u.tipDue() && u.tipText != "" {
 		lines := u.wrap(u.tipText, 12, 320*u.s, false)
 		w := 0.0
 		for _, l := range lines {
@@ -2283,17 +2327,20 @@ func (u *UI) drawOverlays(c *mCanvas) {
 		w += 24 * u.s
 		lh := 12 * u.s * 1.45
 		h := lh*float64(len(lines)) + 16*u.s
-		x := math.Min(u.mx+14*u.s, float64(u.W)-w-6*u.s)
-		y := u.my + 22*u.s
+		x := math.Min(u.tipX+14*u.s, float64(u.W)-w-6*u.s)
+		y := u.tipY + 22*u.s
 		if y+h > float64(u.H)-6*u.s {
-			y = u.my - h - 10*u.s
+			y = u.tipY - h - 10*u.s
 		}
 		o := u.ease("tip#o", 1, 20)
 		u.mark("tip", rect{x - 20*u.s, y - 20*u.s, w + 40*u.s, h + 40*u.s}, newH().s(u.tipText).f(math.Round(x), math.Round(y), o).h)
 		if !c.NoDraw {
 			old := c.Alpha
 			c.Alpha = old * o
+			u.flatGlass++ // (a plain, kept picture: frosting it afresh with every move of the mouse was the stutter)
+			c.fill([][]mPt{roundRect(x, y, w, h, 10*u.s)}, solid(withA(T.dialog, .9)))
 			u.menuBody(c, x, y, w, h, 10*u.s)
+			u.flatGlass--
 			for i, l := range lines {
 				u.textAt(c, x+12*u.s, y+8*u.s+lh*(float64(i)+.5), l, 12, textC(), false)
 			}
@@ -2301,8 +2348,8 @@ func (u *UI) drawOverlays(c *mCanvas) {
 		}
 	} else {
 		u.anim["tip#o"] = 0
-		if u.tipID != "" {
-			u.busy = true // the timer runs
+		if u.tipID != "" && u.eng.wake == nil {
+			u.busy = true // (no window to wake: tests)
 		}
 	}
 	if u.toastT > 0 && u.toast != "" {

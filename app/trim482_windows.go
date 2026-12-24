@@ -40,8 +40,41 @@ func mixArgs482(tracks int, gains ...int) []string {
 	return []string{"-filter_complex", mix.String(), "-map", "[out]"}
 }
 
+// fullGains488: a master volume other than 100% needs the volume filters even for one untouched track
+func fullGains488(tracks, master int, gains []int) []int {
+	if master == 100 || len(gains) >= tracks {
+		return gains
+	}
+	out := make([]int, tracks)
+	for i := range out {
+		out[i] = 100
+		if i < len(gains) {
+			out[i] = gains[i]
+		}
+	}
+	return out
+}
+
+// masterArgs488: the mix at the master volume; turned up, a limiter keeps loud parts from clipping
+func masterArgs488(args []string, tracks, master int) []string {
+	if master == 100 || tracks < 1 || len(args) < 2 || args[0] != "-filter_complex" {
+		return args
+	}
+	f := "volume=" + dec48(float64(master)/100)
+	if master > 100 {
+		f += ",alimiter=limit=0.98:level=disabled"
+	}
+	args[1] = strings.TrimSuffix(args[1], "[out]") + "," + f + "[out]"
+	return args
+}
+
 // exportTrim482: fps > 0 sets the frame rate, mb > 0 fits the file to about that many MB (1.48: the Tracks panel's choices)
 func exportTrim482(ctx context.Context, path string, from, to float64, progress func(int), fps, mb int, gains ...int) (string, error) {
+	return exportTrim488(ctx, path, from, to, progress, fps, mb, 100, "", gains...)
+}
+
+// exportTrim488: at a master volume (%), and through a filter first (teal bars painted black)
+func exportTrim488(ctx context.Context, path string, from, to float64, progress func(int), fps, mb, master int, clean string, gains ...int) (string, error) {
 	_, _, d, tracks, err := probeWatch482(ctx, path)
 	if err != nil || from < 0 || to <= from || to > d+.05 {
 		return "", errors.New("Invalid trim range")
@@ -55,7 +88,7 @@ func exportTrim482(ctx context.Context, path string, from, to float64, progress 
 	file.Close()
 	defer os.Remove(tmp)
 	args := append(inputWatch482(path, from), "-y", "-xerror", "-t", dec48(to-from), "-map", "0:v:0")
-	args = append(args, mixArgs482(tracks, gains...)...)
+	args = append(args, masterArgs488(mixArgs482(tracks, fullGains488(tracks, master, gains)...), tracks, master)...)
 	pix := "yuv420p" // (a 4:4:4 recording stays 4:4:4: libx264's High 4:4:4)
 	if mi, e := probe48(ctx, path); e == nil {
 		pix = outPix48(mi.Pix)
@@ -64,6 +97,7 @@ func exportTrim482(ctx context.Context, path string, from, to float64, progress 
 	if fps > 0 {
 		vf = "fps=" + itoa(min(fps, 360)) + "," + vf
 	}
+	vf = clean + vf
 	if mb > 0 {
 		audio = 160
 		rate := int(float64(mb)*8000*.96/(to-from)) - audio // kbit/s for the picture, a little under the target
@@ -166,7 +200,37 @@ func pruneStrips482() {
 }
 
 type strip482 struct {
-	pix [10]atomic.Pointer[Frame]
+	pix     [10]atomic.Pointer[Frame]
+	made    [10]*Frame // the same without the clip's bars (barsFor: which bars)
+	barsFor bars488
+}
+
+// clean (UI thread): picture i without the clip's bars, stretched back over its place
+func (s *strip482) clean(i int, f *Frame, b bars488, src [2]int) *Frame {
+	if !b.any() || src[0] < 2 || src[1] < 2 {
+		return f
+	}
+	if s.barsFor != b {
+		s.made, s.barsFor = [10]*Frame{}, b
+	}
+	if s.made[i] != nil {
+		return s.made[i]
+	}
+	// (the strip's pictures are the clip scaled to cover them, its middle kept)
+	W, H, w, h := float64(src[0]), float64(src[1]), float64(f.W), float64(f.H)
+	k := math.Max(w/W, h/H)
+	ox, oy := (W*k-w)/2, (H*k-h)/2
+	x0, y0 := clampI(int(math.Ceil(float64(b.l)*k-ox)), 0, f.W/2), clampI(int(math.Ceil(float64(b.t)*k-oy)), 0, f.H/2)
+	x1, y1 := clampI(int((W-float64(b.r))*k-ox), f.W/2, f.W), clampI(int((H-float64(b.b))*k-oy), f.H/2, f.H)
+	if x1-x0 < 2 || y1-y0 < 2 {
+		return f
+	}
+	o := &Frame{W: x1 - x0, H: y1 - y0, Pix: make([]byte, (x1-x0)*(y1-y0)*4)}
+	for y := 0; y < o.H; y++ {
+		copy(o.Pix[y*o.W*4:(y+1)*o.W*4], f.Pix[((y0+y)*f.W+x0)*4:])
+	}
+	s.made[i] = o
+	return o
 }
 
 // 1.48: all ten in one go - one FFmpeg that decodes only the keyframes (one every 2 s of a clip: a fraction of its

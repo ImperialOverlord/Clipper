@@ -48,7 +48,8 @@ static void closeObj(IUnknown* o) {
 
 struct MonitorCapture {
     CP<WD3::IDirect3DDevice> wdev; CP<WGC::IGraphicsCaptureItem> item; CP<WGC::IDirect3D11CaptureFramePool> pool; CP<WGC::IGraphicsCaptureSession> session;
-    ABI::Windows::Graphics::SizeInt32 sz{}; int buffers = 8; bool borderOff = false, rateLifted = false, cursorOff = false; std::wstring err;
+    ABI::Windows::Graphics::SizeInt32 sz{}; int buffers = 8; int64_t every = 10000;   // the shortest time between two updates (100 ns units): Windows copies the screen for each one it hands over, while composing the desktop
+    bool borderOff = false, rateLifted = false, cursorOff = false; std::wstring err;
 
     bool start(ID3D11Device* dev, HMONITOR mon, int nbuf) { return startOn(dev, mon, nullptr, nbuf); }
     // 1.48 Game Capture (window): one window only - what's drawn in it, whatever covers it
@@ -79,7 +80,7 @@ struct MonitorCapture {
         borderOff = false;
         { CP<ISession3> s3; if (SUCCEEDED(session->QueryInterface(__uuidof(ISession3), (void**)&s3))) borderOff = SUCCEEDED(s3->put_IsBorderRequired(false)); }   // Windows 11: no yellow frame
         rateLifted = false;                                             // (before StartCapture) every update, not 60 a second
-        { CP<ISession5> s5; if (SUCCEEDED(session->QueryInterface(__uuidof(ISession5), (void**)&s5))) { ABI::Windows::Foundation::TimeSpan ts{}; ts.Duration = 10000; rateLifted = SUCCEEDED(s5->put_MinUpdateInterval(ts)); } }
+        { CP<ISession5> s5; if (SUCCEEDED(session->QueryInterface(__uuidof(ISession5), (void**)&s5))) { ABI::Windows::Foundation::TimeSpan ts{}; ts.Duration = every; rateLifted = SUCCEEDED(s5->put_MinUpdateInterval(ts)); } }
         if (FAILED(session->StartCapture())) { stop(); err = L"couldn't start capturing"; return false; }
         return true;
     }

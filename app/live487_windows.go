@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -81,6 +82,7 @@ func remember487(layers []layer48) error {
 	return publishSettings(liveFile487(), b)
 }
 func restoreLive487(u *UI) error {
+	go sweepWeb48(10 * time.Minute)
 	b, err := os.ReadFile(liveFile487())
 	if os.IsNotExist(err) {
 		return nil
@@ -105,7 +107,7 @@ func restoreLive487(u *UI) error {
 		l.From = now
 		l.End = 0
 		if entry.URL != "" {
-			l.Web, err = newFeed48(entry.URL, u.eng, entry.Allow && localWidget48(entry.URL))
+			l.Web, err = openFeed48(entry.URL, u.eng, entry.Allow && localWidget48(entry.URL), 0)
 			if err != nil {
 				// Keep an unavailable layer selectable, removable and retryable.
 				failed = true
@@ -123,8 +125,7 @@ func restoreLive487(u *UI) error {
 	history48.live = layers
 	history48.Unlock()
 	if len(layers) > 0 {
-		u.ui.capOn = true
-		u.ui.layers.loaded = false
+		u.ui.layers.loaded = false // (they are recorded whether Show screen is on or not: it starts off)
 	}
 	if failed {
 		return errors.New("browser unavailable")

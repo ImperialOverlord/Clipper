@@ -2,11 +2,33 @@
 
 package main
 
-type watch482 struct{ path string }
+type watch482 struct {
+	path  string
+	clips bool
+}
+type clipsPlay488 struct{}
+
+func (*appUI) clipsSolo(EdState) bool                           { return false }
+func (*appUI) clipsView(*mCanvas, rect, EdState) bool           { return false }
+func (*appUI) clipsPlaying() bool                               { return false }
+func (*appUI) clipsPos() float64                                { return 0 }
+func (*appUI) clipsZoom() float64                               { return 1 }
+func (*appUI) clipsSync()                                       {}
+func (*appUI) clipsToggle()                                     {}
+func (*appUI) clipsStep(int)                                    {}
+func (*appUI) clipsSeek(float64, float64, bool)                 {}
+func (*appUI) clipsGrab()                                       {}
+func (*appUI) clipsDrop(float64, float64)                       {}
+func (*appUI) clipsSpeed(float64)                               {}
+func (*appUI) clipsMuted() bool                                 { return false }
+func (*appUI) clipsMute()                                       {}
+func (*appUI) clipsStrip(*mCanvas, rect, string) (uint64, bool) { return 0, false }
+
 type trimJob482 struct{}
 
 func (*appUI) watchTick()               {}
 func (*appUI) watchKey(event) bool      { return false }
+func (*appUI) watchWheel(event) bool    { return false }
 func (*appUI) watchDraw(*mCanvas, rect) {}
 func (*appUI) closeWatch()              {}
 func (a *appUI) openWatch(path string) {
@@ -19,7 +41,7 @@ func (*appUI) beginRename(string) {}
 type sceneEditor struct{ anim bool }
 
 func (*sceneEditor) toolbar(*appUI, *mCanvas, *rect, EdState)     {}
-func (*sceneEditor) desktop(_ *UI, _ rect, f *Frame) *Frame       { return f }
 func (*sceneEditor) paint(*appUI, *mCanvas, string, rect, *Frame) {}
 
 func liveLayersOn48() bool { return false }
+func keepWeb48()           {}
