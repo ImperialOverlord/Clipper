@@ -6,7 +6,7 @@ package main
 
 import (
 	"math"
-	"unsafe"
+	"slices"
 )
 
 // ---- colours: Clipper draws in Liquid Blue's colours and each theme remaps the ones it changes
@@ -102,6 +102,12 @@ func (p *pm) over(c mCol) {
 	p.b = c.B*c.A + p.b*k
 	p.a = c.A + p.a*k
 }
+
+// lay: over, with a colour that is premultiplied already
+func (p *pm) lay(c *pm) {
+	k := 1 - c.a
+	p.r, p.g, p.b, p.a = c.r+p.r*k, c.g+p.g*k, c.b+p.b*k, c.a+p.a*k
+}
 func (p *pm) col() mCol {
 	if p.a <= 1e-6 {
 		return mCol{}
@@ -183,6 +189,8 @@ func (f *clickFx) hash(u *UI, h *hasher) {
 	}
 }
 
+const washN = 1024
+
 // paint: the ripples, clipped to shape (bounds: its box); col is the element's ripple colour (already themed)
 func (f *clickFx) paint(u *UI, c *mCanvas, shape [][]mPt, b rect, col mCol) {
 	if c.NoDraw || len(f.rs) == 0 {
@@ -193,7 +201,9 @@ func (f *clickFx) paint(u *UI, c *mCanvas, shape [][]mPt, b rect, col mCol) {
 		ox, oy, t, e, env, rad, ringR, pw, reach2 float64
 		t2, env2, r2                              float64
 		tf, fr                                    float64
-		f150, f235, f110, fFlash, f0              mCol
+		f235, f110, fFlash, f0                    mCol
+		wash                                      *[washN + 1]pm // the wash from its middle to its edge
+		perR, near1, near2                        float64        // the wash's steps per pixel; how far from their middle the two rings reach
 	}
 	var ps []rp
 	for _, r := range f.rs {
@@ -218,7 +228,12 @@ func (f *clickFx) paint(u *UI, c *mCanvas, shape [][]mPt, b rect, col mCol) {
 		}
 		q.tf = math.Min(1, t/.30)
 		q.fr = 5*s + q.tf*18*s
-		q.f150, q.f235, q.f110 = flashC(150*q.env), flashC(235*q.env), flashC(110*q.env)
+		q.f235, q.f110 = flashC(235*q.env), flashC(110*q.env)
+		q.wash, q.perR = new([washN + 1]pm), washN/q.rad
+		for i, c0, c1 := 0, flashC(150*q.env), withA(col, 95*q.env/255*col.A); i < washN; i++ { // the flash at the middle, the colour by 45%, gone at the edge
+			q.wash[i].over(grad3((float64(i)+.5)/washN, 0, c0, .45, c1, 1, withA(col, 0)))
+		}
+		q.near1, q.near2 = q.pw/2+.5, 1.4*s/2+.5
 		q.fFlash, q.f0 = flashC(230*(1-q.tf)*(1-q.tf)), flashC(0)
 		extent := math.Max(q.rad, q.ringR+q.pw)
 		if q.t2 > 0 {
@@ -240,19 +255,18 @@ func (f *clickFx) paint(u *UI, c *mCanvas, shape [][]mPt, b rect, col mCol) {
 				continue
 			}
 			d := math.Sqrt(dx*dx + dy*dy)
-			if d < q.rad { // the wash: flash at the middle, the colour by 45%, gone at the edge
-				acc.over(grad3(d/q.rad, 0, q.f150, .45, withA(col, 95*q.env/255*col.A), 1, withA(col, 0)))
+			if d < q.rad {
+				acc.lay(&q.wash[int(d*q.perR)])
 			}
-			if cv := ringCov(d, q.ringR, q.pw); cv > 0 { // the bright ring (a diagonal gradient along it)
+			if math.Abs(d-q.ringR) < q.near1 { // the bright ring (a diagonal gradient along it)
+				cv := ringCov(d, q.ringR, q.pw)
 				lt := clampF((dx+q.ringR+dy+q.ringR)/(4*q.ringR), 0, 1)
 				rc := grad3(lt, 0, q.f235, .5, withA(col, 60*q.env/255*col.A), 1, q.f110)
 				rc.A *= cv
 				acc.over(rc)
 			}
-			if q.t2 > 0 {
-				if cv := ringCov(d, q.r2, 1.4*s); cv > 0 {
-					acc.over(withA(lav, lav.A*150*q.env2/255*cv))
-				}
+			if q.t2 > 0 && math.Abs(d-q.r2) < q.near2 {
+				acc.over(withA(lav, lav.A*150*q.env2/255*ringCov(d, q.r2, 1.4*s)))
 			}
 			if q.tf < 1 && d < q.fr {
 				acc.over(grad3(d/q.fr, 0, q.fFlash, 1, q.f0, 2, q.f0))
@@ -322,11 +336,53 @@ func (u *UI) composeIntro(win *mCanvas) bool {
 	in2, out2 := inner*inner, R50*R50
 	vA := uint32(veil.A * 256)
 	vpk := uint32(veil.B) | uint32(veil.G)<<8 | uint32(veil.R)<<16 | 0xFF000000
+	flat := make([]uint32, W)
+	for x := range flat {
+		flat[x] = vpk
+	}
+	far := math.Max(out2, R*R)
+	// the soft edge depends on the distance alone: worked out once, in eighths of a pixel
+	type tint struct{ px, k uint32 }
+	edge := make([]tint, int((math.Sqrt(far)-inner)*8)+2)
+	for i := range edge {
+		d := inner + (float64(i)+.5)/8
+		a := 1.0 // the veil: clear inside, the deep colour from inner out to R
+		if d < R {
+			a = (d - inner) / math.Max(1e-6, R-inner)
+		}
+		var acc pm
+		acc.over(withA(veil, veil.A*a))
+		if d < R50 && d > R-70*s { // the lit edge
+			st := (R - 70*s) / R50
+			acc.over(grad3(d/R50, st, sh0, R/R50, sh1, 1, withA(sh0, 0)))
+		}
+		col := acc.col()
+		edge[i] = tint{uint32(clampF(col.B, 0, 255)) | uint32(clampF(col.G, 0, 255))<<8 | uint32(clampF(col.R, 0, 255))<<16 | 0xFF000000, uint32(clampF(col.A, 0, 1)*256 + .5)}
+	}
 	parallelRows(0, H, func(y0, y1 int) {
 		for y := y0; y < y1; y++ {
-			row := unsafe.Slice((*uint32)(unsafe.Pointer(&win.Pix[y*W*4])), W)
+			row := px488(win.Pix, y*W*4, W)
 			dy := float64(y) + .5 - o.Y
-			for x := 0; x < W; x++ {
+			// from the left: fully veiled up to l, from r on again, and nothing at all between i0 and i1; the rest pixel by pixel
+			l, r, i0, i1 := W, W, W, W
+			if q := far - dy*dy; q > 0 {
+				h := math.Sqrt(q)
+				l, r = clampI(int(o.X-h)-2, 0, W), clampI(int(o.X+h)+2, 0, W)
+			}
+			if q := in2 - dy*dy; q > 0 {
+				if h := math.Sqrt(q); h > 4 {
+					i0, i1 = clampI(int(o.X-h)+3, 0, W), clampI(int(o.X+h)-3, 0, W)
+				}
+			}
+			if vA != 0 {
+				mixRow(row[:l], row[:l], flat, vA)
+				mixRow(row[r:], row[r:], flat, vA)
+			}
+			for x := l; x < r; x++ {
+				if x == i0 && i1 > i0 {
+					x = i1 - 1
+					continue
+				}
 				dx := float64(x) + .5 - o.X
 				d2 := dx*dx + dy*dy
 				if d2 <= in2 {
@@ -338,27 +394,8 @@ func (u *UI) composeIntro(win *mCanvas) bool {
 					}
 					continue
 				}
-				d := math.Sqrt(d2)
-				var acc pm
-				if d > inner { // the veil: clear inside, the deep colour from inner out to R
-					a := 1.0
-					if d < R {
-						a = (d - inner) / math.Max(1e-6, R-inner)
-					}
-					acc.over(withA(veil, veil.A*a))
-				}
-				if d < R50 && d > R-70*s { // the lit edge
-					st := (R - 70*s) / R50
-					acc.over(grad3(d/R50, st, sh0, R/R50, sh1, 1, withA(sh0, 0)))
-				}
-				col := acc.col()
-				if col.A <= 0 {
-					continue
-				}
-				k := col.A
-				px := row[x]
-				b0, g0, r0 := float64(px&255), float64(px>>8&255), float64(px>>16&255)
-				row[x] = uint32(b0+(col.B-b0)*k) | uint32(g0+(col.G-g0)*k)<<8 | uint32(r0+(col.R-r0)*k)<<16 | 0xFF000000
+				q := &edge[min(int((math.Sqrt(d2)-inner)*8), len(edge)-1)]
+				row[x] = mix32(row[x], q.px, q.k)
 			}
 		}
 	})
@@ -417,8 +454,8 @@ type pageIntro struct {
 	t0      float64
 	stagger float64 // ms
 	pieces  []piece
-	mask    []byte // 1 where a piece is
-	top, bt int    // the page's rows (the header and footer stay live)
+	cover   [][]int32 // for every row, the stretches [a, b) with pieces, left to right
+	top, bt int       // the page's rows (the header and footer stay live)
 	total   float64
 }
 
@@ -468,24 +505,37 @@ func (u *UI) beginPageFx() {
 		p.bt -= int(30 * u.s)
 	}
 	p.t0 = u.t
-	W := u.W
-	if cap(p.mask) >= W*u.H {
-		p.mask = p.mask[:W*u.H]
-		clear(p.mask)
-	} else {
-		p.mask = make([]byte, W*u.H)
-	}
 	last := 0
+	var bs [][4]int // the pieces, in whole pixels, within the page
+	ys := []int{p.top, p.bt}
 	for _, pc := range p.pieces {
-		x0, y0 := max(0, int(pc.r.x)), max(p.top, int(pc.r.y))
-		x1, y1 := min(W, int(math.Ceil(pc.r.x+pc.r.w))), min(p.bt, int(math.Ceil(pc.r.y+pc.r.h)))
-		for y := y0; y < y1; y++ {
-			m := p.mask[y*W+x0 : y*W+max(x0, x1)]
-			for i := range m {
-				m[i] = 1
-			}
+		b := [4]int{max(0, int(pc.r.x)), max(p.top, int(pc.r.y)), min(u.W, int(math.Ceil(pc.r.x+pc.r.w))), min(p.bt, int(math.Ceil(pc.r.y+pc.r.h)))}
+		if b[2] > b[0] && b[3] > b[1] {
+			bs, ys = append(bs, b), append(ys, b[1], b[3])
 		}
 		last = max(last, pc.order)
+	}
+	p.cover = make([][]int32, u.H)
+	slices.Sort(ys)
+	for i := 0; i+1 < len(ys); i++ { // between two of these heights every row is alike
+		var row [][2]int32
+		for _, b := range bs {
+			if b[1] <= ys[i] && b[3] >= ys[i+1] {
+				row = append(row, [2]int32{int32(b[0]), int32(b[2])})
+			}
+		}
+		slices.SortFunc(row, func(a, b [2]int32) int { return int(a[0] - b[0]) })
+		var all []int32
+		for _, r := range row {
+			if n := len(all); n > 0 && r[0] <= all[n-1] {
+				all[n-1] = max(all[n-1], r[1])
+			} else {
+				all = append(all, r[0], r[1])
+			}
+		}
+		for y := ys[i]; y < ys[i+1]; y++ {
+			p.cover[y] = all
+		}
 	}
 	p.total = float64(last)*p.stagger + cascadeCardMs
 }
@@ -502,7 +552,7 @@ func (u *UI) composePage(win *mCanvas) {
 		copy(win.Pix, u.back.Pix)
 		return
 	}
-	W, H := u.W, u.H
+	W := u.W
 	back, bg, out := u.back.Pix, u.bg, win.Pix
 	copy(out[:p.top*W*4], back[:p.top*W*4]) // the header and footer are live
 	copy(out[p.bt*W*4:], back[p.bt*W*4:])
@@ -510,24 +560,23 @@ func (u *UI) composePage(win *mCanvas) {
 	kr := uint32(eRest * 256)
 	parallelRows(p.top, p.bt, func(y0, y1 int) {
 		for y := y0; y < y1; y++ {
-			o := y * W
-			src := unsafe.Slice((*uint32)(unsafe.Pointer(&back[o*4])), W)
-			bk := unsafe.Slice((*uint32)(unsafe.Pointer(&bg[o*4])), W)
-			d := unsafe.Slice((*uint32)(unsafe.Pointer(&out[o*4])), W)
-			m := p.mask[o : o+W]
-			copy(d, bk)
-			if b := p.panel; b != nil && y >= b.y0 && y < b.y0+b.h {
-				pix := unsafe.Slice((*uint32)(unsafe.Pointer(&b.px[(y-b.y0)*b.w*4])), b.w)
-				for j, v := range pix {
-					x := b.x0 + j
-					if m[x] != 0 {
-						d[x] = mix32(bk[x], v, kr)
-					}
+			src, bk, d := px488(back, y*W*4, W), px488(bg, y*W*4, W), px488(out, y*W*4, W)
+			x, on := 0, p.cover[y]
+			for i := 0; ; i += 2 {
+				e := W
+				if i < len(on) {
+					e = int(on[i])
 				}
-			}
-			for x := 0; x < W; x++ {
-				if m[x] == 0 {
-					d[x] = mix32(bk[x], src[x], kr)
+				mixRow(d[x:e], bk[x:e], src[x:e], kr) // nothing rises here: it fades in
+				if i >= len(on) {
+					break
+				}
+				x = int(on[i+1])
+				copy(d[e:x], bk[e:x])
+				if b := p.panel; b != nil && y >= b.y0 && y < b.y0+b.h {
+					if a, z := max(e, b.x0), min(x, b.x0+b.w); z > a {
+						mixRow(d[a:z], bk[a:z], px488(b.px, ((y-b.y0)*b.w+a-b.x0)*4, z-a), kr)
+					}
 				}
 			}
 		}
@@ -554,25 +603,21 @@ func (u *UI) composePage(win *mCanvas) {
 			if y < p.top || y >= p.bt {
 				continue
 			}
-			src := unsafe.Slice((*uint32)(unsafe.Pointer(&back[(sy*W+x0)*4])), x1-x0)
-			d := unsafe.Slice((*uint32)(unsafe.Pointer(&out[(y*W+x0)*4])), x1-x0)
+			src, d := px488(back, (sy*W+x0)*4, x1-x0), px488(out, (y*W+x0)*4, x1-x0)
 			if ka >= 256 {
 				copy(d, src)
 				continue
 			}
-			for i := range d {
-				d[i] = mix32(d[i], src[i], ka)
-			}
+			mixRow(d, d, src, ka)
 		}
 	}
-	_ = H
 }
 
 // mix32: a -> b by k/256, two channels at a time
 func mix32(a, b, k uint32) uint32 {
 	ki := 256 - k
-	rb := ((a&0x00FF00FF)*ki + (b&0x00FF00FF)*k) >> 8 & 0x00FF00FF
-	ga := ((a>>8&0x00FF00FF)*ki + (b>>8&0x00FF00FF)*k) & 0xFF00FF00
+	rb := ((a&0x00FF00FF)*ki + (b&0x00FF00FF)*k + 0x00800080) >> 8 & 0x00FF00FF
+	ga := ((a>>8&0x00FF00FF)*ki + (b>>8&0x00FF00FF)*k + 0x00800080) & 0xFF00FF00
 	return rb | ga
 }
 

@@ -126,7 +126,7 @@ func TestPanels38(t *testing.T) {
 		b := p.panel
 		x, y := b.x0+15, b.y0+1
 		off := (y*c.W + x) * 4
-		if p.mask[y*c.W+x] != 1 {
+		if on := p.cover[y]; len(on) < 2 || x < int(on[0]) || x >= int(on[1]) {
 			t.Fatal("no test row", page)
 		}
 		kr := uint32(easeOutCubic(80/cascadeCardMs) * 256)

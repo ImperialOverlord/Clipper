@@ -252,6 +252,7 @@ func (p *watchRun482) decode(ctx context.Context, path string, at float64, mute,
 			p.clk.start(clock, at)
 			go func() {
 				defer close(audioDone)
+				defer caught48("sound")
 				if audioWatch482(audioCtx, path, at, tracks, ready, play, l) != nil && audioCtx.Err() == nil {
 					p.mu.Lock()
 					p.audioFail = true

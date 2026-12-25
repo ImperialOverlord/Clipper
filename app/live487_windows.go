@@ -82,7 +82,7 @@ func remember487(layers []layer48) error {
 	return publishSettings(liveFile487(), b)
 }
 func restoreLive487(u *UI) error {
-	go sweepWeb48(10 * time.Minute)
+	job48("overlay sweep", func() { sweepWeb48(10 * time.Minute) })
 	b, err := os.ReadFile(liveFile487())
 	if os.IsNotExist(err) {
 		return nil

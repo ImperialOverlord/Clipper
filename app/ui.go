@@ -156,6 +156,10 @@ type textEdit struct {
 }
 
 type UI struct {
+	rest struct { // rest48.go
+		on       bool
+		at, trim time.Time
+	}
 	shown488      int         // what the page has on it, so only that is kept up to date: level meters (1), the buffer's memory (2), a live web overlay (4)
 	waking488     atomic.Bool // 1.48: a countdown dialog wakes the window to tick
 	tools         studioState
@@ -228,6 +232,8 @@ type UI struct {
 	tipAt                    [2]float64
 	toast                    string
 	toastT                   float64
+	boxSuffix                string // the next textBox looks like a button, with this after what's typed
+	overs                    []rect // what the last frame drew over the page (covered488)
 	t, dt                    float64
 	page                     int
 	pageT                    float64
@@ -950,7 +956,7 @@ func (u *UI) handle(e event) {
 			}
 			return
 		}
-		if u.ui.watchWheel(e) || u.ui.pairWheel(e) {
+		if u.ui.liveWheel(e) || u.ui.watchWheel(e) || u.ui.pairWheel(e) {
 			return
 		}
 		for i := len(u.prevHits) - 1; i >= 0; i-- {
@@ -1066,12 +1072,30 @@ func (u *UI) tw(text string, px float64, bold bool) float64 {
 }
 
 // fit: text shortened with an ellipsis to fit w, remembered
+// shortNames: what a control is called where its whole name has no room (a small window): a shorter word instead of half of the long one
+var shortNames = map[string]string{
+	"Show in folder":                  "Folder",
+	"Add to clip list":                "To Clips",
+	"Create link":                     "Link",
+	"To DaVinci":                      "DaVinci",
+	"Add to queue (A)":                "Queue (A)",
+	"Add to queue":                    "Queue",
+	"Export only":                     "Export",
+	"Custom share size":               "Share size",
+	"Smart Blur (best quality, slow)": "Smart Blur",
+}
+
 func (u *UI) fit(text string, px, w float64, bold bool) string {
 	k := fitKey{text, px * u.s, math.Round(w), bold}
 	if v, ok := u.fitCache[k]; ok {
 		return v
 	}
 	v := fitText(u.font(bold), px*u.s, text, w)
+	if v != text {
+		if n := shortNames[text]; n != "" {
+			v = fitText(u.font(bold), px*u.s, n, w)
+		}
+	}
 	if len(u.fitCache) > 8000 {
 		clear(u.fitCache)
 	}
@@ -1956,17 +1980,25 @@ func (u *UI) textBox(c *mCanvas, id string, r rect, val string, numeric, enabled
 			c.Alpha = old * .45
 		}
 		rad := 10 * u.s
+		if u.boxSuffix != "" {
+			rad = r.h / 2
+		}
 		box := func(c *mCanvas, x, y float64) {
 			c.fill([][]mPt{roundRect(x, y, r.w, r.h, rad)}, solid(surface(14+8*hv)))
 			c.outline(roundRect(x+.5, y+.5, r.w-1, r.h-1, rad), true, 1, false, solid(mixC(ink(30), withA(u.accent, .9), f)))
 		}
-		if hv == 0 && f == 0 { // at rest every box of a size looks the same: one picture for all
+		if hv == 0 && f == 0 && u.boxSuffix == "" { // at rest every box of a size looks the same: one picture for all
 			u.layer(c, "tbox", r.x, r.y, r.w, r.h, 2, box)
 		} else {
 			box(c, r.x, r.y)
 		}
 		tx := r.x + 10*u.s
 		disp := u.fit(shown, 13, r.w-20*u.s, false)
+		if sx := u.boxSuffix; sx != "" {
+			w := u.tw(shown, 13, false)
+			tx = math.Max(tx, r.cx()-(w+u.tw(sx, 13, false))/2)
+			u.textAt(c, tx+w, r.cy(), sx, 13, muted(), false)
+		}
 		if shown == "" && ph != "" && !editing {
 			u.textAt(c, tx, r.cy(), u.fit(ph, 13, r.w-20*u.s, false), 13, faint(), false)
 		}
@@ -2278,6 +2310,15 @@ func (u *UI) tipDue() bool { return u.tipID != "" && time.Since(u.tipStart) > ti
 
 // overlays: the popup list, tooltips, the toast
 func (u *UI) drawOverlays(c *mCanvas) {
+	if u.rec {
+		n := len(u.items)
+		defer func() { // (where they are, for a video on a surface of its own: covered488)
+			u.overs = u.overs[:0]
+			for _, it := range u.items[min(n, len(u.items)):] {
+				u.overs = append(u.overs, it.r)
+			}
+		}()
+	}
 	u.ui.drawConfig(c)
 	if u.setup > 0 && !u.warming {
 		u.drawSetup(c)
@@ -2726,7 +2767,7 @@ func (u *UI) composeWipe(win *mCanvas) {
 						over(w.acc, 120./255*env*clampF(3*sc+.5-ad, 0, 1))
 						over(w.core, 235./255*env*clampF(.75*sc+.5-ad, 0, 1))
 					}
-					row[i], row[i+1], row[i+2] = byte(clampF(b, 0, 255)), byte(clampF(g, 0, 255)), byte(clampF(r, 0, 255))
+					row[i], row[i+1], row[i+2] = byte(clampF(b, 0, 255)+.5), byte(clampF(g, 0, 255)+.5), byte(clampF(r, 0, 255)+.5) // (as the shader rounds)
 				}
 			}
 		})

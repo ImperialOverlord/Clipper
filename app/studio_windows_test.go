@@ -31,6 +31,7 @@ func exportPanel(t *testing.T, c *mCanvas, name string) {
 }
 func TestLibraryFolders43(t *testing.T) {
 	u, c := fixture36(t)
+	u.set.SortGames = false
 	u.page = pageLibrary
 	u.tools.base = "C:\\Clips"
 	u.frame(c, .016)
@@ -68,6 +69,10 @@ func TestLibraryFolders43(t *testing.T) {
 		t.Fatal("restore")
 	}
 	exportPanel(t, c, "folders43")
+	for i := 0; i < 8; i++ { // (further down the list)
+		u.events = append(u.events, event{k: evWheel, x: 720, y: 480, d: -3})
+		u.frame(c, .1)
+	}
 	press36(t, u, c, "games:advanced")
 	for i := 0; i < 30; i++ {
 		u.frame(c, .016)
@@ -105,21 +110,39 @@ func TestLibraryFolders43(t *testing.T) {
 	if !u.set.BlurEnabled || u.set.BlurDir != "" {
 		t.Fatal("switch opened picker")
 	}
+	settle := func() {
+		for i := 0; i < 12; i++ {
+			u.frame(c, .1)
+		}
+	}
 	picker := chooseGameFile
 	chooseGameFile = func(string) string { return "" }
+	settle() // (the folder's button is there while the switch is on)
 	press36(t, u, c, "output:choose")
 	press36(t, u, c, "output:custom")
 	if u.set.BlurEnabled {
 		t.Fatal("stuck after cancel")
 	}
+	settle()
+	for _, h := range u.hits {
+		if h.id == "output:choose" {
+			t.Fatal("a folder to choose for something that's off")
+		}
+	}
 	chooseGameFile = picker
+	press36(t, u, c, "output:custom")
+	settle()
 	press36(t, u, c, "output:choose")
-	if u.set.blurOutput() != "" {
-		t.Fatal("picker enabled output")
+	if u.set.BlurDir != "E:\\Highlights" || u.set.blurOutput() != u.set.BlurDir {
+		t.Fatal("blur path", u.set.BlurDir)
 	}
 	press36(t, u, c, "output:custom")
-	if u.set.BlurDir != "E:\\Highlights" {
-		t.Fatal("blur path", u.set.BlurDir)
+	if u.set.blurOutput() != "" {
+		t.Fatal("still used when off")
+	}
+	press36(t, u, c, "output:custom")
+	if u.set.blurOutput() != "E:\\Highlights" {
+		t.Fatal("forgot the folder")
 	}
 	if err := u.saveForUpdate(); err != nil {
 		t.Fatal(err)
@@ -162,12 +185,12 @@ func TestRouting43(t *testing.T) {
 		return out
 	}
 	got := poll("D:\\Games\\APEX\\bin\\r5apex.exe")
-	if !strings.Contains(got, cmdLine("profile", "C:\\Clips\\Apex", "138", "0", "0", "0", "Apex Legends")) || !strings.Contains(got, cmdLine("replaykeys", "12", "113", "90")) {
+	if !strings.Contains(got, cmdLine("profile", "C:\\Clips\\Apex", "138", "0", "0", "0", "Apex")) || !strings.Contains(got, cmdLine("replaykeys", "12", "113", "90")) {
 		t.Fatal(got)
 	}
 	u.set.Profiles[1].UseDefault = true
 	u.profileChanged()
-	if got := poll("D:\\Games\\APEX\\bin\\r5apex.exe"); !strings.Contains(got, cmdLine("profile", "C:\\Clips", "138", "0", "0", "0", "Apex Legends")) {
+	if got := poll("D:\\Games\\APEX\\bin\\r5apex.exe"); !strings.Contains(got, cmdLine("profile", "C:\\Clips", "138", "0", "0", "0", "Apex")) {
 		t.Fatal("default with FPS", got)
 	}
 	for _, exe := range []string{"D:\\Games\\Apex2\\r.exe", "D:\\Games\\Apex\\bin\\launcher.exe", "C:\\Windows\\explorer.exe"} {

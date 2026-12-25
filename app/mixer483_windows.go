@@ -39,6 +39,22 @@ type mixer483 struct {
 	l     *levels483
 	buf   []byte
 	gains []int
+	env   float64 // the limiter's level
+}
+
+// limit: several tracks together can be louder than full scale - turned down at the peak (and up again within a few tenths of a
+// second), not clipped
+func (m *mixer483) limit(l, r float64) (int16, int16) {
+	const top = 32700
+	if m.env == 0 {
+		m.env = 1
+	}
+	if p := max(math.Abs(l), math.Abs(r)); p*m.env > top {
+		m.env = top / p
+	}
+	e := m.env
+	m.env += (1 - e) / 4800
+	return int16(math.Round(l * e)), int16(math.Round(r * e))
 }
 
 func (m *mixer483) Read(dst []byte) (int, error) {
@@ -73,8 +89,15 @@ func (m *mixer483) Read(dst []byte) (int, error) {
 			left += int(int16(binary.LittleEndian.Uint16(m.buf[k:]))) * g
 			right += int(int16(binary.LittleEndian.Uint16(m.buf[k+2:]))) * g
 		}
-		binary.LittleEndian.PutUint16(dst[i:], uint16(loud488(left/(100*n), master)))
-		binary.LittleEndian.PutUint16(dst[i+2:], uint16(loud488(right/(100*n), master)))
+		var x, y int16
+		if n == 1 {
+			x, y = loud488(left/100, master), loud488(right/100, master)
+		} else { // (as the engine mixes them for an export)
+			k := float64(master) / 1e4
+			x, y = m.limit(float64(left)*k, float64(right)*k)
+		}
+		binary.LittleEndian.PutUint16(dst[i:], uint16(x))
+		binary.LittleEndian.PutUint16(dst[i+2:], uint16(y))
 	}
 	return size, e
 }

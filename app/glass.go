@@ -14,7 +14,6 @@ import (
 	"math"
 	"sync/atomic"
 	"time"
-	"unsafe"
 )
 
 // GlassSettings: the defaults, all of them (Themes > Liquid glass).
@@ -836,65 +835,21 @@ func blitPieceY(c *mCanvas, p *glassPiece, frac uint32) {
 	ga := uint32(clampF(c.Alpha, 0, 1)*256 + .5)
 	n := x1 - x0
 	rows := func(ya, yb int) {
+		var between []uint32
+		if frac != 0 {
+			between = make([]uint32, n)
+		}
 		for y := ya; y < yb; y++ {
 			so := ((y-p.y0)*p.w + x0 - p.x0) * 4
-			do := ((y-c.OY)*c.W + x0 - c.OX) * 4
-			src := unsafe.Slice((*uint32)(unsafe.Pointer(&p.px[so])), n)
-			dst := unsafe.Slice((*uint32)(unsafe.Pointer(&c.Pix[do])), n)
-			var prev []uint32
+			src := px488(p.px, so, n)
 			if frac != 0 && y > p.y0 {
-				prev = unsafe.Slice((*uint32)(unsafe.Pointer(&p.px[so-4*p.w])), n)
+				mixRow(between, src, px488(p.px, so-4*p.w, n), frac)
+				src = between
 			}
-			var ls, ld, lr uint32 // (long runs of one colour over one colour: worked out once)
-			dst = dst[:len(src)]
-			for i, sv := range src {
-				if prev != nil {
-					sv = mix32(sv, prev[i], frac)
-				}
-				if sv>>24 == 0 && sv == 0 {
-					continue
-				}
-				if ga < 256 { // the piece faded as a whole
-					sv = (sv&0x00FF00FF)*ga>>8&0x00FF00FF | (sv>>8&0x00FF00FF)*ga&0xFF00FF00
-				}
-				a := sv >> 24
-				if a >= 255 {
-					dst[i] = sv
-					continue
-				}
-				if a == 0 {
-					continue
-				}
-				dv := dst[i]
-				if sv == ls && dv == ld {
-					dst[i] = lr
-					continue
-				}
-				inv := 256 - a - a>>7
-				rb := (dv&0x00FF00FF)*inv>>8&0x00FF00FF + sv&0x00FF00FF
-				ga2 := (dv>>8&0x00FF00FF)*inv>>8&0x00FF00FF + sv>>8&0x00FF00FF
-				if rb&0x01000100 != 0 { // (rounding past 255: clamp)
-					if rb&0x0100 != 0 {
-						rb = rb&^0x1FF | 0xFF
-					}
-					if rb&0x01000000 != 0 {
-						rb = rb&^0x1FF0000 | 0xFF0000
-					}
-				}
-				if ga2&0x01000100 != 0 {
-					if ga2&0x0100 != 0 {
-						ga2 = ga2&^0x1FF | 0xFF
-					}
-					if ga2&0x01000000 != 0 {
-						ga2 = ga2&^0x1FF0000 | 0xFF0000
-					}
-				}
-				ls, ld, lr = sv, dv, rb|ga2<<8
-				dst[i] = lr
-			}
+			overRow(px488(c.Pix, ((y-c.OY)*c.W+x0-c.OX)*4, n), src, ga)
 		}
 	}
-	if (y1-y0)*n > 60000 {
+	if (y1-y0)*n > 250000 {
 		parallelRows(y0, y1, rows)
 	} else {
 		rows(y0, y1)

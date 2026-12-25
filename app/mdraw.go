@@ -99,7 +99,7 @@ func clampI(v, lo, hi int) int {
 	}
 	return v
 }
-func clampF(v, lo, hi float64) float64 { return math.Max(lo, math.Min(hi, v)) }
+func clampF(v, lo, hi float64) float64 { return max(lo, min(hi, v)) }
 
 // accumulate rasterizes polygons into a coverage accumulation buffer for the
 // box (x0,y0,w,h); the stride is w+2. Running-summing it gives the coverage.
@@ -229,6 +229,13 @@ func (c *mCanvas) fill(polys [][]mPt, p mPaint) {
 	stride := w + 2
 	ga := float32(c.Alpha)
 	vert := p.kind == 1 && p.p0.X == p.p1.X // colour only depends on y
+	var across []mCol                       // ...or only on x: worked out once for all rows
+	if p.kind == 1 && !vert && p.p0.Y == p.p1.Y && h > 1 {
+		across = make([]mCol, w)
+		for x := range across {
+			across[x] = p.at(float64(x0+x)+.5, 0)
+		}
+	}
 	paintRows := func(start, end int) {
 		sc := p.c0
 		cb, cg, cr, ca := int32(sc.B), int32(sc.G), int32(sc.R), float32(sc.A)*ga*256
@@ -244,6 +251,7 @@ func (c *mCanvas) fill(polys [][]mPt, p mPaint) {
 				sc = p.at(0, float64(y0+y)+.5)
 				cb, cg, cr, ca = int32(sc.B), int32(sc.G), int32(sc.R), float32(sc.A)*ga*256
 			}
+			flat := p.kind == 0 || vert // one colour along the row: whatever lies between two edges is filled at once
 			for x := xs; x < xe; x++ {
 				sum += row[x]
 				cov := sum
@@ -251,17 +259,32 @@ func (c *mCanvas) fill(polys [][]mPt, p mPaint) {
 					cov = -cov
 				}
 				if cov < 0.003 {
+					if row[min(x+1, xe-1)] == 0 {
+						x += zeroRun(row[x+1 : xe])
+					}
 					continue
 				}
 				if cov > 1 {
 					cov = 1
 				}
-				if p.kind != 0 && !vert {
+				if across != nil {
+					sc = across[x]
+					cb, cg, cr, ca = int32(sc.B), int32(sc.G), int32(sc.R), float32(sc.A)*ga*256
+				} else if !flat {
 					sc = p.at(float64(x0+x)+.5, float64(y0+y)+.5)
 					cb, cg, cr, ca = int32(sc.B), int32(sc.G), int32(sc.R), float32(sc.A)*ga*256
 				}
 				ai := int32(cov * ca)
 				i := off + x*4
+				if flat && row[min(x+1, xe-1)] == 0 {
+					if n := 1 + zeroRun(row[x+1:xe]); n >= 8 {
+						if ai > 0 {
+							paintRow(px488(c.Pix, i, n), uint32(byte(cb))|uint32(byte(cg))<<8|uint32(byte(cr))<<16|0xFF000000, int(ai))
+						}
+						x += n - 1
+						continue
+					}
+				}
 				px := c.Pix[i : i+4 : i+4]
 				if ai >= 255 {
 					px[0], px[1], px[2], px[3] = byte(cb), byte(cg), byte(cr), 255

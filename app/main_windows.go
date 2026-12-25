@@ -18,9 +18,11 @@ import (
 // thread that set it, and a goroutine could otherwise move to another thread between two calls
 func init() { runtime.LockOSThread() }
 
+const gcPercent48 = 35
+
 func main() {
 	// 1.48: a smaller heap - the collector runs at 50% growth (was 100%) and works harder near 512 MB
-	debug.SetGCPercent(35)
+	debug.SetGCPercent(gcPercent48)
 	debug.SetMemoryLimit(512 << 20)
 	if len(os.Args) == 6 && (os.Args[1] == "--compose48" || os.Args[1] == "--queue487") {
 		os.Exit(renderJob48(os.Args[2:]))
@@ -44,7 +46,10 @@ func main() {
 	_, _, merr := pCreateMutexW.Call(0, 1, uintptr(unsafe.Pointer(u16("Clipper_window_single_instance"))))
 	if errno, ok := merr.(syscall.Errno); ok && errno == 183 { // ERROR_ALREADY_EXISTS
 		if h, _, _ := pFindWindowW.Call(uintptr(unsafe.Pointer(u16("ClipperWindow"))), 0); h != 0 {
-			pAllowSetFg.Call(^uintptr(0))            // ASFW_ANY: the running one may come to the front
+			pAllowSetFg.Call(^uintptr(0)) // ASFW_ANY: the running one may come to the front
+			if files := blendArgs48(os.Args[1:]); len(files) > 0 {
+				handPaths48(h, files)
+			}
 			pPostMessageW.Call(h, wmTray, 0, 0x0203) // as a click on its tray icon: back from the tray, with its entrance
 		}
 		return
@@ -65,8 +70,11 @@ func main() {
 	u := newUI(e, set)
 	e.st.onFront = bringToFront
 	e.start()
-	startOvPump48(e)                                             // 1.48: the live overlays, handed to the engine (drawn into the frames on the GPU)
-	go func() { time.Sleep(15 * time.Second); burnResume48() }() // (overlays not yet drawn into clips when Clipper last closed)
+	if files := blendArgs48(os.Args[1:]); len(files) > 0 { // (Explorer's menu, with Clipper closed)
+		e.Send(append([]string{"blend"}, files...)...)
+	}
+	startOvPump48(e)                                                           // 1.48: the live overlays, handed to the engine (drawn into the frames on the GPU)
+	job48("overlays", func() { time.Sleep(15 * time.Second); burnResume48() }) // (overlays not yet drawn into clips when Clipper last closed)
 	runWindow(u, e)
 	exitAll48(u)
 }

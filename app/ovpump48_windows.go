@@ -50,7 +50,7 @@ type ovPump48 struct {
 var k32ov48 = syscall.NewLazyDLL("kernel32.dll")
 
 func startOvPump48(e *Engine) {
-	go (&ovPump48{e: e, decs: map[string]*decoder48{}}).run()
+	loop48("live overlays", (&ovPump48{e: e, decs: map[string]*decoder48{}}).run)
 }
 
 // open: a new shared block (a new name each time), told to the engine
@@ -118,7 +118,11 @@ func (p *ovPump48) run() {
 					delete(p.decs, k)
 				}
 			}
-			time.Sleep(200 * time.Millisecond)
+			if webNeeded48.Load() {
+				time.Sleep(200 * time.Millisecond)
+			} else {
+				capturing48.wait() // (no looking around meanwhile)
+			}
 			continue
 		}
 		if h := p.e.st.Hellos(); h != p.hellos && p.base != nil { // (the engine started again: told again)
@@ -166,7 +170,7 @@ func (p *ovPump48) publish(layers []layer48) {
 			if d == nil {
 				d = &decoder48{req: make(chan float64, 1)}
 				p.decs[key] = d
-				go d.run(l, nil)
+				go func() { defer caught48("overlay file"); d.run(l, nil) }()
 			}
 			d.Lock()
 			pic = d.frame
@@ -262,14 +266,8 @@ func (p *ovPump48) publish(layers []layer48) {
 		dst := unsafe.Slice((*byte)(unsafe.Add(p.base, ovHead48+(2*i+int(next))*ovSlot48)), gs[i].tw*gs[i].th*4)
 		if gs[i].tw == it.pic.W && gs[i].th == it.pic.H {
 			copy(dst, it.pic.Pix[:len(dst)])
-		} else { // (nearest: only a picture over 1920x1080 is scaled)
-			for y := 0; y < gs[i].th; y++ {
-				sy := y * it.pic.H / gs[i].th
-				for x := 0; x < gs[i].tw; x++ {
-					sx := x * it.pic.W / gs[i].tw
-					copy(dst[(y*gs[i].tw+x)*4:][:4], it.pic.Pix[(sy*it.pic.W+sx)*4:])
-				}
-			}
+		} else { // (only a picture over 1920x1080)
+			shrink48(dst, gs[i].tw, gs[i].th, it.pic.Pix, it.pic.W, it.pic.H)
 		}
 		p.cur[i] = next
 		atomic.StoreUint32(p.u32(e+48), next)

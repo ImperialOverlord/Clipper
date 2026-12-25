@@ -36,14 +36,14 @@ func playDefaultCue(kind, choice int) {
 		return
 	}
 	cueWorker.Do(func() {
-		go func() {
+		loop48("sounds", func() {
 			for req := range latestCue {
 				wave := cachedCue(req[0], req[1])
 				// The global audio bank retains the buffer throughout async playback.
 				playCue.Call(uintptr(unsafe.Pointer(&wave[0])), 0, 7)
 				runtime.KeepAlive(wave)
 			}
-		}()
+		})
 	})
 	select {
 	case <-latestCue:
@@ -107,6 +107,7 @@ func (a *saveAlerts) trigger(u *UI, kind int, demo bool) {
 		a.demo = demo
 	}
 }
+func (a *saveAlerts) showing() bool { return a.layer != nil || a.pending != 0 }
 func (a *saveAlerts) close() {
 	if a.layer != nil {
 		a.layer.destroy()

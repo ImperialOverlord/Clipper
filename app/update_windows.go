@@ -90,7 +90,7 @@ func runUpdate(u *UI, startup bool) {
 		}
 		return
 	}
-	go func() {
+	job48("update", func() {
 		defer func() {
 			if startup {
 				u.startupDone.Store(true)
@@ -173,67 +173,20 @@ func runUpdate(u *UI, startup bool) {
 		dir := filepath.Dir(self)
 		part := filepath.Join(dir, ".clipper-update.part")
 		os.Remove(part)
-		dl := &http.Client{Timeout: 15 * time.Minute}
-		req2, _ := http.NewRequest("GET", as.URL, nil)
-		req2.Header.Set("User-Agent", "Clipper-updater")
-		r2, err := dl.Do(req2)
+		var last time.Time
+		sum, err := fetchFile(&http.Client{}, as.URL, part, as.Size, time.Minute, 2*time.Second, func(got, size int64) {
+			if size > 0 && time.Since(last) > 200*time.Millisecond {
+				last = time.Now()
+				setUpd(u, fmt.Sprintf("Downloading %s... %d%%", relName, got*100/size))
+			}
+		})
 		if err != nil {
-			fail("download failed (%v).", err)
+			fail("the download failed (%v).", err)
 			return
 		}
-		defer r2.Body.Close()
-		if r2.StatusCode != 200 {
-			fail("download failed (HTTP %d).", r2.StatusCode)
-			return
-		}
-		f, err := os.Create(part)
-		if err != nil {
-			fail("can't write in %s (%v).", dir, err)
-			return
-		}
-		total := as.Size
-		if total <= 0 {
-			total = r2.ContentLength
-		}
-		var got int64
-		buf := make([]byte, 1<<20)
-		last := time.Time{}
-		h := sha256.New()
-		for {
-			n, rerr := r2.Body.Read(buf)
-			if n > 0 {
-				if _, werr := f.Write(buf[:n]); werr != nil {
-					f.Close()
-					os.Remove(part)
-					fail("writing the download failed (%v).", werr)
-					return
-				}
-				h.Write(buf[:n])
-				got += int64(n)
-				if time.Since(last) > 200*time.Millisecond && total > 0 {
-					last = time.Now()
-					setUpd(u, fmt.Sprintf("Downloading %s... %d%%", relName, got*100/total))
-				}
-			}
-			if rerr == io.EOF {
-				break
-			}
-			if rerr != nil {
-				f.Close()
-				os.Remove(part)
-				fail("download interrupted (%v).", rerr)
-				return
-			}
-		}
-		if err := f.Close(); err != nil {
+		if st, err := os.Stat(part); err != nil || st.Size() < 1<<20 {
 			os.Remove(part)
-			fail("saving the download failed (%v).", err)
-			return
-		}
-		sum := hex.EncodeToString(h.Sum(nil))
-		if (total > 0 && got != total) || got < 1<<20 {
-			os.Remove(part)
-			fail("the download came out incomplete (%d of %d bytes).", got, total)
+			fail("that release's file isn't Clipper.")
 			return
 		}
 		if d := strings.TrimPrefix(strings.ToLower(as.Digest), "sha256:"); d != "" && d != sum {
@@ -260,7 +213,7 @@ func runUpdate(u *UI, startup bool) {
 		} else if _, e := os.Stat(target); e == nil {
 			target = unusedUpdatePath(target, "new")
 		}
-		if err := os.Rename(part, target); err != nil {
+		if err = os.Rename(part, target); err != nil {
 			if old != self {
 				os.Rename(old, self) // put the old one back
 			}
@@ -293,7 +246,7 @@ func runUpdate(u *UI, startup bool) {
 		shutdownWeb48()
 		killHelpers48()
 		os.Exit(0)
-	}()
+	})
 }
 
 func uReleaseLabel(s string) string {

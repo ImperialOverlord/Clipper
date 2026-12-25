@@ -23,23 +23,29 @@ int main(){
  fwrite("broken",1,6,f);rewind(f);MkvJob recovered;bool torn=false;
  CHECK(rec_log::recover(f,recovered,torn)&&torn&&recovered.video.size()==2);
  fclose(f);
- auto test=uniqueSaveId();reserveRecordingSpace(test);CHECK(g_headroom!=INVALID_HANDLE_VALUE);
- CloseHandle(g_headroom);CHECK(GetFileAttributesW((test+L".reserve").c_str())==INVALID_FILE_ATTRIBUTES);
+ auto test=uniqueSaveId();reserveRecordingSpace(test);const bool wine=GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"wine_get_version")!=nullptr;
+ CHECK(g_headroom!=INVALID_HANDLE_VALUE||wine);                       // (Wine can't reserve)
+ if(g_headroom!=INVALID_HANDLE_VALUE)CloseHandle(g_headroom);CHECK(GetFileAttributesW((test+L".reserve").c_str())==INVALID_FILE_ATTRIBUTES);
  g_rec.run=true;
  const auto now=GetTickCount64();
  g_rec.lastPacket=now;
  CHECK(recordReady(now));CHECK(!recordReady(now+1600));
  g_rec.hvcc.clear();CHECK(!recordReady(now));
- CHECK(canResume(now)&&canResume(now+5000)&&!canResume(now+7000)&&canResume(now+50000));
+ for(int i=0;i<10;i++)CHECK(canResume(now+i*4000));CHECK(!canResume(now+41000)&&canResume(now+50000));   // (ten tries in 45 s, then it's given up; later ones count afresh)
  g_rec.generation=5;
  WndProc(nullptr,WM_RESTART,4,(LPARAM)new std::wstring(L"old"));
  CHECK(g_rec.generation==5&&g_restarts==0);
  g_recPending=true;g_resuming=true;
  recToggle();CHECK(!g_recPending&&!g_resuming);
  g_set.clipping=true;
- g_recPending=true;g_resuming=true;g_requestAt=now-13000;
  g_freq=10000000;
+ // capture that doesn't come back: a recording just asked for waits a minute, one that was running as long as it takes (four hours)
+ g_recPending=true;g_resuming=true;g_requestAt=GetTickCount64()-61000;
+ WndProc(nullptr,WM_TIMER,63,0);CHECK(g_recPending&&g_resuming);
+ g_requestAt=GetTickCount64()-4ull*3600000-1000;
  WndProc(nullptr,WM_TIMER,63,0);CHECK(!g_recPending&&!g_resuming);
+ g_recPending=true;g_resuming=false;g_requestAt=GetTickCount64()-61000;
+ WndProc(nullptr,WM_TIMER,63,0);CHECK(!g_recPending);
  g_rec.run=false;
  puts("PASS fresh frame gate, stale restart, recovery limit, pending cancellation, timeout");
  puts("PASS profile, keys, replay anchors, gain IPC, blur path, watch filter, torn journal, reserve.");

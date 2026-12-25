@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"image/draw"
 	"image/png"
 	"net"
 	"net/http"
@@ -67,7 +66,6 @@ func localWidget48(raw string) bool {
 
 var errPermission48 = errors.New("Local access unavailable · Update Edge or Chrome")
 var errStorage48 = errors.New("Browser cache full · Remove and add the layer again")
-var errFrame48 = errors.New("Browser sent an invalid image")
 
 func browserMessage48(err error) string {
 	var path *os.PathError
@@ -352,6 +350,7 @@ func streamPage48(ctx context.Context, p *page48, onFrame func([]byte, bool) err
 	keeper := make(chan struct{})
 	go func() { // still page: a screenshot now and then; a browser that stopped answering: closed (the feed starts it again)
 		defer close(keeper)
+		defer caught48("overlay page")
 		t := time.NewTicker(500 * time.Millisecond)
 		defer t.Stop()
 		for {
@@ -488,33 +487,6 @@ func hasAlpha48(b []byte) bool {
 		}
 	}
 	return false
-}
-
-// premul: its colours are multiplied by their opacity (undone here)
-func pngFrame48(data []byte, seq uint32, premul bool) (*Frame, error) {
-	cfg, e := png.DecodeConfig(bytes.NewReader(data))
-	// (a compositor frame can come a pixel or two off the page's size: placed on the 800x450 picture)
-	if e != nil || cfg.Width < 784 || cfg.Width > 816 || cfg.Height < 434 || cfg.Height > 466 {
-		return nil, errFrame48
-	}
-	img, e := png.Decode(bytes.NewReader(data))
-	if e != nil {
-		return nil, e
-	}
-	pix, ok := img.(*image.NRGBA)
-	if !ok || cfg.Width != 800 || cfg.Height != 450 {
-		pix = image.NewNRGBA(image.Rect(0, 0, 800, 450))
-		draw.Draw(pix, pix.Bounds(), img, img.Bounds().Min, draw.Src)
-	}
-	for i := 0; i < len(pix.Pix); i += 4 {
-		pix.Pix[i], pix.Pix[i+2] = pix.Pix[i+2], pix.Pix[i]
-		if a := uint32(pix.Pix[i+3]); premul && a > 0 && a < 255 {
-			for k := i; k < i+3; k++ {
-				pix.Pix[k] = uint8(min(255, (uint32(pix.Pix[k])*255+a/2)/a))
-			}
-		}
-	}
-	return &Frame{W: cfg.Width, H: cfg.Height, Seq: seq, Pix: pix.Pix}, nil
 }
 
 // framePNG48: a picture as a file (colours not multiplied by opacity)

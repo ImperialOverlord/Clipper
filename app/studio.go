@@ -8,7 +8,6 @@ import (
 
 func (u *UI) replayControls(c *mCanvas, x, y, w float64) float64 {
 	s, top := u.s, y
-	y += u.para(c, "replay:hint", x, y, w, "Choose additional global shortcuts and how many seconds each saves. Longer clips use a larger buffer.", 13, muted()) + 8*s
 	for i, b := range u.set.ReplayKeys {
 		id := "replay:" + itoa(i)
 		r := u.ui.field(c, id, x, y, w, "Replay "+itoa(i+1), 100*s)
@@ -17,7 +16,7 @@ func (u *UI) replayControls(c *mCanvas, x, y, w float64) float64 {
 			sec = []int{15, 30, 60, 90, 120, 180, 240, 300}[i]
 		}
 		r.w -= 125 * s
-		u.hotkeyBox(c, id, r, b.Key, true, "Press Backspace to clear.", func(code int) {
+		u.hotkeyBox(c, id, r, b.Key, true, "One more shortcut that saves a clip, this many seconds long (a longer one needs a larger buffer). Backspace clears it.", func(code int) {
 			if code != 0 {
 				for j, o := range u.set.ReplayKeys {
 					if j != i && code == o.Key {
@@ -52,7 +51,7 @@ func (u *UI) replayControls(c *mCanvas, x, y, w float64) float64 {
 			u.textAt(c, x+w-30*s, y+17*s, "sec", 13, muted(), false)
 		}
 		y += 42 * s
-		if b.Key == 0 && i >= 2 {
+		if b.Key == 0 { // (the ones in use, and one to fill in)
 			more := false
 			for _, other := range u.set.ReplayKeys[i+1:] {
 				more = more || other.Key != 0
@@ -63,7 +62,11 @@ func (u *UI) replayControls(c *mCanvas, x, y, w float64) float64 {
 		}
 	}
 	r := u.ui.field(c, "extend", x, y, w, "Extend repeated saves", 190*s)
-	u.textBox(c, "replay:extend", r, itoa(u.set.Extend), true, true, "0 disables extension. Up to 120 seconds.", func(v string) {
+	r.w -= 47 * s
+	if !c.NoDraw {
+		u.textAt(c, x+w-30*s, y+17*s, "sec", 13, muted(), false)
+	}
+	u.textBox(c, "replay:extend", r, itoa(u.set.Extend), true, true, "Saving again within this time makes the same clip longer instead of a second one. 0: every save is its own clip. Up to 120 seconds (the buffer is that much longer).", func(v string) {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 0 || n > 120 {
 			u.say("Choose 0 to 120 seconds")
@@ -74,9 +77,7 @@ func (u *UI) replayControls(c *mCanvas, x, y, w float64) float64 {
 		u.save()
 		u.changed = true
 	})
-	y += 41 * s
-	y += u.para(c, "replay:extend:tip", x, y, w, "Seconds after the first save when repeating the same length can extend that clip. Zero keeps saves separate. Extension reserves extra buffer time.", 13, muted()) + 6*s
-	y += u.para(c, "replay:est", x, y, w, u.estimate(), 13, textC())
+	y += 38 * s
 	return y - top
 }
 
@@ -123,8 +124,8 @@ func (u *UI) shortcutControls(c *mCanvas, x, y, w float64) float64 {
 		u.changed = true
 		u.save()
 	}
-	u.hotkeyBox(c, "keys:bind", rect{x, y, w - 132*s, 34 * s}, u.keyAt(i), true, "Click and press a shortcut.", set)
-	if u.btn(c, "keys:reset", rect{x + w - 124*s, y, 124 * s, 34 * s}, "Restore default", stGlass, true, "Restore this shortcut.") {
+	u.hotkeyBox(c, "keys:bind", rect{x, y, w - 92*s, 34 * s}, u.keyAt(i), true, "Click and press a shortcut.", set)
+	if u.btn(c, "keys:reset", rect{x + w - 84*s, y, 84 * s, 34 * s}, "Reset", stGlass, u.keyAt(i) != k.code, "Back to this action's own shortcut.") {
 		set(0)
 	}
 	return 83 * s
@@ -207,13 +208,13 @@ func (a *appUI) configs(c *mCanvas, r rect) {
 		names = append(names, label)
 	}
 	r.w -= 42 * u.s
-	u.dropdown(c, "c"+itoa(IDC_CFGSEL), r, names, sel, k.E != 0, "Favorites first, then recent configs.", func(i int) { a.u.eng.Set(IDC_CFGSEL, itoa(ids[i])); u.recentConfig(ids[i]) })
+	u.dropdown(c, "c"+itoa(IDC_CFGSEL), r, names, sel, k.E != 0, u.blurTip("Favorites first, then recent configs."), func(i int) { a.u.eng.Set(IDC_CFGSEL, itoa(ids[i])); u.recentConfig(ids[i]) })
 	n := clampI(k.S, 0, 2)
 	star := "☆"
 	if u.set.Favorites[n] {
 		star = "★"
 	}
-	if u.btn(c, "cfg:favorite", rect{r.x + r.w + 8*u.s, r.y, 34 * u.s, r.h}, star, stGlass, k.E != 0, "Pin or unpin this config.") {
+	if u.btn(c, "cfg:favorite", rect{r.x + r.w + 8*u.s, r.y, 34 * u.s, r.h}, star, stGlass, k.E != 0, u.blurTip("Pin or unpin this config.")) {
 		u.set.Favorites[n] = !u.set.Favorites[n]
 		u.save()
 		u.changed = true
@@ -230,10 +231,7 @@ func (u *UI) meter(c *mCanvas, r trackRow, rr rect, id string) {
 	st.mu.Unlock()
 	s := u.s
 	level := u.ease(id+":level", clampF(float64(value)/100, 0, 1), 25)
-	bar := rect{rr.x + 66*s, rr.y + rr.h - 6*s, math.Max(1, rr.w-246*s), 3 * s}
-	if u.onHome() && u.setup == 0 {
-		bar.w = math.Max(1, rr.w-118*s)
-	}
+	bar := rect{rr.x + 66*s, rr.y + rr.h - 6*s, math.Max(1, u.trackText488(rr.w)), 3 * s}
 	u.mark(id+":meter", bar, newH().f(level).h)
 	if !c.NoDraw {
 		rrFill(c, bar.x, bar.y, bar.w, bar.h, 1.5*s, ink(35), nil, 0)
@@ -246,45 +244,22 @@ func (u *UI) meter(c *mCanvas, r trackRow, rr rect, id string) {
 		}
 	}
 }
-func (u *UI) gainControls(c *mCanvas, x, y, w float64) float64 {
-	s, top := u.s, y
-	y += u.para(c, "gain:info", x, y, w, "Capture volume (%) per device for clips and recordings. 100 is unchanged and 0 mutes.", 13, muted()) + 6*s
-	for _, r := range parseTracks(u.ui.ctl(IDC_TRACKS).O) {
-		id := "vol:" + r.key
-		u.ui.field(c, id+":name", x, y, w, r.name, w)
-		u.meter(c, r, rect{x - 66*s, y, w + 246*s, 39 * s}, id)
-		y += 40 * s
-		setGain := func(n int) {
-			if n == u.gainFor(r.key) {
-				return
-			}
-			updated := false
-			for i, g := range u.set.Gains {
-				if g.Key == r.key {
-					u.set.Gains[i].Percent = n
-					updated = true
-				}
-			}
-			if !updated {
-				u.set.Gains = append(u.set.Gains, deviceGain{r.key, n})
-			}
-			u.save()
-			u.changed = true
-		}
-		bw := 84 * s
-		u.slider(c, id+":slider", rect{x, y, w - bw - 8*s, 34 * s}, float64(u.gainFor(r.key)), 0, 300, true, "Drag to adjust capture volume", func(v float64) { setGain(int(math.Round(v))) })
-		u.textBox(c, id, rect{x + w - bw, y, bw - 30*s, 34 * s}, itoa(u.gainFor(r.key)), true, true, "0 to 300 percent", func(v string) {
-			n, err := strconv.Atoi(v)
-			if err != nil || n < 0 || n > 300 {
-				u.say("Choose 0 to 300 percent")
-				return
-			}
-			setGain(n)
-		})
-		u.textC(c, rect{x + w - 30*s, y, 30 * s, 34 * s}, "%", 13, muted(), false)
-		y += 44 * s
+func (u *UI) setGain(key string, n int) {
+	if n == u.gainFor(key) {
+		return
 	}
-	return y - top
+	updated := false
+	for i, g := range u.set.Gains {
+		if g.Key == key {
+			u.set.Gains[i].Percent = n
+			updated = true
+		}
+	}
+	if !updated {
+		u.set.Gains = append(u.set.Gains, deviceGain{key, n})
+	}
+	u.save()
+	u.changed = true
 }
 func (u *UI) outputControls(c *mCanvas, x, y, w float64) float64 {
 	s := u.s
@@ -298,23 +273,20 @@ func (u *UI) outputControls(c *mCanvas, x, y, w float64) float64 {
 		u.set.BlurEnabled = !u.set.BlurEnabled
 		update()
 	}
-	if u.btn(c, "output:choose", rect{x, y + 40*s, w, 34 * s}, "Choose location…", stGlass, true, "Choose a folder without changing the switch.") {
+	if !u.set.BlurEnabled {
+		return 32 * s
+	}
+	label, tip := u.set.BlurDir, "New exports go here. Click to choose another folder."
+	if label == "" {
+		label, tip = "Choose a folder…", "Until you choose one, blurred videos are saved beside the original."
+	}
+	if u.btn(c, "output:choose", rect{x, y + 40*s, w, 34 * s}, label, stGlass, true, tip) {
 		if d := chooseGameFile("folder"); d != "" {
 			u.set.BlurDir = d
 			update()
 		}
 	}
-	label := "Saving beside the original video."
-	if u.set.BlurDir != "" {
-		if u.set.BlurEnabled {
-			label = "New exports go to   " + u.set.BlurDir
-		} else {
-			label += "   Saved location   " + u.set.BlurDir
-		}
-	} else if u.set.BlurEnabled {
-		label = "Saving beside the original until you choose a folder."
-	}
-	return 82*s + u.para(c, "output:path", x, y+82*s, w, label, 13, muted())
+	return 74 * s
 }
 
 var settingWords = map[string]string{
@@ -339,15 +311,23 @@ func (u *UI) settingsSearch(c *mCanvas, r rect, w float64) rect {
 	s := u.s
 	id := "settings:search"
 	x := r.cx() - w/2
-	u.placeholder = "Search settings"
-	u.textBox(c, id, rect{x, r.y, w - 44*s, 34 * s}, u.tools.query, false, true, "Filter Settings by name or feature.", func(v string) { u.tools.query = v })
-	u.placeholder = ""
 	q := u.tools.query
 	if u.edit != nil && u.edit.id == id {
 		q = string(u.edit.text)
 	}
-	if u.btn(c, "settings:clear", rect{x + w - 36*s, r.y, 36 * s, 34 * s}, "×", stGlass, q != "", "Clear search") {
-		q = ""
+	side := 132 * s // beside the box: Simple setup, or what clears the search
+	if q != "" {
+		side = 36 * s
+	}
+	u.placeholder = "Search settings, also the ones on the Recording page"
+	u.textBox(c, id, rect{x, r.y, w - side - 8*s, 34 * s}, u.tools.query, false, true, "Finds a setting by its name or by what it does, here and on the Recording page.", func(v string) { u.tools.query = v })
+	u.placeholder = ""
+	if br := (rect{x + w - side, r.y, side, 34 * s}); q != "" {
+		if u.btn(c, "settings:clear", br, "×", stGlass, true, "Clear search") {
+			q = ""
+		}
+	} else if u.btn(c, "set:guide", br, "Simple setup", stGlass, u.eng.st.Misc().Rec == 0, "Walk through capture, audio, shortcuts and save alerts.") {
+		u.openSetup()
 	}
 	if q != u.tools.query {
 		u.tools.query = q

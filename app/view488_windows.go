@@ -122,7 +122,8 @@ func (s *step488) plan() {
 		from := max(0, s.want-4)
 		s.head = from
 		s.gen++
-		go s.forward(from, s.gen)
+		gen := s.gen
+		go func() { defer caught48("stepping"); s.forward(from, gen) }()
 	}
 	s.wake.Broadcast()
 	lo := s.want
@@ -131,7 +132,7 @@ func (s *step488) plan() {
 	}
 	if s.frames[s.want] != nil && !s.back && s.frames[lo] == nil && s.want-lo < 6 {
 		s.back = true
-		go s.behind(max(0, lo-ahead+1), lo+1)
+		go func() { defer caught48("stepping"); s.behind(max(0, lo-ahead+1), lo+1) }()
 	}
 }
 

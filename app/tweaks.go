@@ -393,7 +393,7 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 	sw := func(id int) func(c *mCanvas, r rect) {
 		return func(c *mCanvas, r rect) {
 			k := a.ctl(id)
-			if u.toggle(c, "c"+itoa(id), rect{r.x + r.w - 52*s, r.y, 52 * s, r.h}, "", k.K == 1, k.E != 0, u.eng.st.Tip(id)) {
+			if u.toggle(c, "c"+itoa(id), rect{r.x + r.w - 52*s, r.y, 52 * s, r.h}, "", k.K == 1, k.E != 0, a.tipOf(id)) {
 				u.eng.SetCheck(id, k.K != 1)
 			}
 		}
@@ -404,7 +404,7 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 			a.cBtn(c, browse, rect{r.x + r.w - 40*s, r.y, 40 * s, r.h}, stGlass, "…")
 		}
 	}
-	tip := func(id int) string { return u.eng.st.Tip(id) }
+	tip := func(id int) string { return a.tipOf(id) }
 	lbl := func(id int, def string) string {
 		if t := amp(a.ctl(id).T); t != "" {
 			return t
@@ -433,7 +433,7 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 		enc = append(enc, tweakRow{id: "br", glyph: "gauge", label: "Bitrate (Mbps)", ctl: edit(IDC_BR), tip: tip(IDC_BR)})
 	}
 	enc = append(enc, tweakRow{id: "preset", glyph: "bolt", label: "Preset", ctl: combo(IDC_PRESET), tip: tip(IDC_PRESET)},
-		tweakRow{id: "y444", glyph: "sparkle", label: "Full colour (4:4:4)", tip: "Keeps every pixel's colour - sharp coloured text and UI. NVIDIA (GTX 16 / RTX and newer); others record 4:2:0. Blur and exports keep it. Files are larger and some players can't open them.",
+		tweakRow{id: "y444", glyph: "sparkle", label: "Full colour (4:4:4)", tip: "Keeps every pixel's colour - sharp coloured text and UI. NVIDIA (GTX 16 / RTX and newer); others record 4:2:0. Trims stay 4:4:4; blurred and size-limited videos come out 4:2:0. Files are larger and some players can't open them.",
 			ctl: func(c *mCanvas, r rect) {
 				if u.toggle(c, "rec:y444", rect{r.x + r.w - 52*s, r.y, 52 * s, r.h}, "", u.set.Yuv444, true, "Record 4:4:4 (applies when the buffer restarts)") {
 					u.set.Yuv444 = !u.set.Yuv444
@@ -441,7 +441,10 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 					u.eng.Send("yuv444", itoa(int(b2f(u.set.Yuv444))))
 				}
 			}},
-		tweakRow{id: "afmt", glyph: "music", label: "Audio format", ctl: combo(IDC_AFMT), tip: tip(IDC_AFMT)})
+		tweakRow{id: "afmt", glyph: "music", label: "Audio format", ctl: combo(IDC_AFMT), tip: tip(IDC_AFMT)},
+		a.bodyRow488("hw", func(c *mCanvas, x, y, w float64) float64 {
+			return u.para(c, "hw", x, y, w, amp(a.ctl(IDC_HWINFO).T), 12, muted())
+		}))
 	keys := []tweakRow{
 		{id: "hk", glyph: "key", label: "Save clip", ctl: hotkey(IDC_HK), tip: tip(IDC_HK)},
 		{id: "reck", glyph: "key", label: "Record", ctl: hotkey(IDC_RECKEY), tip: tip(IDC_RECKEY)},
@@ -458,16 +461,17 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 	}
 	if !u.set.ClipOnly { // (Clipping only: nothing is blurred, so no folder to blur from)
 		folders = append(folders[:1:1], append([]tweakRow{
-			{id: "watch", glyph: "eye", label: lbl(IDC_WATCH, "Auto-blur new clips in"), ctl: sw(IDC_WATCH), tog: IDC_WATCH, tip: tip(IDC_WATCH)},
-			{id: "wdir", glyph: "folder", label: "Watched folder", ctl: folder(IDC_WATCHDIR, IDC_WATCHBR), tip: tip(IDC_WATCHDIR)},
+			{id: "watch", glyph: "eye", label: "Auto-blur new clips in a folder", ctl: sw(IDC_WATCH), tog: IDC_WATCH, tip: tip(IDC_WATCH)},
+			{id: "wdir", glyph: "folder", label: "Folder to watch", ctl: folder(IDC_WATCHDIR, IDC_WATCHBR), tip: tip(IDC_WATCHDIR)},
 		}, folders[1:]...)...)
+		if a.ctl(IDC_WATCH).K != 1 { // (asked for once it's on)
+			folders = append(folders[:2:2], folders[3:]...)
+		}
 		folders = append(folders, a.bodyRow488("blurdir", u.outputControls))
 	}
 	trkH := u.anim["trk#h"]
 	trkBody := func(c *mCanvas, x, y, w float64) float64 {
-		h := a.audioTracks(c, x, y+6*s, w) + 16*s
-		h += a.hintLine(c, "hw", x, y+h, w, amp(a.ctl(IDC_HWINFO).T))
-		return h + 8*s
+		return a.audioTracks(c, x, y+6*s, w) + 16*s
 	}
 	if trkH == 0 { // never measured: measure it now, without drawing (a guess drawn first, then the real height, jumped the
 		// folder's contents on the first open)
@@ -484,7 +488,7 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 			u.warmAgain = true
 		}
 		return h
-	}}, a.bodyRow488("mix", func(c *mCanvas, x, y, w float64) float64 { return u.clipMixControl(c, x, y, w, "audio:mix") }), a.bodyRow488("mixer", u.gainControls)}
+	}}, a.bodyRow488("mix", func(c *mCanvas, x, y, w float64) float64 { return u.clipMixControl(c, x, y, w, "audio:mix") })}
 	a.secScroll, a.secView = "rec", area
 	a.followScroll()
 	u.scrollArea(c, "rec", area, func(c *mCanvas, oy float64) float64 {
@@ -511,12 +515,16 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 		u.glassDY = gd
 		return y - y0 + 10*s
 	})
-	// footer: apply
-	a.cBtn(c, IDC_APPLY, rect{r.x + r.w - 220*s, r.y + r.h - 46*s, 220 * s, 40 * s}, stPrimary, "Apply")
+	// footer: the buffer's state (every change here is in use at once: no Apply)
 	st := amp(a.ctl(IDC_RECSTATE).T)
-	u.mark("recst", rect{r.x, r.y + r.h - 46*s, r.w - 240*s, 40 * s}, newH().s(st).h)
+	note := "Changes are used at once."
+	if m := u.eng.st.Misc(); m.Rec == 1 || m.Pending == 1 {
+		note = "Changes are used when the recording stops."
+	}
+	st += "   ·   " + note
+	u.mark("recst", rect{r.x, r.y + r.h - 46*s, r.w, 40 * s}, newH().s(st).h)
 	if !c.NoDraw {
-		u.textFit(c, r.x+6*s, r.y+r.h-26*s, r.w-250*s, st, 13, muted(), false)
+		u.textFit(c, r.x+6*s, r.y+r.h-26*s, r.w-12*s, st, 13, muted(), false)
 	}
 }
 

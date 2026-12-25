@@ -453,6 +453,14 @@ func (s scene48) renderWith(ctx context.Context, path string, start, mb float64,
 	if err = ctx.Err(); err != nil {
 		return err
 	}
+	if strings.EqualFold(filepath.Ext(path), ".mkv") { // (the pointer's data: for blurring it later. Without it the clip is whole all the same)
+		if e := keepAttachments48(path, tmp.Name()); e != nil {
+			log.Print("overlay: the pointer's data wasn't kept: ", e)
+		}
+	}
+	if err = flush48(tmp.Name()); err != nil { // (on the disk before it takes the clip's place)
+		return err
+	}
 	// (the clip was replaced meanwhile - extended by another Save clip: this render is of the old one, so it's dropped)
 	if now, e := os.Stat(path); before == nil || e != nil || now.Size() != before.Size() || !now.ModTime().Equal(before.ModTime()) {
 		return errClipChanged48

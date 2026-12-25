@@ -6,7 +6,6 @@ package main
 import (
 	"math"
 	"strconv"
-	"unsafe"
 )
 
 type stop struct {
@@ -407,14 +406,6 @@ func upscaleRows(wide [][]uint32, sh int, out []byte, w, f, ya, yb int) {
 		y0 := clampI(int(math.Floor(fy)), 0, sh-1)
 		y1 := min(y0+1, sh-1)
 		k := uint32(clampF(fy-float64(y0), 0, 1) * 256)
-		ki := 256 - k
-		a, b := wide[y0], wide[y1]
-		d := unsafe.Slice((*uint32)(unsafe.Pointer(&out[y*w*4])), w)
-		for i := range d {
-			x, z := a[i], b[i]
-			rb := ((x&0x00FF00FF)*ki + (z&0x00FF00FF)*k) >> 8 & 0x00FF00FF
-			ga := ((x>>8&0x00FF00FF)*ki + (z>>8&0x00FF00FF)*k) & 0xFF00FF00
-			d[i] = rb | ga
-		}
+		mixRow(px488(out, y*w*4, w), wide[y0], wide[y1], k)
 	}
 }

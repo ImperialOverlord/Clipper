@@ -95,6 +95,13 @@ func sceneFile48(path string) string {
 	}
 	return f
 }
+func init() {
+	moveScene488 = func(from, to string) {
+		if f := sceneFile48(from); exists488(f) {
+			os.Rename(f, sceneFile48(to))
+		}
+	}
+}
 func write48(path string, s scene48) error {
 	f := sceneFile48(path)
 	if len(s.Layers) == 0 {
@@ -226,11 +233,12 @@ type burnJob48 struct {
 
 var burnQ48 = func() chan burnJob48 {
 	q := make(chan burnJob48, 64)
-	go func() {
+	loop48("overlays", func() {
 		for j := range q {
-			burnOne48(j)
+			jobs48.Add(1)
+			func() { defer jobs48.Add(-1); burnOne48(j) }()
 		}
-	}()
+	})
 	return q
 }()
 
@@ -346,11 +354,34 @@ func (s *sceneEditor) commit(u *UI) {
 	}
 	history48.live = append([]layer48(nil), s.Layers...)
 	history48.Unlock()
-	if err := remember487(s.Layers); err != nil {
-		log.Print(err)
-		u.say("Could not save the live overlay layout")
-	}
+	u.keepLive48(s.Layers)
+}
 
+var liveSave48 struct {
+	sync.Mutex // one is being written
+	newest     atomic.Uint64
+}
+
+// keepLive48: the live layout to its file, off the window's thread; the newest one counts
+func (u *UI) keepLive48(layers []layer48) {
+	n := liveSave48.newest.Add(1)
+	layers = append([]layer48(nil), layers...)
+	job48("live overlays", func() {
+		liveSave48.Lock()
+		defer liveSave48.Unlock()
+		if n != liveSave48.newest.Load() {
+			return
+		}
+		if err := remember487(layers); err != nil {
+			log.Print(err)
+			u.eng.links.mu.Lock()
+			u.eng.links.notice = "Could not save the live overlay layout. Check free space."
+			u.eng.links.mu.Unlock()
+			if u.eng.wake != nil {
+				u.eng.wake()
+			}
+		}
+	})
 }
 func (s *sceneEditor) load(u *UI, path string) {
 	if s.loaded && s.target == path && (path == "" || s.revision == sceneRevision48.Load()) {

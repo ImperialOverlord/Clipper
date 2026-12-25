@@ -111,7 +111,20 @@ func keyframes488(path string) {
 	if _, ok := keys488.LoadOrStore(path, []float64(nil)); ok {
 		return
 	}
-	go func() {
+	job48("keyframes", func() {
+		if f, err := os.Open(path); err == nil {
+			st, err := f.Stat()
+			var ks []float64
+			ok := false
+			if err == nil {
+				ks, ok = mkvKeys48(f, st.Size())
+			}
+			f.Close()
+			if ok || err == nil && st.Size() > 1<<30 { // (without a list, a file this large isn't read through for it)
+				keys488.Store(path, ks)
+				return
+			}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		out, err := tool48(ctx, "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0", "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", path).Output()
@@ -130,7 +143,7 @@ func keyframes488(path string) {
 		}
 		sort.Float64s(ks)
 		keys488.Store(path, ks)
-	}()
+	})
 }
 
 // snapKey488: the nearest keyframe to t within a second (and inside the trim), else t itself

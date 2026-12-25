@@ -358,7 +358,10 @@ private:
     }
     // handles events until cond() or ms passed (ms 0: just what's there)
     template <class C> bool pump(C cond, int ms) {
-        const ULONGLONG end = GetTickCount64() + (ULONGLONG)ms;
+        // (to the millisecond: Windows' tick count moves in steps of 15 ms, several frames long)
+        static const double tick = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return 1000.0 / (double)f.QuadPart; }();
+        auto at = [] { LARGE_INTEGER t; QueryPerformanceCounter(&t); return (double)t.QuadPart * tick; };
+        const double end = at() + ms;
         for (;;) {
             MediaEventType e;
             while (sink->pop(e)) {
@@ -368,8 +371,8 @@ private:
             }
             if (FAILED(sink->error())) { err = L"The hardware encoder reported an error."; return false; }
             if (cond()) return true;
-            const ULONGLONG now = GetTickCount64(); if (now >= end) return ms == 0;
-            WaitForSingleObject(sink->ev, (DWORD)std::min<ULONGLONG>(end - now, 100));
+            const double now = at(); if (now >= end) return ms == 0;
+            WaitForSingleObject(sink->ev, (DWORD)std::min(std::ceil(end - now), 100.0));
         }
     }
     // one ProcessOutput; 1 = got one, 0 = needs more input, -1 = error

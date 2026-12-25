@@ -28,17 +28,22 @@ func TestSettings488(t *testing.T) {
 		if !ok || g.cx() < float64(W)/2 {
 			t.Fatal("Simple setup isn't at the top right", g)
 		}
-		for cat, ids := range [][]string{nil, {"set:auto", "set:tray", "set:legacy", "set:update"}, {"cue0", "alerts:on"}, {"set:showhome", "set:num"}, {"keys:bind"}} {
-			u.ui.setCat = cat
-			u.full = true
-			frames(12)
-			for _, id := range ids {
-				if r, ok := hit(id); !ok || r.x < 0 || r.x+r.w > float64(W) {
-					t.Fatal("group", cat, "is missing", id, r)
+		for _, id := range []string{"set:auto", "set:tray", "set:legacy", "set:update", "cue0", "alerts:on", "set:showhome", "set:num", "keys:bind"} { // (each on the page, wherever it's scrolled to)
+			found := false
+			for _, at := range []float64{0, 1e5} {
+				u.scrollTo("settings", at)
+				u.full = true
+				frames(12)
+				if r, ok := hit(id); ok && r.x >= 0 && r.x+r.w <= float64(W) {
+					found = true
 				}
 			}
+			if !found {
+				t.Fatal("Settings is missing ", id)
+			}
 		}
-		u.ui.setCat = 0
+		u.scrollTo("settings", 0)
+		frames(12)
 		for q, id := range map[string]string{"blurred": "rec:found:folders", "mix": "rec:found:audio", "simple": "set:guide", "tray": "set:tray"} {
 			u.tools.query = q
 			u.full = true

@@ -389,6 +389,20 @@ func (u *UI) popOver(r rect) bool {
 	return b.w > 0 && rect{b.x - m, b.y - m, b.w + 2*m, b.h + 2*m}.inter(r) || u.popShown.w > 0 && u.popShown.inter(r)
 }
 
+// covered488: something of the window's own is drawn over this part of the page (a window, a list, a tip, the line that says what was done):
+// a video on a surface of its own would hide it
+func (u *UI) covered488(r rect) bool {
+	if u.popOver(r) || u.dialog != nil || u.picker != nil || u.setup > 0 || u.tools.libraryEditor || u.ui.askLive || u.ui.cfgOpen() {
+		return true
+	}
+	for _, o := range u.overs {
+		if o.inter(r) {
+			return true
+		}
+	}
+	return false
+}
+
 // partNV12: a part (0..1) of an NV12 picture at dw x dh, BGRA: the same sampling and colours as the GPU's (videoShader483)
 func partNV12(px []byte, sw, sh int, part rect, dw, dh int) []byte {
 	if sw < 2 || sh < 2 || dw < 1 || dh < 1 || dw > 8192 || dh > 8192 || len(px) < sw*sh*3/2 {
@@ -409,7 +423,7 @@ func partNV12(px []byte, sw, sh int, part rect, dw, dh int) []byte {
 	out := make([]byte, dw*dh*4)
 	uv := px[sw*sh:]
 	b8 := func(v int32) byte {
-		v = (v + 1<<21) >> 22
+		v = (v + 1<<20) >> 21
 		if v < 0 {
 			return 0
 		} else if v > 255 {
@@ -429,9 +443,9 @@ func partNV12(px []byte, sw, sh int, part rect, dw, dh int) []byte {
 				i, j := 2*k.a, 2*k.b
 				U := ((int32(e[i])*(256-k.t)+int32(e[j])*k.t)*(256-w.t)+(int32(g[i])*(256-k.t)+int32(g[j])*k.t)*w.t)>>8 - 128<<8
 				V := ((int32(e[i+1])*(256-k.t)+int32(e[j+1])*k.t)*(256-w.t)+(int32(g[i+1])*(256-k.t)+int32(g[j+1])*k.t)*w.t)>>8 - 128<<8
-				Y *= 19077 // (x 255/219, in 1/16384ths)
+				Y *= 9539 // (x 255/219, in 1/8192ths: the brightest and most colourful values together still fit 32 bits)
 				o := row[x*4 : x*4+4 : x*4+4]
-				o[0], o[1], o[2], o[3] = b8(Y+34610*U), b8(Y-3494*U-8731*V), b8(Y+29372*V), 255
+				o[0], o[1], o[2], o[3] = b8(Y+17305*U), b8(Y-1747*U-4366*V), b8(Y+14686*V), 255
 			}
 		}
 	})

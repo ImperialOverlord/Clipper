@@ -36,9 +36,9 @@ type appUI struct {
 	coSent                     float64 // Clipping only, as the engine was told (-1: tell again)
 	shareMB                    int
 	limitShare                 bool
+	exportMore                 bool                // the Export panel's lesser switches are showing
 	custMb                     float64             // the Custom size shown (follows the slider while it's dragged)
 	segs                       map[string]*navDock // slideSeg's pills
-	setCat                     int                 // 1.48: the Settings group shown (0: all)
 	lastSwitch                 float64             // when the page last changed
 	clipPlay                   clipsPlay488
 	clipRate                   float64 // Clips: the playback speed (0: 1)
@@ -49,6 +49,8 @@ type appUI struct {
 	trimID                     int
 	trimUntil                  time.Time // ... or was just set: shown until the engine has it
 	pairZoom                   zoom488   // the original and its blur preview, zoomed as one
+	liveZoom                   zoom488   // the live picture of a blur (the Live and Clips pages), and where it's shown
+	liveBase                   rect
 	pairPath                   string
 	pairView                   [2]rect
 	pairHold                   bool
@@ -103,7 +105,43 @@ func stem(p string) string {
 }
 
 // ---- mirrors of the engine's controls
-func (a *appUI) ctl(id int) Ctl { c, _ := a.u.eng.st.Ctl(id); return c }
+func (a *appUI) ctl(id int) Ctl {
+	c, _ := a.u.eng.st.Ctl(id)
+	if a.noBlur(id) {
+		c.E = 0
+	}
+	return c
+}
+
+const noBlurTip = "This feature is not supported with your GPU."
+
+// noBlur: a control that only blurs, on a PC whose GPU can't
+func (a *appUI) noBlur(id int) bool {
+	switch id {
+	case IDE_BLUR, IDE_QUEUE, IDE_PREVIEW, IDC_CFGSEL, IDC_AUTOCFG, IDC_AUTO, IDC_WATCH, IDC_WATCHDIR, IDC_WATCHBR:
+		return a.u.blurOff()
+	case IDC_BLEND: // (while something runs it's the Cancel button, for a plain export too)
+		c, _ := a.u.eng.st.Ctl(id)
+		return c.T != "Cancel" && a.u.blurOff()
+	}
+	return false
+}
+func (u *UI) blurOff() bool { return u.eng.st.Misc().NoBlur == 1 }
+
+func (u *UI) blurTip(tip string) string {
+	if u.blurOff() {
+		return noBlurTip
+	}
+	return tip
+}
+
+// tipOf: what hovering a control says
+func (a *appUI) tipOf(id int) string {
+	if a.noBlur(id) {
+		return noBlurTip
+	}
+	return a.u.eng.st.Tip(id)
+}
 func (a *appUI) cBtn(c *mCanvas, id int, r rect, style int, label string) {
 	k := a.ctl(id)
 	if label == "" {
@@ -113,7 +151,7 @@ func (a *appUI) cBtn(c *mCanvas, id int, r rect, style int, label string) {
 		a.cToggle(c, id, r, label)
 		return
 	}
-	if a.u.btn(c, "c"+itoa(id), r, label, style, k.E != 0, a.u.eng.st.Tip(id)) {
+	if a.u.btn(c, "c"+itoa(id), r, label, style, k.E != 0, a.tipOf(id)) {
 		if (id == IDE_BLUR || id == IDE_TRIMONLY || id == IDC_BLEND && k.T != "Cancel") && a.u.set.InlineLive == "" {
 			a.askLive = true
 			a.u.changed = true
@@ -129,7 +167,7 @@ func (a *appUI) cToggle(c *mCanvas, id int, r rect, label string) {
 	if label == "" {
 		label = amp(k.T)
 	}
-	if a.u.toggle(c, "c"+itoa(id), r, label, k.K == 1, k.E != 0, a.u.eng.st.Tip(id)) {
+	if a.u.toggle(c, "c"+itoa(id), r, label, k.K == 1, k.E != 0, a.tipOf(id)) {
 		a.u.eng.SetCheck(id, k.K != 1)
 	}
 }
@@ -149,7 +187,7 @@ func (a *appUI) cCombo(c *mCanvas, id int, r rect) {
 		}
 	}
 	n := len(k.O)
-	a.u.dropdown(c, "c"+itoa(id), r, opts, sel, k.E != 0 && len(opts) > 0, a.u.eng.st.Tip(id), func(i int) {
+	a.u.dropdown(c, "c"+itoa(id), r, opts, sel, k.E != 0 && len(opts) > 0, a.tipOf(id), func(i int) {
 		if i >= n {
 			a.u.eng.Set(id, "="+opts[i])
 		} else {
@@ -478,7 +516,42 @@ func (a *appUI) clipList(c *mCanvas, r rect, q QState, ed EdState) {
 	for _, id := range q.Sel {
 		sel[id] = true
 	}
-	listR := rect{r.x + 8*s, r.y + 50*s, r.w - 16*s, r.h - 50*s - 168*s}
+	// the buttons under the list: only what can be done now
+	type actBtn struct {
+		draw func(r rect)
+		h    float64
+	}
+	var acts [][]actBtn
+	btn := func(id, style int, label string, h float64) actBtn {
+		return actBtn{func(r rect) { a.cBtn(c, id, r, style, label) }, h}
+	}
+	if bt := a.ctl(IDC_BLEND); bt.T == "Cancel" { // a blur running: Cancel (thrown away) | Keep progress (finished as far as it got)
+		acts = append(acts, []actBtn{btn(IDC_BLEND, stGlass, "Cancel", 34), btn(IDC_BLENDKEEP, stPrimary, "Keep progress", 34)})
+	} else if bt.E != 0 || a.noBlur(IDC_BLEND) { // (a GPU that can't blur: greyed out, and it says why)
+		acts = append(acts, []actBtn{btn(IDC_BLEND, stPrimary, "", 34)})
+	}
+	if len(q.Sel) > 0 {
+		acts = append(acts, []actBtn{btn(IDC_COPYRES, stGlass, "Copy file", 32), {func(r rect) { u.linkButton(c, "share:clip", r, selectedClip(q)) }, 32}},
+			[]actBtn{btn(IDC_OPEN, stGlass, "", 32), btn(IDC_RESOLVE, stGlass, "To DaVinci", 32)})
+	} else {
+		acts = append(acts, []actBtn{btn(IDC_OPEN, stGlass, "", 32)})
+	}
+	var tidy []actBtn
+	if len(q.Sel) > 0 {
+		tidy = append(tidy, btn(IDC_QREMOVE, stQuiet, "Remove", 30))
+	}
+	if a.ctl(IDC_QCLEAR).E != 0 {
+		tidy = append(tidy, btn(IDC_QCLEAR, stQuiet, "Clear done", 30))
+	}
+	if len(tidy) > 0 {
+		acts = append(acts, tidy)
+	}
+	actH := 0.0
+	for _, row := range acts {
+		actH += row[0].h + 7
+	}
+	actH = u.ease("clips:acts", actH, 22) * s
+	listR := rect{r.x + 8*s, r.y + 50*s, r.w - 16*s, r.h - 50*s - actH - 8*s}
 	listR.h = math.Max(1, listR.h-a.sequence(c, listR, ed, q))
 	rowH := 56 * s
 	u.capturePanel(c, listR)
@@ -508,26 +581,17 @@ func (a *appUI) clipList(c *mCanvas, r rect, q QState, ed EdState) {
 		return float64(len(q.Items)) * rowH
 	})
 	a.clipMq.draw(u, c, "clips", listR)
-	// the list's buttons
-	by := r.y + r.h - 160*s
-	bw := (r.w - 16*s - 8*s) / 2
-	if bt := a.ctl(IDC_BLEND); bt.T == "Cancel" { // a blur running: Cancel (thrown away) | Keep progress (finished as far as it got)
-		hw := (r.w - 16*s - 8*s) / 2
-		a.cBtn(c, IDC_BLEND, rect{r.x + 8*s, by, hw, 34 * s}, stGlass, "Cancel")
-		a.cBtn(c, IDC_BLENDKEEP, rect{r.x + 16*s + hw, by, hw, 34 * s}, stPrimary, "Keep progress")
-	} else {
-		a.cBtn(c, IDC_BLEND, rect{r.x + 8*s, by, r.w - 16*s, 34 * s}, stPrimary, "")
+	by := r.y + r.h - actH - 1*s
+	oc := c.clip // (a row more or less: they slide into place inside the card)
+	c.setClip(math.Max(r.x, float64(oc[0])), math.Max(by-4*s, float64(oc[1])), math.Min(r.x+r.w, float64(oc[2])), math.Min(r.y+r.h-4*s, float64(oc[3])))
+	for _, row := range acts {
+		bw := (r.w - 16*s - 8*s*float64(len(row)-1)) / float64(len(row))
+		for i, b := range row {
+			b.draw(rect{r.x + 8*s + float64(i)*(bw+8*s), by, bw, b.h * s})
+		}
+		by += (row[0].h + 7) * s
 	}
-	by += 42 * s
-	u.linkButton(c, "share:clip", rect{r.x + 8*s, by, bw, 32 * s}, selectedClip(q))
-	a.cBtn(c, IDC_COPYRES, rect{r.x + 16*s + bw, by, bw, 32 * s}, stGlass, "Copy file")
-	by += 38 * s
-	a.cBtn(c, IDC_OPEN, rect{r.x + 8*s, by, r.w - 16*s, 32 * s}, stGlass, "")
-	by += 38 * s
-	bw3 := (r.w - 16*s - 12*s) / 3
-	a.cBtn(c, IDC_QREMOVE, rect{r.x + 8*s, by, bw3, 30 * s}, stQuiet, "Remove")
-	a.cBtn(c, IDC_QCLEAR, rect{r.x + 14*s + bw3, by, bw3, 30 * s}, stQuiet, "Clear done")
-	a.cBtn(c, IDC_RESOLVE, rect{r.x + 20*s + 2*bw3, by, bw3, 30 * s}, stQuiet, "DaVinci")
+	c.clip = oc
 }
 
 func (a *appUI) clipRow(c *mCanvas, r rect, it QItem, sel bool, q QState) {
@@ -623,6 +687,9 @@ func (a *appUI) editor(c *mCanvas, r rect, ed EdState, q QState) {
 	s := u.s
 	tlH := 120 * s
 	trH := 48 * s
+	if transport2(r.w, s) {
+		trH = 88 * s
+	}
 	vr := rect{r.x, r.y, r.w, r.h - tlH - trH - 16*s}
 	if ed.A == 0 {
 		a.preview = false
@@ -640,7 +707,7 @@ func (a *appUI) editor(c *mCanvas, r rect, ed EdState, q QState) {
 	} else if it, run := a.running(); run && it.Blur == 0 && u.set.InlineLive == "yes" {
 		a.view(c, "v0", rect{vr.x, vr.y, vr.w, vr.h - 34*s}, 0, "Exporting "+itoa(int(it.Prog*100))+"%", ed.H0, false)
 		a.scanBar(c, rect{vr.x, vr.y + vr.h - 26*s, vr.w, 22 * s}, it.ID, it.Prog, true)
-	} else if (a.preview || u.set.ShowPreview && ed.A == 1) && !a.cfgPreview() { // (the config window's preview has the blurred picture then)
+	} else if (a.preview || u.set.ShowPreview && ed.A == 1) && !u.blurOff() && !a.cfgPreview() { // (the config window's preview has the blurred picture then)
 		// side by side when wide, stacked when tall
 		if vr.w/vr.h > 1.9 {
 			w := (vr.w - 12*s) / 2
@@ -1118,6 +1185,9 @@ func (a *appUI) timelineAt(c *mCanvas, r rect, ed EdState, id string) {
 	c.fill([][]mPt{circlePoly(px, inner.y-6*s, 5*s)}, solid(u.accent))
 }
 
+// transport2: too narrow for one row of buttons that can be read; playback on the first, the trim and the preview on the second
+func transport2(w, s float64) bool { return w < 510*s }
+
 // transport: the Library player's controls for the open clip, and what the editor adds to them
 func (a *appUI) transport(c *mCanvas, r rect, ed EdState) {
 	u := a.u
@@ -1159,9 +1229,15 @@ func (a *appUI) transport(c *mCanvas, r rect, ed EdState) {
 		names = []string{"Start", "End", "Clear", "Preview"}
 		wPlay, wMute, wSpeed, wIn, wOut, wClear, wPrev = 66*s, 66*s, 78*s, 58*s, 52*s, 60*s, 82*s
 	}
-	if t := sum(); t > r.w {
-		k := (r.w - 6*gap) / (t - 6*gap)
-		wPlay, wMute, wSpeed, wIn, wOut, wClear, wPrev = wPlay*k, wMute*k, wSpeed*k, wIn*k, wOut*k, wClear*k, wPrev*k
+	two := transport2(r.w, s)
+	if two {
+		y -= 2 * s
+		wPlay, wMute = 74*s, 80*s
+		if wVol = r.w - wPlay - wMute - wSpeed - 3*gap; wVol < 80*s {
+			wVol = 0
+		}
+		k := (r.w - 3*gap) / (wIn + wOut + wClear + wPrev)
+		wIn, wOut, wClear, wPrev = wIn*k, wOut*k, wClear*k, wPrev*k
 	}
 	x := r.x
 	at := func(w float64) rect { b := rect{x, y, w, h}; x += w + gap; return b }
@@ -1182,7 +1258,11 @@ func (a *appUI) transport(c *mCanvas, r rect, ed EdState) {
 	b.y, b.h = b.y+2*s, 32*s
 	a.speedBar488(c, b, wide, a.clipSpeed(), a.setClipSpeed)
 	can := a.ctl(IDE_IN).E != 0 && open
-	x = math.Max(x, r.x+r.w-wIn-wOut-wClear-wPrev-3*gap) // (the trim and the preview at the right)
+	if two {
+		x, y = r.x, y+42*s
+	} else {
+		x = math.Max(x, r.x+r.w-wIn-wOut-wClear-wPrev-3*gap) // (the trim and the preview at the right)
+	}
 	if u.btn(c, "clips:in", at(wIn), names[0], stGlass, can, "The kept part starts at this frame · I") {
 		a.trimAt(ed, false)
 	}
@@ -1205,7 +1285,7 @@ func (a *appUI) transport(c *mCanvas, r rect, ed EdState) {
 	if a.preview {
 		st = stOn
 	}
-	if u.btn(c, "tpv", at(wPrev), lbl, st, pv.E != 0 || a.preview, u.eng.st.Tip(IDE_PREVIEW)) {
+	if u.btn(c, "tpv", at(wPrev), lbl, st, pv.E != 0 || a.preview, a.tipOf(IDE_PREVIEW)) {
 		a.clipDo("preview", 0, ed)
 	}
 }
@@ -1259,6 +1339,10 @@ func (a *appUI) clipDo(what string, n float64, ed EdState) {
 			u.eng.Send("seek", fmtF(n, 4))
 		}
 	case "preview":
+		if u.blurOff() {
+			u.say(noBlurTip)
+			return
+		}
 		if solo {
 			a.clipsSync()
 		}
@@ -1276,19 +1360,41 @@ func (a *appUI) pairPan(id string) {
 		}
 		return
 	}
-	if !z.grab {
-		z.grab, z.gx, z.gy = true, u.mx, u.my
-		return
-	}
 	v := a.pairView[0]
 	if strings.HasPrefix(id, "v1") {
 		v = a.pairView[1]
+	}
+	a.zoomPan(z, id, v)
+}
+
+// zoomPan: a zoomed picture (shown in v) follows the pointer while it's held
+func (a *appUI) zoomPan(z *zoom488, id string, v rect) {
+	u := a.u
+	if !u.pressed(id) {
+		z.grab = false
+		return
+	}
+	if !z.grab {
+		z.grab, z.gx, z.gy = true, u.mx, u.my
+		return
 	}
 	if dx, dy := u.mx-z.gx, u.my-z.gy; v.w > 0 && v.h > 0 && (dx != 0 || dy != 0) {
 		z.drag(dx/v.w, dy/v.h)
 		z.gx, z.gy = u.mx, u.my
 		u.changed = true
 	}
+}
+
+// liveWheel: the wheel over a blur's live picture zooms into the spot under the pointer (true: used)
+func (a *appUI) liveWheel(e event) bool {
+	u, v := a.u, a.liveBase
+	if v.w <= 0 || !v.has(e.x, e.y) || !(u.page == pageLive || a.inlineLive()) || u.ui.cfgOpen() || u.dialog != nil {
+		return false
+	}
+	a.liveZoom.wheel(e.d, (e.x-v.x)/v.w, (e.y-v.y)/v.h)
+	u.mx, u.my = e.x, e.y
+	u.busy, u.changed = true, true
+	return true
 }
 
 // pairWheel: the wheel over the original or its blur preview zooms both into the same spot (true: used)
@@ -1321,16 +1427,41 @@ func (a *appUI) inspector(c *mCanvas, r rect, ed EdState, q QState) {
 	u.scrollArea(c, "insp", sr, func(c *mCanvas, oy float64) float64 {
 		x, w := sr.x+12*s, sr.w-24*s
 		y := sr.y + oy + 6*s
-		y += a.section(c, "blur", x, y, w, "Blur")
-		u.placeholder = ed.Suggested
-		if ed.A == 0 {
-			u.placeholder = "Output filename"
-		}
 		enabled := ed.A == 1
 		for _, it := range q.Items {
 			if it.ID == ed.ID && it.St == 1 {
 				enabled = false
 			}
+		}
+		y += a.section(c, "blur", x, y, w, "Blur")
+		a.configs(c, rect{x, y, w, 34 * s})
+		y += 42 * s
+		if u.btn(c, "editcfg", rect{x, y, w, 32 * s}, "Edit config", stGlass, !u.blurOff(), u.blurTip("Every setting of the selected Blur config, saved as you change it (with a blur preview when a clip is open)")) {
+			a.openConfig()
+		}
+		y += 42 * s
+		// the switches (Auto config covers Dynamic config; Smart Blur covers the camera model, never showing blocks, frame timing and the sharp HUD
+		// in their automatic modes: no switches of their own)
+		for _, id := range []int{IDC_AUTOCFG, IDC_AUTO} { // (drag lock and the pixel debug view: in the config; AV1: under Export)
+			a.cToggle(c, id, rect{x, y, w, 32 * s}, "")
+			y += 36 * s
+		}
+		y += 8 * s
+		if ed.A == 1 && len(ed.Tr) > 0 {
+			y += a.section(c, "audio", x, y, w, "Audio tracks")
+			for i, t := range ed.Tr {
+				name := t.Name
+				if name == "" {
+					name = "Track " + itoa(i+1)
+				}
+				y += a.trackSlider(c, x, y, w, ed, i, t, name, enabled)
+			}
+			y += 8 * s
+		}
+		y += a.section(c, "export", x, y, w, "Export")
+		u.placeholder = ed.Suggested
+		if ed.A == 0 {
+			u.placeholder = "Output filename"
 		}
 		u.textBox(c, "filename:"+itoa(ed.ID), rect{x, y, w, 34 * s}, ed.CustomName, false, enabled, "Output filename for this clip. Clear to restore automatic naming. The export format sets the extension.", func(v string) {
 			v = strings.TrimSpace(v)
@@ -1345,33 +1476,6 @@ func (a *appUI) inspector(c *mCanvas, r rect, ed EdState, q QState) {
 		})
 		u.placeholder = ""
 		y += 42 * s
-		a.configs(c, rect{x, y, w, 34 * s})
-		y += 42 * s
-		if u.btn(c, "editcfg", rect{x, y, w, 32 * s}, "Edit config", stGlass, true, "Every setting of the selected Blur config, saved as you change it (with a blur preview when a clip is open)") {
-			a.openConfig()
-		}
-		y += 42 * s
-		// the switches (Auto config covers Dynamic config; Smart Blur covers the camera model, never showing blocks, frame timing and the sharp HUD
-		// in their automatic modes: no switches of their own)
-		for _, id := range []int{IDC_AUTOCFG, IDC_AUTO} { // (drag lock and the pixel debug view: in the config; AV1: under Export)
-			a.cToggle(c, id, rect{x, y, w, 32 * s}, "")
-			y += 36 * s
-		}
-		y += 8 * s
-		y += a.section(c, "audio", x, y, w, "Audio tracks")
-		if ed.A == 1 && len(ed.Tr) > 0 {
-			for i, t := range ed.Tr {
-				name := t.Name
-				if name == "" {
-					name = "Track " + itoa(i+1)
-				}
-				y += a.trackSlider(c, x, y, w, ed, i, t, name, enabled)
-			}
-		} else {
-			y += a.hintLine(c, "aud:none", x, y, w, "Open a clip to pick its audio tracks.")
-		}
-		y += 8 * s
-		y += a.section(c, "export", x, y, w, "Export")
 		a.cCombo(c, IDC_OUTPRESET, rect{x, y, w, 34 * s})
 		y += 42 * s
 		y += a.customSize(c, x, y, w)
@@ -1381,16 +1485,17 @@ func (a *appUI) inspector(c *mCanvas, r rect, ed EdState, q QState) {
 		u.dropdown(c, "c"+itoa(IDE_FTYPE), rect{x + 136*s, y - 2*s, w - 136*s, 34 * s}, k.O, k.S, ft.K == 1 && len(k.O) > 0, u.eng.st.Tip(IDE_FTYPE),
 			func(i int) { u.eng.Set(IDE_FTYPE, strconv.Itoa(i)) })
 		y += 40 * s
-		for _, id := range []int{IDE_K4, IDC_AV1, IDE_COPY, IDC_NOWDATE, IDC_DELORIG} {
+		for _, id := range []int{IDE_K4, IDE_COPY} {
 			a.cToggle(c, id, rect{x, y, w, 30 * s}, "")
 			y += 34 * s
 		}
-		if u.toggle(c, "export:sequence", rect{x, y, w, 30 * s}, "Sequence queue", u.set.SequenceQueue, true, "Join completed Blend queue exports in order beside the first export. Keep each individual file.") {
-			u.set.SequenceQueue = !u.set.SequenceQueue
-			u.eng.Send("sequencequeue", itoa(int(b2f(u.set.SequenceQueue))))
+		if u.toggle(c, "share:auto", rect{x, y, w, 30 * s}, "Auto-create link", u.set.AutoLink, true, u.shareInfo()) {
+			u.set.AutoLink = !u.set.AutoLink
+			u.eng.links.auto.Store(u.set.AutoLink)
 			u.save()
 		}
 		y += 34 * s
+		y += a.moreExport(c, x, y, w)
 		exportPath := ""
 		for _, item := range q.Items {
 			if item.ID == ed.ID && item.St == 2 {
@@ -1401,12 +1506,6 @@ func (a *appUI) inspector(c *mCanvas, r rect, ed EdState, q QState) {
 		if u.linkButton(c, "share:export", rect{x, y, w, 32 * s}, exportPath) {
 			y += 38 * s
 		}
-		if u.toggle(c, "share:auto", rect{x, y, w, 30 * s}, "Auto-create link", u.set.AutoLink, true, u.shareInfo()) {
-			u.set.AutoLink = !u.set.AutoLink
-			u.eng.links.auto.Store(u.set.AutoLink)
-			u.save()
-		}
-		y += 34 * s
 		u.eng.links.mu.Lock()
 		auto, pct := u.eng.links.current != "" && u.eng.links.automatic, u.eng.links.percent
 		last, rate := u.eng.links.last, u.eng.links.rate
@@ -1423,7 +1522,9 @@ func (a *appUI) inspector(c *mCanvas, r rect, ed EdState, q QState) {
 				hint = "Uploading " + itoa(pct) + "%" + rate + " · " + hint
 			}
 		}
-		y += a.hintLine(c, "share:notice", x, y, w, hint)
+		if auto || u.set.AutoLink {
+			y += a.hintLine(c, "share:notice", x, y, w, hint)
+		}
 		if last != "" {
 			if u.btn(c, "share:last", rect{x, y, w, 30 * s}, "Copy last link", stGlass, true, last) {
 				if copyShareLink(u.eng.links.hwnd.Load(), last) {
@@ -1448,6 +1549,50 @@ func (a *appUI) inspector(c *mCanvas, r rect, ed EdState, q QState) {
 	bw := (w - 8*s) / 2
 	a.cBtn(c, IDE_QUEUE, rect{x, ay, bw, 34 * s}, stGlass, "")
 	a.cBtn(c, IDE_TRIMONLY, rect{x + bw + 8*s, ay, bw, 34 * s}, stGlass, "Export only")
+}
+
+// moreExport: the switches that are set once and left alone, folded away; how many are on shows while they are
+func (a *appUI) moreExport(c *mCanvas, x, y, w float64) float64 {
+	u, s := a.u, a.u.s
+	ids := []int{IDC_AV1, IDC_NOWDATE, IDC_DELORIG}
+	on := int(b2f(u.set.SequenceQueue && !u.blurOff()))
+	for _, id := range ids {
+		on += int(b2f(a.ctl(id).K == 1))
+	}
+	label := "More options"
+	if a.exportMore {
+		label = "Fewer options"
+	} else if on > 0 {
+		label += "  ·  " + itoa(on) + " on"
+	}
+	if u.btn(c, "export:more", rect{x, y, w, 30 * s}, label, stQuiet, true, "AV1, file dates, deleting the original, joining a queue into one video") {
+		a.exportMore = !a.exportMore
+		u.changed = true
+	}
+	top := y
+	y += 36 * s
+	k := u.tween("export:more:open", b2f(a.exportMore), 240, curveCubic)
+	if k < .002 {
+		return y - top
+	}
+	full := float64(len(ids)+1) * 34 * s
+	h := full * k
+	u.mark("export:more:rows", rect{x, y, w, h}, newH().f(k).h)
+	oc, alpha := c.clip, c.Alpha
+	c.setClip(math.Max(x-12*s, float64(oc[0])), math.Max(y, float64(oc[1])), math.Min(x+w+12*s, float64(oc[2])), math.Min(y+h, float64(oc[3])))
+	c.Alpha *= k
+	ry := y - (1-k)*20*s
+	for _, id := range ids {
+		a.cToggle(c, id, rect{x, ry, w, 30 * s}, "")
+		ry += 34 * s
+	}
+	if u.toggle(c, "export:sequence", rect{x, ry, w, 30 * s}, "Sequence queue", u.set.SequenceQueue, !u.blurOff(), u.blurTip("Join completed Blend queue exports in order beside the first export. Keep each individual file.")) {
+		u.set.SequenceQueue = !u.set.SequenceQueue
+		u.eng.Send("sequencequeue", itoa(int(b2f(u.set.SequenceQueue))))
+		u.save()
+	}
+	c.clip, c.Alpha = oc, alpha
+	return y - top + h
 }
 
 func (a *appUI) hintLine(c *mCanvas, id string, x, y, w float64, text string) float64 {
@@ -1565,12 +1710,20 @@ func (a *appUI) live(c *mCanvas, r rect) {
 	}
 	var f *Frame
 	if !u.warming { // (out of sight it would change the size the live picture is made at)
-		f = u.eng.Frame(2, int(vr.w-4*s), int(vr.h-4*s))
+		if u.rec && a.liveZoom.step(math.Min(u.dt, .05)) {
+			u.busy = true
+		}
+		k := 1.0
+		if a.liveZoom.level() > 1.001 { // (zoomed in: made larger once, not again at every step of the way)
+			k = math.Max(1, 1920/math.Max(1, vr.w))
+		}
+		f = u.eng.Frame(2, int((vr.w-4*s)*k), int((vr.h-4*s)*k))
 	}
 	if u.rec && !u.warming {
 		if !run || a.liveItem != it.ID {
 			a.ignoreLiveSeq = a.lastLiveSeq
 			a.liveItem = it.ID
+			a.liveZoom = zoom488{}
 		}
 		if f != nil {
 			a.lastLiveSeq = f.Seq
@@ -1593,6 +1746,19 @@ func (a *appUI) live(c *mCanvas, r rect) {
 	}
 	if eta := a.estimate(it); run && eta != "" {
 		name = eta + "  ·  " + name
+	}
+	if z := a.liveZoom.level(); f != nil && z > 1.01 {
+		name = fmtF(z, 1) + "× zoom  ·  " + name
+	}
+	if u.rec && !u.warming {
+		a.liveBase = rect{}
+		if f != nil && hint == "" && f.W > 0 && f.H > 0 {
+			a.liveBase = frameRect488(vr, f, true)
+			if a.liveZoom.level() > 1.001 {
+				u.addHit("live:pan", a.liveBase, true, "")
+				a.zoomPan(&a.liveZoom, "live:pan", a.liveBase)
+			}
+		}
 	}
 	a.liveView(c, vr, f, name, hint)
 	// the bar (or the numbers, as the classic window shows them)
@@ -1721,7 +1887,9 @@ func (a *appUI) liveView(c *mCanvas, r rect, f *Frame, name, hint string) {
 	if f != nil {
 		seq = f.Seq
 	}
-	u.mark("live", r, newH().f(float64(seq), r.w, r.h).s(name, hint).h)
+	z := &a.liveZoom
+	zoom := z.level()
+	u.mark("live", r, newH().f(float64(seq), r.w, r.h, zoom, z.x, z.y).s(name, hint).h)
 	if c.NoDraw {
 		return
 	}
@@ -1733,7 +1901,14 @@ func (a *appUI) liveView(c *mCanvas, r rect, f *Frame, name, hint string) {
 		u.card(c, r.x, r.y, r.w, r.h, 20*s, 11, false)
 		liveCol = muted()
 	}
-	if f != nil && hint == "" {
+	if f != nil && hint == "" && (zoom > 1.001 || f.W > int(r.w)+1 || f.H > int(r.h)+1) {
+		// zoomed in: that part of it, cut at the picture's own place
+		b := frameRect488(r, f, true)
+		old := c.clip
+		c.setClip(math.Max(b.x, float64(old[0])), math.Max(b.y, float64(old[1])), math.Min(b.x+b.w, float64(old[2])), math.Min(b.y+b.h, float64(old[3])))
+		blitScaledFast(c, &glassPiece{w: f.W, h: f.H, px: f.Pix}, b.x-z.x*b.w*zoom, b.y-z.y*b.h*zoom, b.w*zoom, b.h*zoom, 1)
+		c.clip = old
+	} else if f != nil && hint == "" {
 		x0 := int(r.x + (r.w-float64(f.W))/2)
 		y0 := int(r.y + (r.h-float64(f.H))/2)
 		blitBGRA(c, f.Pix, f.W, f.H, x0, y0, roundedMask(r, 20*s))
@@ -1882,10 +2057,12 @@ func (a *appUI) library(c *mCanvas, r rect) {
 	}
 	toolbar := u.libraryToolbar(c, r)
 	lib, games := u.clips488()
-	a.shareSize486(c, r.x, r.y+toolbar, min(r.w, 490*s))
-	toolbar += 42 * s
+	// what can be done with a clip shows once one is picked
+	selected := selectedLibrary(lib)
+	renaming := u.edit != nil && u.edit.id == "library:name"
+	bar := u.ease("lib:bar", b2f(selected != "" || renaming), 20)
 	// the grid
-	gr := rect{r.x, r.y + toolbar, r.w, r.h - toolbar - 52*s}
+	gr := rect{r.x, r.y + toolbar, r.w, r.h - toolbar - 52*s*bar}
 	u.mark("libcard", gr, newH().f(gr.w, gr.h).h)
 	if !c.NoDraw {
 		u.noPiece++
@@ -1943,7 +2120,12 @@ func (a *appUI) library(c *mCanvas, r rect) {
 	})
 	a.libMq.draw(u, c, "lib", inner)
 	// actions
-	ay := r.y + r.h - 44*s
+	if bar < .02 {
+		return
+	}
+	defer func(old float64) { c.Alpha = old }(c.Alpha)
+	c.Alpha *= bar
+	ay := r.y + r.h - 44*s + (1-bar)*24*s
 	acts := []struct {
 		id int
 		l  string
@@ -1952,8 +2134,7 @@ func (a *appUI) library(c *mCanvas, r rect) {
 	if u.set.ClipOnly {
 		acts = append(acts[:2:2], acts[4:]...)
 	}
-	selected := selectedLibrary(lib)
-	if u.edit != nil && u.edit.id == "library:name" {
+	if renaming {
 		u.textBox(c, "library:name", rect{r.x, ay, r.w, 36 * s}, stem(selected), false, true, "Enter saves · Escape cancels", nil)
 		return
 	}
@@ -2415,14 +2596,13 @@ func (a *appUI) settings(c *mCanvas, r rect) {
 		}
 		return 36 * s
 	}
-	const general, alerts, looks, keys = 1, 2, 3, 4
 	type card struct {
-		cat, col  int // its group; its column on a wide window
+		col       int // its column on a wide window
 		id, title string
 		body      func(c *mCanvas, x, y, w float64) float64
 	}
 	cards := []card{
-		{general, 0, "set:app", "Startup and tray", func(c *mCanvas, x, y, w float64) float64 {
+		{0, "set:app", "Startup and tray", func(c *mCanvas, x, y, w float64) float64 {
 			y0 := y
 			auto := u.autoStart != nil && u.autoStart()
 			y += tog("set:auto", x, y, w, "Start Clipper with Windows", auto, "Clipper starts when you sign in, so the replay buffer and hotkeys are ready.", func() {
@@ -2430,19 +2610,21 @@ func (a *appUI) settings(c *mCanvas, r rect) {
 					u.setAutoStart(!auto, u.set.StartShown)
 				}
 			})
-			y += tog("set:shown", x, y, w, "Open the window when it starts with Windows", u.set.StartShown, "Off: it starts quietly in the tray.", func() {
-				u.set.StartShown = !u.set.StartShown
-				if auto && u.setAutoStart != nil {
-					u.setAutoStart(true, u.set.StartShown)
-				}
-			})
+			if auto {
+				y += tog("set:shown", x, y, w, "Open the window when it starts with Windows", u.set.StartShown, "Off: it starts quietly in the tray.", func() {
+					u.set.StartShown = !u.set.StartShown
+					if u.setAutoStart != nil {
+						u.setAutoStart(true, u.set.StartShown)
+					}
+				})
+			}
 			y += tog("set:tray", x, y, w, "Closing the window keeps Clipper in the tray", !u.set.CloseExits, "Off: the close button quits Clipper (recording and the replay buffer stop).", func() {
 				u.set.CloseExits = !u.set.CloseExits
 			})
 			return y - y0
 		}},
-		{alerts, 1, "set:feedback", "Sounds and alerts", u.feedbackControls},
-		{looks, 0, "set:home", "Interface", func(c *mCanvas, x, y, w float64) float64 {
+		{1, "set:feedback", "Sounds and alerts", u.feedbackControls},
+		{0, "set:home", "Interface", func(c *mCanvas, x, y, w float64) float64 {
 			y0 := y
 			if !u.set.ClipOnly {
 				y += tog("set:showhome", x, y, w, "Home page", !u.set.HideHome, "A Home tab beside Clips: the replay buffer, save, record, the screen and the essentials on one page.", func() {
@@ -2457,6 +2639,7 @@ func (a *appUI) settings(c *mCanvas, r rect) {
 					u.set.HomeFull = !u.set.HomeFull
 				})
 			}
+			y += tog("set:discord", x, y, w, "Show Clipper on Discord", !u.set.NoPresence, presenceTip488(), func() { u.set.NoPresence = !u.set.NoPresence })
 			y += tog("set:status", x, y, w, "Status line at the bottom", u.set.ShowStatus, "The engine's latest message, on every page.", func() {
 				u.set.ShowStatus = !u.set.ShowStatus
 				if u.set.ShowStatus {
@@ -2469,8 +2652,8 @@ func (a *appUI) settings(c *mCanvas, r rect) {
 			}
 			return y - y0
 		}},
-		{keys, 1, "set:bindings", "Keyboard shortcuts", u.shortcutControls},
-		{general, 1, "set:share", "Sharing links", func(c *mCanvas, x, y, w float64) float64 {
+		{1, "set:bindings", "Keyboard shortcuts", u.shortcutControls},
+		{1, "set:share", "Sharing links", func(c *mCanvas, x, y, w float64) float64 {
 			y0 := y
 			y += tog("set:legacy", x, y, w, "Use Catbox and Pomf instead of SAVEDLY", u.set.LegacyLinks, "SAVEDLY uploads in parallel above 90 MiB and removes inactive files after 7 days. Applies to manual and automatic uploads.", func() {
 				u.set.LegacyLinks = !u.set.LegacyLinks
@@ -2484,7 +2667,7 @@ func (a *appUI) settings(c *mCanvas, r rect) {
 			}
 			return y - y0
 		}},
-		{general, 0, "set:engine", "Updates and files", func(c *mCanvas, x, y, w float64) float64 {
+		{0, "set:engine", "Updates and files", func(c *mCanvas, x, y, w float64) float64 {
 			y0 := y
 			if u.btn(c, "set:update", rect{x, y, w, 36 * s}, "Check for updates", stGlass, !updBusy.Load(), "Gets the newest Clipper release from GitHub. If it's newer, it's downloaded next to this one, Clipper closes and opens it, and you can have the old version deleted. Settings are kept.") {
 				checkUpdate(u)
@@ -2498,6 +2681,10 @@ func (a *appUI) settings(c *mCanvas, r rect) {
 				u.eng.Send("quit")
 			}
 			y += 44 * s
+			if !u.set.ClipOnly {
+				a.cBtn(c, IDL_CLEARWAVS, rect{x, y, w, 36 * s}, stGlass, "Clear DaVinci's WAVs")
+				y += 44 * s
+			}
 			if m := updMsg(); m != "" {
 				y += a.hintLine(c, "set:updmsg", x, y, w, m)
 			}
@@ -2508,7 +2695,7 @@ func (a *appUI) settings(c *mCanvas, r rect) {
 	shown := cards[:0:0]
 	var cols [2]bool
 	for _, k := range cards {
-		if searching && u.matchesSetting(k.id, k.title) || !searching && (a.setCat == 0 || a.setCat == k.cat) {
+		if !searching || u.matchesSetting(k.id, k.title) {
 			shown = append(shown, k)
 			cols[k.col] = true
 		}
@@ -2522,29 +2709,6 @@ func (a *appUI) settings(c *mCanvas, r rect) {
 	}
 	cr := rect{r.x + (r.w-w)/2, r.y, w, 0}
 	r = u.settingsSearch(c, r, w)
-	if u.tools.query == "" {
-		// 1.48: the groups, and Simple setup under them at the right
-		cats := []string{"All", "General", "Alerts", "Interface", "Shortcuts"}
-		seg := rect{cr.x, r.y, w, 36 * s}
-		if i := a.slideSeg(c, "set:cats", seg, cats, a.setCat, true, true, func(v ...float64) { u.mark("set:cats", seg, newH().f(v...).h) }); i >= 0 && i != a.setCat {
-			a.setCat = i
-			u.changed, u.full = true, true
-			if sc := u.scroll["settings"]; sc != nil {
-				sc.target, sc.pos, sc.v = 0, 0, 0
-			}
-		}
-		gw := 140 * s
-		if u.btn(c, "set:guide", rect{cr.x + w - gw, r.y + 46*s, gw, 32 * s}, "Simple setup", stGlass, u.eng.st.Misc().Rec == 0, "Walk through capture, audio, shortcuts and save alerts.") {
-			u.openSetup()
-		}
-		note := rect{cr.x + 4*s, r.y + 46*s, w - gw - 16*s, 32 * s}
-		u.mark("set:note", note, newH().h)
-		if !c.NoDraw {
-			u.textFit(c, note.x, note.y+16*s, note.w, "Capture, audio tracks, hotkeys and folders are on the Recording page.", 13, muted(), false)
-		}
-		r.y += 90 * s
-		r.h -= 90 * s
-	}
 	u.scrollArea(c, "settings", r, func(c *mCanvas, oy float64) float64 {
 		y0 := r.y + oy
 		at := [2]float64{y0, y0}
@@ -2689,7 +2853,9 @@ func (a *appUI) key(e event) {
 		case 'P':
 			a.clipDo("preview", 0, ed)
 		case 'A':
-			if !ctrl {
+			if !ctrl && u.blurOff() {
+				u.say(noBlurTip)
+			} else if !ctrl {
 				u.eng.Send("queue")
 			}
 		case 0x2E:
@@ -2858,6 +3024,22 @@ func (a *appUI) audioTracks(c *mCanvas, x, y, w float64) float64 {
 			u.meter(c, r, rr, id)
 		}
 		// its own controls (on top of the row)
+		if vw := u.trackVol488(rr.w); vw > 0 {
+			key := "vol:" + r.key
+			bx := rr.x + rr.w - 176*s - 64*s
+			u.slider(c, key+":slider", rect{bx - 10*s - vw, rr.y + (rowH-34*s)/2, vw, 34 * s}, float64(u.gainFor(r.key)), 0, 300, !d.on, volTip488, func(v float64) { u.setGain(r.key, int(math.Round(v))) })
+			u.textBox(c, key, rect{bx, rr.y + (rowH-32*s)/2, 46 * s, 32 * s}, itoa(u.gainFor(r.key)), true, !d.on, volTip488, func(v string) {
+				n, err := strconv.Atoi(v)
+				if err != nil || n < 0 || n > 300 {
+					u.say("Choose 0 to 300 percent")
+					return
+				}
+				u.setGain(r.key, n)
+			})
+			if !c.NoDraw {
+				u.textAt(c, bx+50*s, rr.cy(), "%", 12, muted(), false)
+			}
+		}
 		mr := rect{rr.x + rr.w - 166*s, rr.y + (rowH-30*s)/2, 116 * s, 30 * s}
 		if compact {
 			mr = rect{rr.x + 12*s, rr.y + 54*s, rr.w - 24*s, 30 * s}
@@ -2901,6 +3083,27 @@ func (a *appUI) audioTracks(c *mCanvas, x, y, w float64) float64 {
 	return y - top + 52*s
 }
 
+const volTip488 = "Capture volume of this device, for clips and recordings: 100 leaves it as it is, 0 mutes it, up to 300."
+
+// trackVol488: how wide a track row's volume slider is; 0: it has none (on Home and in Simple setup)
+func (u *UI) trackVol488(w float64) float64 {
+	if u.setup > 0 || u.onHome() {
+		return 0
+	}
+	return clampF((w-240*u.s)*.32, 90*u.s, 280*u.s)
+}
+
+// trackText488: the room its name and level have
+func (u *UI) trackText488(w float64) float64 {
+	if u.setup == 0 && u.onHome() {
+		return w - 118*u.s
+	}
+	if v := u.trackVol488(w); v > 0 {
+		return w - 66*u.s - 176*u.s - 64*u.s - 24*u.s - v
+	}
+	return w - 242*u.s
+}
+
 func (a *appUI) trackRowDraw(c *mCanvas, rr rect, r trackRow, j int, hv, lift float64) {
 	u := a.u
 	s := u.s
@@ -2926,10 +3129,7 @@ func (a *appUI) trackRowDraw(c *mCanvas, rr rect, r trackRow, j int, hv, lift fl
 	c.fill([][]mPt{circlePoly(cx, rr.cy(), 12*s)}, linear(mPt{cx - 12*s, 0}, mPt{cx + 12*s, 0}, accA(0, 1), accA(1, 1)))
 	u.textC(c, rect{cx - 12*s, rr.cy() - 12*s, 24 * s, 24 * s}, itoa(j+1), 12, onAcc(1), true)
 	tx := rr.x + 66*s
-	tw := rr.w - 66*s - 176*s
-	if u.onHome() && u.setup == 0 {
-		tw = rr.w - 118*s
-	}
+	tw := u.trackText488(rr.w)
 	name := r.name
 	kind := ""
 	if strings.HasPrefix(name, "[") {
@@ -3190,19 +3390,22 @@ func (a *appUI) shareLimit486() int {
 	}
 	return a.shareMB
 }
-func (a *appUI) shareSize486(c *mCanvas, x, y, w float64) {
-	u, s := a.u, a.u.s
+
+// shareSize486: a switch in sw; the size in a row of its own (at) while it's on. Returns that row's height
+func (a *appUI) shareSize486(c *mCanvas, sw, at rect) float64 {
+	u := a.u
 	if a.shareMB == 0 {
 		a.shareMB = 25
 	}
-	if u.toggle(c, "share:size:on", rect{x, y, 168 * s, 34 * s}, "Custom share size", a.limitShare, true, "Limit the shared 60 FPS MP4 only") {
+	if u.toggle(c, "share:size:on", sw, "Custom share size", a.limitShare, true, "Links are made with a 60 FPS copy that fits this size") {
 		a.limitShare = !a.limitShare
 		u.changed = true
 	}
 	k := u.tween("share:size:open", b2f(a.limitShare), 260, curveCubic)
-	if k > .002 {
-		a.sizeRow486(c, x+174*s, y, w-174*s, "share:size", float64(a.shareMB), a.limitShare, k, 1000, func(n int) { a.shareMB = n; u.changed = true })
+	if k <= .002 {
+		return 0
 	}
+	return a.sizeRow486(c, at.x, at.y, at.w, "share:size", float64(a.shareMB), a.limitShare, k, 1000, func(n int) { a.shareMB = n; u.changed = true })
 }
 func (a *appUI) sizeRow486(c *mCanvas, x, y, w float64, id string, value float64, open bool, k float64, maximum int, set func(int)) float64 {
 	u, s := a.u, a.u.s
@@ -3245,6 +3448,25 @@ func (a *appUI) recordTip(m Misc) string {
 	return a.u.eng.st.Tip(IDC_RECORD)
 }
 
+// homeRate: the recording rate beside Record - a button like its neighbours, the number typed right in it
+func (a *appUI) homeRate(c *mCanvas, r rect) {
+	u, k := a.u, a.ctl(IDC_FPS)
+	id := "c" + itoa(IDC_FPS)
+	if u.edit != nil && u.edit.id == id {
+		u.boxSuffix = " FPS"
+		a.cEdit(c, IDC_FPS, r)
+		u.boxSuffix = ""
+	} else if u.btn(c, id, r, k.T+" FPS", stGlass, k.E != 0, "Recording frame rate. Click to type another.") {
+		n := len([]rune(k.T))
+		u.edit = &textEdit{id: id, text: []rune(k.T), caret: n, numeric: true, commit: func(v string) {
+			if v != k.T {
+				u.eng.Set(IDC_FPS, v)
+			}
+		}}
+		u.changed = true
+	}
+}
+
 // Use the same settings, device picker and capture stream as Recording.
 func (a *appUI) home(c *mCanvas, r rect) {
 	u := a.u
@@ -3268,12 +3490,8 @@ func (a *appUI) home(c *mCanvas, r rect) {
 					a.cEdit(c, field.id, rect{x, y, w, 34 * s})
 					y += 44 * s
 				}
-				if misc.Rec != 1 {
-					a.cBtn(c, IDC_APPLY, rect{x, y, w, 36 * s}, stPrimary, "Apply")
-					y += 44 * s
-					y += a.hintLine(c, "home:help", x, y, w, "Apply updates recording settings and audio devices.")
-				} else {
-					y += a.hintLine(c, "home:stop", x, y, w, "Stop recording to apply changes.")
+				if misc.Rec == 1 {
+					y += a.hintLine(c, "home:stop", x, y, w, "Changes are used when the recording stops.")
 				}
 				y += a.section(c, "home:folder", x, y+6*s, w, "Save folder") + 6*s
 				y += a.hintLine(c, "home:dir", x, y, w, a.ctl(IDC_DIR).T)
@@ -3306,9 +3524,16 @@ func (a *appUI) home(c *mCanvas, r rect) {
 		u.textFit(c, x+(w-width)/2, y+20*s, w, st, 17, textC(), true)
 	}
 	y += 52 * s
-	// the actions
-	bw := math.Min(200*s, (w-12*s)/2)
-	bx := x + (w-2*bw-12*s)/2
+	// the actions, and the rate it records at (with Home's panels open it's in the Recording one)
+	fw := 0.
+	if !u.set.HomeFull {
+		fw = 112 * s
+	}
+	bw := math.Min(200*s, (w-12*s-fw)/2)
+	bx := x + (w-2*bw-12*s-fw)/2
+	if fw > 0 {
+		a.homeRate(c, rect{bx + 2*bw + 24*s, y, fw - 12*s, 44 * s})
+	}
 	if u.btn(c, "home:clip", rect{bx, y, bw, 44 * s}, "Save clip", stPrimary, a.ctl(IDC_CLIP).E != 0, u.eng.st.Tip(IDC_CLIP)) {
 		u.eng.Click(IDC_CLIP)
 	}

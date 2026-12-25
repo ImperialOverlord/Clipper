@@ -313,9 +313,6 @@ func (u *UI) clips488() (LibState, []clipGame488) {
 	if w := u.ui.ctl(IDC_WATCHDIR).T; filepath.IsAbs(w) {
 		folder(w, "Watch folder")
 	}
-	for _, d := range u.set.PastFolders {
-		folder(d, filepath.Base(d)+" (previous)")
-	}
 	if fdir != "" {
 		folder(f, filepath.Base(f))
 	}
@@ -446,17 +443,20 @@ func (u *UI) findIcons488(todo []gameProfile) {
 	ch := make(chan colorFound488, len(todo))
 	u.iconCh = ch
 	wake := u.eng.wake
-	go func() {
-		for i, p := range todo {
-			ch <- colorFound488{strings.ToLower(p.Match), profileIcon488(p)}
-			if i == len(todo)-1 {
-				close(ch)
+	job48("game icons", func() {
+		defer func() {
+			close(ch)
+			if wake != nil {
+				wake()
 			}
+		}()
+		for _, p := range todo {
+			ch <- colorFound488{strings.ToLower(p.Match), profileIcon488(p)}
 			if wake != nil {
 				wake()
 			}
 		}
-	}()
+	})
 }
 
 func profileIcon488(p gameProfile) string {

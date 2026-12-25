@@ -10,10 +10,12 @@ struct Part {
 struct Movie {
     int id;
     std::vector<Part> parts;
+    PtrJoin ptr; std::vector<PtrJoin::From> from;                     // the pointer's data of the parts, and which frame of which part each frame is
     MkvTrackInfo video;
     int64_t duration=0, frames=0, written=0, audioAt=0;
     bool direct=true, sound=false, begun=false;
     MkvStreamWriter writer;
+    AcLimiter lim; size_t limSkip=0; int64_t pcmAt=0;                // the mix's limiter, its first (empty) answers, samples written
     std::wstring error;
     bool fail(const std::wstring& s) { error=s; return false; }
     bool prepare() {
@@ -35,7 +37,7 @@ struct Movie {
             int64_t lo=INT64_MAX, hi=INT64_MIN, n=0;
             for(auto& b:rd.blocks) if(b.track==v->num) {lo=std::min(lo,b.t);hi=std::max(hi,b.t);++n;}
             if(n<2||hi<=lo) return fail(L"Not enough frames.");
-            p.fps=v->defDur ? 1e9/v->defDur : (n-1)*1000.0/(hi-lo);
+            p.fps=v->defDur ? mkvRate(v->defDur) : (n-1)*1000.0/(hi-lo);
             if(p.fps<1||p.fps>1000) return fail(L"Invalid frame rate.");
             p.first=lo+std::llround(std::max(0.,p.src.tIn)*1000);
             p.last=hi+std::llround(1000/p.fps);
@@ -45,6 +47,7 @@ struct Movie {
             duration+=p.last-p.first;
             if(p.src.tIn>0||p.src.tOut>0||v->priv!=video.priv||v->codec!=video.codec) direct=false;
         }
+        std::vector<std::wstring> files; for(auto& p:parts) files.push_back(p.src.path); ptr.read(files);
         return duration>0;
     }
     bool begin(FILE* f) {
@@ -58,37 +61,36 @@ struct Movie {
             a.u(0xD7,2); a.u(0x73C5,2); a.u(0x83,2); a.s(0x86,"A_PCM/INT/LIT"); a.s(0x536E,"Stereo mix");
             au.f(0xB5,48000);au.u(0x9F,2);au.u(0x6264,16);a.el(0xE1,au);tracks.el(0xAE,a);
         }
+        lim.init(48000,.98f); limSkip=lim.delay(); pcmAt=0;
         begun=writer.begin(f,tracks);
         return begun;
     }
-    // Two seconds of audio at a time, independent of timeline length.
-    bool mix(MkvReader& rd,const Part& p,int64_t from,int64_t to) {
-        const size_t n=(size_t)(to-from)*48;
-        std::vector<float> sum(n*2);
+    // The clips' sound, a second at a time (MixFeed: every clip's tracks run through, so the pieces join), through one limiter over the whole
+    // timeline: a loud moment is turned down just before it, never bent (that was heard as crackle), and its level carries on from piece to piece and
+    // clip to clip. It answers 5 ms later: those come with the next piece, the last with silence.
+    bool open(MixFeed& feed,MkvReader& rd,const Part& p) {
+        feed.strict=true; feed.sec=1; feed.begin(rd,p.first,p.last);
         for(auto& t:rd.tracks){
             if(t.type!=2||std::find(p.src.mute.begin(),p.src.mute.end(),t.num)!=p.src.mute.end()) continue;
-            std::vector<float> samples; int rate=0;
-            if(!decodeTrackStereo(rd,t,p.first+from,p.first+to,samples,rate,true)||samples.size()<2||rate<=0)
-                return fail(L"Cannot decode a selected audio track.");
-            if(std::find(p.src.mono.begin(),p.src.mono.end(),t.num)!=p.src.mono.end()){
-                MonoMixer mx;mx.runF(samples.data(),(int64_t)samples.size()/2,rate);
-            }
-            const float gain=trackLevel(p.src.levels,t.num)/100.f;
-            for(size_t i=0;i<n;i++){
-                double x=i*(rate/48000.);
-                size_t k=std::min((size_t)x,samples.size()/2-1), j=std::min(k+1,samples.size()/2-1);
-                float frac=(float)(x-std::floor(x));
-                for(size_t c=0;c<2;c++) sum[2*i+c]+=gain*(samples[2*k+c]*(1-frac)+samples[2*j+c]*frac);
-            }
+            if(!feed.add(t,std::find(p.src.mono.begin(),p.src.mono.end(),t.num)!=p.src.mono.end(),trackLevel(p.src.levels,t.num)/100.f)) return fail(L"Cannot decode a selected audio track.");
         }
-        std::vector<int16_t> pcm(n*2);
-        for(size_t i=0;i<pcm.size();i++){
-            float x=sum[i],a=std::fabs(x);
-            if(a>.9f) x=std::copysign(.9f+.1f*std::tanh((a-.9f)*10),x);
-            pcm[i]=(int16_t)std::lround(32767*x);
+        feed.start(48000); feed.lim=AcLimiter(); feed.lim.init(48000,1e9f); feed.skip=feed.lim.delay();   // (never brings anything down: that's the timeline's)
+        return true;
+    }
+    bool mix(MixFeed& feed,bool last) {
+        std::vector<float> x; if(!feed.next(x)) return fail(L"Cannot decode a selected audio track.");
+        const size_t n=x.size()/2,D=lim.delay(); last=last&&feed.done>=feed.total;
+        std::vector<int16_t> pcm; pcm.reserve((n+D)*2);
+        for(size_t i=0;i<n+(last?D:0);i++){
+            float l,r; lim.step(i<n?x[2*i]:0.f,i<n?x[2*i+1]:0.f,l,r);
+            if(limSkip){limSkip--;continue;}
+            pcm.push_back((int16_t)std::lround(32767*std::max(-1.f,std::min(1.f,l)))); pcm.push_back((int16_t)std::lround(32767*std::max(-1.f,std::min(1.f,r))));
         }
-        for(size_t off=0;off<n;off+=2400)
-            if(!writer.block(2,p.start+from+off/48,true,false,(uint8_t*)&pcm[2*off],4*std::min<size_t>(2400,n-off)))return false;
+        for(size_t off=0,m=pcm.size()/2;off<m;){
+            const size_t k=std::min<size_t>(2400,m-off);
+            if(!writer.block(2,(pcmAt+24)/48,true,false,(uint8_t*)&pcm[2*off],4*k))return false;
+            off+=k; pcmAt+=(int64_t)k;
+        }
         return true;
     }
     bool render(FILE* f) {
@@ -100,24 +102,23 @@ struct Movie {
         int fps=(int)std::lround(parts[0].fps);
         if(direct){ if(!begin(f))return false; }
         else {
-            video.codec="V_MPEG4/ISO/AVC";video.defDur=0;
+            video.codec="V_MPEG4/ISO/AVC"; for(auto& p:parts) if(p.fps!=parts[0].fps) video.defDur=0;   // (parts of different rates: no rate of its own)
             double mbps=std::min(180.,std::max(12.,video.w*video.h*fps*.25e-6));
             if(!enc.init(false,(int)video.w,(int)video.h,fps,1,mbps,mbps,0,6,2*fps)) return fail(enc.err);
         }
         size_t audioPart=0;
-        std::unique_ptr<MkvReader> audio;
+        std::unique_ptr<MkvReader> audio; MixFeed feed;
         auto mixTo=[&](int64_t stamp){
             while(sound&&audioPart<parts.size()&&audioAt<=stamp){
                 auto& part=parts[audioPart];
                 if(!audio) {
                     audio=std::make_unique<MkvReader>();
                     if(!audio->open(part.src.path.c_str()))return fail(L"Cannot read audio.");
+                    if(!open(feed,*audio,part))return false;
                 }
-                int64_t end=part.start+part.last-part.first;
-                int64_t stop=std::min<int64_t>(audioAt+1000,end);
-                if(g_blendCancel||!mix(*audio,part,audioAt-part.start,stop-part.start))return false;
-                audioAt=stop;
-                if(audioAt>=end){audio.reset();++audioPart;}
+                if(g_blendCancel||!mix(feed,audioPart+1==parts.size()))return false;
+                audioAt=part.start+feed.done/48;
+                if(feed.done>=feed.total){audioAt=part.start+part.last-part.first;feed=MixFeed();audio.reset();++audioPart;}
             }
             return true;
         };
@@ -152,13 +153,13 @@ struct Movie {
                 }
                 return true;
             };
-            auto startFrame=frames;
+            auto startFrame=frames; std::vector<int64_t> ats; const int nth=(int)(&p-parts.data());
             if(direct){
                 for(auto& b:rd.blocks)if(b.track==v->num){
                     if(frames==startFrame&&!b.key)return fail(L"Clip does not begin on a keyframe.");
                     if(!update(b.t-p.first)||!rd.read(b,buf)||!writer.block(1,p.start+b.t-p.first,b.key,b.key,buf.data(),buf.size()))return false;
                     if(!mixTo(p.start+b.t-p.first))return false;
-                    ++frames;++written;
+                    ++frames;++written; ats.push_back(b.t);
                 }
             }else{
                 bool avc=v->codec=="V_MPEG4/ISO/AVC";
@@ -178,12 +179,13 @@ struct Movie {
                     if(frames>startFrame&&at==0)return true;
                     stamps[frames]=p.start+at;
                     if(!update(at)||!enc.encode(y,uv,pitch,frames,packets)||!drain()){good=false;return false;}
-                    ++frames;return true;
+                    ++frames; ats.push_back(t); return true;
                 };
                 if(!mfDecodeRun(rd,dec,vids,first,vids.size(),ps,lenSize,onFrame,&g_blendCancel,error)||!good)
                     return fail(enc.err.empty()?error:enc.err);
             }
             if(frames==startFrame)return fail(L"No frames in the chosen range.");
+            if(ptr.any){ std::sort(ats.begin(),ats.end()); for(int64_t t:ats) from.push_back(ptr.at(nth,t)); }
         }
         if(!direct&&(!enc.finish(packets)||!drain()))return fail(enc.err.empty()?error:enc.err);
         if(!begun||frames!=written)return fail(L"Some frames were not encoded.");
@@ -208,6 +210,7 @@ static void publish(Movie movie, std::wstring dir, std::wstring base){
             for(auto& b:check.blocks)if(b.track==1)++count;
             ok=ok&&count==movie.frames;
         }
+        if(ok&&movie.ptr.any) ptrAttach(stage.c_str(),movie.ptr.make(stage.c_str(),movie.from));
         if(ok&&!g_blendCancel) dst=placeFile(stage,dir,base);
         if(dst.empty())DeleteFileW(stage.c_str());
     }

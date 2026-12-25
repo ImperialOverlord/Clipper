@@ -10,13 +10,19 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 )
 
 type Settings struct {
 	SequenceQueue bool
-	PastFolders   []string `json:"pastFolders,omitempty"`
+	PastFolders   []string `json:"pastFolders,omitempty"` // other folders with clips: scanned for All clips, never shown as folders
+	NamesMoved    bool     `json:"namesMoved,omitempty"`  // the one-time clean-up of renamed game folders has run (gamerename.go)
+	NoPresence    bool     `json:"noPresence,omitempty"`  // Discord isn't told (it is by default)
+	DiscordApp    string   `json:"discordApp,omitempty"`  // another Discord application ID than the built-in one
+	NvidiaDir     bool     `json:"nvidiaDir,omitempty"`   // saving where ShadowPlay did; NvidiaPrev: the folder before that
+	NvidiaPrev    string   `json:"nvidiaPrev,omitempty"`
 	BlurDir       string
 	BlurEnabled   bool
 	ShowStatus    bool
@@ -57,7 +63,7 @@ type Settings struct {
 	GameColors    map[string]string        `json:"gameColors,omitempty"` // colours picked by hand, by game
 	IconColors    map[string]string        `json:"iconColors,omitempty"` // and read from the games' icons (once each)
 	TrimFPSOff    bool                     `json:"trimFpsOff"`           // Library exports keep the video's own frame rate
-	TrimFPS       int                      `json:"trimFps"`              // else this rate (0: 60)    // 1.48: record full-colour 4:4:4 (NVIDIA), kept through blur and export
+	TrimFPS       int                      `json:"trimFps"`              // else this rate (0: 60)    // 1.48: record full-colour 4:4:4 (NVIDIA)
 	MasterVol     int                      `json:"masterVol"`            // 1.48: Library's master volume (%), for every clip
 	WinX          int                      `json:"winX"`
 	WinY          int                      `json:"winY"`
@@ -79,7 +85,7 @@ type Settings struct {
 }
 
 func defaultSettings() Settings {
-	return Settings{Theme: "amoled_dark", Glass: defaultGlass(), LiveMs: 1000, WinW: 0, WinH: 0, Page: pageClips, MasterVol: 100}
+	return Settings{Theme: "amoled_dark", Glass: defaultGlass(), LiveMs: 1000, WinW: 0, WinH: 0, Page: pageClips, MasterVol: 100, SortGames: true}
 }
 
 func settingsPath() string {
@@ -116,6 +122,7 @@ func loadSettings() Settings {
 	var lib libraryPreferences
 	if b, err := os.ReadFile(libraryPath(p)); err == nil && json.Unmarshal(b, &lib) == nil && lib.Schema == 1 {
 		s.Profiles, s.PastFolders, s.SortGames, s.BlurDir, s.BlurEnabled = lib.Profiles, lib.PastFolders, lib.SortGames, lib.BlurDir, lib.BlurEnabled
+		s.NamesMoved = s.NamesMoved || lib.NamesMoved
 	}
 	s.Profiles = dedupeProfiles48(s.Profiles) // 1.48: one profile (and folder) per game
 	if s.Noob {
@@ -169,6 +176,7 @@ type libraryPreferences struct {
 	SortGames   bool
 	BlurDir     string
 	BlurEnabled bool
+	NamesMoved  bool `json:",omitempty"`
 }
 
 func libraryPath(p string) string { return filepath.Join(filepath.Dir(p), "library-settings.json") }
@@ -199,7 +207,7 @@ func writeSettings(p string, s Settings) error {
 	}
 	// A previous executable may rewrite app.json without these fields.
 	lp := libraryPath(p)
-	prefs, err := json.MarshalIndent(libraryPreferences{1, s.Profiles, s.PastFolders, s.SortGames, s.BlurDir, s.BlurEnabled}, "", "  ")
+	prefs, err := json.MarshalIndent(libraryPreferences{1, s.Profiles, s.PastFolders, s.SortGames, s.BlurDir, s.BlurEnabled, s.NamesMoved}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -217,8 +225,23 @@ func writeSettings(p string, s Settings) error {
 	}
 	return publishSettings(p, b)
 }
+
+var publishing sync.Mutex // (one at a time: they'd share the temporary file)
+
 func publishSettings(p string, b []byte) (err error) {
-	if err = os.WriteFile(p+".tmp", b, 0644); err != nil {
+	publishing.Lock()
+	defer publishing.Unlock()
+	f, err := os.OpenFile(p+".tmp", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		return err
+	}
+	if _, err = f.Write(b); err == nil {
+		err = f.Sync() // (on the disk before it takes the old one's place: a power cut leaves one or the other, never half of one)
+	}
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
 		return err
 	}
 	// A Windows reader may briefly deny replacement. Retry on the writer
@@ -238,14 +261,19 @@ func (u *UI) saveForUpdate() error {
 }
 
 func init() {
-	go func() {
+	loop48("settings", func() {
 		for req := range saveCh {
-			err := writeSettings(req.path, req.settings)
-			if req.done != nil {
-				req.done <- err
-			}
+			func() {
+				err := errors.New("settings not written")
+				defer func() {
+					if req.done != nil {
+						req.done <- err
+					}
+				}()
+				err = writeSettings(req.path, req.settings)
+			}()
 		}
-	}()
+	})
 }
 
 func saveSettings(snapshot Settings) {

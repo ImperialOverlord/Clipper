@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"math"
 	"slices"
 	"strconv"
@@ -176,7 +177,8 @@ func (a *appUI) seekWatch(at float64, still bool) {
 	v.pos, v.from = at, at
 	v.paused = still
 	keyframes488(v.path)
-	go p.decode(ctx, v.path, at, still, still, a.wake482())
+	path, wake := v.path, a.wake482()
+	go func() { defer caught48("player"); p.decode(ctx, path, at, still, still, wake) }()
 }
 func (a *appUI) pauseWatch() {
 	v := &a.watch
@@ -272,18 +274,21 @@ func (a *appUI) trimStart(share bool) {
 	mb := a.shareLimit486()
 	fps := a.u.trimFPS488()
 	clean := v.bars.filter()
-	go func() {
+	job48("trim", func() {
 		defer cancel()
-		out, e := exportTrim488(ctx, job.path, job.from, job.to, func(n int) { job.progress.Store(int32(n)); wake() }, fps, mb, job.master, clean, job.gains...)
+		out, e := "", errors.New("The export failed. Details are in app.log")
+		defer func() {
+			job.done <- trimResult482{out, e}
+			wake()
+		}()
+		out, e = exportTrim488(ctx, job.path, job.from, job.to, func(n int) { job.progress.Store(int32(n)); wake() }, fps, mb, job.master, clean, job.gains...)
 		if e == nil {
 			eng.Click(IDL_REFRESH)
 			if share {
 				eng.shareSized486(out, "watch:share", 0) // (already made at the chosen size and frame rate)
 			}
 		}
-		job.done <- trimResult482{out, e}
-		wake()
-	}()
+	})
 }
 func (a *appUI) watchTick() {
 	if v := &a.watch; v.path != "" {
@@ -587,7 +592,8 @@ func (a *appUI) watchState() {
 		ctx, cancel := context.WithCancel(context.Background())
 		v.stopStrip = cancel
 		v.strip = &strip482{}
-		go v.strip.load(ctx, v.path, v.duration, a.wake482())
+		s, path, dur, wake := v.strip, v.path, v.duration, a.wake482()
+		go func() { defer caught48("timeline"); s.load(ctx, path, dur, wake) }()
 	}
 	p.mu.Unlock()
 }
@@ -647,7 +653,7 @@ func (a *appUI) watchPicture(c *mCanvas, video rect, alt *Frame) {
 			}
 			p.mu.Lock()
 		}
-		if theWin != nil && theWin.ui == u && hint == "" && f.W > 0 && (!v.drag || v.clickSeek) && u.dialog == nil && !layers && alt == nil && !u.popOver(v.view) && u.pfx == nil && u.intro == nil && !u.modal.animating && !u.cfgComp && !u.eng.hidden.Load() && !g.failed {
+		if theWin != nil && theWin.ui == u && hint == "" && f.W > 0 && (!v.drag || v.clickSeek) && !layers && alt == nil && !u.covered488(v.view) && u.pfx == nil && u.intro == nil && !u.modal.animating && !u.cfgComp && !u.eng.hidden.Load() && !g.failed {
 			g.part = part
 			if !g.draw(theWin.hwnd, v.view, p, f) {
 				g.close()

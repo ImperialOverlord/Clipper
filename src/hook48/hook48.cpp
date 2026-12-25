@@ -44,7 +44,7 @@ static bool wantFrame() {
 // ---------------------------------------------------------------- Direct3D 11
 typedef HRESULT(STDMETHODCALLTYPE* Present_t)(IDXGISwapChain*, UINT, UINT);
 typedef HRESULT(STDMETHODCALLTYPE* Present1_t)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
-static ID3D11Device* g_dev; static ID3D11Texture2D* g_sh[2]; static UINT g_shW, g_shH; static DXGI_FORMAT g_shF; static int g_shI;
+static ID3D11Device* g_dev; static ID3D11Texture2D* g_sh[HK_RING]; static UINT g_shW, g_shH; static DXGI_FORMAT g_shF; static int g_shI;
 static ID3D11Texture2D* g_msaa;
 
 static DXGI_FORMAT plain(DXGI_FORMAT f) {
@@ -67,7 +67,7 @@ static void free11() {
 // shared textures as Direct3D 11 (Clipper's side is unchanged). The queue is the one the game submits to (seen in
 // ExecuteCommandLists); back buffers are let go before the game resizes them (ResizeBuffers).
 static ID3D12CommandQueue* volatile g_q12; static ID3D12Device* g_d12; static ID3D11Device* g_d11; static ID3D11DeviceContext* g_c11; static ID3D11On12Device* g_on12;
-static ID3D11Texture2D* g_sh12[2]; static UINT g_sh12W, g_sh12H; static DXGI_FORMAT g_sh12F; static int g_sh12I;
+static ID3D11Texture2D* g_sh12[HK_RING]; static UINT g_sh12W, g_sh12H; static DXGI_FORMAT g_sh12F; static int g_sh12I;
 struct Wrap12 { ID3D12Resource* res; ID3D11Resource* w; };
 static Wrap12 g_wrap[8]; static int g_nWrap;
 static CRITICAL_SECTION g_cs12;
@@ -122,17 +122,17 @@ static bool capture12(IDXGISwapChain* sc) {
             for (auto& s : g_sh12) if (s) { s->Release(); s = nullptr; }
             D3D11_TEXTURE2D_DESC td{}; td.Width = d.Width; td.Height = d.Height; td.MipLevels = 1; td.ArraySize = 1; td.Format = f; td.SampleDesc.Count = 1;
             td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET; td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-            HANDLE h[2]{}; bool good = true;
-            for (int i = 0; i < 2 && good; i++) {
+            HANDLE h[HK_RING]{}; bool good = true;
+            for (int i = 0; i < HK_RING && good; i++) {
                 IDXGIResource* r = nullptr;
                 good = SUCCEEDED(g_d11->CreateTexture2D(&td, nullptr, &g_sh12[i])) && SUCCEEDED(g_sh12[i]->QueryInterface(__uuidof(IDXGIResource), (void**)&r)) && SUCCEEDED(r->GetSharedHandle(&h[i]));
                 if (r) r->Release();
             }
             if (!good) { for (auto& s : g_sh12) if (s) { s->Release(); s = nullptr; } setStatus(HK_ERROR, "couldn't make the shared picture"); goto done; }
             g_sh12W = d.Width; g_sh12H = d.Height; g_sh12F = f;
-            g_hdr->handle[0] = (uint64_t)(uintptr_t)h[0]; g_hdr->handle[1] = (uint64_t)(uintptr_t)h[1];
+            for (int k = 0; k < HK_RING; k++) g_hdr->handle[k] = (uint64_t)(uintptr_t)h[k];
         }
-        const int i = g_sh12I ^ 1;
+        const int i = (g_sh12I + 1) % HK_RING;
         InterlockedIncrement(&g_hdr->writes);
         g_on12->AcquireWrappedResources(&w, 1);
         g_c11->CopyResource(g_sh12[i], w);
@@ -172,18 +172,18 @@ static void capture11(IDXGISwapChain* sc) {
         bool ok = true;
         for (auto& s : g_sh) ok = ok && SUCCEEDED(dev->CreateTexture2D(&t, nullptr, &s));
         if (ok && d.SampleDesc.Count > 1) { t.MiscFlags = 0; t.Format = d.Format; t.BindFlags = 0; ok = SUCCEEDED(dev->CreateTexture2D(&t, nullptr, &g_msaa)); }
-        HANDLE h[2]{};
-        for (int i = 0; ok && i < 2; i++) {
+        HANDLE h[HK_RING]{};
+        for (int i = 0; ok && i < HK_RING; i++) {
             IDXGIResource* r = nullptr;
             ok = SUCCEEDED(g_sh[i]->QueryInterface(__uuidof(IDXGIResource), (void**)&r)) && SUCCEEDED(r->GetSharedHandle(&h[i]));
             if (r) r->Release();
         }
         if (!ok) { free11(); setStatus(HK_ERROR, "couldn't make the shared picture"); bb->Release(); dev->Release(); return; }
         g_shW = d.Width; g_shH = d.Height; g_shF = f;
-        g_hdr->handle[0] = (uint64_t)(uintptr_t)h[0]; g_hdr->handle[1] = (uint64_t)(uintptr_t)h[1];
+        for (int k = 0; k < HK_RING; k++) g_hdr->handle[k] = (uint64_t)(uintptr_t)h[k];
     }
     ID3D11DeviceContext* ctx = nullptr; dev->GetImmediateContext(&ctx);
-    const int i = g_shI ^ 1;
+    const int i = (g_shI + 1) % HK_RING;
     InterlockedIncrement(&g_hdr->writes);
     if (g_msaa) { ctx->ResolveSubresource(g_msaa, 0, bb, 0, f); ctx->CopyResource(g_sh[i], g_msaa); }
     else ctx->CopyResource(g_sh[i], bb);
@@ -350,10 +350,10 @@ static struct GLI {
     CurCtx_t cur = nullptr; GetProc_t getProc = nullptr; GenN_t genTex = nullptr, delTex = nullptr, genFb = nullptr; Bind2_t bindFb = nullptr; FbTex_t fbTex = nullptr; Blit_t blit = nullptr;
     GetI_t getI = nullptr; GetB_t getB = nullptr; IsEn_t isEn = nullptr; En_t en = nullptr, dis = nullptr; Mask_t mask = nullptr;
     DXOpen_t open = nullptr; DXClose_t close = nullptr; DXReg_t reg = nullptr; DXUnreg_t unreg = nullptr; DXLock_t lock = nullptr, unlock = nullptr;
-    HANDLE hDev = nullptr; ID3D11Device* dev = nullptr; ID3D11Texture2D* tex[2]{}; HANDLE obj[2]{}; unsigned glTex[2]{}, fbo = 0; int w = 0, h = 0, idx = 0;
+    HANDLE hDev = nullptr; ID3D11Device* dev = nullptr; ID3D11Texture2D* tex[HK_RING]{}; HANDLE obj[HK_RING]{}; unsigned glTex[HK_RING]{}, fbo = 0; int w = 0, h = 0, idx = 0;
 } gi;
 static void glFree(bool withContext) {                                // withContext: the game's context is current (GL names can go)
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < HK_RING; i++) {
         if (gi.obj[i] && gi.unreg && gi.hDev && withContext) gi.unreg(gi.hDev, gi.obj[i]);
         gi.obj[i] = nullptr;
         if (gi.glTex[i] && gi.delTex && withContext) gi.delTex(1, &gi.glTex[i]);
@@ -373,8 +373,8 @@ static bool glSetup(int W, int H) {
     glFree(true);
     D3D11_TEXTURE2D_DESC t{}; t.Width = W; t.Height = H; t.MipLevels = 1; t.ArraySize = 1; t.Format = DXGI_FORMAT_B8G8R8A8_UNORM; t.SampleDesc.Count = 1;
     t.Usage = D3D11_USAGE_DEFAULT; t.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET; t.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-    HANDLE sh[2]{};
-    for (int i = 0; i < 2; i++) {
+    HANDLE sh[HK_RING]{};
+    for (int i = 0; i < HK_RING; i++) {
         IDXGIResource* r = nullptr;
         if (FAILED(gi.dev->CreateTexture2D(&t, nullptr, &gi.tex[i])) || FAILED(gi.tex[i]->QueryInterface(__uuidof(IDXGIResource), (void**)&r)) || FAILED(r->GetSharedHandle(&sh[i]))) { if (r) r->Release(); glFree(true); return false; }
         r->Release();
@@ -383,7 +383,7 @@ static bool glSetup(int W, int H) {
     }
     if (!gi.fbo) gi.genFb(1, &gi.fbo);
     gi.w = W; gi.h = H;
-    g_hdr->handle[0] = (uint64_t)(uintptr_t)sh[0]; g_hdr->handle[1] = (uint64_t)(uintptr_t)sh[1];
+    for (int k = 0; k < HK_RING; k++) g_hdr->handle[k] = (uint64_t)(uintptr_t)sh[k];
     return true;
 }
 static void captureGL(HDC dc) {
@@ -413,7 +413,7 @@ static void captureGL(HDC dc) {
     RECT cr{}; HWND w = WindowFromDC(dc); if (!w || !GetClientRect(w, &cr) || cr.right < 16 || cr.bottom < 16) return;
     const int W = cr.right, H = cr.bottom;
     if ((W != gi.w || H != gi.h) && !glSetup(W, H)) { gi.bad = true; setStatus(HK_UNSUPPORTED, "OpenGL / Direct3D sharing failed on this driver"); return; }
-    const int i = gi.idx ^ 1;
+    const int i = (gi.idx + 1) % HK_RING;
     if (!gi.lock(gi.hDev, 1, &gi.obj[i])) return;
     int drawFb = 0, readFb = 0; unsigned char cm[4]{};
     gi.getI(0x8CA6, &drawFb); gi.getI(0x8CAA, &readFb); gi.getB(0x0C23, cm);

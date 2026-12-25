@@ -244,14 +244,15 @@ func runWindow(u *UI, e *Engine) {
 	theWin = w
 	e.links.hwnd.Store(h)
 	var alerts saveAlerts
-	go func(picks [3]int) {
+	picks := u.set.Sounds
+	job48("sounds", func() {
 		for i, v := range picks {
 			cachedCue(i+1, v)
 		}
-	}(u.set.Sounds)
+	})
 	u.previewEffect = func(kind int, demo bool) { alerts.trigger(u, kind, demo) }
 	defer alerts.close()
-	go startupUpdateCheck(w.ui) // every start: a newer release asks to update
+	job48("update check", func() { startupUpdateCheck(w.ui) }) // every start: a newer release asks to update
 	loadFonts(u)
 	u.onTheme = w.applyDWM
 	w.applyDWM()
@@ -275,6 +276,10 @@ func runWindow(u *UI, e *Engine) {
 	u.winClose = func() { pPostMessageW.Call(h, 0x0010, 0, 0) }
 	u.isMax = func() bool { z, _, _ := pIsZoomed.Call(h); return z != 0 }
 	pDragAcceptFiles.Call(h, 1)
+	allowMsg := user32.NewProc("ChangeWindowMessageFilterEx")
+	for _, m := range []uintptr{0x0233, 0x0049, 0x004A} { // (files dropped or handed over while Clipper runs as administrator)
+		allowMsg.Call(h, m, 1, 0)
+	}
 	trayAdd(h, icon)
 	e.wake = func() { pPostMessageW.Call(h, wmWake, 0, 0) }
 	if err := restoreLive487(u); err != nil {
@@ -326,7 +331,20 @@ func runWindow(u *UI, e *Engine) {
 	}
 	var msg msgT
 	var mainAt, hiddenTrimAt time.Time
-	fgHook488(func() { u.tools.nextPoll = time.Time{} })
+	pollNow := func() { u.tools.nextPoll = time.Time{} }
+	fgHook488(pollNow)
+	restRuntime48 = func(on bool) {
+		if on {
+			fgHook488(nil)
+			debug.SetGCPercent(-1)
+			debug.FreeOSMemory()
+			trimWorkingSet488()
+		} else {
+			debug.SetGCPercent(gcPercent48)
+			fgHook488(pollNow)
+			pollNow()
+		}
+	}
 	for {
 		for {
 			r, _, _ := pPeekMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0, 1)
@@ -346,18 +364,20 @@ func runWindow(u *UI, e *Engine) {
 			alerts.trigger(u, <-e.signals, false)
 		}
 		quietWait := uintptr(500)
+		popup := false // a save popup is moving: the loop keeps the display's pace for it, and the window's own frames go on as ever
 		if alerts.tick(u) {
 			if alerts.still {
 				quietWait = uintptr(clampF(1820-float64(time.Since(alerts.since).Milliseconds()), 1, 500))
 			} else {
-				menu = true
+				popup = true
 			}
 		}
 		ic, _, _ := pIsIconic.Call(h)
 		vis, _, _ := pIsWindowVisible.Call(h)
 		if hidden := ic != 0 || vis == 0; hidden != w.hidden {
 			w.hidden = hidden
-			e.hidden.Store(hidden)
+			e.setHidden(hidden)
+			u.eng.Send("away", itoa(int(b2f(hidden)))) // (its ticks slow down while nobody looks)
 			if hidden && u.ui.watch.path != "" {
 				u.ui.watch.display.close()
 				u.ui.pauseWatch()
@@ -378,6 +398,7 @@ func runWindow(u *UI, e *Engine) {
 					trimWorkingSet488()
 				}()
 			} else {
+				u.awakeTick()
 				u.reshown, u.full = true, true
 			}
 		}
@@ -385,18 +406,25 @@ func runWindow(u *UI, e *Engine) {
 			// 1.48: memory stays at the minimum while hidden - what the few timers still running touch (the tray, the
 			// foreground check) goes back to Windows every 30 s, and the engine's too while nothing is being captured
 			// (never while the buffer runs: its pages are in use 60+ times a second)
-			if !menu && time.Since(hiddenTrimAt) > 30*time.Second {
+			if u.restTick(!menu && !alerts.showing(), time.Now()) { // nothing to do at all: asleep until Windows wakes it
+				pMsgWaitForMultiple.Call(0, 0, 0xFFFFFFFF, 0x04FF, 0x0004)
+				continue
+			}
+			if !menu && !popup && !e.resting() && time.Since(hiddenTrimAt) > 30*time.Second {
 				hiddenTrimAt = time.Now()
 				trimWorkingSet488()
 				if !webNeeded48.Load() {
 					u.eng.Send("trim")
 				}
 			}
-			if menu {
+			if menu || popup {
 				if r, _, _ := pDwmFlush.Call(); r != 0 {
 					pMsgWaitForMultiple.Call(0, 0, 1, 0x04FF, 0x0004)
 				}
 			} else {
+				if quietWait == 500 { // (nobody's looking: whatever happens wakes it anyway)
+					quietWait = 1000
+				}
 				pMsgWaitForMultiple.Call(0, 0, quietWait, 0x04FF, 0x0004)
 			}
 			continue
@@ -414,7 +442,7 @@ func runWindow(u *UI, e *Engine) {
 				u.ui.watch.display.hide()
 			}
 		}
-		if menu {
+		if menu || popup {
 			u.busy = true
 		}
 		// while anything moves, the next frame waits for the display's refresh; when still, sleep until something happens
@@ -563,7 +591,21 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 	switch msg {
 	case wmWake:
 		return 0
+	case 0x0113: // WM_TIMER
+		if wp == trayTimer488 { // (the taskbar wasn't ready for the icon)
+			trayAdd(hwnd, trayIcon)
+			return 0
+		}
+	case 0x004A: // WM_COPYDATA: clips from Explorer's menu, handed on by a second Clipper
+		if paths := handedPaths48(lp); len(paths) > 0 {
+			u.eng.Send(append([]string{"blend"}, paths...)...)
+			return 1
+		}
 	case 0x0011, 0x0016: // WM_QUERYENDSESSION, WM_ENDSESSION: Windows is shutting down - the tray icon goes
+		if msg == 0x0016 && wp == 0 { // (another program kept Windows from it)
+			trayAdd(hwnd, trayIcon)
+			break
+		}
 		trayRemove(hwnd)
 		if msg == 0x0016 && wp != 0 { // (the engine finishes a recording first: it ends with this window)
 			for i := 0; i < 42; i++ {

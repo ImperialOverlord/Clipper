@@ -269,7 +269,9 @@ func (u *UI) customThumb(ct *CustomTheme, w, h int) *thumb {
 	T, wall = saved, savedWall
 	t := &thumb{key: key, w: w, h: h, pix: pix}
 	thumbs[ct.ID] = t
-	go func(pix []byte, w, h int, p string) { // kept on disk for the next start
+	kept := append([]byte(nil), pix...)
+	job48("theme picture", func() { // kept on disk for the next start
+		pix, p := kept, pngPath
 		img := image.NewRGBA(image.Rect(0, 0, w, h))
 		for i := 0; i < w*h; i++ {
 			img.Pix[i*4], img.Pix[i*4+1], img.Pix[i*4+2], img.Pix[i*4+3] = pix[i*4+2], pix[i*4+1], pix[i*4], 255
@@ -279,7 +281,7 @@ func (u *UI) customThumb(ct *CustomTheme, w, h int) *thumb {
 			os.MkdirAll(filepath.Dir(p), 0o755)
 			os.WriteFile(p, b.Bytes(), 0o644)
 		}
-	}(append([]byte(nil), pix...), w, h, pngPath)
+	})
 	ct.ThumbKey = key
 	u.save()
 	return t

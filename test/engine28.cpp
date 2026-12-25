@@ -25,7 +25,8 @@ int main() {
     RecSession r;
     auto log=joinPath(dir,L"Recording_test.cp28.recording");
     r.wf=newOutput(log); assert(r.wf && !newOutput(log));
-    auto push=[&](int i,bool key){g.storePkt(nal.data(),nal.size(),i,key,120);};
+    g.curOn=true; g.geos={{320,180,0,0,320,180}}; { CursorData::Shape q; q.id=1; q.w=q.h=8; q.bgra.assign(256,255); q.inv.assign(64,0); g.curShapes[1]=q; }
+    auto push=[&](int i,bool key){{ std::lock_guard<std::mutex> l(g.cm); g.curQ.push_back({i,i*10,5,1,PTR_PAINTED,i,0,i*10,5,qpc(),0,0,0}); } g.storePkt(nal.data(),nal.size(),i,key,120);};
     push(0,true); push(1,false); assert(recPoll(r) && r.video.size()==2);
     g.vq.clear(); push(6,false); assert(recPoll(r) && r.needKey && r.video.size()==2);
     push(7,true); assert(recPoll(r) && r.gap && !r.needKey);
@@ -35,6 +36,11 @@ int main() {
     auto recovered=joinPath(dir,L"Recording_test_recovered.mkv");
     double rate,dur; clipFpsLen(recovered,rate,dur);
     assert(rate>59 && dur>0.14 && GetFileAttributesW(log.c_str())==INVALID_FILE_ATTRIBUTES);
+    {
+        MkvReader rd; std::vector<uint8_t> b; CursorData c; assert(rd.open(recovered.c_str()) && rd.readAtt("clipper-cursor.bin",b) && c.parse(b) && c.shapes.size()==1);
+        std::map<int64_t,int> x; for(auto& q:c.samples) if(q.vis) x[q.frame]=q.x; assert(x[0]==0 && x[1]==10 && x[7]==70 && x[8]==80);
+        puts("PASS the pointer's data in a recovered recording");
+    }
     auto ready=joinPath(dir,L"Clipper28_test.mkv.ready");
     assert(CopyFileW(recovered.c_str(),ready.c_str(),TRUE));
     assert(!placeFile(ready,dir,L"Recording_test_recovered").empty());

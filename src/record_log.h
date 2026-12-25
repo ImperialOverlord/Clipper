@@ -6,7 +6,8 @@
 namespace rec_log {
 struct Header { uint32_t magic, w, h, fps, avc, extra, tracks; };
 struct Track { uint32_t rate, ch, flac, name; };
-struct Packet { int64_t pts; uint32_t size, kind; }; // 0 inter, 1 key, 2+ audio
+struct Packet { int64_t pts; uint32_t size, kind; }; // 0 inter, 1 key, 2+ audio, kPointer: a piece of the pointer's data (pointer.h)
+constexpr uint32_t kPointer=0xFFFFFFF0u;
 static_assert(sizeof(Packet)==16 && sizeof(Header)==28 && sizeof(Track)==16);
 inline bool put(FILE* f,const void* p,size_t n) { return !n || fwrite(p,1,n,f)==n; }
 inline bool get(FILE* f,void* p,size_t n) { return !n || fread(p,1,n,f)==n; }
@@ -34,10 +35,10 @@ inline bool append(FILE* f,Packet p,const void* bytes) {
 }
 // Reconstruct only the verified prefix. Refuse implausible sizes/timestamps
 // before allocating buffers or building muxer timelines.
-inline bool recover(FILE* f,MkvJob& j,bool& torn) {
+inline bool recover(FILE* f,MkvJob& j,bool& torn,std::vector<std::vector<uint8_t>>* pointer=nullptr) {
     Header a{};
     if (!get(f,&a,sizeof a) || a.magic!=0x38325043u || !a.w || !a.h || a.w>32768 || a.h>32768 ||
-        !a.fps || a.fps>360 || a.avc>1 || !a.extra || a.extra>(1u<<20) || a.tracks>120) return false;
+        !a.fps || a.fps>2000 || a.avc>1 || !a.extra || a.extra>(1u<<20) || a.tracks>120) return false;
     j=MkvJob(); j.w=a.w; j.h=a.h; j.fps=a.fps; j.avc=a.avc!=0;
     j.hvcc.resize(a.extra); if (!get(f,j.hvcc.data(),a.extra)) return false;
     for (unsigned i=0;i<a.tracks;++i) {
@@ -53,12 +54,13 @@ inline bool recover(FILE* f,MkvJob& j,bool& torn) {
     for (;;) {
         Packet p{}; size_t n=fread(&p,1,sizeof p,f);
         if (!n && feof(f)) { torn=false; break; }
-        if (n!=sizeof p || !p.size || p.size>(128u<<20) || p.kind>=2+a.tracks ||
+        if (n!=sizeof p || !p.size || p.size>(128u<<20) || (p.kind>=2+a.tracks && p.kind!=kPointer) ||
             p.pts < -10000000LL || p.pts > 1000000000000LL) break;
         auto off=MKV_FTELL(f); if (off<0) return false;
         bytes.resize(p.size); uint32_t hash;
         if (!get(f,bytes.data(),p.size) || !get(f,&hash,sizeof hash) || hash!=check(p,bytes.data())) break;
-        if (p.kind<2) {
+        if (p.kind==kPointer) { if (pointer) pointer->push_back(bytes); }
+        else if (p.kind<2) {
             if (j.video.empty() && p.kind!=1) return false;
             if (p.pts<0 || (!j.video.empty() && std::llabs(p.pts-j.video.back()->idx)>int64_t(a.fps)*3600)) break;
             auto v=std::make_shared<VPkt>(); v->idx=p.pts; v->key=p.kind==1; v->size=p.size; v->off=off;

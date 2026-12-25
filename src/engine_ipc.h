@@ -124,10 +124,10 @@ static void engPublishSmall(int i, const SmallFrame* f) {
 
 // ---- state snapshots (sent when they change)
 static std::string g_engLast[7];
-static void engSection(int k, const char* name, const std::string& body) {
-    if (body == g_engLast[k]) return;
+static bool engSection(int k, const char* name, const std::string& body) {
+    if (body == g_engLast[k]) return false;
     g_engLast[k] = body;
-    engWrite(std::string("{\"") + name + "\":" + body + "}");
+    engWrite(std::string("{\"") + name + "\":" + body + "}"); return true;
 }
 static std::wstring winText(HWND h) { int n = GetWindowTextLengthW(h); std::wstring s((size_t)std::max(0, n), L'\0'); if (n > 0) GetWindowTextW(h, &s[0], n + 1); return s; }
 static bool styleVisible(HWND h) { for (HWND p = h; p && p != g_wnd; p = GetParent(p)) if (!(GetWindowLongW(p, GWL_STYLE) & WS_VISIBLE)) return false; return true; }
@@ -242,7 +242,7 @@ static std::string engLibrary() {
 }
 static std::string engMisc() {
     return "{\"rec\":" + std::to_string(recOn() ? 1 : 0) + ",\"pending\":" + std::to_string(g_recPending ? 1 : 0) + ",\"clip\":" + std::to_string(g_set.clipping ? 1 : 0) + ",\"starting\":" + std::to_string(g_set.clipping && !g_rec.run ? 1 : 0) + ",\"page\":" + std::to_string(g_page) +
-           ",\"status\":" + jS(winText(H(IDC_STATUS))) + ",\"live\":" + std::to_string(g_liveTap.intervalMs.load()) + ",\"gcap\":" + std::to_string(g_gsActive.load()) + "}";
+           ",\"status\":" + jS(winText(H(IDC_STATUS))) + ",\"live\":" + std::to_string(g_liveTap.intervalMs.load()) + ",\"gcap\":" + std::to_string(g_gsActive.load()) + ",\"noblur\":" + std::to_string(noBlurGpu() ? 1 : 0) + "}";
 }
 static void engTips() {
     std::string o = "{";
@@ -265,12 +265,19 @@ static void engWave() {                                               // the wav
     engWrite(o + "]}}");
 }
 static void engSharpTick();
-// clips in the list whose file is gone (recycled from the library, deleted in Explorer) come off the list - checked once a second
+// clips in the list whose file is gone (recycled from the library, deleted in Explorer) come off the list - checked once a second, on a
+// thread of its own: asking about a file on a network drive that's away takes up to a minute, and everything here waited for it
+static std::mutex g_goneM; static std::vector<std::pair<int, std::wstring>> g_goneAsk; static std::vector<int> g_goneIds; static std::atomic<bool> g_goneBusy{false};
 static void pruneMissing() {
-    std::vector<std::pair<int, std::wstring>> v;
-    { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.state != Q_RUN && !(q.state == Q_DONE && q.delAfter)) v.push_back({q.id, q.path}); }
-    std::vector<int> gone;
-    for (auto& e : v) if (GetFileAttributesW(e.second.c_str()) == INVALID_FILE_ATTRIBUTES) { const DWORD er = GetLastError(); if (er == ERROR_FILE_NOT_FOUND || er == ERROR_PATH_NOT_FOUND) gone.push_back(e.first); }
+    std::vector<int> gone; { std::lock_guard<std::mutex> l(g_goneM); gone.swap(g_goneIds); }
+    if (!g_goneBusy) {
+        std::vector<std::pair<int, std::wstring>> v;
+        { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.state != Q_RUN && !(q.state == Q_DONE && q.delAfter)) v.push_back({q.id, q.path}); }
+        if (!v.empty()) { g_goneBusy = true; std::thread([v = std::move(v)] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST); std::vector<int> out;
+            for (auto& e : v) if (GetFileAttributesW(e.second.c_str()) == INVALID_FILE_ATTRIBUTES) { const DWORD er = GetLastError(); if (er == ERROR_FILE_NOT_FOUND || er == ERROR_PATH_NOT_FOUND) out.push_back(e.first); }
+            { std::lock_guard<std::mutex> l(g_goneM); g_goneIds.insert(g_goneIds.end(), out.begin(), out.end()); } g_goneBusy = false; if (!out.empty() && g_wnd) PostMessageW(g_wnd, WM_NULL, 0, 0); }).detach(); }
+    }
     if (gone.empty()) return;
     if (g_ed.active && std::find(gone.begin(), gone.end(), g_ed.itemId) != gone.end()) closeEditor();
     { std::lock_guard<std::mutex> l(g_qMtx);
@@ -337,19 +344,20 @@ static MeterMon g_meterMon;
 // anything the engine was told or found out in the last 1.5 s), every 80 ms while it only captures or shows levels, and
 // every 250 ms when nothing does. Building the state means reading every control back from its window, so that's only done
 // when a message could have changed one (engHeard), or now and then to be sure.
+static bool g_appAway = false;                                         // the app's window isn't showing (op away): once a second is plenty
 static ULONGLONG g_engHot = 0; static UINT g_engEvery = 33; static bool g_engDirty = true, g_engBusy = true;
 static void engHeard(const MSG& m) {                                 // the message loop: something other than the tick itself ran
     if (m.message == WM_TIMER && m.wParam == 61) return;
     g_engDirty = true;
     if (m.message == WM_TIMER || !g_wnd) return;                       // (the clockwork: sent with the next tick)
     g_engHot = GetTickCount64();
-    if (g_engEvery > 33) { g_engEvery = 1; SetTimer(g_wnd, 61, 1, nullptr); }
+    if (g_engEvery > 33 && !g_appAway) { g_engEvery = 1; SetTimer(g_wnd, 61, 1, nullptr); }
 }
 static void engPace() {
     bool hot = GetTickCount64() - g_engHot < 1500 || g_recPending || g_ed.play || g_saving > 0;
     if (!hot) { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.state == Q_RUN || q.state == Q_WAIT) { hot = true; break; } }
     g_engBusy = hot;
-    const UINT every = hot ? 33 : g_set.clipping || recOn() || g_meters || g_ramShown ? 80 : 250;
+    const UINT every = g_appAway ? (hot ? 250 : 1000) : hot ? 33 : g_set.clipping || recOn() || g_meters || g_ramShown ? 80 : 250;
     if (every != g_engEvery) { g_engEvery = every; SetTimer(g_wnd, 61, every, nullptr); }
 }
 // the recorder's track for row i of the track list (the list can be ahead of it until Apply); null: not being captured
@@ -402,8 +410,7 @@ static void engTick() {                                              // on the e
     if (g_engDirty || g_engBusy || now >= sureAt) {
     g_engDirty = false; sureAt = now + 1000;
     engSection(0, "ctl", engControls());
-    engSection(1, "q", engQueue());
-    engSection(2, "ed", engEditor());
+    if (engSection(1, "q", engQueue()) | engSection(2, "ed", engEditor())) sessionSave();
     if (g_page == 1 || g_lib.active) engSection(3, "lib", engLibrary());
     engWave();
     engSharpTick();
@@ -585,6 +592,31 @@ static void engSet(int id, const std::wstring& v) {
     else if (!_wcsicmp(cls, TRACKBAR_CLASSW)) { SendMessageW(c, TBM_SETPOS, TRUE, _wtoi(v.c_str())); SendMessageW(g_wnd, WM_HSCROLL, MAKEWPARAM(TB_ENDTRACK, 0), (LPARAM)c); }
     else if (!_wcsicmp(cls, HOTKEY_CLASSW)) { SendMessageW(c, HKM_SETHOTKEY, (WPARAM)_wtoi(v.c_str()), 0); engNotify(id, EN_CHANGE); }
 }
+// an id on the Recording page whose value is a recording setting: in use as soon as it's changed
+static bool recSetting(int id) {
+    for (int k : {IDC_MON, IDC_RES, IDC_FPS, IDC_BR, IDC_PRESET, IDC_LEN, IDC_HK, IDC_RECKEY, IDC_CURSOR, IDC_DISK, IDC_AFMT, IDC_RC, IDC_CODEC, IDC_CAPMETHOD, IDC_CQ, IDC_DIR}) if (k == id) return true;
+    return false;
+}
+// A game's folder is being renamed (the app's gamerename.go): "letgo <folder>" closes a clip of it that's open here, "moved <from> <to> ..."
+// says where files went (the clip list and what's been exported go by path), "movedone": the clip opens again, the Library looks again
+static int g_letGo = 0;
+static bool underDir(const std::wstring& p, const std::wstring& d) { return p.size() > d.size() + 1 && !_wcsnicmp(p.c_str(), d.c_str(), d.size()) && p[d.size()] == L'\\'; }
+static void engMoved(const std::vector<std::wstring>& a) {
+    std::map<std::wstring, std::wstring> to; auto low = [](std::wstring s) { for (auto& c : s) c = (wchar_t)towlower(c); return s; };
+    for (size_t i = 1; i + 1 < a.size(); i += 2) to[low(a[i])] = a[i + 1];
+    auto go = [&](std::wstring& p) { auto it = to.find(low(p)); if (it == to.end()) return false; p = it->second; return true; };
+    { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) { if (q.state != Q_RUN) go(q.path); go(q.out); } for (auto& r : g_rendered) go(r); }
+    refreshQueue();
+}
+// what needs the engine while the app is in the tray and the buffer is off; nullptr: nothing
+static const wchar_t* restBlock() {
+    if (g_set.clipping || g_rec.run || recOn() || g_recPending || g_clipWant) return L"capture";
+    if (g_saving > 0 || g_probing > 0 || g_busyJobs > 0) return L"a file being made";
+    if (g_blendRunning || g_ed.rendering) return L"a blur";
+    if (!g_watchStop) return L"the watched folder";
+    { std::lock_guard<std::mutex> l(g_burnM); if (!g_burnRes.empty()) return L"overlays"; }
+    return nullptr;
+}
 static void engCommand(const std::string& line) {
     std::vector<std::wstring> a = engSplit(line);
     if (a.empty()) return;
@@ -602,9 +634,9 @@ static void engCommand(const std::string& line) {
         return;
     }
     if (op == L"click" && I(1) == IDL_DELNOW) { libCommand(IDL_DELNOW); return; }   // (no control of its own: the library's right-click menu)
-    if (op == L"click") { const int id = I(1); HWND c = H(id); if (c && IsWindowEnabled(c)) engNotify(id, BN_CLICKED); }
+    if (op == L"click") { const int id = I(1); HWND c = H(id); if (c && IsWindowEnabled(c)) engNotify(id, BN_CLICKED); if (id == IDC_BROWSE) applySoon(); }
     else if (op == L"set" && a.size() >= 3) {
-        engSet(I(1), a[2]);
+        engSet(I(1), a[2]); if (recSetting(I(1))) applySoon();
         if (I(1) == IDC_CUSTOMMB) {                                 // the Custom size: kept at once
             wchar_t b[32]; GetWindowTextW(H(IDC_CUSTOMMB), b, 32); const int v = _wtoi(b);
             if (v >= 1) { g_set.customMb = std::min(4000, v); saveSettings(g_set); syncOpts(); }
@@ -672,6 +704,10 @@ static void engCommand(const std::string& line) {
         std::lock_guard<std::mutex> guard(g_qMtx);
         g_blurDir=a.size()>1?a[1]:L"";
     }
+    else if (op == L"hold") { g_applyHold = I(1) != 0; if (!g_applyHold) applySoon(); }   // Simple setup is open: its choices are used when it closes
+    else if (op == L"letgo") { if (a.size() > 1 && g_ed.active && underDir(g_ed.path, a[1])) { g_letGo = g_ed.itemId; closeEditor(); } if (g_lib.active) libStopThread(); }
+    else if (op == L"moved") engMoved(a);
+    else if (op == L"movedone") { if (g_letGo && !g_ed.active && g_page == 0) openEditor(g_letGo); g_letGo = 0; if (g_lib.active) libScan(); }
     else if (op==L"meters"){g_meters=(I(1)&1)!=0;g_ramShown=(I(1)&2)!=0;g_engLast[5].clear();g_engLast[6].clear();}
     else if (op == L"ed43") editor43(a);
     else if (op == L"profile") {
@@ -739,21 +775,39 @@ static void engCommand(const std::string& line) {
             auto sp = g_trackSpecs[i]; auto mo = g_trackMono[i];
             g_trackSpecs.erase(g_trackSpecs.begin() + i); g_trackMono.erase(g_trackMono.begin() + i);
             g_trackSpecs.insert(g_trackSpecs.begin() + j, sp); g_trackMono.insert(g_trackMono.begin() + j, mo);
-            refreshTracks(); SendMessageW(H(IDC_TRACKS), LB_SETCURSEL, j, 0);
-            status(fmt(L"Track %d is now track %d - press Apply.", i + 1, j + 1));
+            refreshTracks(); SendMessageW(H(IDC_TRACKS), LB_SETCURSEL, j, 0); applySoon();
+            status(fmt(L"Track %d is now track %d.", i + 1, j + 1));
         }
     }
-    else if (op == L"trkadd") { SendMessageW(H(IDC_DEVS), CB_SETCURSEL, I(1), 0); engNotify(IDC_ADD, BN_CLICKED); }
-    else if (op == L"trkdel") { SendMessageW(H(IDC_TRACKS), LB_SETCURSEL, I(1), 0); engNotify(IDC_REM, BN_CLICKED); }
+    else if (op == L"trkadd") { SendMessageW(H(IDC_DEVS), CB_SETCURSEL, I(1), 0); engNotify(IDC_ADD, BN_CLICKED); applySoon(); }
+    else if (op == L"trkdel") { SendMessageW(H(IDC_TRACKS), LB_SETCURSEL, I(1), 0); engNotify(IDC_REM, BN_CLICKED); applySoon(); }
     else if (op == L"trkmono") {
         SendMessageW(H(IDC_TRACKS), LB_SETCURSEL, I(1), 0);
-        SendMessageW(H(IDC_TRKMONO), BM_SETCHECK, I(2) ? BST_CHECKED : BST_UNCHECKED, 0); engNotify(IDC_TRKMONO, BN_CLICKED);
+        SendMessageW(H(IDC_TRKMONO), BM_SETCHECK, I(2) ? BST_CHECKED : BST_UNCHECKED, 0); engNotify(IDC_TRKMONO, BN_CLICKED); applySoon();
     }
+    else if (op == L"away") { g_appAway = I(1) != 0; if (!g_appAway) { g_engDirty = true; g_engEvery = 1; SetTimer(g_wnd, 61, 1, nullptr); } }
+    else if (op == L"blend") { std::vector<std::wstring> p(a.begin() + 1, a.end()); p.erase(std::remove(p.begin(), p.end(), L""), p.end()); if (!p.empty()) addPaths(p, true, false); }   // (Explorer's menu)
+    else if (op == L"rest") {                                         // the app is in the tray with nothing to do: this process goes too, unless something needs it
+        const wchar_t* why = restBlock();
+        engWrite(std::string("{\"rest\":") + (why ? "0,\"why\":" + jS(why) : std::string("1")) + "}");
+        if (!why) { sessionSave(); fwprintf(stderr, L"resting: nothing to do\n"); fflush(stderr); g_meterMon.stop(); DestroyWindow(g_wnd); }
+    }
+    else if (op == L"ping") keep::beat();                             // (this thread is alive: see keepbuf.h)
     else if (op == L"quit") { g_meterMon.stop(); { std::lock_guard<std::mutex> l(g_burnM); g_appGone = true; } g_burnCv.notify_all(); engQuitWatch48(); DestroyWindow(g_wnd); }
     else if (op == L"gamesrc") { g_gsPid = (uint32_t)I(2); g_gsMode = std::clamp(I(1), 0, 2); }   // 1.48 Game Capture: 0 off, 1 window, 2 hook
     else if (op == L"burned") { { std::lock_guard<std::mutex> l(g_burnM); if (g_burnRes.count(a.size() > 1 ? a[1] : L"")) g_burnRes[a[1]] = I(2) == 1 ? 1 : 2; } g_burnCv.notify_all(); }
     else if (op == L"layerson") g_layersOn = I(1) != 0;
     else if (op == L"ovmap") { { std::lock_guard<std::mutex> l(g_ovM); g_ovName = a.size() > 1 ? a[1] : L""; } g_ovNameGen.fetch_add(1, std::memory_order_release); }   // 1.48: the app's overlay pictures
+}
+// the way to a crash: the calls that led there, as module+offset
+static void crashWay(CONTEXT c) {
+    for (int i = 0; i < 16 && c.Rip; i++) {
+        HMODULE m = nullptr; wchar_t mn[MAX_PATH] = L"?"; GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)c.Rip, &m); if (m) GetModuleFileNameW(m, mn, MAX_PATH);
+        const wchar_t* base = wcsrchr(mn, L'\\'); base = base ? base + 1 : mn; char b[200]; const int n = snprintf(b, sizeof b, "  %ls+0x%llX\n", base, (unsigned long long)(c.Rip - (uint64_t)m));
+        DWORD w = 0; WriteFile(GetStdHandle(STD_ERROR_HANDLE), b, (DWORD)std::max(0, n), &w, nullptr);
+        DWORD64 at = 0, frame = 0; void* data = nullptr; if (!m) { MEMORY_BASIC_INFORMATION q{}; if (!VirtualQuery((void*)c.Rsp, &q, sizeof q) || q.State != MEM_COMMIT) break; c.Rip = *(DWORD64*)c.Rsp; c.Rsp += 8; continue; }   // (a call into nowhere: back to its caller)
+        if (PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c.Rip, &at, nullptr)) RtlVirtualUnwind(UNW_FLAG_NHANDLER, at, c.Rip, f, &c, &data, &frame, nullptr); else { c.Rip = *(DWORD64*)c.Rsp; c.Rsp += 8; }
+    }
 }
 // a crash leaves its code, address and module offset in engine.log (stderr), so it can be found
 static LONG WINAPI engCrash(EXCEPTION_POINTERS* x) {
@@ -765,10 +819,18 @@ static LONG WINAPI engCrash(EXCEPTION_POINTERS* x) {
                      (unsigned long long)((uint8_t*)at - (uint8_t*)m), (unsigned long long)(x->ExceptionRecord->NumberParameters > 0 ? x->ExceptionRecord->ExceptionInformation[0] : 0),
                      (unsigned long long)(x->ExceptionRecord->NumberParameters > 1 ? x->ExceptionRecord->ExceptionInformation[1] : 0));
     DWORD w = 0; WriteFile(GetStdHandle(STD_ERROR_HANDLE), b, (DWORD)std::max(0, n), &w, nullptr);
-    return EXCEPTION_CONTINUE_SEARCH;
+    crashWay(*x->ContextRecord);
+    TerminateProcess(GetCurrentProcess(), x->ExceptionRecord->ExceptionCode);   // at once (Windows' error report held it for seconds: capture is back that much sooner)
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+// an exception nobody caught (out of memory, mostly): said the same way. (abort() ended the engine with code 3, which the app took for
+// "another Clipper is open")
+static void engAbort() {
+    const char* what = ""; std::string keep; try { if (auto e = std::current_exception()) std::rethrow_exception(e); } catch (const std::exception& e) { keep = e.what(); what = keep.c_str(); } catch (...) { what = "unknown"; }
+    char b[300]; const int n = snprintf(b, sizeof b, "ENGINE CRASH: uncaught exception (%.200s)\n", what); DWORD w = 0; WriteFile(GetStdHandle(STD_ERROR_HANDLE), b, (DWORD)std::max(0, n), &w, nullptr);
+    CONTEXT c{}; RtlCaptureContext(&c); crashWay(c); TerminateProcess(GetCurrentProcess(), 0xE06D7363);
 }
 static void engStart() {
-    SetUnhandledExceptionFilter(engCrash);
     engShmOpen(); engViewOpen();
     g_liveTap.wanted = []() { EngSlot* s = engSlot(2); return s && s->taken == s->seq; };   // the app took the last one
     g_liveTap.publish = [](const uint8_t* y, int pitch, int w, int h, int64_t k) { if(!g_capView) engPublish(2, y, y + (size_t)pitch * h, pitch, w, h, k); };

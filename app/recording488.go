@@ -89,6 +89,9 @@ func (u *UI) setCapture488(key string, mode int) {
 	set := func() {
 		if g := u.profile(key); g != nil {
 			g.Capture = mode
+			if mode != 0 {
+				g.LastCapture = mode
+			}
 			u.profileChanged()
 		}
 	}
@@ -164,10 +167,13 @@ func (a *appUI) gameCard488(c *mCanvas, x, y, w float64) float64 {
 		if p.Capture != 0 {
 			u.setCapture488(key, 0)
 		} else {
-			u.setCapture488(key, 1)
+			u.setCapture488(key, max(p.LastCapture, 1)) // (the way it was; Hook asks again, as it was off)
 		}
 	}
 	sel := max(p.Capture, 1) - 1
+	if p.Capture == 0 && p.LastCapture != 0 {
+		sel = p.LastCapture - 1
+	}
 	u.dropdown(c, "home:game:capmode", rect{x + pad + half + gap, ry, half, 32 * s}, []string{"Window (safe)", "Hook (loads into the game)"}, sel, p.Capture != 0, "How "+p.Folder+" is captured", func(i int) { u.setCapture488(key, i+1) })
 	// 1.48: what capture is taking right now, as a light beside "Use Game Capture"
 	if p.Capture != 0 {
@@ -230,13 +236,23 @@ func (u *UI) gameTable(c *mCanvas, x, y, w float64) float64 {
 			name += " · uses Desktop"
 		}
 		front := p.Match == u.tools.active
-		u.mark("rec:g:"+itoa(i), rect{x, y, nameW, 34 * s}, newH().s(name).b(front).h)
+		// the name is a box to type in while the pointer is on it (quick rename)
+		nameID, nameR := "rec:g:"+itoa(i)+":name", rect{x + lead - 4*s, y, nameW - lead - 2*s, 34 * s}
+		naming := i > 0 && (u.edit != nil && u.edit.id == nameID || u.hovered(nameID) || u.clicked == nameID)
+		u.mark("rec:g:"+itoa(i), rect{x, y, nameW, 34 * s}, newH().s(name).b(front).b(naming).h)
 		if !c.NoDraw {
 			col := textC()
 			if front {
 				col = u.accent
 			}
-			u.textFit(c, x+lead, y+17*s, nameW-lead-10*s, name, 13.5, col, front)
+			if !naming {
+				u.textFit(c, x+lead, y+17*s, nameW-lead-10*s, name, 13.5, col, front)
+			}
+		}
+		if naming {
+			u.textBox(c, nameID, nameR, p.Folder, false, true, "Rename the game, its folder and its clips. Enter saves, Esc cancels.", func(v string) { u.renameGame488(p.Match, v) })
+		} else if i > 0 {
+			u.addHit(nameID, nameR, true, "Click to rename "+p.Folder)
 		}
 		if lead > 0 {
 			u.gameSwatch488(c, "rec:g:"+itoa(i)+":color", rect{x, y + 7*s, 20 * s, 20 * s}, colorKey488(&u.set.Profiles[i]))

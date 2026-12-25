@@ -23,7 +23,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -48,15 +47,23 @@ type enginePlat struct {
 	ring       unsafe.Pointer // the screen view's pictures (viewRing488)
 	alive      atomic.Bool
 	pid        atomic.Int32
+	up         chan struct{} // unrest -> supervise
 }
+
+func newEnginePlat() enginePlat { return enginePlat{up: make(chan struct{}, 1)} }
 
 var slotBytes = [3]int{4 << 20, 4 << 20, 24 << 20}
 
 func (e *Engine) running() bool { return e.plat.alive.Load() }
 
-// extractEngine writes the engine next to the app's data, once per version
-func extractEngine() (string, error) {
-	sum := sha256.Sum256(engineExe)
+// extractEngine writes the engine next to the app's data, once per version. again: the one that's there doesn't start (a disk error,
+// something that changed it): written afresh
+func extractEngine(again ...bool) (string, error) {
+	if len(engineExe) < 18 {
+		return "", io.ErrUnexpectedEOF
+	}
+	// Its name comes from the packed file's end, which holds the checksum and size of what's inside: nothing needs the other 40 MB read.
+	sum := sha256.Sum256(engineExe[max(0, len(engineExe)-1<<16):])
 	base := os.Getenv("LOCALAPPDATA")
 	if base == "" {
 		base = os.TempDir()
@@ -67,11 +74,8 @@ func extractEngine() (string, error) {
 	}
 	p := filepath.Join(dir, "ClipperEngine-"+hex.EncodeToString(sum[:6])+".exe")
 	// Gzip ISIZE is the original byte count modulo 4 GiB. The engine is a single small member.
-	if len(engineExe) < 18 {
-		return "", io.ErrUnexpectedEOF
-	}
 	size := int64(binary.LittleEndian.Uint32(engineExe[len(engineExe)-4:]))
-	if st, err := os.Stat(p); err == nil && st.Size() == size {
+	if st, err := os.Stat(p); err == nil && st.Size() == size && len(again) == 0 {
 		return p, nil
 	}
 	z, err := gzip.NewReader(bytes.NewReader(engineExe))
@@ -85,6 +89,9 @@ func extractEngine() (string, error) {
 	}
 	defer os.Remove(tmp.Name())
 	n, err := io.Copy(tmp, z) // Reading to EOF verifies the embedded CRC.
+	if err == nil {
+		err = tmp.Sync() // (on the disk before it gets its name: a power cut can't leave a file of the right size with nothing in it)
+	}
 	closeErr := tmp.Close()
 	if err != nil {
 		return "", err
@@ -113,25 +120,48 @@ func extractEngine() (string, error) {
 }
 
 func (e *Engine) start() {
-	go e.writer()
-	go e.supervise()
-	go e.frameReader()
+	loop48("commands", e.writer)
+	loop48("engine", e.supervise)
+	loop48("pictures", e.frameReader)
 }
 
+// writer: the app's commands, in order. One given while the engine is away waits for it (and brings it back when it only rested).
 func (e *Engine) writer() {
-	var w io.Writer
 	for line := range e.out {
-		for {
-			w = e.stdin()
-			if w != nil || e.quit.Load() {
-				break
-			}
-			time.Sleep(50 * time.Millisecond) // the engine is (re)starting: hold the command
+		if e.resting() && housekeeping48(line) { // (told again anyway when there's an engine again)
+			continue
 		}
-		if w != nil {
-			if n, err := w.Write([]byte(line)); err != nil || n != len(line) {
+		e.unrest()
+		var w io.Writer
+		for w = e.stdin(); w == nil && !e.quit.Load(); w = e.stdin() {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if w == nil {
+			continue
+		}
+		if n, err := w.Write([]byte(line)); err != nil || n != len(line) {
+			if line != restLine48+"\n" {
 				e.deliveryError()
 			}
+		}
+		if line == restLine48+"\n" { // it goes, or it stays: what comes next is for whoever is there then
+			for i := 0; i < 500 && e.rest.Load() == asked48 && !e.quit.Load(); i++ {
+				time.Sleep(10 * time.Millisecond)
+			}
+			e.rest.CompareAndSwap(asked48, awake48)
+		}
+	}
+}
+
+// unrest: the engine is needed. The first call starts it again, at once
+func (e *Engine) unrest() {
+	if e.rest.CompareAndSwap(resting48, awake48) {
+		select {
+		case e.plat.up <- struct{}{}:
+		default:
+		}
+		if e.wake != nil {
+			e.wake()
 		}
 	}
 }
@@ -146,141 +176,284 @@ func (e *Engine) stdin() io.Writer {
 	return *p
 }
 
+// how one engine process ended
+type engineEnd struct {
+	err     error // it couldn't be started
+	code    int
+	hello   bool // it got as far as talking to the app
+	hung    bool // it was ended for not answering
+	rested  bool // it went on purpose (rest48.go)
+	started time.Time
+}
+
+// supervise keeps one engine running: started again whenever it stops, whatever stopped it
 func (e *Engine) supervise() {
-	path, err := extractEngine()
-	if err != nil {
-		e.setDown("Couldn't unpack Clipper's engine: " + err.Error())
-		return
-	}
 	logDir := filepath.Dir(settingsPath())
 	os.MkdirAll(logDir, 0o755)
+	keep := newKeepRoot()
 	var crashes []time.Time
+	var again []bool // unpack the engine afresh
+	bad := 0         // starts in a row that came to nothing
+	var ended time.Time
 	for !e.quit.Load() {
-		tok := make([]byte, 8)
-		rand.Read(tok)
-		e.plat.token = hex.EncodeToString(tok)
-		cmd := exec.Command(path, "--engine", e.plat.token)
-		self, _ := os.Executable()
-		cmd.Env = append(os.Environ(), "CLIPPER_APP="+self, "CLIPPER_SCENES="+sceneDir48())
-		cfg := loadSettings()
-		if filepath.IsAbs(cfg.blurOutput()) {
-			cmd.Args = append(cmd.Args, "--blur-dir", cfg.BlurDir)
+		for e.resting() && !e.quit.Load() { // (unrest, or Exit)
+			<-e.plat.up
 		}
-		if cfg.MixClips {
-			cmd.Args = append(cmd.Args, "--mix-clips")
-		}
-		if cfg.ClipOnly {
-			cmd.Args = append(cmd.Args, "--clip-only")
-		}
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-		in, _ := cmd.StdinPipe()
-		out, _ := cmd.StdoutPipe()
-		lf, lerr := os.OpenFile(filepath.Join(logDir, "engine.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-		if lerr == nil {
-			fmt.Fprintf(lf, "\n===== engine start %s =====\n", time.Now().Format(time.RFC3339))
-			cmd.Stderr = lf
-		}
-		if err := cmd.Start(); err != nil {
-			e.setDown("Couldn't start Clipper's engine: " + err.Error())
-			time.Sleep(3 * time.Second)
-			continue
-		}
-		e.plat.alive.Store(true)
-		e.plat.pid.Store(int32(cmd.Process.Pid))
-		pAllowSetFg.Call(uintptr(cmd.Process.Pid)) // its dialogs (folder pickers, confirmations) may come to the front
-		curStdin.Store(&in)
-		e.st.mu.Lock()
-		e.st.ctl = map[int]Ctl{}
-		e.st.mu.Unlock()
-		enqueueScene, drainScenes := e.sceneWriter487()
-		sc := bufio.NewScanner(out)
-		sc.Buffer(make([]byte, 1<<20), 64<<20)
-		for sc.Scan() {
-			b := sc.Bytes()
-			if bytes.HasPrefix(b, []byte(`{"ovReady":`)) { // 1.48: the engine draws the overlays into the frames itself
-				ovEngine48.Store(bytes.Contains(b, []byte("true")))
-				go keepWeb48()
-				if e.wake != nil {
-					e.wake()
-				}
-				continue
-			}
-			if bytes.HasPrefix(b, []byte(`{"savedScene":`)) {
-				enqueueScene(b)
-				continue
-			}
-			if bytes.HasPrefix(b, []byte(`{"captureEvent":`)) || bytes.HasPrefix(b, []byte(`{"confirm":`)) {
-				e.captureMessage(b)
-				continue
-			}
-			if bytes.HasPrefix(b, []byte("{\"completedExport\":")) {
-				var event struct {
-					Path string `json:"completedExport"`
-				}
-				if json.Unmarshal(b, &event) == nil {
-					e.share(event.Path, true)
-				}
-				continue
-			}
-			if len(b) > 9 && string(b[:9]) == `{"hello":` {
-				e.openShm()
-			}
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						log.Printf("engine line: %v\n%s", r, debug.Stack())
-					}
-				}()
-				e.st.apply(b)
-			}()
-			if e.wake != nil {
-				e.wake()
-			}
-		}
-		drainScenes()
-		err := cmd.Wait()
-		if lf != nil {
-			lf.Close()
-		}
-		curStdin.Store(nil)
-		e.plat.alive.Store(false)
-		e.replaceView(nil)
-		e.dropRing488()
 		if e.quit.Load() {
 			return
 		}
-		var ee *exec.ExitError
-		code := -1
-		if errors.As(err, &ee) {
-			code = ee.ExitCode()
-		} else if err == nil {
-			code = 0
-		}
-		if code == 3 {
-			e.setDown("The classic Clipper window is open. Close it (Clipper keeps one engine at a time) and this window takes over.")
-			time.Sleep(2 * time.Second)
+		path, err := extractEngine(again...)
+		again = nil
+		if err != nil {
+			e.setDown("Couldn't unpack Clipper's engine: " + err.Error() + ". Trying again...")
+			e.nap(3 * time.Second) // (a full drive, a security program holding the file)
 			continue
 		}
-		if code == 0 { // asked to restart (Settings > Restart the engine) or closed normally
+		r := e.runEngine(path, logDir, keep)
+		if e.quit.Load() {
+			return
+		}
+		if r.err != nil || !r.hello && r.code != 0 && r.code != 3 {
+			if bad++; bad%2 == 1 { // (the file itself may be at fault)
+				again = []bool{true}
+			}
+		} else {
+			bad = 0
+		}
+		switch {
+		case r.err != nil:
+			log.Print("engine: ", r.err)
+			e.setDown("Couldn't start Clipper's engine: " + r.err.Error() + ". Trying again...")
+			e.nap(time.Duration(min(bad, 10)) * time.Second)
+			continue
+		case r.code == 3:
+			if time.Since(ended) < 30*time.Second {
+				e.setDown("Waiting for the engine that stopped to go...")
+				e.nap(500 * time.Millisecond)
+				continue
+			}
+			e.setDown("The classic Clipper window is open. Close it (Clipper keeps one engine at a time) and this window takes over.")
+			e.nap(2 * time.Second)
+			continue
+		case r.rested: // the window keeps showing what it showed
+			continue
+		case r.code == 0: // asked to restart (Settings > Restart the engine) or closed normally
 			e.setDown("")
 			continue
 		}
+		ended = time.Now()
+		why := fmt.Sprintf("it stopped (0x%08X)", uint32(r.code))
+		if r.hung {
+			why = "it had stopped answering"
+		}
+		log.Printf("engine: %s after %v; %d buffer(s) kept", why, ended.Sub(r.started).Round(time.Second), keep.left())
 		if m := e.st.Misc(); m.Rec == 1 || m.Pending == 1 { // (what it had recorded is finished by the new engine: recoverRecordings)
 			e.resumeRec.Store(true)
 		}
-		now := time.Now()
-		crashes = append(crashes, now)
-		for len(crashes) > 0 && now.Sub(crashes[0]) > time.Minute {
+		crashes = append(crashes, ended)
+		for len(crashes) > 0 && ended.Sub(crashes[0]) > time.Minute {
 			crashes = crashes[1:]
 		}
-		e.setDown("Clipper's engine stopped (" + fmt.Sprint(code) + "); starting it again...")
-		if len(crashes) >= 5 { // something's badly wrong: don't spin
+		switch {
+		case len(crashes) >= 5: // something's badly wrong: don't spin
 			e.setDown("Clipper's engine keeps stopping. Details are in " + filepath.Join(logDir, "engine.log"))
-			time.Sleep(30 * time.Second)
-		} else {
-			time.Sleep(700 * time.Millisecond)
+			e.nap(30 * time.Second)
+		case len(crashes) == 1 && r.hello: // back in a moment: the window stays as it is, and says so once it is
+			e.back.Store(true)
+			time.AfterFunc(4*time.Second, func() {
+				if e.back.Load() {
+					e.setDown("Clipper's engine stopped; starting it again...")
+				}
+			})
+		default:
+			e.setDown("Clipper's engine stopped; starting it again...")
+			e.nap(700 * time.Millisecond)
 		}
 	}
+}
+
+// nap: a pause that Exit cuts short
+func (e *Engine) nap(d time.Duration) {
+	for end := time.Now().Add(d); !e.quit.Load() && time.Now().Before(end); {
+		time.Sleep(min(100*time.Millisecond, time.Until(end)+time.Millisecond))
+	}
+}
+
+// engineLog: engine.log, begun again when it has grown past 4 MB (the last one is kept beside it)
+func engineLog(dir string) *os.File {
+	p := filepath.Join(dir, "engine.log")
+	if st, err := os.Stat(p); err == nil && st.Size() > 4<<20 {
+		os.Remove(filepath.Join(dir, "engine.old.log"))
+		if os.Rename(p, filepath.Join(dir, "engine.old.log")) != nil {
+			os.Truncate(p, 0)
+		}
+	}
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil
+	}
+	fmt.Fprintf(f, "\n===== engine start %s =====\n", time.Now().Format(time.RFC3339))
+	return f
+}
+
+// runEngine: one engine process, from start to end
+func (e *Engine) runEngine(path, logDir string, keep *keepRoot) (r engineEnd) {
+	r.started = time.Now()
+	tok := make([]byte, 8)
+	rand.Read(tok)
+	e.plat.token = hex.EncodeToString(tok)
+	cmd := exec.Command(path, "--engine", e.plat.token)
+	self, _ := os.Executable()
+	cmd.Env = append(append(os.Environ(), "CLIPPER_APP="+self, "CLIPPER_SCENES="+sceneDir48()), keep.env()...)
+	cfg := loadSettings()
+	if filepath.IsAbs(cfg.blurOutput()) {
+		cmd.Args = append(cmd.Args, "--blur-dir", cfg.BlurDir)
+	}
+	if cfg.MixClips {
+		cmd.Args = append(cmd.Args, "--mix-clips")
+	}
+	if cfg.ClipOnly {
+		cmd.Args = append(cmd.Args, "--clip-only")
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		r.err = err
+		return
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		in.Close()
+		r.err = err
+		return
+	}
+	if lf := engineLog(logDir); lf != nil {
+		defer lf.Close()
+		cmd.Stderr = lf
+	}
+	if r.err = cmd.Start(); r.err != nil {
+		in.Close()
+		return
+	}
+	e.plat.pid.Store(int32(cmd.Process.Pid))
+	e.plat.alive.Store(true)
+	pAllowSetFg.Call(uintptr(cmd.Process.Pid)) // its dialogs (folder pickers, confirmations) may come to the front
+	curStdin.Store(&in)
+	enqueueScene, drainScenes := e.sceneWriter487()
+	over := make(chan struct{})
+	var hung atomic.Bool
+	if keep.mem != nil {
+		loop48("engine watch", func() {
+			if e.watchEngine(keep, over) {
+				hung.Store(true)
+				cmd.Process.Kill()
+			}
+		})
+	}
+	sc := bufio.NewScanner(out)
+	sc.Buffer(make([]byte, 64<<10), 64<<20)
+	for sc.Scan() {
+		b := sc.Bytes()
+		func() {
+			defer caught48("engine line")
+			switch e.engineLine(b, enqueueScene) {
+			case "hello":
+				r.hello = true
+			case "rest":
+				r.rested = true
+			}
+		}()
+	}
+	if sc.Err() != nil { // (a line that can't be read: this engine can't be followed any more)
+		log.Print("engine: ", sc.Err())
+		cmd.Process.Kill()
+	}
+	close(over)
+	drainScenes()
+	err = cmd.Wait()
+	curStdin.Store(nil)
+	e.plat.alive.Store(false)
+	e.replaceView(nil)
+	e.dropRing488()
+	r.hung, r.code = hung.Load(), -1
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		r.code = ee.ExitCode()
+	} else if err == nil {
+		r.code = 0
+	}
+	if r.hung && r.code == 0 {
+		r.code = 1
+	}
+	return
+}
+
+// watchEngine: true when the engine has stopped answering (hangWatch)
+func (e *Engine) watchEngine(keep *keepRoot, over <-chan struct{}) bool {
+	var w hangWatch
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	last := time.Now()
+	for {
+		select {
+		case <-over:
+			return false
+		case <-t.C:
+		}
+		if gap := time.Since(last); gap > 12*time.Second { // the PC slept, or was too busy to run this: that says nothing about the engine
+			w = hangWatch{}
+		}
+		last = time.Now()
+		m := e.st.Misc()
+		capture := m.Clip == 1 || m.Rec == 1 || m.Pending == 1
+		if w.step(keep.beat(), keep.packets(), e.st.Hellos() > 0 && !e.quit.Load() && (capture || !e.hidden.Load()), capture) {
+			log.Printf("engine: no answer for %d s, no frames for %d s: ended", w.still*5, w.frozen*5)
+			return true
+		}
+		if w.asked && len(e.out) == 0 {
+			e.Send("ping")
+		}
+	}
+}
+
+// engineLine: one line from the engine; "hello": its first, "rest": it's going, as agreed
+func (e *Engine) engineLine(b []byte, enqueueScene func([]byte)) (what string) {
+	switch {
+	case bytes.HasPrefix(b, []byte(`{"ovReady":`)): // 1.48: the engine draws the overlays into the frames itself
+		ovEngine48.Store(bytes.Contains(b, []byte("true")))
+		job48("overlay history", keepWeb48)
+	case bytes.HasPrefix(b, []byte(`{"savedScene":`)):
+		enqueueScene(b)
+		return
+	case bytes.HasPrefix(b, []byte(`{"rest":`)):
+		if bytes.HasPrefix(b, []byte(`{"rest":1`)) {
+			what = "rest"
+			e.rest.CompareAndSwap(asked48, resting48)
+		} else {
+			e.rest.CompareAndSwap(asked48, awake48)
+		}
+	case bytes.HasPrefix(b, []byte(`{"captureEvent":`)), bytes.HasPrefix(b, []byte(`{"confirm":`)):
+		e.captureMessage(b)
+		return
+	case bytes.HasPrefix(b, []byte(`{"completedExport":`)):
+		var event struct {
+			Path string `json:"completedExport"`
+		}
+		if json.Unmarshal(b, &event) == nil {
+			e.share(event.Path, true)
+		}
+		return
+	default:
+		if bytes.HasPrefix(b, []byte(`{"hello":`)) {
+			what = "hello"
+			e.openShm()
+		}
+		e.st.apply(b)
+	}
+	if e.wake != nil {
+		e.wake()
+	}
+	return
 }
 
 func (e *Engine) setDown(why string) {
@@ -370,13 +543,6 @@ func (e *Engine) replaceView(p unsafe.Pointer) {
 
 // Convert the latest completed shared frame directly for its view.
 func (e *Engine) frameReader() {
-	defer func() { // never the end of the app: log it and start reading again
-		if r := recover(); r != nil {
-			log.Printf("frameReader: %v\n%s", r, debug.Stack())
-			time.Sleep(100 * time.Millisecond)
-			go e.frameReader()
-		}
-	}()
 	var last [3]uint32
 	var lastSize [3]uint64
 
@@ -453,7 +619,11 @@ func (e *Engine) frameReader() {
 	}
 	for !e.quit.Load() {
 		if !poll() {
-			time.Sleep(50 * time.Millisecond)
+			if e.hidden.Load() {
+				e.showing.wait()
+			} else {
+				time.Sleep(50 * time.Millisecond)
+			}
 			continue
 		}
 		// 1.48: no view showing a picture: look 10 times a second (was 125). Pictures coming: every 2 ms (was every 1 ms

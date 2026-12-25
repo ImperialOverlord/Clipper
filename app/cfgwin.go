@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unsafe"
 )
 
 // ---- the config file: Blur's own format ("- section", then "key: value" lines), kept line for line
@@ -1110,12 +1109,7 @@ func dimSpan(d, sp []byte, a float64) {
 		copy(d, sp)
 		return
 	}
-	for i := 0; i+3 < len(d); i += 4 {
-		d[i] = byte(uint32(sp[i]) * k >> 8)
-		d[i+1] = byte(uint32(sp[i+1]) * k >> 8)
-		d[i+2] = byte(uint32(sp[i+2]) * k >> 8)
-		d[i+3] = sp[i+3]
-	}
+	dimRow(px488(d, 0, len(d)/4), px488(sp, 0, len(d)/4), k)
 }
 
 // blitScaledFast: a premultiplied piece drawn into (x, y, w, h), bilinear in fixed point, faded by ga, over the cores
@@ -1126,69 +1120,28 @@ func blitScaledFast(c *mCanvas, p *glassPiece, x, y, w, h, ga float64) {
 		return
 	}
 	sx, sy := float64(p.w)/w, float64(p.h)/h
-	xs := make([]int32, X1-X0) // per column: source column and weight (8 bits)
-	xt := make([]int32, X1-X0)
-	for X := X0; X < X1; X++ {
-		fx := clampF((float64(X)+.5-x)*sx-.5, 0, float64(p.w-1)-1e-6)
-		xs[X-X0] = int32(fx)
-		xt[X-X0] = int32((fx - math.Floor(fx)) * 256)
+	n := X1 - X0
+	xs, wt := make([]int32, n), make([][8]uint16, n) // per column: its source column and the weights (8 bits) of that and the next
+	for i := range xs {
+		fx := clampF((float64(X0+i)+.5-x)*sx-.5, 0, float64(p.w-1)-1e-6)
+		t := uint16((fx - math.Floor(fx)) * 256)
+		xs[i], wt[i] = int32(fx), [8]uint16{256 - t, 256 - t, 256 - t, 256 - t, t, t, t, t}
 	}
-	g := int32(clampF(ga, 0, 1)*256 + .5)
-	parallelRows(Y0, Y1, func(ya, yb int) {
+	g := uint32(clampF(ga, 0, 1)*256 + .5)
+	rows := func(ya, yb int) {
+		row := make([]uint32, n)
 		for Y := ya; Y < yb; Y++ {
 			fy := clampF((float64(Y)+.5-y)*sy-.5, 0, float64(p.h-1)-1e-6)
 			y0 := int(fy)
-			ty := int32((fy - math.Floor(fy)) * 256)
-			r0 := unsafe.Slice((*uint32)(unsafe.Pointer(&p.px[y0*p.w*4])), p.w)
-			r1 := unsafe.Slice((*uint32)(unsafe.Pointer(&p.px[min(y0+1, p.h-1)*p.w*4])), p.w)
-			do := ((Y-c.OY)*c.W + X0 - c.OX) * 4
-			dst := unsafe.Slice((*uint32)(unsafe.Pointer(&c.Pix[do])), len(xs))
-			uty := uint32(ty)
-			// two channels at a time (premultiplied BGRA): the same bilinear read and "over" as before, a few times faster
-			lerp := func(a, b, t uint32) uint32 {
-				lo := ((a&0x00FF00FF)*(256-t) + (b&0x00FF00FF)*t) >> 8 & 0x00FF00FF
-				hi := ((a>>8&0x00FF00FF)*(256-t) + (b>>8&0x00FF00FF)*t) & 0xFF00FF00
-				return lo | hi
-			}
-			ug := uint32(g)
-			for i := range xs {
-				sxi, tx := int(xs[i]), uint32(xt[i])
-				sv := lerp(lerp(r0[sxi], r0[sxi+1], tx), lerp(r1[sxi], r1[sxi+1], tx), uty)
-				if ug < 256 {
-					sv = (sv&0x00FF00FF)*ug>>8&0x00FF00FF | (sv>>8&0x00FF00FF)*ug&0xFF00FF00
-				}
-				al := sv >> 24
-				if al == 0 {
-					continue
-				}
-				if al >= 255 {
-					dst[i] = sv | 0xFF000000
-					continue
-				}
-				inv := 256 - al - al>>7
-				dv := dst[i]
-				rb := (dv&0x00FF00FF)*inv>>8&0x00FF00FF + sv&0x00FF00FF
-				gg := (dv>>8&0x00FF00FF)*inv>>8&0x00FF00FF + sv>>8&0x00FF00FF
-				if rb&0x01000100 != 0 {
-					if rb&0x0100 != 0 {
-						rb = rb&^0x1FF | 0xFF
-					}
-					if rb&0x01000000 != 0 {
-						rb = rb&^0x1FF0000 | 0xFF0000
-					}
-				}
-				if gg&0x01000100 != 0 {
-					if gg&0x0100 != 0 {
-						gg = gg&^0x1FF | 0xFF
-					}
-					if gg&0x01000000 != 0 {
-						gg = gg&^0x1FF0000 | 0xFF0000
-					}
-				}
-				dst[i] = rb | gg<<8
-			}
+			scaleRow(row, px488(p.px, y0*p.w*4, p.w), px488(p.px, min(y0+1, p.h-1)*p.w*4, p.w), xs, wt, int((fy-math.Floor(fy))*256))
+			overRow(px488(c.Pix, ((Y-c.OY)*c.W+X0-c.OX)*4, n), row, g)
 		}
-	})
+	}
+	if n*(Y1-Y0) > 100000 {
+		parallelRows(Y0, Y1, rows)
+	} else {
+		rows(Y0, Y1)
+	}
 }
 
 // cfgInput: moving and resizing (layout pass)

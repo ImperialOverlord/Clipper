@@ -66,6 +66,7 @@ func openFeed48(raw string, e *Engine, allow bool, keep time.Duration) (string, 
 	ready := make(chan struct{})
 	go func() {
 		defer close(f.done)
+		defer caught48("web overlay")
 		defer cancel()
 		dir := webDir48(id)
 		var used int64
@@ -158,6 +159,15 @@ func openFeed48(raw string, e *Engine, allow bool, keep time.Duration) (string, 
 		var retry time.Duration
 		for ctx.Err() == nil {
 			for !f.wanted(e) {
+				if e != nil && e.hidden.Load() { // (in the tray and nothing recorded: asleep until one of them changes)
+					select {
+					case <-ctx.Done():
+						return
+					case <-e.showing.ch():
+					case <-capturing48.ch():
+					}
+					continue
+				}
 				select {
 				case <-ctx.Done():
 					return

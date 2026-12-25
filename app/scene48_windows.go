@@ -346,7 +346,7 @@ func (s *sceneEditor) paint(a *appUI, c *mCanvas, id string, dr rect, f *Frame) 
 			if d == nil && u.rec {
 				d = &decoder48{req: make(chan float64, 1)}
 				s.dec[name] = d
-				go d.run(l, u.eng.wake)
+				go func() { defer caught48("overlay file"); d.run(l, u.eng.wake) }()
 			}
 			if d == nil {
 				continue

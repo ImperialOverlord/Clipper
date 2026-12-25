@@ -31,10 +31,14 @@ type uploadReader struct {
 	io.Reader
 	read, total int64
 	progress    func(int)
+	alive       func() // something moved
 }
 
 func (p *uploadReader) Read(b []byte) (int, error) {
 	n, err := p.Reader.Read(b)
+	if p.alive != nil {
+		p.alive()
+	}
 	old := p.read * 100 / p.total
 	p.read += int64(n)
 	if pct := p.read * 100 / p.total; pct != old && p.progress != nil {
@@ -46,7 +50,29 @@ func (p *uploadReader) Read(b []byte) (int, error) {
 // Stream the file with a known Content-Length. Only the multipart headers
 // and trailer are buffered. The local path and filename stay on this PC.
 func (v *sharing) uploadClip(ctx context.Context, path string, progress func(int)) (string, error) {
-	return uploadTo(ctx, path, progress, nil, v.pomfAll.Load(), !v.legacy.Load())
+	return v.tries(ctx, func() (string, error) { return uploadTo(ctx, path, progress, nil, v.pomfAll.Load(), !v.legacy.Load()) })
+}
+
+var uploadPause = 4 * time.Second
+
+// tries: an upload whose connection broke starts over, twice at most
+func (v *sharing) tries(ctx context.Context, send func() (string, error)) (string, error) {
+	for try := 1; ; try++ {
+		link, err := send()
+		var cut cutOff
+		if err == nil || !errors.As(err, &cut) || try == 3 || ctx.Err() != nil {
+			return link, err
+		}
+		v.mu.Lock()
+		v.notice = "The connection broke. Uploading again…"
+		v.percent = 0
+		v.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return "", err
+		case <-time.After(time.Duration(try) * uploadPause):
+		}
+	}
 }
 func (u *UI) shareInfo() string {
 	if !u.set.LegacyLinks {
@@ -96,7 +122,9 @@ func uploadTo(ctx context.Context, path string, progress func(int), transport ht
 		return "", err
 	}
 	b := buf.Bytes()
-	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, io.MultiReader(bytes.NewReader(b[:n]), &uploadReader{Reader: io.LimitReader(f, st.Size()), total: st.Size(), progress: progress}, bytes.NewReader(b[n:])))
+	ctx, alive, stop := stalled(ctx, 5*time.Minute) // (after the last byte the host takes its time to answer)
+	defer stop()
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, io.MultiReader(bytes.NewReader(b[:n]), &uploadReader{Reader: io.LimitReader(f, st.Size()), total: st.Size(), progress: progress, alive: alive}, bytes.NewReader(b[n:])))
 	if err != nil {
 		return "", err
 	}
@@ -106,7 +134,7 @@ func uploadTo(ctx context.Context, path string, progress func(int), transport ht
 	client := http.Client{Transport: transport, Timeout: 60 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res, err := client.Do(req)
 	if err != nil {
-		return "", errors.New(host + " upload interrupted. Check the connection")
+		return "", cutOff(host + " upload interrupted. Check the connection")
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
@@ -174,6 +202,12 @@ type sharing struct {
 	serial                uint64
 }
 
+func (v *sharing) busy() bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.current != "" || len(v.queue) > 0
+}
+
 func (e *Engine) share(path string, auto bool) {
 	origin := "share:clip"
 	if auto {
@@ -200,7 +234,7 @@ func (e *Engine) shareSized486(path, origin string, mb int) {
 	}
 	v.queue = append(v.queue, shareJob{mb, origin, path, auto})
 	if v.current == "" && len(v.queue) == 1 {
-		go e.shareLoop()
+		loop48("uploads", e.shareLoop)
 	}
 }
 func (e *Engine) shareLoop() {

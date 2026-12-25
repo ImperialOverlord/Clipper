@@ -38,9 +38,19 @@ int main(){
  cutlist::Movie m;m.id=1;cutlist::Part p;p.src.path=L"editor-source.mkv";p.src.levels[2]=200;m.parts.push_back(p);p.src.mute={3};m.parts.push_back(p);
  f=_wfopen(L"editor-mix.mkv",L"wb");if(!f||!m.render(f)||fclose(f)){wprintf(L"render failed %ls",m.error.c_str());return 2;}
  MkvReader rd;if(!rd.open(L"editor-mix.mkv")||rd.tracks.size()!=2)return 3;
- int audio=0,video=0;for(auto& b:rd.blocks){if(b.track==1)video++;else{std::vector<uint8_t> buf;if(!rd.read(b,buf))return 4;
- int v=*(int16_t*)buf.data();if(abs(v-(b.t<100?1100:1000))>1){printf("value %d at %lld",v,b.t);return 5;}audio++;}}
- if(video!=12||audio!=4)return 6;
+ int audio=0,video=0;size_t heard=0;for(auto& b:rd.blocks){if(b.track==1)video++;else{std::vector<uint8_t> buf;if(!rd.read(b,buf))return 4;
+ int v=*(int16_t*)buf.data();if(abs(v-(b.t<100?1100:1000))>1){printf("value %d at %lld",v,b.t);return 5;}audio++;heard+=buf.size()/4;}}
+ if(video!=12||audio!=5||heard!=9600)return 6;   // (every sample there, none twice)
  puts("PASS sequence, gain, mute and stereo mix");
+ // two loud tones over full scale: held under it, and still two clean tones (bending them made harmonics: heard as crackle)
+ {MkvJob k;k.w=k.h=16;k.hvcc={1,2,3};k.fps=60;for(int i=0;i<180;i++){auto v=std::make_shared<VPkt>();v->idx=i;v->key=!(i%60);v->d={1,2,3};k.video.push_back(v);}
+  for(int t=0;t<2;t++){MkvAudioTrack a;auto q=std::make_shared<APkt>();q->start=0;q->d.resize(48000*3*2);for(int i=0;i<48000*3;i++)for(int c=0;c<2;c++)q->d[i*2+c]=(int16_t)(26000*sin(6.283185307179586*(t?700:500)*i/48000.));a.pk={q};k.audio.push_back(a);}
+  f=_wfopen(L"editor-loud.mkv",L"wb");if(!f||!mkv_write(k,f)||fclose(f))return 20;
+  cutlist::Movie n;n.id=1;cutlist::Part q;q.src.path=L"editor-loud.mkv";q.src.levels[2]=150;n.parts.push_back(q);
+  f=_wfopen(L"editor-loud-mix.mkv",L"wb");if(!f||!n.render(f)||fclose(f))return 21;
+  MkvReader l;if(!l.open(L"editor-loud-mix.mkv"))return 22;std::vector<int16_t> pcm;for(auto& b:l.blocks)if(b.track==2){std::vector<uint8_t> z;if(!l.read(b,z))return 23;pcm.insert(pcm.end(),(int16_t*)z.data(),(int16_t*)(z.data()+z.size()));}
+  int peak=0;for(auto v:pcm)peak=std::max(peak,abs((int)v));auto at=[&](double hz){double a=0,b=0;for(int i=48000;i<96000;i++){const double w=6.283185307179586*hz*i/48000.;a+=pcm[i*2]*cos(w);b+=pcm[i*2]*sin(w);}return sqrt(a*a+b*b)/24000;};
+  const double tone=at(500),bad=std::max(at(1500),at(2100));printf("loud mix: peak %d, tone %.0f, harmonics %.1f dB\n",peak,tone,20*log10((bad+1e-9)/tone));
+  if(pcm.size()!=48000*3*2||peak>32200||20*log10((bad+1e-9)/tone)>-45)return 24;puts("PASS loud sequence mix");}
 }
 

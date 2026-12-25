@@ -55,7 +55,7 @@ void main(uint3 id:SV_DispatchThreadID){
  }
  c=lerp(c,R.xyz,120./255*env*saturate((3-abs(d))*sc+.5));
  c=lerp(c,S.xyz,235./255*env*saturate((.75-abs(d))*sc+.5));
- uint3 z=(uint3)clamp(c,0,255);
+ uint3 z=(uint3)(clamp(c,0,255)+.5);
  dst[off]=(p&0xff000000)|z.x|(z.y<<8)|(z.z<<16);
 }`
 
@@ -240,7 +240,8 @@ func gpuDraw(p gpuParams, a, b, out unsafe.Pointer, size int) bool {
 	}
 	if st.gpu == nil {
 		st.opening = true
-		go func(epoch uint64) {
+		epoch := st.epoch
+		job48("glass", func() {
 			g := new(glassDevice)
 			ok := g.open(1)
 			st.Lock()
@@ -253,7 +254,7 @@ func gpuDraw(p gpuParams, a, b, out unsafe.Pointer, size int) bool {
 			}
 			st.gpu = g
 			st.idle = time.AfterFunc(10*time.Second, releaseGlassGPU)
-		}(st.epoch)
+		})
 		return false
 	}
 	st.idle.Reset(10 * time.Second)

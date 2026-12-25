@@ -101,7 +101,7 @@ func TestGuide36(t *testing.T) {
 	for len(u.eng.out) > 0 {
 		commands += <-u.eng.out
 	}
-	for _, cmd := range []string{"trkadd\t0", "click\t" + itoa(IDC_APPLY), "set\t" + itoa(IDC_HK)} {
+	for _, cmd := range []string{"trkadd\t0", "hold\t1", "hold\t0", "set\t" + itoa(IDC_HK)} {
 		if !strings.Contains(commands, cmd) {
 			t.Fatal(cmd, commands)
 		}

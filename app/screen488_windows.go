@@ -156,7 +156,7 @@ func (a *appUI) gpuScreen(id string, r rect) bool {
 		}
 		g.p, g.area = &present488{e: u.eng, hwnd: hw, way: g.way}, rect{}
 		g.measuring = false
-		go g.p.run()
+		go func(p *present488) { defer caught48("screen view"); p.run() }(g.p)
 	}
 	p := g.p
 	if !p.on.Load() {
@@ -211,7 +211,7 @@ func (a *appUI) tryWays488() {
 		front, _, _ := pGetForeground488.Call()
 		if !g.measuring && front == theWin.hwnd && !u.resizing && !u.down && time.Since(g.seenAt) > 800*time.Millisecond && time.Since(u.lastInput) > 300*time.Millisecond {
 			g.measuring = true
-			go p.measure()
+			go func() { defer caught48("screen view"); p.measure() }()
 		}
 		if !g.measuring || p.busy.Load() {
 			u.wakeIn488(250 * time.Millisecond)
@@ -321,7 +321,7 @@ func (a *appUI) screenTick() {
 		g.mhz = -1 // (told again when it comes back)
 		if front, _, _ := pGetForeground488.Call(); !g.alone && theWin != nil && front == theWin.hwnd {
 			g.alone = true
-			go desktopRate488("without the preview", new(atomic.Bool))
+			job48("desktop rate", func() { desktopRate488("without the preview", new(atomic.Bool)) })
 		}
 	}
 	for i := len(g.old) - 1; i >= 0; i-- {

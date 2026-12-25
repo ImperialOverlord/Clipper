@@ -189,6 +189,13 @@ func TestProfileProcess488(t *testing.T) {
 	step := func() string {
 		u.tools.nextPoll, u.tools.lockCheck, u.tools.nextProcScan = time.Time{}, time.Time{}, time.Time{}
 		u.studioTick()
+		for i := 0; i < 1000 && u.tools.procCh != nil; i++ { // (looked up in the background: used at the next tick)
+			if len(u.tools.procCh) > 0 {
+				u.tools.nextPoll = time.Time{}
+				u.studioTick()
+			}
+			time.Sleep(time.Millisecond)
+		}
 		if l := drain488(e); l != "" {
 			return strings.Split(l, "\t")[2]
 		}
@@ -234,6 +241,13 @@ func TestGameCapture488(t *testing.T) {
 	gs := func() string {
 		u.tools.nextPoll, u.tools.lockCheck, u.tools.nextProcScan = time.Time{}, time.Time{}, time.Time{}
 		u.studioTick()
+		for i := 0; i < 1000 && u.tools.procCh != nil; i++ { // (looked up in the background: used at the next tick)
+			if len(u.tools.procCh) > 0 {
+				u.tools.nextPoll = time.Time{}
+				u.studioTick()
+			}
+			time.Sleep(time.Millisecond)
+		}
 		last := ""
 		for len(e.out) > 0 {
 			if g := <-e.out; strings.HasPrefix(g, "gamesrc\t") {

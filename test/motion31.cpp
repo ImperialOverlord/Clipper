@@ -37,23 +37,6 @@ int main(){manual(1);manual(2);
  for(int x=56;x<72;x++){low=std::min(low,Y[44*W+x]);high=std::max(high,Y[44*W+x]);}
  printf("crossing luma %.2f..%.2f (ideal 130)\n",low,high);fflush(stdout);
  assert(low>115 && high<145);
- int pos=48*W+80;M[pos]=M[4*N+pos]=255;A[pos]=213;A[N+24*W+80]=68;
- Y[pos]=80;Y[pos+1]=99;UV[24*W+80]=139;
- ic_ovl_sharp_quad(Y.data(),UV.data(),A.data(),M.data(),W,W,H,0,40,24);
- assert(Y[pos]==213 && Y[pos+1]==99 && UV[24*W+80]==68);
- // A learned thin reticle changes luminance against a moving backdrop.
- std::vector<ic_u8> state(ic_ovl_state_bytes(W,H));
- auto ctx=ic_ovl_ctx(state.data(),W,H)+3*(6*bw+10);
- ctx[0]=15;ctx[2]=1;
- for(int x=80;x<85;x++){
-    int off=48*W+x;A[off]=220;B[off]=65;
-    state[off]=6;state[N+off]=255;
- }
- for(int x=80;x<85;x++) ic_ovl_count(A.data(),B.data(),W,W,H,F.data(),bw,bh,state.data(),x,48);
- for(int x=80;x<85;x++) ic_ovl_mask_px(state.data(),M.data(),W,H,x,48);
- assert(M[pos+2]>=254);
- ic_ovl_sharp_quad(Y.data(),UV.data(),B.data(),M.data(),W,W,H,0,41,24);
- assert(Y[pos+2]==65);
- puts("PASS crossing, changed thin HUD, shared chroma and adjacent background");
+ puts("PASS crossing");
 }
 

@@ -76,6 +76,12 @@ static std::shared_ptr<HookConn48> hookConn48(uint32_t pid, int fps) {
             if (!c->map) return fail(L"couldn't make the shared header");
             c->hdr = (Hook48Hdr*)MapViewOfFile(c->map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Hook48Hdr));
             if (!c->hdr) return fail(L"couldn't map the shared header");
+            if (c->hdr->magic == HOOK48_MAGIC && c->hdr->ver != HOOK48_VER) {        // (another version's hook in this game: told to leave - the first fields never move - and the new one goes in)
+                c->hdr->active = 0; c->hdr->quit = 1;
+                for (int i = 0; i < 100 && c->hdr->dllAlive; i++) Sleep(50);
+                if (c->hdr->dllAlive) return fail(L"another version of Clipper is still in this game (restart the game)");
+                c->hdr->magic = 0;
+            }
             if (c->hdr->magic != HOOK48_MAGIC) { memset((void*)c->hdr, 0, sizeof(Hook48Hdr)); c->hdr->magic = HOOK48_MAGIC; c->hdr->ver = HOOK48_VER; }
         }
         c->hdr->enginePid = GetCurrentProcessId(); c->hdr->maxFps = (uint32_t)std::max(1, fps); c->hdr->quit = 0;

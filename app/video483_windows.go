@@ -64,6 +64,7 @@ func (p *watchRun482) present484(ctx context.Context, rd io.Reader, w, h int, fp
 		free <- nil
 	}
 	go func() {
+		defer caught48("clip pictures")
 		defer close(ready)
 		started := false
 		defer func() {

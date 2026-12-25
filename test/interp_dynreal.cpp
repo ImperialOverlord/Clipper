@@ -1,4 +1,4 @@
-// 1.48: dynamic blur on real frames (a high-fps recording, no interpolation) at several output rates. A bar moves at a
+// Dynamic blur as Auto config sets it up (IFPS=0: on the recorded frames alone, which the app never does) at several output rates. A bar moves at a
 // constant speed; each output frame's streak (row 25, above background) must cover the bar's move per output frame M
 // (gap-free: streak >= M - 1 px... within the width of the bar) and, for slow motion, be shorter than the full frame time
 // would make it (not over-blurred). Compared with dynamic off (the whole frame time always).
@@ -38,8 +38,9 @@ static void run(double src, double out, bool dyn, double& avgLen, double& worstG
 }
 int main() {
     int fails = 0;
-    const double IF = getenv("IFPS") ? atof(getenv("IFPS")) : 0;
-    for (double src : {480.0, 240.0})   // (dynamic blur runs only up to 500 fps sources: blend.h - at 1000 it measured motion short) for (double out : {24.0, 30.0, 60.0, 120.0}) for (double sp : {30.0, 300.0, 1500.0, 6000.0}) {
+    const double IF = getenv("IFPS") ? atof(getenv("IFPS")) : -1;
+    // (dynamic blur runs only up to 500 fps sources: blend.h - at 1000 it measured motion short)
+    for (double src : {480.0, 240.0}) for (double out : {24.0, 30.0, 60.0, 120.0}) for (double sp : {30.0, 300.0, 1500.0, 6000.0}) {
         if (src / out < 3 || src * (W - 120) / sp < 8 * src / out) continue;
         g_speed = sp; const double M = sp / out;              // px per output frame
         double ifp = 0;

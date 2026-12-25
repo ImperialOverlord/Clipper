@@ -19,6 +19,8 @@ type gameProfile struct {
 	Also []string `json:",omitempty"`
 	// 1.48 Game Capture while this game is in front: 0 off (the screen), 1 its window, 2 its own frames (hook48.dll)
 	Capture int `json:",omitempty"`
+	// the way last chosen (1 or 2): turning Game Capture back on picks it up again
+	LastCapture int `json:",omitempty"`
 }
 
 // sameExe: the same known game started from somewhere else (RobloxPlayerBeta.exe from any install)
@@ -89,6 +91,9 @@ func mergeGame48(dst *gameProfile, src gameProfile) {
 	if dst.Parent == "" {
 		dst.Parent = src.Parent
 	}
+	if dst.Capture == 0 && dst.LastCapture == 0 { // (chosen for the other entry of the same game)
+		dst.Capture, dst.LastCapture = src.Capture, src.LastCapture
+	}
 }
 
 // dedupeProfiles48 folds duplicates into the first profile of each game (Desktop stays first)
@@ -116,6 +121,9 @@ type deviceGain struct {
 	Percent int
 }
 type studioState struct {
+	procCh             chan map[uint32]string
+	procNames          map[string]bool
+	moveFailed         bool // the clean-up of renamed folders didn't work this time
 	libraryEditor      bool
 	filter, filterName string // the Library: "" all, "game:…", or a folder
 	advanced           bool
@@ -123,6 +131,7 @@ type studioState struct {
 
 	selected                                            string
 	scan                                                chan []gameProfile
+	renamed                                             chan renameDone488 // a game being renamed, or the one-time clean-up
 	scanned                                             bool
 	foreground, active, dir, base, profileCmd, trackCmd string
 	nextPoll, nextSpace                                 time.Time
@@ -142,6 +151,8 @@ type studioState struct {
 	helloAt                                             time.Time
 	query                                               string
 	manualScan                                          bool
+	presence                                            presenceState488
+	presenceCh                                          chan presenceState488
 	keyIndex                                            int
 	meters                                              int
 }
@@ -284,12 +295,16 @@ func (u *UI) startScan() {
 	ch := make(chan []gameProfile, 1)
 	u.tools.scan = ch
 	u.tools.scanned = true
-	go func() {
-		ch <- scanLibrary()
-		if u.eng.wake != nil {
-			u.eng.wake()
-		}
-	}()
+	job48("game scan", func() {
+		var got []gameProfile
+		defer func() {
+			ch <- got
+			if u.eng.wake != nil {
+				u.eng.wake()
+			}
+		}()
+		got = scanLibrary()
+	})
 }
 func destination(p gameProfile, base string) string {
 	if p.UseDefault {
@@ -324,7 +339,7 @@ func (u *UI) gainFor(key string) int {
 	return 100
 }
 func (u *UI) profileChanged() {
-	u.tools.profileCmd = ""
+	u.tools.profileCmd, u.tools.procNames = "", nil
 	u.tools.nextPoll = time.Time{}
 	u.changed = true
 	u.save()
@@ -365,25 +380,33 @@ func (u *UI) studioTick() {
 	}
 	st := u.eng.st
 	h := st.Hellos()
-	if h == 0 {
+	if h == 0 || u.eng.resting() {
 		return
 	}
 	if h != t.hello {
+		if u.eng.back.Swap(false) {
+			u.say("Clipper's engine had stopped and is back. The replay buffer and your clip list were kept.")
+		}
 		t.hello = h
 		t.helloAt = now
 		t.profileCmd = ""
 		t.trackCmd = ""
+		t.procsSeen, t.nextProcScan = false, time.Time{}
 		u.sendBindings()
 		u.eng.Send("blurdir", u.set.blurOutput())
 		u.eng.Send("libfolder", "")
 		u.eng.Send("yuv444", itoa(int(b2f(u.set.Yuv444))))
 		t.meters = 0
 		t.layersOn = -1
-		go func(e *Engine) {
+		if u.eng.hidden.Load() {
+			u.eng.Send("away", "1")
+		}
+		e := u.eng
+		job48("ffmpeg", func() {
 			if p := ffmpegForEngine(); p != "" {
 				e.Send("ffmpeg", p)
 			}
-		}(u.eng)
+		})
 	}
 	if on := int(b2f(liveLayersOn48())); on != t.layersOn { // (the engine draws them into new clips: see burnOverlays48)
 		t.layersOn = on
@@ -399,10 +422,12 @@ func (u *UI) studioTick() {
 	}
 	need := misc.Clip == 1 || misc.Rec == 1 || misc.Pending == 1
 	// 1.48: the buffer just went off while Clipper is hidden (the tray's menu): the memory capture used goes back at once
-	if was := webNeeded48.Swap(need); was && !need && u.eng.hidden.Load() {
+	was := webNeeded48.Swap(need)
+	capturing48.set(need)
+	if was && !need && u.eng.hidden.Load() {
 		trimHidden488()
 	} else if !was && need {
-		go keepWeb48()
+		job48("overlay history", keepWeb48)
 		t.nextProcScan = time.Time{}
 	}
 	meters := 0 // what's on the page right now: level meters (1), the buffer's memory in use (2)
@@ -431,6 +456,7 @@ func (u *UI) studioTick() {
 		u.eng.Send(args...)
 		t.trackCmd = line
 	}
+	u.renameTick488()
 	if (u.set.SortGames || u.page == pageLibrary) && !t.scanned {
 		u.startScan()
 	}
@@ -463,7 +489,7 @@ func (u *UI) studioTick() {
 			title = ""
 		} else {
 			p = u.set.Profiles[i]
-			if title == "" && p.Match != "" {
+			if p.Match != "" { // (its own name first, also for a game Clipper knows)
 				title = p.Folder
 			}
 		}
@@ -517,9 +543,15 @@ func (u *UI) studioTick() {
 	}
 	// 1.48: and whether it's in front or not - a game is found the moment its process starts (the running programs are
 	// looked at once a second while capturing, every 3 s otherwise and the moment capture starts: Clipper opened while Roblox runs, or Roblox launched, uses its settings at once)
-	if now.After(t.nextProcScan) {
+	select {
+	case running := <-t.procCh:
+		t.procCh = nil
+		u.foundGames488(t, running)
+	default:
+	}
+	if t.procCh == nil && now.After(t.nextProcScan) {
 		t.nextProcScan = now.Add(3 * time.Second)
-		if need {
+		if need && t.lockPID == 0 { // (one's running already: another one is noticed when it comes to the front, or in 3 s)
 			t.nextProcScan = now.Add(time.Second)
 		}
 		u.scanGames488(t)
@@ -563,6 +595,7 @@ func (u *UI) studioTick() {
 		u.eng.Send(gs...)
 		t.gsCmd, t.gsHellos = key, u.eng.st.Hellos()
 	}
+	u.presence488(cp)
 	args = []string{"profile", dir, itoa(cp.FPS), itoa(cp.Rate), itoa(cp.Quality), itoa(cp.Length), title}
 	if key := cmdLine(args...); t.profileCmd != key {
 		u.eng.Send(args...)
@@ -573,7 +606,11 @@ func (u *UI) studioTick() {
 		ch := make(chan int64, 1)
 		t.disk = ch
 		dir = base
-		go func() { ch <- spaceLeft(dir) }()
+		job48("free space", func() {
+			n := int64(-1)
+			defer func() { ch <- n }()
+			n = spaceLeft(dir)
+		})
 	}
 }
 func (u *UI) sortToggle(c *mCanvas, id string, x, y, w float64) float64 {
@@ -587,19 +624,23 @@ func (u *UI) sortToggle(c *mCanvas, id string, x, y, w float64) float64 {
 func (u *UI) profileControls(c *mCanvas, x, y, w float64) float64 {
 	t, s, top := &u.tools, u.s, y
 	y += u.sortToggle(c, "games:sort", x, y, w)
-	y += u.colorToggle488(c, "games:colors", x, y, w)
-	y += u.para(c, "games:explain", x, y, w, "Pick a game or add its .exe. Clips from other apps go in Desktop. Changing a folder affects future saves only.", 13, muted()) + 8*s
+	y += u.colorToggle488(c, "games:colors", x, y, w) + 6*s
 	bw := (w - 8*s) / 2
+	field := func(id, label string) rect { // (as the simple setup's rows)
+		r := u.ui.field(c, id, x, y, w, label, 178*s)
+		y += 45 * s
+		return r
+	}
 	label := "Scan installed games"
 	if t.scan != nil {
 		label = "Scanning…"
 	}
-	if u.btn(c, "games:scan", rect{x, y, bw, 34 * s}, label, stGlass, t.scan == nil, "Scan Roblox, Steam, Epic and common game folders.") {
+	if u.btn(c, "games:scan", rect{x, y, bw, 38 * s}, label, stGlass, t.scan == nil, "Scan Roblox, Steam, Epic and common game folders.") {
 		t.manualScan = true
 		u.retryIcons488()
 		u.startScan()
 	}
-	if u.btn(c, "games:add", rect{x + bw + 8*s, y, bw, 34 * s}, "Add app…", stGlass, true, "Choose the game's running executable.") {
+	if u.btn(c, "games:add", rect{x + bw + 8*s, y, bw, 38 * s}, "Add app…", stGlass, true, "Choose the game's running executable.") {
 		if path := chooseGameFile("exe"); path != "" {
 			name := knownGames[strings.ToLower(filepath.Base(path))]
 			if name == "" {
@@ -610,7 +651,7 @@ func (u *UI) profileControls(c *mCanvas, x, y, w float64) float64 {
 			u.profileChanged()
 		}
 	}
-	y += 44 * s
+	y += 52 * s
 	u.ensureDesktop()
 	var labels, keys []string
 	selected := 0
@@ -630,9 +671,7 @@ func (u *UI) profileControls(c *mCanvas, x, y, w float64) float64 {
 			selected = i
 		}
 	}
-	y += u.para(c, "games:which", x, y, w, "Choose a game or Desktop", 14, textC()) + 4*s
-	u.dropdown(c, "games:select", rect{x, y, w, 34 * s}, labels, selected, true, "Configure a game before opening it.", func(i int) { t.selected = keys[i]; u.full = true; u.changed = true })
-	y += 43 * s
+	u.dropdown(c, "games:select", field("games:which", "Game"), labels, selected, true, "Configure a game before opening it.", func(i int) { t.selected = keys[i]; u.full = true; u.changed = true })
 	p := &u.set.Profiles[selected]
 	key := "game:" + p.Match
 	if p.Match != "" {
@@ -646,17 +685,13 @@ func (u *UI) profileControls(c *mCanvas, x, y, w float64) float64 {
 	if !u.set.PlainCards {
 		ck := colorKey488(p)
 		_, picked := u.gameColor488(ck)
-		u.mark("games:color", rect{x, y, w, 34 * s}, newH().h)
-		if !c.NoDraw {
-			u.textAt(c, x, y+17*s, "Clip color", 13.5, textC(), false)
-		}
-		u.gameSwatch488(c, "games:swatch", rect{x + 140*s, y + 3*s, 56 * s, 28 * s}, ck)
-		if u.btn(c, "games:autocolor", rect{x + 208*s, y, w - 208*s, 34 * s}, "Use the icon's color", stGlass, picked, "Back to the color of the game's own icon.") {
+		fr := field("games:color", "Clip color")
+		u.gameSwatch488(c, "games:swatch", rect{fr.x, fr.y + 3*s, 56 * s, 28 * s}, ck)
+		if u.btn(c, "games:autocolor", rect{fr.x + 66*s, fr.y, fr.w - 66*s, 34 * s}, "Use the icon's color", stGlass, picked, "Back to the color of the game's own icon.") {
 			u.set.IconColors = with488(u.set.IconColors, ck, "") // (read again: the icon may have changed)
 			delete(u.iconTried, ck)
 			u.setGameColor488(ck, "")
 		}
-		y += 42 * s
 	}
 	if u.toggle(c, "games:default", rect{x, y, w, 32 * s}, "Use default save location", p.UseDefault, true, "Save directly in the main recording folder without a game subfolder. Your custom location is remembered.") {
 		u.keepFolder(*p)
@@ -665,32 +700,20 @@ func (u *UI) profileControls(c *mCanvas, x, y, w float64) float64 {
 	}
 	y += 38 * s
 	if !p.UseDefault {
-		fr := u.ui.field(c, "foldername", x, y, w, "Folder name", 140*s)
-		u.textBox(c, key+":name", fr, p.Folder, false, true, "Changes the destination for new clips. Existing files stay in place.", func(v string) {
-			if v == "" || safeGameName(v) != v {
-				u.say("Choose a valid Windows folder name")
-				return
-			}
-			if g := u.profile(keys[selected]); g != nil {
-				u.keepFolder(*g)
-				g.Folder = v
-				u.profileChanged()
-			}
-		})
-		y += 43 * s
-		if u.btn(c, "games:choose", rect{x, y, bw, 34 * s}, "Choose location…", stGlass, true, "Save inside a different drive or directory.") {
+		u.textBox(c, key+":name", field("foldername", "Folder name"), p.Folder, false, true, "Renames the game, its folder and the clips in it. Press Enter to save, Esc to cancel.", func(v string) { u.renameGame488(keys[selected], v) })
+		if u.btn(c, "games:choose", rect{x, y, bw, 38 * s}, "Choose location…", stGlass, true, "Save inside a different drive or directory.") {
 			if d := chooseGameFile("folder"); d != "" {
 				u.keepFolder(*p)
 				p.Parent = d
 				u.profileChanged()
 			}
 		}
-		if u.btn(c, "games:reset", rect{x + bw + 8*s, y, bw, 34 * s}, "Reset parent folder", stGlass, p.Parent != "", "Keep the named subfolder under the main recording folder.") {
+		if u.btn(c, "games:reset", rect{x + bw + 8*s, y, bw, 38 * s}, "Reset parent folder", stGlass, p.Parent != "", "Keep the named subfolder under the main recording folder.") {
 			u.keepFolder(*p)
 			p.Parent = ""
 			u.profileChanged()
 		}
-		y += 40 * s
+		y += 50 * s
 	}
 	dest := destination(*p, t.base)
 	if dest == "" {
@@ -708,7 +731,7 @@ func (u *UI) profileControls(c *mCanvas, x, y, w float64) float64 {
 	if t.advanced {
 		label = "Hide recording settings"
 	}
-	if u.btn(c, "games:advanced", rect{x, y, w, 36 * s}, label, stGlass, true, "Change capture settings when this app is in front.") {
+	if u.btn(c, "games:advanced", rect{x, y, w, 38 * s}, label, stGlass, true, "Change capture settings when this app is in front.") {
 		t.advanced = !t.advanced
 		u.changed = true
 		u.full = true
@@ -716,7 +739,7 @@ func (u *UI) profileControls(c *mCanvas, x, y, w float64) float64 {
 			t.scrollAdvanced = true
 		}
 	}
-	y += 44 * s
+	y += 48 * s
 	if !t.advanced {
 		return y - top
 	}
@@ -726,7 +749,7 @@ func (u *UI) profileControls(c *mCanvas, x, y, w float64) float64 {
 		v, limit int
 	}{{"Recording FPS", p.FPS, 1000}, {"Clip seconds", p.Length, 1800}, {"Bitrate (Mbps)", p.Rate, 1000}, {"Quality (CQ)", p.Quality, 51}} {
 		id := key + itoa(j)
-		r := u.ui.field(c, id, x, y, w, f.name, 158*s)
+		r := field(id, f.name)
 		v := ""
 		if f.v > 0 {
 			v = itoa(f.v)
@@ -753,7 +776,6 @@ func (u *UI) profileControls(c *mCanvas, x, y, w float64) float64 {
 			}
 		})
 		u.placeholder = ""
-		y += 41 * s
 	}
 	return y - top
 }
@@ -807,21 +829,42 @@ func (u *UI) estimate() string {
 // scanGames488: the running games with their own settings (or known games, when games get their own folders). One that
 // started since the last look takes the lock (the newest launch wins); with none locked, any running one does.
 func (u *UI) scanGames488(t *studioState) {
-	names := map[string]bool{}
-	for _, g := range u.set.Profiles {
-		if g.Match != "" && !g.Ignore {
-			names[strings.ToLower(filepath.Base(g.Match))] = true
-			for _, a := range g.Also {
-				names[strings.ToLower(filepath.Base(a))] = true
+	names := t.procNames
+	if names == nil {
+		names = map[string]bool{}
+		for _, g := range u.set.Profiles {
+			if g.Match != "" && !g.Ignore {
+				names[strings.ToLower(filepath.Base(g.Match))] = true
+				for _, a := range g.Also {
+					names[strings.ToLower(filepath.Base(a))] = true
+				}
 			}
 		}
-	}
-	if u.set.SortGames {
-		for exe := range knownGames {
-			names[exe] = true
+		if u.set.SortGames {
+			for exe := range knownGames {
+				names[exe] = true
+			}
 		}
+		t.procNames = names // (never changed afterwards: read off this thread)
 	}
-	running := runningGames48(names)
+	if !t.procsSeen { // the first look: known before the engine is told anything
+		u.foundGames488(t, runningGames48(names))
+		return
+	}
+	ch := make(chan map[uint32]string, 1)
+	t.procCh = ch
+	look48("running games", func() { // (a list of every program that runs: some milliseconds on a busy PC)
+		var got map[uint32]string
+		defer func() { ch <- got }()
+		got = runningGames48(names)
+	})
+}
+
+// foundGames488: which game capture locks to, from the ones that are running
+func (u *UI) foundGames488(t *studioState, running map[uint32]string) {
+	if running == nil {
+		return
+	}
 	seen := map[uint32]bool{}
 	var pick uint32
 	var pickPath string

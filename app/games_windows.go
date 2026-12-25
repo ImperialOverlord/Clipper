@@ -28,10 +28,18 @@ var fgHookCB488 = syscall.NewCallback(func(hook, event, hwnd, obj, child, thread
 
 // fgHook488 (1.48): f runs the moment another window comes to the front (EVENT_SYSTEM_FOREGROUND, delivered through this
 // thread's message loop) - a game's settings apply at once instead of at the next poll
-func fgHook488(f func()) {
+func fgHook488(f func()) { // (nil: no longer)
 	fgHookFn488 = f
-	pSetWinEventHook488.Call(3, 3, 0, fgHookCB488, 0, 0, 0) // WINEVENT_OUTOFCONTEXT
+	if fgHook != 0 {
+		user32.NewProc("UnhookWinEvent").Call(fgHook)
+		fgHook = 0
+	}
+	if f != nil {
+		fgHook, _, _ = pSetWinEventHook488.Call(3, 3, 0, fgHookCB488, 0, 0, 0) // WINEVENT_OUTOFCONTEXT
+	}
 }
+
+var fgHook uintptr
 
 func init() {
 	runningGames48 = func(names map[string]bool) map[uint32]string {
@@ -47,7 +55,7 @@ func init() {
 		var pe syscall.ProcessEntry32
 		pe.Size = uint32(unsafe.Sizeof(pe))
 		for err = syscall.Process32First(snap, &pe); err == nil; err = syscall.Process32Next(snap, &pe) {
-			if !names[strings.ToLower(syscall.UTF16ToString(pe.ExeFile[:]))] {
+			if !lowName48(names, pe.ExeFile[:]) {
 				continue
 			}
 			exe := syscall.UTF16ToString(pe.ExeFile[:])
@@ -235,4 +243,21 @@ func scanWindowsGames() []gameProfile {
 		}
 	}
 	return out
+}
+
+// lowName48: is this file name (any case) in names? Asked for every running program, so without making a string of each
+func lowName48(names map[string]bool, w []uint16) bool {
+	var b [260]byte
+	for i, c := range w {
+		switch {
+		case c == 0:
+			return names[string(b[:i])]
+		case c >= 0x80 || i >= len(b):
+			return names[strings.ToLower(syscall.UTF16ToString(w))]
+		case c >= 'A' && c <= 'Z':
+			c += 'a' - 'A'
+		}
+		b[i] = byte(c)
+	}
+	return false
 }

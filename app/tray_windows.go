@@ -61,8 +61,21 @@ func trayAdd(hwnd, icon uintptr) {
 	d.cbSize = uint32(unsafe.Sizeof(d))
 	d.hWnd, d.uID, d.uFlags, d.uCallbackMessage, d.hIcon = hwnd, 1, 1|2|4, wmTray, icon // NIF_MESSAGE|ICON|TIP
 	copy(d.szTip[:], utf16From("Clipper"))
-	pShellNotifyIcon.Call(0, uintptr(unsafe.Pointer(&d))) // NIM_ADD
+	if ok, _, _ := pShellNotifyIcon.Call(0, uintptr(unsafe.Pointer(&d))); ok == 0 { // NIM_ADD
+		// signing in, the taskbar can be too busy to answer: it may have the icon after all, else it's tried until it has
+		if ok, _, _ = pShellNotifyIcon.Call(1, uintptr(unsafe.Pointer(&d))); ok == 0 && trayTries < 60 { // NIM_MODIFY
+			trayTries++
+			user32t.NewProc("SetTimer").Call(hwnd, trayTimer488, 2000, 0)
+			return
+		}
+	}
+	trayTries = 0
+	user32t.NewProc("KillTimer").Call(hwnd, trayTimer488)
 }
+
+const trayTimer488 = 0x7488
+
+var trayTries int
 
 func trayRemove(hwnd uintptr) {
 	var d notifyIconData
@@ -444,7 +457,9 @@ func showMain(h uintptr) {
 			pScreenToClient.Call(h, uintptr(unsafe.Pointer(&pt)))
 			u.startIntro(float64(pt[0]), float64(pt[1])) // (outside the window: from its nearest edge)
 			w.hidden = false
-			u.eng.hidden.Store(false) // (1.48: else the pictures stayed parked: Show screen came back blank from the tray)
+			u.eng.setHidden(false) // (1.48: else the pictures stayed parked: Show screen came back blank from the tray)
+			u.eng.Send("away", "0")
+			u.awakeTick()
 			u.reshown = true
 			w.last = time.Now()
 			w.frame()
@@ -460,18 +475,25 @@ func showMain(h uintptr) {
 	pSetForegroundWindow.Call(h)
 }
 
+var quitAsked time.Time
+
 // quitApp: Clipper closes for real (the engine saves anything in flight first)
 func quitApp(h uintptr) {
 	w := theWin
 	if w != nil {
 		w.ui.commitEdit()
 		w.saveRect()
-		if err := w.ui.saveForUpdate(); err != nil {
-			w.ui.say("Could not save settings. Check free space and try again.")
+		if err := w.ui.saveForUpdate(); err != nil && time.Since(quitAsked) > 30*time.Second {
+			quitAsked = time.Now()
+			w.ui.say("Could not save settings. Check free space, or press Exit again to close without saving them.")
+			showMain(h) // (from the tray nobody would see why nothing happened)
 			return
 		}
 	}
 	trayRemove(h)
+	if w == nil {
+		os.Exit(0)
+	}
 	u := w.ui
 	u.eng.quit.Store(true)
 	u.eng.Send("quit")
@@ -497,8 +519,11 @@ func exitAll48(u *UI) {
 			syscall.CloseHandle(h)
 		}
 	}
+	for i := 0; i < 40 && jobs48.Load() > 0; i++ { // (settings, a layout being written: a moment)
+		time.Sleep(25 * time.Millisecond)
+	}
 	done := make(chan struct{})
-	go func() { shutdownWeb48(); close(done) }()
+	go func() { defer close(done); defer caught48("closing"); shutdownWeb48() }()
 	select {
 	case <-done:
 	case <-time.After(1500 * time.Millisecond):
@@ -570,7 +595,7 @@ func setAutoStart(on, shown bool) {
 // openFolder: Explorer at p, in front even when an Explorer window is already open (it gets reused; without the foreground
 // handed on it only blinked in the taskbar). Off the UI thread: Explorer can take a moment.
 func openFolder(p string) {
-	go func() {
+	job48("open folder", func() {
 		allowFgHook()
 		if err := exec.Command(filepath.Join(os.Getenv("WINDIR"), "explorer.exe"), p).Run(); err == nil {
 			return
@@ -579,5 +604,5 @@ func openFolder(p string) {
 		if r <= 32 {
 			pShellExecute.Call(0, uintptr(unsafe.Pointer(u16("open"))), uintptr(unsafe.Pointer(u16("explorer.exe"))), uintptr(unsafe.Pointer(u16(`"`+p+`"`))), 0, 1)
 		}
-	}()
+	})
 }

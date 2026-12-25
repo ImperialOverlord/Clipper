@@ -131,13 +131,16 @@ func cueWAV(kind, choice int) []byte {
 
 func (u *UI) clipMixControl(c *mCanvas, x, y, w float64, key string) float64 {
 	s, top := u.s, y
-	if u.toggle(c, key, rect{x, y, w, 32 * s}, "Mix replay clips into one audio track", u.set.MixClips, true, "Full recordings keep separate tracks.") {
+	if u.toggle(c, key, rect{x, y, w, 32 * s}, "Mix replay clips into one audio track", u.set.MixClips, true, "Off: each device stays a track of its own, to edit later. On: everything in one track, for players that only play the first; it can't be taken apart later. Full recordings always keep separate tracks.") {
 		u.set.MixClips = !u.set.MixClips
 		u.eng.Send("mixclips", itoa(int(b2f(u.set.MixClips))))
 		u.changed = true
 		u.save()
 	}
 	y += 34 * s
+	if key == "audio:mix" { // (on the Recording page the tip says it)
+		return y - top
+	}
 	hint := "Off keeps each device separate for editing. Some players play only one track."
 	if u.set.MixClips {
 		hint = "On combines all devices for playback. You can't adjust them separately later."

@@ -18,6 +18,8 @@ import (
 	"time"
 )
 
+const limiter488 = ",alimiter=limit=0.98:level=disabled"
+
 func mixArgs482(tracks int, gains ...int) []string {
 	if tracks < 1 {
 		return []string{"-an"}
@@ -36,7 +38,11 @@ func mixArgs482(tracks int, gains ...int) []string {
 	for i := 0; i < tracks; i++ {
 		mix.WriteString("[t" + itoa(i) + "]")
 	}
-	mix.WriteString("amix=inputs=" + itoa(tracks) + ":duration=longest:dropout_transition=0[out]")
+	mix.WriteString("amix=inputs=" + itoa(tracks) + ":duration=longest:dropout_transition=0")
+	if tracks > 1 { // (each at its own level, as the engine mixes them - not a half or a third of it - and turned down where that is too loud)
+		mix.WriteString(":normalize=0" + limiter488)
+	}
+	mix.WriteString("[out]")
 	return []string{"-filter_complex", mix.String(), "-map", "[out]"}
 }
 
@@ -60,11 +66,12 @@ func masterArgs488(args []string, tracks, master int) []string {
 	if master == 100 || tracks < 1 || len(args) < 2 || args[0] != "-filter_complex" {
 		return args
 	}
-	f := "volume=" + dec48(float64(master)/100)
-	if master > 100 {
-		f += ",alimiter=limit=0.98:level=disabled"
+	mix, limited := strings.CutSuffix(strings.TrimSuffix(args[1], "[out]"), limiter488)
+	mix += ",volume=" + dec48(float64(master)/100)
+	if limited || master > 100 {
+		mix += limiter488
 	}
-	args[1] = strings.TrimSuffix(args[1], "[out]") + "," + f + "[out]"
+	args[1] = mix + "[out]"
 	return args
 }
 

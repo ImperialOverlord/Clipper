@@ -28,7 +28,7 @@ func (s *sceneEditor) on(path string) bool {
 func (a *appUI) clipsSolo(ed EdState) bool {
 	u := a.u
 	if u.page != pageClips || u.set.ClipOnly || u.warming || ed.A != 1 || ed.N < 1 || ed.Dur <= 0 || ed.R <= 0 || ed.Path == "" ||
-		a.capOn || a.preview || u.set.ShowPreview || a.clipPlay.bad == ed.Path || a.inlineLive() || u.eng.hidden.Load() {
+		a.capOn || (a.preview || u.set.ShowPreview) && !u.blurOff() || a.clipPlay.bad == ed.Path || a.inlineLive() || u.eng.hidden.Load() {
 		return false
 	}
 	// (the clip being exported: its file is let go - it may be deleted once it's done)

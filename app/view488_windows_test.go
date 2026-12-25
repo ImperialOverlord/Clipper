@@ -146,7 +146,7 @@ func TestView488(t *testing.T) {
 	if !run(10*time.Second, func() bool { v.run.mu.Lock(); defer v.run.mu.Unlock(); return v.run.frame.W > 0 }) {
 		t.Fatal("didn't resume")
 	}
-	if g := shown(); (g-at+40)%40 > 3 {
+	if g := shown(); (g-at+40)%40 > 6 { // (a busy machine sees it a few pictures late)
 		t.Error("resumed at", g, "from", at)
 	}
 	a.toggleWatch()

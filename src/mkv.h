@@ -10,6 +10,7 @@
 #include <random>
 #include <functional>
 #include "flac.h"
+#include "audioconv.h"
 
 #ifdef _WIN32
 #define MKV_FSEEK _fseeki64
@@ -25,9 +26,15 @@ struct APkt { int64_t start; std::vector<int16_t> d; uint64_t off = 0; uint32_t 
               int64_t frames(int ch) const { return (int64_t)(d.empty() ? bytes / 2 : d.size()) / ch; } };
 
 // ---- Annex B -> 4-byte length-prefixed NAL units ----
+// the next 00 00 01. Only its last byte is looked at first, three bytes at a time: a byte over 1 there rules out all three places
+// it could end, and coded video is nearly all such bytes.
 static inline size_t mkv_findsc(const uint8_t* p, size_t n, size_t from) {
-    for (size_t k = from; k + 2 < n; k++)
-        if (p[k] == 0 && p[k + 1] == 0 && p[k + 2] == 1) return k;
+    for (size_t e = from + 2; e < n;) {
+        const uint8_t c = p[e];
+        if (c > 1) e += 3;
+        else if (c == 0) e++;
+        else { if (p[e - 1] == 0 && p[e - 2] == 0) return e - 2; e += 3; }
+    }
     return n;
 }
 template <class F> static inline void mkv_each_nal(const uint8_t* p, size_t n, F f) {
@@ -40,11 +47,13 @@ template <class F> static inline void mkv_each_nal(const uint8_t* p, size_t n, F
     }
 }
 static inline void mkv_annexb_to_len(const uint8_t* p, size_t n, std::vector<uint8_t>& o) {
-    o.clear(); o.reserve(n + 16);
+    // (a 3-byte start code grows by one: at most n / 4 of them)
+    o.resize(n + n / 4 + 16); uint8_t* w = o.data();
     mkv_each_nal(p, n, [&](const uint8_t* q, size_t l) {
-        o.push_back(uint8_t(l >> 24)); o.push_back(uint8_t(l >> 16)); o.push_back(uint8_t(l >> 8)); o.push_back(uint8_t(l));
-        o.insert(o.end(), q, q + l);
+        w[0] = uint8_t(l >> 24); w[1] = uint8_t(l >> 16); w[2] = uint8_t(l >> 8); w[3] = uint8_t(l);
+        memcpy(w + 4, q, l); w += 4 + l;
     });
+    o.resize((size_t)(w - o.data()));
 }
 
 // ---- build HEVCDecoderConfigurationRecord (hvcC) from Annex B VPS/SPS/PPS ----
@@ -137,24 +146,32 @@ static inline bool mkv_write(const MkvJob& j, FILE* fp) {
         std::vector<int64_t> pts; pts.reserve(j.video.size());
         for (auto& v : j.video) pts.push_back(v->idx);
         std::sort(pts.begin(), pts.end());
-        for (size_t k = 0; k < j.video.size(); k++)
+        // A picture from before the clip's first keyframe refers to frames that aren't in the clip (an encoder with open groups puts
+        // them right after it): it would show as a grey or smeared first moment, at a time before the clip. And no two pictures
+        // share a time: players drop one of them or stall.
+        int64_t prevPts = INT64_MIN; std::vector<int64_t> twice; for (int64_t t : pts) { if (t == prevPts) twice.push_back(t); prevPts = t; }
+        std::vector<char> shown(twice.size(), 0);
+        for (size_t k = 0; k < j.video.size(); k++) {
+            if (j.video[k]->idx < v0) continue;
+            if (!twice.empty()) { const auto it = std::lower_bound(twice.begin(), twice.end(), j.video[k]->idx); if (it != twice.end() && *it == j.video[k]->idx && shown[(size_t)(it - twice.begin())]++) continue; }
             // (1.48: rounded, not cut down - above 500 fps a cut-down millisecond put a frame nearer its neighbour's number
             // than its own when it was read back; rounded, every frame up to 1000 fps keeps its own exact number)
             blk.push_back({((j.video[k]->idx - v0) * 1000 + fps / 2) / fps, ((pts[k] - v0) * 1000 + fps / 2) / fps, 1, j.video[k]->key, j.video[k].get(), 0});
+        }
     }
     struct AState { int64_t s0 = 0, total = 0, step = 4096; size_t ci = 0, cachedIdx = SIZE_MAX; std::vector<int16_t> cache, pcm; std::vector<uint8_t> out; std::vector<uint8_t> priv; };
     const bool mix = j.mixAudio && j.audio.size() > 1;
     const size_t outputs = mix ? 1 : j.audio.size();
     if (mix) for (const auto& t : j.audio)
         if (t.rate != 48000 || t.ch != 2) return false; // Recorder's normalized format
-    double gain = 1;
+    AcLimiter lim; lim.init(48000, 32767.f); std::vector<int> sum; int64_t mixAt = 0; size_t skipMix = lim.delay();
     std::vector<AState> as(j.audio.size());
     for (size_t a = 0; a < outputs; a++) {
         const auto& t = j.audio[a]; auto& st = as[a];
-        st.s0 = v0 * t.rate / fps; st.total = v1 * t.rate / fps - st.s0;
+        st.s0 = v0 * t.rate / fps; if (a == 0) mixAt = st.s0; st.total = v1 * t.rate / fps - st.s0;
         st.step = t.flac ? 4096 : std::max(1, t.rate / 20);
         if (t.flac) st.priv = flac_header(t.rate, t.ch, (uint64_t)st.total);
-        for (int64_t s = 0, k = 0; s < st.total; s += st.step, k++) { int64_t tm = s * 1000 / t.rate; blk.push_back({tm, tm, uint32_t(2 + a), true, nullptr, k}); }
+        for (int64_t s = 0, k = 0; s < st.total; s += st.step, k++) { int64_t tm = (s * 1000 + t.rate / 2) / t.rate; blk.push_back({tm, tm, uint32_t(2 + a), true, nullptr, k}); }
     }
     std::stable_sort(blk.begin(), blk.end(), [](const Blk& x, const Blk& y) { return x.st < y.st; });
 
@@ -255,22 +272,19 @@ static inline bool mkv_write(const MkvJob& j, FILE* fp) {
         } else {                                             // audio: gather + encode this frame now
             size_t a = b.track - 2; const auto& t = j.audio[a]; auto& st = as[a];
             int64_t s = b.ai * st.step; int cnt = (int)std::min<int64_t>(st.step, st.total - s);
-            if (!gather(a, st.s0 + s, cnt)) return false;
-            if (mix) {
-                for (size_t k = 1; k < as.size(); ++k)
-                    if (!gather(k, st.s0 + s, cnt)) return false;
-                // Stereo-linked peak limiter, immediate attack and ~100 ms release across packets.
-                for (size_t i = 0; i < st.pcm.size(); i += 2) {
-                    int left = 0, right = 0;
-                    for (const auto& src : as) {
-                        left += src.pcm[i];
-                        right += src.pcm[i+1];
-                    }
-                    int peak = std::max(std::abs(left), std::abs(right));
-                    gain += (1 - gain) / 4800;
-                    if (peak * gain > 32767) gain = 32767.0 / peak;
-                    st.pcm[i] = (int16_t)std::lround(left * gain);
-                    st.pcm[i+1] = (int16_t)std::lround(right * gain);
+            if (!mix) { if (!gather(a, st.s0 + s, cnt)) return false; }
+            else {                                           // every track summed, then the limiter (it looks 5 ms ahead: that much more is read)
+                const int64_t upTo = st.s0 + s + cnt + (int64_t)lim.delay(); const int more = (int)(upTo - mixAt);
+                sum.assign((size_t)more * 2, 0);
+                for (size_t k = 0; k < as.size(); ++k) {
+                    if (!gather(k, mixAt, more)) return false;
+                    for (size_t i = 0; i < sum.size(); i++) sum[i] += as[k].pcm[i];
+                }
+                mixAt = upTo; st.pcm.clear();
+                for (int i = 0; i < more; i++) {
+                    float l, r; lim.step((float)sum[(size_t)i * 2], (float)sum[(size_t)i * 2 + 1], l, r);
+                    if (skipMix > 0) { skipMix--; continue; }
+                    st.pcm.push_back((int16_t)std::max(-32768.f, std::min(32767.f, std::rint(l)))); st.pcm.push_back((int16_t)std::max(-32768.f, std::min(32767.f, std::rint(r))));
                 }
             }
             if (t.flac) { flac_frame(st.out, st.pcm.data(), cnt, t.ch, (uint32_t)b.ai, t.rate); data = st.out.data(); n = st.out.size(); }

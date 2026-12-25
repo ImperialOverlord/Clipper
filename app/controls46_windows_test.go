@@ -74,6 +74,7 @@ func TestMono46(t *testing.T) {
 }
 func TestProfileName46(t *testing.T) {
 	u, _ := fixture36(t)
+	u.set.SortGames = false
 	u.eng.st.hellos = 1
 	u.eng.st.misc.Clip = 1
 	u.eng.hidden.Store(true)

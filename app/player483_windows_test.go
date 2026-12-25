@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"math"
 	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
@@ -55,12 +57,87 @@ func TestMixer483(t *testing.T) {
 	l := newLevels483([]string{"a", "b"})
 	b := []byte{100, 0, 100, 0, 200, 0, 200, 0}
 	m := &mixer483{src: bytes.NewReader(bytes.Repeat(b, 4)), l: l}
-	for _, row := range [][3]int{{100, 100, 150}, {100, 0, 50}, {0, 50, 50}, {0, 0, 0}} {
+	for _, row := range [][3]int{{100, 100, 300}, {100, 0, 100}, {0, 50, 100}, {0, 0, 0}} {
 		l.gain[0].Store(int32(row[0]))
 		l.gain[1].Store(int32(row[1]))
 		var out [4]byte
 		if n, e := m.Read(out[:]); e != nil || n != 4 || int(binary.LittleEndian.Uint16(out[:])) != row[2] {
 			t.Fatal(row, out, n, e)
+		}
+	}
+}
+
+// two loud tracks: held under full scale without a step, back at full level a moment later
+func TestMixerLimit483(t *testing.T) {
+	const n = 48000
+	src := make([]byte, 0, n*8)
+	for i := range n {
+		v := int16(26000 * math.Sin(2*math.Pi*440*float64(i)/48000))
+		if i >= n/2 {
+			v /= 10
+		}
+		for range 4 {
+			src = binary.LittleEndian.AppendUint16(src, uint16(v))
+		}
+	}
+	m := &mixer483{src: bytes.NewReader(src), l: newLevels483([]string{"a", "b"})}
+	out := make([]byte, n*4)
+	if _, e := io.ReadFull(m, out); e != nil {
+		t.Fatal(e)
+	}
+	last, step, peak, end := 0, 0, 0, 0
+	for i := range n {
+		v := int(int16(binary.LittleEndian.Uint16(out[i*4:])))
+		if i != n/2 {
+			step = max(step, absI(v-last))
+		}
+		peak = max(peak, absI(v))
+		if i > n-4800 {
+			end = max(end, absI(v))
+		}
+		last = v
+	}
+	if peak > 32700 || peak < 32000 || step > 3200 || end < 5150 || end > 5201 {
+		t.Fatal(peak, step, end)
+	}
+}
+
+// an exported trim is as loud as the clip's tracks are together
+func TestTrimLoudness483(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	for _, row := range []struct {
+		amp    string
+		master int
+		want   float64
+	}{{"0.25", 100, .25}, {"0.25", 50, .125}, {"0.9", 100, 0}, {"0.25", 200, .5}} {
+		src := filepath.Join(dir, "a"+row.amp+itoa(row.master)+".mkv")
+		gen := func(f string) []string {
+			tone := row.amp + "*sin(2*PI*" + f + "*t)"
+			return []string{"-f", "lavfi", "-i", "aevalsrc=" + tone + "|" + tone + ":s=48000:d=2"}
+		}
+		args := append([]string{"-v", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:s=64x64:r=30:d=2"}, append(gen("440"), gen("660")...)...)
+		if out, e := tool48(ctx, "ffmpeg", append(args, "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "libx264", "-c:a", "pcm_s16le", src)...).CombinedOutput(); e != nil {
+			t.Skip("ffmpeg", e, string(out))
+		}
+		res, e := exportTrim488(ctx, src, .5, 1.5, func(int) {}, 0, 0, row.master, "")
+		if e != nil {
+			t.Fatal(e)
+		}
+		pcm, e := tool48(ctx, "ffmpeg", "-v", "error", "-i", res, "-map", "0:a", "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1").Output()
+		if e != nil || len(pcm) < 4*40000 {
+			t.Fatal(e, len(pcm))
+		}
+		sum, peak, k := 0., 0., 0
+		for i := 4 * 4800; i < 4*40000; i += 4 {
+			v := float64(int16(binary.LittleEndian.Uint16(pcm[i:]))) / 32768
+			sum += v * v
+			peak = max(peak, math.Abs(v))
+			k++
+		}
+		rms := math.Sqrt(sum / float64(k)) // (two tones of that height, apart in pitch: each adds height²/2)
+		if row.want > 0 && math.Abs(rms/row.want-1) > .05 || peak > 1 {
+			t.Fatal(row, rms, peak)
 		}
 	}
 }

@@ -31,6 +31,11 @@ func savedUpload(ctx context.Context, f *os.File, size int64, ext string, report
 	defer cancel()
 	cli := http.Client{Transport: transport, Timeout: 15 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	call := func(method, path, kind string, body io.Reader, length int64, to any) error {
+		ctx, alive, stop := stalled(ctx, 2*time.Minute)
+		defer stop()
+		if r, ok := body.(*uploadReader); ok {
+			r.alive = alive
+		}
 		req, err := http.NewRequestWithContext(ctx, method, savedBase+path, body)
 		if err != nil {
 			return err
@@ -43,7 +48,7 @@ func savedUpload(ctx context.Context, f *os.File, size int64, ext string, report
 		}
 		res, err := cli.Do(req)
 		if err != nil {
-			return errors.New("SAVEDLY connection interrupted")
+			return cutOff("SAVEDLY connection interrupted")
 		}
 		defer res.Body.Close()
 		if res.StatusCode < 200 || res.StatusCode >= 300 {
@@ -129,6 +134,7 @@ func savedUpload(ctx context.Context, f *os.File, size int64, ext string, report
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				defer caught48("upload")
 				for ctx.Err() == nil {
 					n := next.Add(1)
 					if n > init.Parts {

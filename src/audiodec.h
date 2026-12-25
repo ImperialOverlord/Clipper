@@ -7,13 +7,29 @@
 // ------------------------------------------------------------------ FLAC decoder (frames as stored in Matroska: one frame per block)
 struct FlacBR {
     const uint8_t* p; size_t n, pos = 0; bool bad = false;   // pos in bits
+    // the next bits, from the top; at least 57 of them are real (or zeros, past the end)
+    uint64_t peek() const {
+        const size_t b = pos >> 3; uint64_t v = 0;
+        if (b + 8 <= n) { const uint8_t* q = p + b; v = (uint64_t)q[0] << 56 | (uint64_t)q[1] << 48 | (uint64_t)q[2] << 40 | (uint64_t)q[3] << 32 | (uint64_t)q[4] << 24 | (uint64_t)q[5] << 16 | (uint64_t)q[6] << 8 | q[7]; }
+        else for (size_t i = 0; i < 8; i++) v = v << 8 | (b + i < n ? p[b + i] : 0);
+        return v << (pos & 7);
+    }
     uint32_t bits(int k) {
-        uint32_t v = 0;
-        for (int i = 0; i < k; i++) { if (pos >= n * 8) { bad = true; return 0; } v = (v << 1) | ((p[pos >> 3] >> (7 - (pos & 7))) & 1u); pos++; }
-        return v;
+        if (k <= 0) return 0;
+        if (pos + (size_t)k > n * 8) { bad = true; pos = n * 8; return 0; }
+        const uint32_t v = (uint32_t)(peek() >> (64 - k)); pos += (size_t)k; return v;
     }
     int32_t sbits(int k) { if (!k) return 0; uint32_t v = bits(k); return (int32_t)(v << (32 - k)) >> (32 - k); }
-    uint32_t unary() { uint32_t q = 0; while (!bad && !bits(1)) q++; return q; }
+    uint32_t unary() {
+        const size_t from = pos;
+        for (;;) {
+            const uint64_t v = peek() >> 7;                       // (57 bits)
+            if (v) { pos += (size_t)__builtin_clzll(v) - 7; break; }
+            pos += 57; if (pos >= n * 8) break;
+        }
+        if (pos >= n * 8) { bad = true; pos = n * 8; return (uint32_t)(pos - from); }
+        return (uint32_t)(pos++ - from);
+    }
     void align() { pos = (pos + 7) & ~(size_t)7; }
 };
 struct FlacDec {
@@ -36,7 +52,13 @@ struct FlacDec {
             if (cnt < 0) return false;
             int k = (int)b.bits(pbits);
             if (k == esc) { int raw = (int)b.bits(5); for (int j = 0; j < cnt; j++) r[i++] = b.sbits(raw); }
-            else for (int j = 0; j < cnt; j++) { uint32_t q = b.unary(); uint32_t u = (q << k) | b.bits(k); r[i++] = (int32_t)(u >> 1) ^ -(int32_t)(u & 1); }
+            else for (int j = 0; j < cnt; j++) {
+                const uint64_t w = b.peek(); const int z = w ? __builtin_clzll(w) : 64; uint32_t u;
+                if (z + 1 + k <= 57 && b.pos + (size_t)(z + 1 + k) <= b.n * 8) {      // the whole number is in view
+                    u = ((uint32_t)z << k) | (k ? (uint32_t)(w << (z + 1) >> (64 - k)) : 0); b.pos += (size_t)(z + 1 + k);
+                } else { const uint32_t q = b.unary(); u = (q << k) | b.bits(k); if (b.bad) return false; }
+                r[i++] = (int32_t)(u >> 1) ^ -(int32_t)(u & 1);
+            }
             if (b.bad) return false;
         }
         return true;
@@ -96,7 +118,7 @@ struct FlacDec {
         }
         size_t o = out.size(); out.resize(o + (size_t)bs * nch);
         for (int i = 0; i < bs; i++) for (int c = 0; c < nch; c++) {
-            int32_t v = s[(size_t)c * bs + i]; v = fbps > 16 ? v >> (fbps - 16) : (fbps < 16 ? v << (16 - fbps) : v);
+            int32_t v = s[(size_t)c * bs + i]; v = fbps > 16 ? (int32_t)(((int64_t)v + (1 << (fbps - 17))) >> (fbps - 16)) : (fbps < 16 ? v << (16 - fbps) : v);
             out[o + (size_t)i * nch + c] = (int16_t)std::max(-32768, std::min(32767, v));
         }
         return true;
@@ -123,8 +145,8 @@ struct AudioBlockDec {
             const uint8_t* q = buf.data() + i * bpsB; int v = 0;
             if (fl) { float f; memcpy(&f, q, 4); v = (int)std::lround(std::max(-1.f, std::min(1.f, f)) * 32767.f); }
             else if (bits == 16) v = (int16_t)(q[0] | (q[1] << 8));
-            else if (bits == 24) v = ((int32_t)((q[0] << 8) | (q[1] << 16) | (q[2] << 24))) >> 16;
-            else if (bits == 32) v = ((int32_t)(q[0] | (q[1] << 8) | (q[2] << 16) | ((uint32_t)q[3] << 24))) >> 16;
+            else if (bits == 24) v = std::min(32767, (((int32_t)((uint32_t)q[0] << 8 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 24) >> 8) + 0x80) >> 8);   // (to the nearest)
+            else if (bits == 32) v = std::min(32767, (int)(((int64_t)(int32_t)(q[0] | (q[1] << 8) | (q[2] << 16) | ((uint32_t)q[3] << 24)) + 0x8000) >> 16));
             else v = ((int)q[0] - 128) << 8;
             pcm[i] = (int16_t)v;
         }

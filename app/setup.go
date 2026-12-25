@@ -53,6 +53,7 @@ func (u *UI) offerSetup() bool {
 }
 func (u *UI) openSetup() {
 	u.setup = 1
+	u.eng.Send("hold", "1") // (its choices are used together, when it closes)
 	u.guideBar = navDock{}
 	u.setupError = ""
 	u.changed = true
@@ -70,7 +71,7 @@ var guide = []struct{ title, hint, glyph string }{
 	{"What should people hear?", "Press + to add speakers or a microphone. Drag the main track to the top. No tracks means silent video.", "music"},
 	{"Choose recording quality", "Keep the defaults if unsure. Lower CQ means higher quality and bigger files.", "film"},
 	{"Sounds and save alerts", "Choose a sound for each event, or leave it off. Preview your choices here.", "sparkle"},
-	{"Ready to capture?", "Apply saves your recording settings and restarts the replay buffer. You can change these choices later.", "capture"},
+	{"Ready to capture?", "Apply saves your recording settings and starts using them. You can change these choices later.", "capture"},
 }
 
 func (u *UI) validateStep() string {
@@ -107,6 +108,36 @@ func (u *UI) validateStep() string {
 	return ""
 }
 
+// guideFrame: a window over the page - the simple setup and the game folders look the same: glass, a small line that says what this is, ×,
+// a title and what to do here. What's behind is shaded. lines: how many the hint takes; true: × was pressed
+func (u *UI) guideFrame(c *mCanvas, id, modal string, b rect, glyph, small, title, hint, closeTip string, bar func()) (closeIt bool, lines int) {
+	s := u.s
+	W, H := float64(u.W), float64(u.H)
+	if u.rec {
+		u.hits = u.hits[:0]
+	}
+	u.trackModal(modal, b, guideShade)
+	u.mark(id, rect{0, 0, W, H}, newH().s(small, title, hint).f(b.w, b.h).h)
+	u.addHit(id+":shade", rect{0, 0, W, H}, false, "")
+	hints := u.wrap(hint, 13, b.w-56*s, false)
+	if !c.NoDraw {
+		if !u.frozen.on(u) {
+			rrFill(c, 0, 0, W, H, 0, c8(0, 0, 0, guideShade), nil, 0)
+		}
+		u.menuBody(c, b.x, b.y, b.w, b.h, 22*s)
+		drawGlyph(c, glyph, b.x+38*s, b.y+32*s, 20*s, u.accent, s)
+		u.textAt(c, b.x+58*s, b.y+32*s, small, 13, muted(), true)
+		bar()
+		u.textAt(c, b.x+28*s, b.y+86*s, title, 21, textC(), true)
+		for i, line := range hints {
+			u.textAt(c, b.x+28*s, b.y+(115+float64(i)*18)*s, line, 13, muted(), false)
+		}
+	}
+	return u.btn(c, id+":close", rect{b.x + b.w - 56*s, b.y + 14*s, 34 * s, 32 * s}, "×", stQuiet, true, closeTip), len(hints)
+}
+
+const guideShade = 124
+
 func (u *UI) drawSetup(c *mCanvas) {
 	a, s := u.ui, u.s
 	step := u.setup
@@ -114,34 +145,20 @@ func (u *UI) drawSetup(c *mCanvas) {
 	W, H := float64(u.W), float64(u.H)
 	w, h := math.Min(560*s, W-32*s), math.Min(482*s, H-32*s)
 	x, y := (W-w)/2, (H-h)/2
-	if u.rec {
-		u.hits = u.hits[:0]
-	}
-	u.trackModal("setup", rect{x, y, w, h}, 124)
 	gap := (w - 56*s) / float64(len(guide))
 	bx, by := x+28*s, y+55*s
 	l, r := u.guideBar.travel(u, step-1, rect{bx + float64(step-1)*gap, by, gap - 4*s, 3 * s})
 	u.mark("guide:bar", rect{bx, by - 2*s, w - 56*s, 7 * s}, newH().f(l, r).h)
-	u.mark("guide", rect{0, 0, W, H}, newH().s(g.title, g.hint, u.setupError).f(w, h).h)
-	u.addHit("guide:shade", rect{0, 0, W, H}, false, "")
-	if !c.NoDraw {
-		rrFill(c, 0, 0, W, H, 0, c8(0, 0, 0, 124), nil, 0)
-		u.menuBody(c, x, y, w, h, 22*s)
-		drawGlyph(c, g.glyph, x+38*s, y+32*s, 20*s, u.accent, s)
-		u.textAt(c, x+58*s, y+32*s, "Simple setup   /   "+itoa(step)+" of "+itoa(len(guide)), 13, muted(), true)
+	closeIt, _ := u.guideFrame(c, "guide", "setup", rect{x, y, w, h}, g.glyph, "Simple setup   /   "+itoa(step)+" of "+itoa(len(guide)), g.title, g.hint, "Exit setup. What you chose so far is kept.", func() {
 		for i := range guide {
 			rrFill(c, bx+float64(i)*gap, by, gap-4*s, 3*s, 1.5*s, ink(32), nil, 0)
 		}
 		rrFill(c, l, by, r-l, 3*s, 1.5*s, u.accent, nil, 0)
-		u.textAt(c, x+28*s, y+86*s, g.title, 21, textC(), true)
-		for i, line := range u.wrap(g.hint, 13, w-56*s, false) {
-			u.textAt(c, x+28*s, y+(115+float64(i)*18)*s, line, 13, muted(), false)
-		}
-		if u.setupError != "" {
-			u.textFit(c, x+28*s, y+h-87*s, w-56*s, u.setupError, 13, textC(), true)
-		}
+	})
+	u.mark("guide:error", rect{x + 28*s, y + h - 99*s, w - 56*s, 24 * s}, newH().s(u.setupError).h)
+	if !c.NoDraw && u.setupError != "" {
+		u.textFit(c, x+28*s, y+h-87*s, w-56*s, u.setupError, 13, textC(), true)
 	}
-	closeIt := u.btn(c, "guide:close", rect{x + w - 56*s, y + 14*s, 34 * s, 32 * s}, "×", stQuiet, true, "Exit setup. Recording changes need Apply.")
 	left, wide := x+28*s, w-56*s
 	area := rect{left, y + 151*s, wide, h - 252*s}
 	if step == 8 {
@@ -165,6 +182,10 @@ func (u *UI) drawSetup(c *mCanvas) {
 			a.cBtn(c, IDC_BROWSE, rect{left, yy, wide, 38 * s}, stGlass, "Choose folder…")
 			yy += 52 * s
 			yy += u.sortToggle(c, "guide:games", left, yy, wide)
+			if u.toggle(c, "guide:shadowplay", rect{left, yy, wide, 32 * s}, "Save where NVIDIA ShadowPlay does", u.set.NvidiaDir, true, "Uses ShadowPlay's videos folder ("+shadowDir488()+") and its game subfolders, so old and new clips sit together.") {
+				u.shadowToggle488()
+			}
+			yy += 39 * s
 			yy += u.para(c, "guide:gameshint", left, yy, wide, "Recognized games get their own folders. Other clips go into Desktop. Set custom locations and recording profiles under Recording, Games.", 13, muted())
 		case 2:
 			a.cCombo(c, IDC_MON, field(IDC_MON, "Screen"))
@@ -204,6 +225,11 @@ func (u *UI) drawSetup(c *mCanvas) {
 			a.cCombo(c, IDC_PRESET, field(IDC_PRESET, "Encoder preset"))
 		case 8:
 			yy += u.feedbackControls(c, left, yy, wide)
+			if u.toggle(c, "guide:discord", rect{left, yy, wide, 32 * s}, "Show Clipper on Discord", !u.set.NoPresence, true, presenceTip488()) {
+				u.set.NoPresence = !u.set.NoPresence
+				u.save()
+			}
+			yy += 40 * s
 		case 9:
 			line("Save to   " + a.ctl(IDC_DIR).T)
 			line(a.ctl(IDC_FPS).T + " FPS    ·    " + a.ctl(IDC_LEN).T + " seconds per clip    ·    " + itoa(len(a.ctl(IDC_TRACKS).O)) + " audio tracks")
@@ -239,7 +265,6 @@ func (u *UI) drawSetup(c *mCanvas) {
 			if step < len(guide) {
 				u.setup++
 			} else {
-				u.eng.Click(IDC_APPLY)
 				closeIt = true
 				u.say("Applying capture settings…")
 				a.goPage(pageRecording)
@@ -247,7 +272,8 @@ func (u *UI) drawSetup(c *mCanvas) {
 		}
 	}
 	if closeIt {
-
+		u.commitEdit()
+		u.eng.Send("hold", "0")
 		u.setup = 0
 		u.changed = true
 		u.full = true
