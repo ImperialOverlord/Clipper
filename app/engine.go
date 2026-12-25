@@ -18,7 +18,8 @@ type Frame struct {
 	SH   int
 	Pix  []byte // BGRA
 	// 1.48: the picture is in the engine's shared texture (its handle), not in Pix
-	T int64 // (shared) when the engine made it: QPC ticks
+	T    int64 // (shared) when the engine made it: QPC ticks
+	Item int   // the clip it's of (its id in the list; 0: not said, -1: none of them)
 }
 
 type Engine struct {
@@ -107,6 +108,15 @@ func (e *Engine) Frame(slot, w, h int) *Frame {
 	e.fmu.Lock()
 	defer e.fmu.Unlock()
 	return e.frames[slot]
+}
+
+// FrameOf: the slot's picture if it's of this clip. The last one of the clip before can still be in there (a blur that just
+// ended, a clip just removed): it's never shown as another's
+func (e *Engine) FrameOf(slot, item, w, h int) *Frame {
+	if f := e.Frame(slot, w, h); f != nil && (f.Item == 0 || f.Item == item) {
+		return f
+	}
+	return nil
 }
 
 // releaseFrames lets go of every converted picture and every view's request (a page switch: the new page asks again

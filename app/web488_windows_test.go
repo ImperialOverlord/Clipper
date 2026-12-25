@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -106,4 +107,71 @@ func TestShown488(t *testing.T) {
 	if see(pageThemes, ""); webShown48.Load() {
 		t.Fatal("the overlay counts as seen on Themes")
 	}
+}
+
+// A layer switched off has no browser, whatever else is on (the buffer, a recording, the preview), and nothing of it is kept; switched
+// on it's back at once.
+func TestWebOff48(t *testing.T) {
+	u, _ := fixture36(t)
+	if browserPath48() == "" { // (only looked for, never started: browse48 below)
+		p := filepath.Join(t.TempDir(), `Google\Chrome\Application\chrome.exe`)
+		os.MkdirAll(filepath.Dir(p), 0700)
+		os.WriteFile(p, []byte("x"), 0600)
+		t.Setenv("LOCALAPPDATA", filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(p)))))
+	}
+	var open, runs atomic.Int32
+	old := browse48
+	browse48 = func(ctx context.Context, raw string, allow bool, onFrame func([]byte, bool) error) error {
+		runs.Add(1)
+		open.Add(1)
+		defer open.Add(-1)
+		b, _ := framePNG48(&Frame{W: 800, H: 450, Pix: make([]byte, 800*450*4)})
+		if err := onFrame(b, false); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	defer func() { browse48 = old }()
+	defer webShown48.Store(webShown48.Swap(true))
+	defer webNeeded48.Store(webNeeded48.Swap(true))
+	capturing48.set(true)
+	defer capturing48.set(false)
+	defer ovEngine48.Store(ovEngine48.Swap(false))
+	id, err := openFeed48("https://example.com/", u.eng, false, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, _ := feeds48.Load(id)
+	f := v.(*webFeed48)
+	defer func() { f.cancel(); <-f.done; feeds48.Delete(id); os.RemoveAll(webDir48(id)) }()
+	soon := func(what string, ok func() bool) {
+		for i := 0; i < 100; i++ {
+			if ok() {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatal(what)
+	}
+	files := func() int { d, _ := os.ReadDir(webDir48(id)); return len(d) }
+	pic := func() bool { f.Lock(); defer f.Unlock(); return f.pic != nil }
+	time.Sleep(700 * time.Millisecond)
+	if runs.Load() != 0 || files() != 0 {
+		t.Fatal("started while switched off:", runs.Load(), files())
+	}
+	switchWeb48([]layer48{{Web: id}})
+	soon("not started when switched on", func() bool { return open.Load() == 1 && pic() })
+	n := files()
+	switchWeb48([]layer48{{Web: id, Off: true}})
+	soon("still open when switched off", func() bool { return open.Load() == 0 && !pic() })
+	time.Sleep(700 * time.Millisecond)
+	if open.Load() != 0 || runs.Load() != 1 || files() != n {
+		t.Fatal("back while switched off:", open.Load(), runs.Load(), files(), n)
+	}
+	u.eng.hidden.Store(true) // (in the tray with the buffer on: still asleep, not spinning)
+	time.Sleep(200 * time.Millisecond)
+	switchWeb48([]layer48{{Web: id}})
+	soon("not back when switched on", func() bool { return open.Load() == 1 })
+	u.eng.hidden.Store(false)
 }

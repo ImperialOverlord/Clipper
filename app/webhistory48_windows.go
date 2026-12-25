@@ -37,6 +37,8 @@ type webFeed48 struct {
 	unsavedPremul bool
 	flush         func()
 	until         atomic.Int64   // the browser stays open until then (unix ns)
+	off           atomic.Bool    // switched off in Layers: no browser at all, whatever else is on
+	on            gate           // (open while it isn't)
 	owners        map[string]int // 1.48: how many saved clips still use it (released once drawn into them)
 }
 
@@ -48,11 +50,11 @@ func hexID48(id string, n int) bool {
 	return err == nil && len(id) == n
 }
 func newFeed48(raw string, e *Engine, allow bool) (string, error) {
-	return openFeed48(raw, e, allow, 20*time.Second) // (just added: opened at once, so a link that doesn't work says so)
+	return openFeed48(raw, e, allow, 20*time.Second, false) // (just added: opened at once, so a link that doesn't work says so)
 }
 
 // openFeed48: keep is how long its browser stays open with nothing showing or recording it
-func openFeed48(raw string, e *Engine, allow bool, keep time.Duration) (string, error) {
+func openFeed48(raw string, e *Engine, allow bool, keep time.Duration, off bool) (string, error) {
 	if !validURL48(raw) {
 		return "", errors.New("Enter an HTTP or HTTPS widget URL")
 	}
@@ -63,6 +65,7 @@ func openFeed48(raw string, e *Engine, allow bool, keep time.Duration) (string, 
 	id := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprint(time.Now().UnixNano()))))[:24]
 	f := &webFeed48{raw: raw, allow: allow, cancel: cancel, done: make(chan struct{}), files: map[string]bool{}}
 	f.until.Store(time.Now().Add(keep).UnixNano())
+	f.setOff(off)
 	ready := make(chan struct{})
 	go func() {
 		defer close(f.done)
@@ -119,7 +122,7 @@ func openFeed48(raw string, e *Engine, allow bool, keep time.Duration) (string, 
 		f.flush = func() { // recording began: the picture showing now is the history's first
 			f.disk.Lock()
 			defer f.disk.Unlock()
-			if b := f.unsaved; b != nil && keepsWeb48() && ctx.Err() == nil {
+			if b := f.unsaved; b != nil && !f.off.Load() && keepsWeb48() && ctx.Err() == nil {
 				f.unsaved = nil
 				if err := store(b, f.unsavedPremul); err != nil {
 					f.unsaved = b // (tried again with the next picture, which reports it)
@@ -159,6 +162,14 @@ func openFeed48(raw string, e *Engine, allow bool, keep time.Duration) (string, 
 		var retry time.Duration
 		for ctx.Err() == nil {
 			for !f.wanted(e) {
+				if f.off.Load() { // (asleep until it's switched on)
+					select {
+					case <-ctx.Done():
+						return
+					case <-f.on.ch():
+					}
+					continue
+				}
 				if e != nil && e.hidden.Load() { // (in the tray and nothing recorded: asleep until one of them changes)
 					select {
 					case <-ctx.Done():
@@ -191,7 +202,7 @@ func openFeed48(raw string, e *Engine, allow bool, keep time.Duration) (string, 
 				}
 			}()
 			before, began := seq, time.Now()
-			err = runPage48(run, raw, allow, save)
+			err = browse48(run, raw, allow, save)
 			// Use the other installed browser on retry, with its own disposable profile.
 			var pe *os.PathError
 			if seq == 0 && run.Err() == nil && err != nil && !errors.As(err, &pe) && !errors.Is(err, errStorage48) && !errors.Is(err, errPermission48) {
@@ -204,7 +215,7 @@ func openFeed48(raw string, e *Engine, allow bool, keep time.Duration) (string, 
 			stopRun()
 			select {
 			case <-paused: // (not wanted any more: closed, not failed)
-				if e.hidden.Load() {
+				if e.hidden.Load() || f.off.Load() {
 					f.Lock()
 					f.pic = nil
 					f.Unlock()
@@ -241,8 +252,29 @@ func openFeed48(raw string, e *Engine, allow bool, keep time.Duration) (string, 
 	return id, nil
 }
 
-// wanted: capture can record the overlay, or it's on the page being shown (or was a moment ago; or the link was just added)
+// browse48 opens the page in its browser and hands over its pictures (tests: a stand-in)
+var browse48 = runPage48
+
+func (f *webFeed48) setOff(off bool) {
+	if f.off.Swap(off) != off {
+		f.on.set(!off)
+	}
+}
+
+// switchWeb48: the live layers as they're switched now
+func switchWeb48(layers []layer48) {
+	for _, l := range layers {
+		if v, ok := feeds48.Load(l.Web); ok && l.Web != "" {
+			v.(*webFeed48).setOff(l.Off)
+		}
+	}
+}
+
+// wanted: switched on, and capture can record the overlay, or it's on the page being shown (or was a moment ago; or the link was just added)
 func (f *webFeed48) wanted(e *Engine) bool {
+	if f.off.Load() {
+		return false
+	}
 	now := time.Now().UnixNano()
 	if webNeeded48.Load() || e == nil || !e.hidden.Load() && webShown48.Load() {
 		f.until.Store(now + int64(20*time.Second))

@@ -40,7 +40,8 @@ static std::string jD(double v) { char b[40]; if (!std::isfinite(v)) return "0";
 
 // ---- shared memory frames: slot 0 the clip, 1 the blur preview, 2 the live blend output
 #pragma pack(push, 1)
-struct EngSlot { volatile LONG seq; volatile LONG taken; int32_t w, h, pitch, fmt; int64_t t; uint32_t cap; uint8_t pad[28]; };   // 64 bytes, then NV12 pixels
+struct EngSlot { volatile LONG seq; volatile LONG taken; int32_t w, h, pitch, fmt; int64_t t; uint32_t cap; int32_t item; uint8_t pad[24]; };   // 64 bytes, then NV12 pixels. item: the clip it's of (its id in the list; 0: none's, -1: not one to show)
+static_assert(sizeof(EngSlot) == 64, "shared with the app");
 #pragma pack(pop)
 static const size_t kEngSlotBytes[3] = {4u << 20, 4u << 20, 24u << 20};   // 24 MB: up to 4096 x 4096 NV12
 static uint8_t* g_engShm = nullptr;
@@ -56,7 +57,7 @@ static void engShmOpen() {
     }
 }
 // NV12 (y rows of w bytes at pitch, then uv rows) into a slot; readers retry while seq is odd or changed under them
-static void engPublish(int i, const uint8_t* y, const uint8_t* uv, int pitch, int w, int h, int64_t t) {
+static void engPublish(int i, const uint8_t* y, const uint8_t* uv, int pitch, int w, int h, int64_t t, int item) {
     EngSlot* s = engSlot(i); if (!s || w <= 0 || h <= 0) return;
     const size_t need = (size_t)w * h * 3 / 2; if (need > s->cap) return;
     uint8_t* px = (uint8_t*)(s + 1);
@@ -65,7 +66,7 @@ static void engPublish(int i, const uint8_t* y, const uint8_t* uv, int pitch, in
     for (int r = 0; r < h; r++) memcpy(px + (size_t)r * w, y + (size_t)r * pitch, (size_t)w);
     uint8_t* puv = px + (size_t)w * h;
     for (int r = 0; r < h / 2; r++) memcpy(puv + (size_t)r * w, uv + (size_t)r * pitch, (size_t)w);
-    s->w = w; s->h = h; s->pitch = w; s->fmt = 0; s->t = t;
+    s->w = w; s->h = h; s->pitch = w; s->fmt = 0; s->t = t; s->item = item;
     MemoryBarrier();
     InterlockedIncrement(&s->seq);                                  // even: complete
 }
@@ -116,11 +117,13 @@ static void engPublishView(const uint8_t* src, int pitch, int w, int h, int64_t 
     InterlockedIncrement(&b.seq);
     InterlockedExchange(&g_viewShm->n, n);
 }
-static void engPublishSmall(int i, const SmallFrame* f) {
+static void engPublishSmall(int i, const SmallFrame* f, int item = 0) {
     EngSlot* s = engSlot(i); if (!s) return;
     if (!f || f->w <= 0) { InterlockedIncrement(&s->seq); s->w = s->h = 0; MemoryBarrier(); InterlockedIncrement(&s->seq); return; }
-    engPublish(i, f->y.data(), f->uv.data(), f->w, f->w, f->h, 0);
+    engPublish(i, f->y.data(), f->uv.data(), f->w, f->w, f->h, 0, item);
 }
+
+static void engLiveClear() { if (g_engine && !g_capView) engPublishSmall(2, nullptr); }   // a blur begins: nothing of the last one
 
 // ---- state snapshots (sent when they change)
 static std::string g_engLast[7];
@@ -428,7 +431,7 @@ static void engEdPublish();
 struct EdSharp { int gen = 0, pos = 0; SmallFrame f; bool prov = false; };
 static struct {
     std::mutex m; std::condition_variable cv; bool started = false, job = false;
-    int gen = -1, pos = -1, mode = 0; double t = 0, jobT = -1, speed = 1; std::wstring path; std::atomic<bool> cancel{false};
+    int gen = -1, pos = -1, mode = 0, item = 0; double t = 0, jobT = -1, speed = 1; std::wstring path; std::atomic<bool> cancel{false};
 } g_sharp;
 static bool g_edExt = false;                                          // the app plays the open clip itself (op edext): nothing is decoded for it here
 // Set while a clip plays and until the exact frame it was paused on is in: the pictures from before (the last one shown standing
@@ -441,16 +444,16 @@ static void engSharpWorker() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     std::unique_ptr<ClipScanner> sc; std::wstring open;
     for (;;) {
-        int gen, pos, mode; double t, speed; std::wstring path;
+        int gen, pos, mode, item; double t, speed; std::wstring path;
         { std::unique_lock<std::mutex> l(g_sharp.m);
           if (!g_sharp.cv.wait_for(l, std::chrono::seconds(4), [] { return g_sharp.job; })) { l.unlock(); sc.reset(); open.clear(); continue; }   // idle: let the file go
           g_sharp.job = false; g_sharp.cancel = false;
-          gen = g_sharp.gen; pos = g_sharp.pos; t = g_sharp.t; path = g_sharp.path; mode = g_sharp.mode; speed = g_sharp.speed; g_sharp.jobT = t; }
+          gen = g_sharp.gen; pos = g_sharp.pos; t = g_sharp.t; path = g_sharp.path; mode = g_sharp.mode; item = g_sharp.item; speed = g_sharp.speed; g_sharp.jobT = t; }
         if (path.empty()) { sc.reset(); open.clear(); continue; }       // the clip was closed: its file is free
         if (!sc || open != path) { sc.reset(new ClipScanner()); open = path; if (!sc->open(path)) { sc.reset(); open.clear(); continue; } sc->cancel = &g_sharp.cancel; }
         if (mode == 1) {                                                // play
             bool ok = false;
-            try { ok = sc->playAt(t, speed, 1920, &g_sharp.cancel, [](long long, SmallFrame& f) { engPublishSmall(0, &f); }); } catch (...) { ok = false; }
+            try { ok = sc->playAt(t, speed, 1920, &g_sharp.cancel, [item](long long, SmallFrame& f) { engPublishSmall(0, &f, item); }); } catch (...) { ok = false; }
             g_sharpPlaying = false;
             if (!ok && !g_sharp.cancel) { sc.reset(); open.clear(); }
             continue;
@@ -474,7 +477,7 @@ static const SmallFrame* engSharpFor(int pos) {                       // a kept 
 static void engSharpAsk(const std::wstring& path, int gen, int pos, double t, int mode = 0, double speed = 1) {
     { std::lock_guard<std::mutex> l(g_sharp.m);
       if (mode == 1 || g_sharp.mode == 1 || (g_sharp.jobT >= 0 && (t < g_sharp.jobT || t > g_sharp.jobT + 1.0))) g_sharp.cancel = true;   // a jump (or play / stop): drop what's under way
-      g_sharp.gen = gen; g_sharp.pos = pos; g_sharp.t = t; g_sharp.path = path; g_sharp.mode = mode; g_sharp.speed = speed; g_sharp.job = true;
+      g_sharp.gen = gen; g_sharp.pos = pos; g_sharp.t = t; g_sharp.path = path; g_sharp.mode = mode; g_sharp.item = g_ed.itemId; g_sharp.speed = speed; g_sharp.job = true;
       if (!g_sharp.started) { g_sharp.started = true; std::thread(engSharpWorker).detach(); } }
     g_sharp.cv.notify_one();
 }
@@ -525,7 +528,7 @@ static void engEdPublish() {
     if (!g_engine) return;
     if (g_pvSolo) {                                                    // the config window previews: only its picture (pane 1) is made
         const int k = g_ed.play == 2 ? g_ed.pvFrame : edPvIndexAt(edPosT());
-        engPublishSmall(1, g_ed.active && k >= 0 ? &g_ed.pv->blurred[(size_t)k] : nullptr);
+        engPublishSmall(1, g_ed.active && k >= 0 ? &g_ed.pv->blurred[(size_t)k] : nullptr, g_ed.itemId);
         return;
     }
     const int k = g_ed.play == 2 ? g_ed.pvFrame : edPvIndexAt(edPosT());
@@ -539,8 +542,8 @@ static void engEdPublish() {
         else f0 = nullptr;
         if (k >= 0) f1 = &g_ed.pv->blurred[(size_t)k];
     }
-    if (!(g_sharpPlaying && g_ed.play != 2) && !(keep && !f0)) engPublishSmall(0, f0);
-    engPublishSmall(1, f1);
+    if (!(g_sharpPlaying && g_ed.play != 2) && !(keep && !f0)) engPublishSmall(0, f0, g_ed.itemId);
+    engPublishSmall(1, f1, g_ed.itemId);
 }
 // a library thumbnail, as NV12 in a line of its own (base64)
 static void engLibThumb(int index, const SmallFrame& f) {
@@ -833,7 +836,7 @@ static void engAbort() {
 static void engStart() {
     engShmOpen(); engViewOpen();
     g_liveTap.wanted = []() { EngSlot* s = engSlot(2); return s && s->taken == s->seq; };   // the app took the last one
-    g_liveTap.publish = [](const uint8_t* y, int pitch, int w, int h, int64_t k) { if(!g_capView) engPublish(2, y, y + (size_t)pitch * h, pitch, w, h, k); };
+    g_liveTap.publish = [](const uint8_t* y, int pitch, int w, int h, int64_t k) { if(!g_capView) engPublish(2, y, y + (size_t)pitch * h, pitch, w, h, k, g_liveItem.load()); };
     SetTimer(g_wnd, 61, 33, nullptr);
     std::thread(engReader).detach();
     engWrite("{\"hello\":1}");

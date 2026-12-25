@@ -186,6 +186,17 @@ func connect48(ctx context.Context, dir string) (*page48, error) {
 		}
 	}
 }
+
+// browserArgs48: a browser with nothing in it but the page. What a normal one starts beside it (a crash reporter, a spare page process
+// kept warm, its own background pages, updaters, separate audio) is a process each, or work now and then, for nothing here.
+func browserArgs48(dir string) []string {
+	return []string{"--headless=new", "--user-data-dir=" + dir, "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1",
+		"--no-first-run", "--no-default-browser-check", "--mute-audio", "--disable-background-networking", "--disable-sync", "--disable-extensions",
+		"--disable-notifications", "--disable-breakpad", "--disable-crash-reporter", "--disable-component-update", "--disable-default-apps",
+		"--disable-component-extensions-with-background-pages", "--disable-client-side-phishing-detection", "--disable-domain-reliability", "--no-pings",
+		"--disable-features=msEdgeFirstRunExperience,msEdgeStartupBoost,SpareRendererForSitePerProcess,AudioServiceOutOfProcess,Translate,OptimizationHints,MediaRouter,BackForwardCache",
+		"--window-size=800,450", "about:blank"}
+}
 func runPage48(parent context.Context, raw string, allow bool, onFrame func([]byte, bool) error) error {
 	return runBrowser483(parent, raw, allow, onFrame, 0)
 }
@@ -209,7 +220,7 @@ func runBrowser483(parent context.Context, raw string, allow bool, onFrame func(
 	defer os.RemoveAll(dir)
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, exe, "--headless=new", "--user-data-dir="+dir, "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1", "--no-first-run", "--no-default-browser-check", "--mute-audio", "--disable-background-networking", "--disable-sync", "--disable-extensions", "--disable-notifications", "--disable-features=msEdgeFirstRunExperience,msEdgeStartupBoost", "--window-size=800,450", "about:blank")
+	cmd := exec.CommandContext(ctx, exe, browserArgs48(dir)...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	if err = cmd.Start(); err != nil {
 		return errors.New(name + " startup failed · Could not launch")
@@ -307,7 +318,11 @@ func streamPage48(ctx context.Context, p *page48, onFrame func([]byte, bool) err
 	}
 	// (a screenshot makes the page send its frame once more, and one of a still page is the last one again: neither is news)
 	var lastCast, lastShot []byte
+	var quiet atomic.Int64 // how long without a new picture before a look: 2 s, then every 10 s of a page that stands still
+	quiet.Store(int64(2 * time.Second))
 	premul, sure := false, false // the frames' see-through colours come multiplied by their opacity (Chrome), a screenshot's don't
+	looks, looked := 0, time.Time{}
+	shotSays := 0 // the last screenshot: 0 not looked at, 1 doesn't say, 2 its colours aren't multiplied
 	deliver := func(b []byte, cast bool) error {
 		last := &lastShot
 		if cast {
@@ -317,11 +332,26 @@ func streamPage48(ctx context.Context, p *page48, onFrame func([]byte, bool) err
 			return nil
 		}
 		*last = b
-		if cast && !sure {
+		quiet.Store(int64(2 * time.Second))
+		if !cast {
+			shotSays = 0
+		} else if now := time.Now(); !sure && (looks < 30 || now.Sub(looked) >= 250*time.Millisecond) {
+			// (each look decodes the picture once more: a page with nothing bright and see-through never says, and was looked
+			// at with every frame, twice - over half of what an overlay cost)
+			looks++
+			looked = now
 			if straight48(b) {
 				sure = true
-			} else if straight48(lastShot) {
-				premul, sure = true, true
+			} else {
+				if shotSays == 0 {
+					shotSays = 1
+					if straight48(lastShot) {
+						shotSays = 2
+					}
+				}
+				if shotSays == 2 {
+					premul, sure = true, true
+				}
 			}
 		}
 		return onFrame(b, cast && premul)
@@ -367,7 +397,7 @@ func streamPage48(ctx context.Context, p *page48, onFrame func([]byte, bool) err
 				p.ws.Close()
 				return
 			}
-			if now-lastFrame.Load() > int64(2*time.Second) && now-asked.Load() > int64(2*time.Second) {
+			if now-lastFrame.Load() > quiet.Load() && now-asked.Load() > int64(2*time.Second) {
 				id := ids.Add(1)
 				shot.Store(id)
 				asked.Store(now)
@@ -439,6 +469,8 @@ func streamPage48(ctx context.Context, p *page48, onFrame func([]byte, bool) err
 			}
 		case m.ID != 0 && m.ID == shot.Load():
 			asked.Store(0)
+			lastFrame.Store(time.Now().UnixNano())
+			quiet.Store(int64(10 * time.Second)) // (deliver: 2 s again if this one is news)
 			if err := deliver(m.Result.Data, false); err != nil {
 				return err
 			}

@@ -138,7 +138,7 @@ func (a *appUI) clipsView(c *mCanvas, r rect, ed EdState) bool {
 	}
 	var alt *Frame
 	if a.seekHeld || !has {
-		if f := u.eng.Frame(0, int(r.w), int(r.h)); f != nil && f.W > 0 && f.H > 0 {
+		if f := u.eng.FrameOf(0, ed.ID, int(r.w), int(r.h)); f != nil && f.W > 0 && f.H > 0 {
 			alt = f
 		}
 	}

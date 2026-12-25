@@ -749,7 +749,7 @@ func (a *appUI) drawConfig(c *mCanvas) {
 			}
 			if w.vrShow && w.vr.w > 8 && w.vr.h > 8 { // the preview's picture: a new frame repaints only it
 				var seq uint32
-				if f := u.eng.Frame(1, int(w.vr.w), int(w.vr.h)); f != nil {
+				if f := u.eng.FrameOf(1, u.eng.st.Ed().ID, int(w.vr.w), int(w.vr.h)); f != nil {
 					seq = f.Seq
 				}
 				u.mark("cfg:vid", w.vr, newH().f(float64(seq), w.vr.x, w.vr.y, w.vr.w, w.vr.h).h)
@@ -772,7 +772,7 @@ func (a *appUI) drawConfig(c *mCanvas) {
 	a.cfgListArea(c)
 	a.cfgSeekDraw(c)
 	if w.vrShow && live {
-		if f := u.eng.Frame(1, int(w.vr.w), int(w.vr.h)); f != nil && f.W > 0 && f.H > 0 {
+		if f := u.eng.FrameOf(1, u.eng.st.Ed().ID, int(w.vr.w), int(w.vr.h)); f != nil && f.W > 0 && f.H > 0 {
 			r := w.vr
 			blitBGRA(c, f.Pix, f.W, f.H, int(r.x+(r.w-float64(f.W))/2), int(r.y+(r.h-float64(f.H))/2), roundedMask(r, 14*s))
 		}
@@ -1073,7 +1073,7 @@ func (a *appUI) cfgCompose(win *mCanvas) (region rect) {
 		blitScaledFast(win, &q, cx-lr.w*w.sc/2, cy-lr.h*w.sc/2, lr.w*w.sc, lr.h*w.sc, w.op)
 	}
 	if w.vrShow && w.op > .98 && math.Abs(w.sc-1) < .002 && !w.moving && w.grabbing == "cfg:hdr" { // the preview keeps playing while it's dragged
-		if f := u.eng.Frame(1, int(w.vr.w), int(w.vr.h)); f != nil && f.W > 0 && f.H > 0 {
+		if f := u.eng.FrameOf(1, u.eng.st.Ed().ID, int(w.vr.w), int(w.vr.h)); f != nil && f.W > 0 && f.H > 0 {
 			r := w.vr
 			win.resetClip()
 			blitBGRA(win, f.Pix, f.W, f.H, int(r.x+(r.w-float64(f.W))/2), int(r.y+(r.h-float64(f.H))/2), roundedMask(r, 14*s))
@@ -1747,7 +1747,7 @@ func (a *appUI) cfgPreviewPane(c *mCanvas, r rect, pk float64, live bool, ed EdS
 	if !c.NoDraw {
 		c.fill([][]mPt{roundRect(vr.x, vr.y, vr.w, vr.h, 14*s)}, solid(withA(c8(0, 0, 0, 255), .55)))
 		if !w.compose { // (asked for only at the size it's drawn at: one size, or the engine scales twice)
-			w.vidHas = u.eng.Frame(1, int(w.vr.w), int(w.vr.h)) != nil
+			w.vidHas = u.eng.FrameOf(1, u.eng.st.Ed().ID, int(w.vr.w), int(w.vr.h)) != nil
 		}
 		if !w.vidHas || ed.H1 != "" {
 			msg := ed.H1

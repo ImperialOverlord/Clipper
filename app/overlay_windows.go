@@ -354,6 +354,7 @@ func (s *sceneEditor) commit(u *UI) {
 	}
 	history48.live = append([]layer48(nil), s.Layers...)
 	history48.Unlock()
+	switchWeb48(s.Layers)
 	u.keepLive48(s.Layers)
 }
 

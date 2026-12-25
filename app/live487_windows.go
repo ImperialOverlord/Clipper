@@ -107,7 +107,7 @@ func restoreLive487(u *UI) error {
 		l.From = now
 		l.End = 0
 		if entry.URL != "" {
-			l.Web, err = openFeed48(entry.URL, u.eng, entry.Allow && localWidget48(entry.URL), 0)
+			l.Web, err = openFeed48(entry.URL, u.eng, entry.Allow && localWidget48(entry.URL), 0, l.Off)
 			if err != nil {
 				// Keep an unavailable layer selectable, removable and retryable.
 				failed = true

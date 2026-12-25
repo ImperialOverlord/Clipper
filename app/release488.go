@@ -2,12 +2,12 @@ package main
 
 import "regexp"
 
-const appVersion = "1.6" // (the same as in app.rc and main.cpp's CLIPPER_VERSION)
+const appVersion = "1.61" // (the same as in app.rc and main.cpp's CLIPPER_VERSION)
 
 var versionIn = regexp.MustCompile(`(\d+)\.(\d+(?:\.\d+)*)`)
 
 // olderRelease: the release's name has a version, and it comes before own. What follows the first dot reads as decimals,
-// with further dots only marking places: 1.48 < 1.48.1 = 1.481 < 1.482 < 1.49 < 1.5 < 1.6.
+// with further dots only marking places: 1.48 < 1.48.1 = 1.481 < 1.482 < 1.49 < 1.5 < 1.6 < 1.61.
 func olderRelease(name, own string) bool {
 	parts := func(s string) (major int, rest string, ok bool) {
 		m := versionIn.FindStringSubmatch(s)

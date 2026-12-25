@@ -185,7 +185,7 @@ static std::wstring fmt(const wchar_t* f, ...) {
 }
 
 // ---------------------------------------------------------------- settings
-#define CLIPPER_VERSION "1.6"                                         // (the same as the app's: release488.go)
+#define CLIPPER_VERSION "1.61"                                        // (the same as the app's: release488.go)
 struct Settings {
     int monitor = 0, outW = 0, outH = 0, fps = 60, mbps = 50, preset = 1, clipSec = 30;
     WORD hotkey = MAKEWORD(VK_F10, HOTKEYF_ALT);
@@ -2485,7 +2485,7 @@ std::wstring Recorder::diag() {
     if (g_restarts) r += fmt(L" [capture restarted %d times since Clipper opened, last %.0f s ago: %s]", g_restarts, (GetTickCount64() - g_lastRestartT) / 1000.0, g_lastRestart.c_str());
     return r;
 }
-static void engPublish(int i, const uint8_t* y, const uint8_t* uv, int pitch, int w, int h, int64_t t);
+static void engPublish(int i, const uint8_t* y, const uint8_t* uv, int pitch, int w, int h, int64_t t, int item = 0);
 void Recorder::capPreview(ID3D11Texture2D* src) {
     if (!g_capView.load(std::memory_order_relaxed) || !src) {
         if (pvStage[0] || pvStage[1]) {
@@ -4932,6 +4932,10 @@ static bool blurRecover(QItem& q) {                                      // true
     FILETIME nf; GetSystemTimeAsFileTime(&nf); auto u = [](FILETIME t) { return ((int64_t)t.dwHighDateTime << 32) | t.dwLowDateTime; };
     g_blurAgain[q.path] = again + 1; return u(nf) - u(fa.ftLastWriteTime) < 6LL * 3600 * 10000000;   // (older: only cleaned up)
 }
+// the clip whose blur the live view's pictures are from (-1: none of the list's): every picture says so, or the last one of the clip
+// before stood there as the next clip's until that had one of its own
+static std::atomic<int> g_liveItem{-1};
+static void engLiveClear();
 static void blendWorker() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);   // (the app's window and the recorder come first)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -4947,6 +4951,7 @@ static void blendWorker() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORIT
             if(queued487) batch487.emplace_back();
             nx->now = false; nx->state = Q_RUN; nx->prog = 0; nx->note.clear(); it = *nx; o = g_opts;
         }
+        engLiveClear(); g_liveItem = it.id; struct LiveEnd { ~LiveEnd() { g_liveItem = -1; } } liveEnd;
         postQueueRefresh(true);
         const std::wstring name = baseName(it.path);
         if (GetFileAttributesW(it.path.c_str()) == INVALID_FILE_ATTRIBUTES) { setItem(it.id, Q_FAIL, L"file not found"); failed++; fails += L"  [" + name + L": file not found]"; postQueueRefresh(true); continue; }
@@ -5671,13 +5676,13 @@ static void setPage(int p) {
 static void edLabels();
 static void edRepaint();
 // unloads the open clip (the list entry stays): frees the pictures, preview and waveform
-static void closeEditor() {
+static void closeEditor(bool keepSel = false) {
     if (!g_ed.active) return;
     edStop(); edCloseThreads();
     g_ed.thumbs.clear(); g_ed.thumbs.shrink_to_fit(); g_ed.pv.reset(); g_ed.rendering = false; g_ed.loading = false;
     g_ed.tracks.clear(); g_ed.tracks.shrink_to_fit(); g_ed.waveLoading = false; g_ed.px.clear(); g_ed.px.shrink_to_fit();
     g_ed.active = false; g_ed.itemId = 0; g_openItemId = 0;
-    SendMessageW(H(IDC_QUEUE), LB_SETSEL, FALSE, -1);
+    if (!keepSel) SendMessageW(H(IDC_QUEUE), LB_SETSEL, FALSE, -1);
     SendMessageW(H(IDE_SLIDER), TBM_SETRANGEMAX, TRUE, 0); SendMessageW(H(IDE_SLIDER), TBM_SETPOS, TRUE, 0);
     edTrackBoxes(); edLabels(); edRepaint();
 }
@@ -6234,7 +6239,7 @@ static void libCommand(int id) {
 // minimized) the open clip's pictures, preview and waveform and the library's thumbnails are freed; they come back when you return.
 static void park() {
     if (g_ed.rendering) { SetTimer(g_wnd, 9, 120000, nullptr); return; }   // a preview is rendering: let it finish
-    if (g_ed.active) { g_parkItem = g_ed.itemId; closeEditor(); }
+    if (g_ed.active) { g_parkItem = g_ed.itemId; closeEditor(true); }   // (it stays picked in the list: the buttons under it came and went with every trip to a game)
     if (g_lib.active) { libRelease(); g_parkLib = true; }
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 }

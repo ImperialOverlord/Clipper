@@ -1,4 +1,4 @@
-# Clipper 1.6
+# Clipper 1.61
 
 Clipper records your Windows desktop or a single game, keeps a replay buffer for instant clips, and lets you trim, blend
 (motion blur), export and share videos. It runs without an installer: one executable holds the Go interface and the C++
@@ -403,7 +403,7 @@ uses are removed when Clipper starts.
 ### Web browser
 
 1. In **Clips → Add overlay → Web browser**, paste a trusted HTTPS or local HTTP widget URL and click **Add**. Clipper opens the live screen preview for future captures. Wait for the widget to load before saving a clip.
-2. Drag it into place and resize it with the lower-right handle. Press **×** on its row in **Layers** to stop that browser. Hiding the preview keeps the layer: it's still recorded. Its browser runs only while the replay buffer or a recording is on, or the preview is on screen; otherwise it closes after a few seconds and is back about a second after it's needed.
+2. Drag it into place and resize it with the lower-right handle. Press **×** on its row in **Layers** to stop that browser. Hiding the preview keeps the layer: it's still recorded. Switching the layer off closes its browser completely; switched on again it's back in about a second. Its browser runs only while the replay buffer or a recording is on, or the preview is on screen; otherwise it closes after a few seconds and is back about a second after it's needed.
 3. Record or save a replay. Open the resulting clip and choose **Blur now** or **Export only**. Share the exported video to include the widget.
 
 For [GirlGlock Input Overlay](https://overlay.girlglock.com/), start **input-overlay-ws** on the same PC and copy the generated browser source URL with its local port. When Clipper asks, choose **Allow & remember** only if you trust the site. This lets that origin reach services on this PC for this layer, including the input server. The permission is scoped to that site and layer and restored when Clipper starts. Remove the layer to revoke access. Each browser session uses a temporary profile. Cancel leaves your URL in the editor. If a browser layer fails, press **↻** (Retry browser) on its row in **Layers**. A failed initial connection retries once automatically.
@@ -538,7 +538,8 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
 - **In the tray with the buffer off** Clipper rests: no engine process, no timers and no processor time. With the buffer on, only
   capture runs, and the app looks after it once a second.
 - **Only what's on the page is kept up to date.** Your audio devices are listened to for level meters only while meters are
-  showing, an overlay's browser runs only while it's recorded or in view, and an unchanged page does next to no work.
+  showing, an overlay's browser runs only while the overlay is switched on and recorded or in view (switched off in Layers it's
+  closed completely), it's started without anything a page doesn't need, and an unchanged page does next to no work.
 - **Clipper's helpers** (FFmpeg, ffprobe, overlay browsers) run at below-normal priority and end with Clipper.
 
 ## Exports

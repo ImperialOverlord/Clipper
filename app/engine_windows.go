@@ -601,6 +601,7 @@ func (e *Engine) frameReader() {
 					src := unsafe.Slice((*byte)(unsafe.Add(base, off+64)), n)
 					if f = scaleNV12(src, w, h, int(want>>32), int(uint32(want)), seq); f != nil {
 						f.T = int64(uint32(hdr[6])) | int64(hdr[7])<<32 // (when the engine made it)
+						f.Item = int(hdr[9])
 					}
 				}
 				if uint32(atomic.LoadInt32(&hdr[0])) == seq {

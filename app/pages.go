@@ -15,51 +15,51 @@ import (
 )
 
 type appUI struct {
-	qual                       qualityCtl
-	masterDirty                bool   // the master volume was moved: saved when the slider is let go
-	lastScreen                 *Frame // 1.48: the screen view's last picture - held through a capture restart (a game switch)
-	lastScreenAt               time.Time
-	watch                      watch482
-	trim                       *trimJob482
-	layers                     sceneEditor
-	scr                        screen488 // 1.48: Show screen on the GPU
-	cuts                       cutSession
-	uploadSerial               uint64
-	liveItem                   int
-	lastLiveSeq, ignoreLiveSeq uint32
-	inspPage                   int    // the switches under Blur: 0 general, 1 Clipper
-	v0Seq                      uint32 // the editor's picture, held while the config window previews (view)
-	v0Held                     bool
-	pvSolo                     bool    // told the engine the config window previews (syncLive)
-	capOn                      bool    // Home: the screen view is on (Clipping only)
-	pvTyping                   bool    // a preview frame rate of your own is being typed
-	capSent                    int     // what the engine was told about it (-1: tell again)
-	coSent                     float64 // Clipping only, as the engine was told (-1: tell again)
-	shareMB                    int
-	limitShare                 bool
-	exportMore                 bool                // the Export panel's lesser switches are showing
-	custMb                     float64             // the Custom size shown (follows the slider while it's dragged)
-	segs                       map[string]*navDock // slideSeg's pills
-	lastSwitch                 float64             // when the page last changed
-	clipPlay                   clipsPlay488
-	clipRate                   float64 // Clips: the playback speed (0: 1)
-	rateSent                   float64
-	rateHello                  int
-	trimHeld                   int // a trim handle is dragged: 1 the start, 2 the end
-	trimLo, trimHi             float64
-	trimID                     int
-	trimUntil                  time.Time // ... or was just set: shown until the engine has it
-	pairZoom                   zoom488   // the original and its blur preview, zoomed as one
-	liveZoom                   zoom488   // the live picture of a blur (the Live and Clips pages), and where it's shown
-	liveBase                   rect
-	pairPath                   string
-	pairView                   [2]rect
-	pairHold                   bool
-	u                          *UI
-	preview                    bool    // the second view (blur preview) is open
-	seekT                      float64 // the playhead while the user drags it (shown at once)
-	seekHeld                   bool
-	seekSent                   time.Time
+	qual           qualityCtl
+	masterDirty    bool   // the master volume was moved: saved when the slider is let go
+	lastScreen     *Frame // 1.48: the screen view's last picture - held through a capture restart (a game switch)
+	lastScreenAt   time.Time
+	watch          watch482
+	trim           *trimJob482
+	layers         sceneEditor
+	scr            screen488 // 1.48: Show screen on the GPU
+	cuts           cutSession
+	uploadSerial   uint64
+	liveItem       int
+	backAt         float64 // when the window came back from minimized or the tray (u.t)
+	inspPage       int     // the switches under Blur: 0 general, 1 Clipper
+	v0Seq          uint32  // the editor's picture, held while the config window previews (view)
+	v0Held         bool
+	pvSolo         bool    // told the engine the config window previews (syncLive)
+	capOn          bool    // Home: the screen view is on (Clipping only)
+	pvTyping       bool    // a preview frame rate of your own is being typed
+	capSent        int     // what the engine was told about it (-1: tell again)
+	coSent         float64 // Clipping only, as the engine was told (-1: tell again)
+	shareMB        int
+	limitShare     bool
+	exportMore     bool                // the Export panel's lesser switches are showing
+	custMb         float64             // the Custom size shown (follows the slider while it's dragged)
+	segs           map[string]*navDock // slideSeg's pills
+	lastSwitch     float64             // when the page last changed
+	clipPlay       clipsPlay488
+	clipRate       float64 // Clips: the playback speed (0: 1)
+	rateSent       float64
+	rateHello      int
+	trimHeld       int // a trim handle is dragged: 1 the start, 2 the end
+	trimLo, trimHi float64
+	trimID         int
+	trimUntil      time.Time // ... or was just set: shown until the engine has it
+	pairZoom       zoom488   // the original and its blur preview, zoomed as one
+	liveZoom       zoom488   // the live picture of a blur (the Live and Clips pages), and where it's shown
+	liveBase       rect
+	pairPath       string
+	pairView       [2]rect
+	pairHold       bool
+	u              *UI
+	preview        bool    // the second view (blur preview) is open
+	seekT          float64 // the playhead while the user drags it (shown at once)
+	seekHeld       bool
+	seekSent       time.Time
 	// the smooth progress bar
 	sbItem int
 
@@ -519,40 +519,8 @@ func (a *appUI) clipList(c *mCanvas, r rect, q QState, ed EdState) {
 		sel[id] = true
 	}
 	// the buttons under the list: only what can be done now
-	type actBtn struct {
-		draw func(r rect)
-		h    float64
-	}
-	var acts [][]actBtn
-	btn := func(id, style int, label string, h float64) actBtn {
-		return actBtn{func(r rect) { a.cBtn(c, id, r, style, label) }, h}
-	}
-	if bt := a.ctl(IDC_BLEND); bt.T == "Cancel" { // a blur running: Cancel (thrown away) | Keep progress (finished as far as it got)
-		acts = append(acts, []actBtn{btn(IDC_BLEND, stGlass, "Cancel", 34), btn(IDC_BLENDKEEP, stPrimary, "Keep progress", 34)})
-	} else if bt.E != 0 || a.noBlur(IDC_BLEND) { // (a GPU that can't blur: greyed out, and it says why)
-		acts = append(acts, []actBtn{btn(IDC_BLEND, stPrimary, "", 34)})
-	}
-	if len(q.Sel) > 0 {
-		acts = append(acts, []actBtn{btn(IDC_COPYRES, stGlass, "Copy file", 32), {func(r rect) { u.linkButton(c, "share:clip", r, selectedClip(q)) }, 32}},
-			[]actBtn{btn(IDC_OPEN, stGlass, "", 32), btn(IDC_RESOLVE, stGlass, "To DaVinci", 32)})
-	} else {
-		acts = append(acts, []actBtn{btn(IDC_OPEN, stGlass, "", 32)})
-	}
-	var tidy []actBtn
-	if len(q.Sel) > 0 {
-		tidy = append(tidy, btn(IDC_QREMOVE, stQuiet, "Remove", 30))
-	}
-	if a.ctl(IDC_QCLEAR).E != 0 {
-		tidy = append(tidy, btn(IDC_QCLEAR, stQuiet, "Clear done", 30))
-	}
-	if len(tidy) > 0 {
-		acts = append(acts, tidy)
-	}
-	actH := 0.0
-	for _, row := range acts {
-		actH += row[0].h + 7
-	}
-	actH = u.ease("clips:acts", actH, 22) * s
+	acts, actH := a.clipActs(c, q)
+	actH *= s
 	listR := rect{r.x + 8*s, r.y + 50*s, r.w - 16*s, r.h - 50*s - actH - 8*s}
 	listR.h = math.Max(1, listR.h-a.sequence(c, listR, ed, q))
 	rowH := 56 * s
@@ -600,17 +568,7 @@ func (a *appUI) clipList(c *mCanvas, r rect, q QState, ed EdState) {
 		return float64(len(q.Items)) * rowH
 	})
 	a.clipMq.draw(u, c, "clips", listR)
-	by := r.y + r.h - actH - 1*s
-	oc := c.clip // (a row more or less: they slide into place inside the card)
-	c.setClip(math.Max(r.x, float64(oc[0])), math.Max(by-4*s, float64(oc[1])), math.Min(r.x+r.w, float64(oc[2])), math.Min(r.y+r.h-4*s, float64(oc[3])))
-	for _, row := range acts {
-		bw := (r.w - 16*s - 8*s*float64(len(row)-1)) / float64(len(row))
-		for i, b := range row {
-			b.draw(rect{r.x + 8*s + float64(i)*(bw+8*s), by, bw, b.h * s})
-		}
-		by += (row[0].h + 7) * s
-	}
-	c.clip = oc
+	a.drawActs(c, acts, rect{r.x, r.y + r.h - actH - 1*s, r.w, actH})
 }
 
 func (a *appUI) clipRow(c *mCanvas, r rect, it QItem, sel bool, q QState) {
@@ -773,7 +731,11 @@ func (a *appUI) view(c *mCanvas, id string, r rect, slot int, caption, hint stri
 	}
 	if !(screen && u.warming) {
 		k := math.Min(zoom, math.Max(1, 1920/math.Max(1, r.w))) // (zoomed in: as sharp as the engine's picture is)
-		f = u.eng.Frame(slot, int((r.w-inset)*k), int((r.h-inset)*k))
+		if screen {
+			f = u.eng.Frame(slot, int((r.w-inset)*k), int((r.h-inset)*k))
+		} else {
+			f = u.eng.FrameOf(slot, u.eng.st.Ed().ID, int((r.w-inset)*k), int((r.h-inset)*k))
+		}
 	}
 	if screen && !u.warming {
 		if !gpu {
@@ -1644,7 +1606,7 @@ func (a *appUI) syncLive() {
 	if h := a.u.eng.st.Hellos(); h != a.hellos || a.u.reshown { // a (re)started engine, or back from the tray: tell it the page and the live rate again
 		a.hellos = h
 		a.u.eng.Send("sequencequeue", itoa(int(b2f(a.u.set.SequenceQueue))))
-		a.liveItem, a.lastLiveSeq, a.ignoreLiveSeq = 0, 0, 0
+		a.liveItem, a.backAt = 0, a.u.t
 		a.capSent = -1
 		a.coSent = -1
 		a.u.reshown = false
@@ -1735,19 +1697,15 @@ func (a *appUI) live(c *mCanvas, r rect) {
 		if a.liveZoom.level() > 1.001 { // (zoomed in: made larger once, not again at every step of the way)
 			k = math.Max(1, 1920/math.Max(1, vr.w))
 		}
-		f = u.eng.Frame(2, int((vr.w-4*s)*k), int((vr.h-4*s)*k))
+		f = u.eng.FrameOf(2, it.ID, int((vr.w-4*s)*k), int((vr.h-4*s)*k))
 	}
 	if u.rec && !u.warming {
 		if !run || a.liveItem != it.ID {
-			a.ignoreLiveSeq = a.lastLiveSeq
 			a.liveItem = it.ID
 			a.liveZoom = zoom488{}
 		}
-		if f != nil {
-			a.lastLiveSeq = f.Seq
-		}
 	}
-	if !run || u.set.LiveMs < 0 || f != nil && a.ignoreLiveSeq != 0 && f.Seq == a.ignoreLiveSeq {
+	if !run || u.set.LiveMs < 0 {
 		f = nil
 	}
 	if hint == "" && f == nil {
@@ -1761,6 +1719,8 @@ func (a *appUI) live(c *mCanvas, r rect) {
 	}
 	if run && strings.HasPrefix(it.Note, "Blur done") { // the blur is finished, the file is being written: the view goes blank and says so
 		f, hint = nil, "Blur done - exporting..."
+	} else if run && it.Note == "Adding overlays" {
+		f, hint = nil, "Blur done - adding overlays..."
 	}
 	if eta := a.estimate(it); run && eta != "" {
 		name = eta + "  ·  " + name
