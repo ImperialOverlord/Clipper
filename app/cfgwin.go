@@ -144,6 +144,7 @@ func (f *cfgFile) save() {
 		}
 	}
 	f.dirty = false
+	keepSoon()
 	if st, err := os.Stat(f.path); err == nil {
 		f.mod = st.ModTime()
 	}
@@ -429,6 +430,9 @@ type cfgWin struct {
 	lhash               uint64
 	listR               rect
 	listLive            bool
+	glow                listGlow // the highlight on the row under the pointer
+	glowR, fGlow        rect
+	fGlowA              float64
 	part                int // 1: drawing the frame alone (the list is drawn on its own)
 	frame, full1        []byte
 	frameHash, fullHash uint64
@@ -474,7 +478,7 @@ func (a *appUI) openConfig() {
 	w.idx = clampI(k.S, 0, 2)
 	w.file = loadCfgFile(w.idx + 1)
 	w.wheels = map[string]*cfgWheel{}
-	w.sel = ""
+	w.sel, w.glow = "", listGlow{}
 	w.open, w.closing, w.t0 = true, false, u.t
 	w.preview, w.full = false, false
 	w.curOK = false
@@ -724,16 +728,20 @@ func (a *appUI) drawConfig(c *mCanvas) {
 				w.frozen = true
 				if !w.hadMarks {
 					w.fLR, w.fHash, w.fList, w.fLHash = lr, w.hash, w.listMark(), w.lhash
+					w.fGlow, w.fGlowA = w.glowR, w.glow.alpha
 				}
 			}
 			u.mark("cfg:scrim", full, newH().f(sa).h)
 			u.mark("cfg", w.fLR, w.fHash)
 			u.mark("cfg:list", w.fList, w.fLHash)
+			u.mark("cfg:glow", w.fGlow, newH().f(w.fGlowA).h)
 		} else {
 			w.frozen = false
 			u.mark("cfg:scrim", full, newH().f(sa).h)
 			u.mark("cfg", lr, newH().f(float64(w.hash), lr.x, lr.y).h)
 			u.mark("cfg:list", w.listMark(), newH().f(float64(w.lhash), w.listR.x, w.listR.y).h)
+			u.mark("cfg:glow", w.glowR, newH().f(w.glow.alpha).h) // (gliding repaints only the way it went, not the list)
+			w.fGlow, w.fGlowA = w.glowR, w.glow.alpha
 			w.fLR, w.fHash, w.fList, w.fLHash, w.hadMarks = lr, newH().f(float64(w.hash), lr.x, lr.y).h, w.listMark(), newH().f(float64(w.lhash), w.listR.x, w.listR.y).h, true
 			if w.seekShow {
 				ed := u.eng.st.Ed()
@@ -955,7 +963,7 @@ func (a *appUI) cfgFrameLayer(box, lr rect) {
 // cfgFullLayer: the whole window in one layer (composing), redrawn only when it changed; moving it costs nothing
 func (a *appUI) cfgFullLayer(box, lr rect) {
 	w := a.cfg
-	h := newH().f(float64(w.hash), float64(w.lhash), box.w, box.h).h
+	h := newH().f(float64(w.hash), float64(w.lhash), box.w, box.h, w.glow.y, w.glow.alpha).h
 	if w.fullHash == h && len(w.full1) == int(lr.w*lr.h*4) {
 		if w.fullLR != lr { // only moved: the layer is the same
 			w.fullLR = lr
@@ -1469,6 +1477,15 @@ func (a *appUI) cfgList(c *mCanvas, lr rect, oy float64, live bool) float64 {
 	sec := ""
 	rowH := 46 * s
 	whH := cfgItemH * cfgRows * s
+	top := lr.y + oy
+	fadeAt := func(cy float64) float64 { // rows fade out at the list's top and bottom edge
+		return clampF((cy-lr.y)/(22*s), 0, 1) * clampF((lr.y+lr.h-cy)/(22*s), 0, 1)
+	}
+	if g := &w.glow; !c.NoDraw && g.alpha > .004 {
+		gh := rowH - 4*s
+		c.fill([][]mPt{roundRect(x, top+g.y, wd, gh, 14*s)}, solid(ink(14*g.alpha*(.15+.85*fadeAt(top+g.y+gh/2)))))
+	}
+	rows, lits, on := make([]rect, len(cfgDefs)), make([]float64, len(cfgDefs)), -1 // (each row's box with its open wheel, and how open)
 	for i := range cfgDefs {
 		d := &cfgDefs[i]
 		if d.sec != sec {
@@ -1485,11 +1502,13 @@ func (a *appUI) cfgList(c *mCanvas, lr rect, oy float64, live bool) float64 {
 		}
 		open := w.sel == d.key
 		ex := u.ease("cfgx:"+d.key, b2f(open), 14)
-		hv := u.ease("cfgr:"+d.key+"#h", b2f(live && u.hovered("cfgr:"+d.key)), 18)
+		if live && (u.hovered("cfgr:"+d.key) || u.hovered("cfgw:"+d.key)) {
+			on = i
+		}
 		row := rect{x, y, wd, rowH}
 		u.addHitIf(live, "cfgr:"+d.key, row, true, d.tip)
 		if u.rec {
-			w.hl.f(ex, hv).s(cur)
+			w.hl.f(ex).s(cur)
 			if u.clicked == "cfgr:"+d.key {
 				if open {
 					w.sel = ""
@@ -1516,13 +1535,12 @@ func (a *appUI) cfgList(c *mCanvas, lr rect, oy float64, live bool) float64 {
 			wh.target, wh.vel, wh.idx, wh.n, wh.ready = wh.pos, 0, at, len(vals), true
 		}
 		vals := wh.vals
-		// rows fade out at the list's top and bottom edge
-		fade := clampF((row.cy()-lr.y)/(22*s), 0, 1) * clampF((lr.y+lr.h-row.cy())/(22*s), 0, 1)
+		lits[i], rows[i] = ex, rect{row.x, row.y + 2*s, row.w, row.h - 4*s + ex*(whH+4*s)}
 		oldA := c.Alpha
-		c.Alpha = oldA * (.15 + .85*fade)
+		c.Alpha = oldA * (.15 + .85*fadeAt(row.cy()))
 		if !c.NoDraw {
-			if hv > .01 || ex > .01 {
-				c.fill([][]mPt{roundRect(row.x, row.y+2*s, row.w, row.h-4*s+ex*(whH+4*s), 14*s)}, solid(ink(10*math.Max(hv, ex)+4*ex)))
+			if b := rows[i]; ex > .01 {
+				c.fill([][]mPt{roundRect(b.x, b.y, b.w, b.h, 14*s)}, solid(ink(14*ex)))
 			}
 			u.textAt(c, row.x+12*s, row.cy(), d.label, 14, textC(), false)
 			vcol := muted()
@@ -1551,12 +1569,12 @@ func (a *appUI) cfgList(c *mCanvas, lr rect, oy float64, live bool) float64 {
 			a.cfgWheelDraw(c, d, wh, vals, wr, vis, live && open && ex > .9)
 			if u.rec && w.scrollTo == d.key && ex > .3 { // keep the open wheel in view
 				if sc := u.scroll["cfglist"]; sc != nil {
-					top := y - rowH - (lr.y + oy)
-					bot := top + rowH + whH + 8*s
+					at := y - rowH - top
+					bot := at + rowH + whH + 8*s
 					if bot > sc.target+lr.h {
 						u.scrollTo("cfglist", bot-lr.h)
-					} else if top < sc.target {
-						u.scrollTo("cfglist", top)
+					} else if at < sc.target {
+						u.scrollTo("cfglist", at)
 					}
 				}
 				if ex > .98 {
@@ -1569,8 +1587,16 @@ func (a *appUI) cfgList(c *mCanvas, lr rect, oy float64, live bool) float64 {
 			c.fill([][]mPt{{{x + 12*s, y - .5*s}, {x + wd - 12*s, y - .5*s}, {x + wd - 12*s, y}, {x + 12*s, y}}}, solid(ink(7*(1-2*ex))))
 		}
 	}
+	if u.rec {
+		if on < 0 && live {
+			on = u.rowAt("cfglist", len(rows), func(i int) rect { return rows[i] })
+		}
+		u.glide(&w.glow, "cfglist", len(rows), func(i int) rect { return rect{x, rows[i].y - top, wd, rowH - 4*s} }, on,
+			func(i int) (float64, rect) { b := rows[i]; return lits[i], rect{b.x, b.y - top, b.w, b.h} })
+		w.glowR = rect{x, top + w.glow.y, wd, rowH - 4*s}
+	}
 	y += 14 * s
-	return y - (lr.y + oy)
+	return y - top
 }
 
 // a wheel: the drum of values, the band in the middle, the value under it saved as it changes

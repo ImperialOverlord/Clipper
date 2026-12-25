@@ -449,6 +449,10 @@ func runWindow(u *UI, e *Engine) {
 		if u.ui.watch.display.visible && !u.ui.watch.paused && !menu {
 			// New video frames wake this loop. Avoid an additional DwmFlush after Present.
 			pMsgWaitForMultiple.Call(0, 0, 4, 0x04FF, 0x0004)
+		} else if menu { // (at the pace of the monitor it's on, whatever the window's own is)
+			if r, _, _ := pDwmFlush.Call(); r != 0 {
+				pMsgWaitForMultiple.Call(0, 0, 1, 0x04FF, 0x0004)
+			}
 		} else if u.busy || time.Since(u.lastInput) < 120*time.Millisecond { // (input wakes the loop at once anyway)
 			w.nextRefresh()
 		} else if u.ambient { // only the recording light breathes: ~60 frames a second, still on the refresh

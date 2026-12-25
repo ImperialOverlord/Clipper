@@ -114,7 +114,7 @@ var themes = map[string]*Theme{
 		primary: stops(0.0, "#fea204", 1.0, "#ff9003"), onAccent: hx("#222224"),
 		dwmDark: true, dwmCaption: 0x00867A6F, dwmBorder: 0x00049AFC, dwmText: 0x00F6ECE6, swatch: [3]mCol{hx("#40464f"), hx("#fc9a04"), hx("#222224")}},
 	"prism_glow": {name: "Prism Glow", blurb: "Soft pastel rainbow with white neon glow.", glass: false, dark: true,
-		base: hx("#2a2238"), text: hx("#f7f4ff"), mutedA: 160, brand: hx("#f2b8e6"), brandSoft: hx("#ffd3ef"), danger: hx("#ff8aa0"),
+		base: hx("#2a2238"), text: hx("#f7f4ff"), mutedA: 160, brand: hx("#f0a2dc"), brandSoft: hx("#ffd3ef"), danger: hx("#ff8aa0"),
 		green: hx("#a8f0c6"), amber: hx("#ffd59e"), lavender: hx("#c9a8ff"), rule: hx("#9fd8ff"),
 		ink: c8(255, 255, 255, 255), inkK: 0.9, sheenK: 0.25, shadow: c8(40, 20, 60, 255), shadowK: 0.55, surface: c8(255, 255, 255, 255), surfBase: -1, surfGain: 1, surfK: 2.1,
 		line:    c8(255, 255, 255, 40),
@@ -147,15 +147,15 @@ func init() {
 		t := themes[k]
 		t.dialog, t.switchOn, t.ripple, t.glowC = hx(dlg), on, rip, glow
 	}
-	set("liquid_blue", "#1b2038", c8(120, 218, 176, 230), c8(150, 230, 195, 255), c8(170, 240, 210, 255))
+	set("liquid_blue", "#1b2038", c8(111, 156, 255, 230), c8(150, 185, 255, 255), c8(170, 198, 255, 255))
 	set("minimal_light", "#f7f2fc", c8(124, 108, 242, 230), c8(139, 124, 246, 255), c8(139, 124, 246, 204))
 	set("minimal_dark", "#1f2250", c8(157, 140, 248, 230), c8(182, 166, 255, 255), c8(176, 160, 255, 255))
 	set("blush_glass", "#fbd3d3", c8(220, 102, 120, 230), c8(220, 102, 120, 255), c8(255, 255, 255, 255))
-	set("minimalist_red", "#160807", c8(149, 6, 2, 230), c8(232, 71, 59, 255), c8(232, 71, 59, 255))
+	set("minimalist_red", "#160807", c8(211, 58, 44, 230), c8(232, 71, 59, 255), c8(232, 71, 59, 255))
 	set("charcoal_orange", "#262628", c8(252, 154, 4, 230), c8(252, 154, 4, 255), c8(255, 176, 64, 255))
-	set("amoled_dark", "#0c0c0e", c8(142, 162, 255, 230), c8(142, 162, 255, 255), c8(170, 185, 255, 255))
+	set("amoled_dark", "#0c0c0e", c8(255, 255, 255, 230), c8(255, 255, 255, 255), c8(255, 255, 255, 255))
 	set("pure_white", "#ffffff", c8(47, 107, 255, 230), c8(47, 107, 255, 255), c8(47, 107, 255, 204))
-	set("prism_glow", "#54476a", c8(168, 240, 198, 230), c8(168, 240, 198, 255), c8(255, 255, 255, 255))
+	set("prism_glow", "#54476a", c8(240, 162, 220, 230), c8(240, 162, 220, 255), c8(255, 255, 255, 255))
 }
 
 // T is the active theme (UI thread only).
@@ -246,6 +246,14 @@ func lum(c mCol) float64 {
 func contrast(a, b mCol) float64 {
 	x, y := lum(a), lum(b)
 	return (math.Max(x, y) + .05) / (math.Min(x, y) + .05)
+}
+
+// accentOne: the accent as one colour (switches, sliders, highlights): the theme's own, never the middle of a gradient
+func accentOne() mCol {
+	if accCustom {
+		return accRaw
+	}
+	return T.brand
 }
 
 func accentAt(t float64) mCol { // the primary gradient (or the brand colour), or the custom accent

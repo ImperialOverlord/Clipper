@@ -118,7 +118,7 @@ type popup struct {
 	ct0, cop                          float64
 	fire                              int // the chosen item: the menu waits, fades, then acts
 	ft0                               float64
-	hov                               map[int]float64
+	glow                              rowGlow // the highlight, in rows
 	intro                             clickFx
 	click                             clickFx
 	clickRow                          int
@@ -1232,11 +1232,11 @@ func (u *UI) btn(c *mCanvas, id string, r rect, label string, style int, enabled
 			if !T.dark {
 				ta = .86 // on a light backdrop .55 washes out and white text loses its contrast
 			}
-			plain := withA(accentAt(.5), u.gv.fill) // the accent at the glass fill (white: clear glass)
+			plain := withA(accentOne(), u.gv.fill) // the accent at the glass fill (white: clear glass)
 			if !T.dark {
 				plain = withA(c8(255, 255, 255, 255), .34+u.gv.fill)
 			}
-			tint = withA(accentAt(.5), ta) // the filled glass: the accent itself (white: frosted white, dark text)
+			tint = withA(accentOne(), ta) // the filled glass: the accent itself (white: frosted white, dark text)
 			if style == stPrimary {
 				tint = plain // its accent (the theme's gradient) is laid over the glass below
 			}
@@ -1253,7 +1253,7 @@ func (u *UI) btn(c *mCanvas, id string, r rect, label string, style int, enabled
 				tcol = c8(255, 255, 255, 255)
 			}
 		default: // every other button is the plain glass button: the accent at the glass fill (white: clear)
-			tint = withA(accentAt(.5), u.gv.fill)
+			tint = withA(accentOne(), u.gv.fill)
 			if !T.dark {
 				tint = withA(c8(255, 255, 255, 255), .34+u.gv.fill)
 			}
@@ -1367,11 +1367,11 @@ func (u *UI) toggle(c *mCanvas, id string, r rect, label string, on, enabled boo
 	old := c.Alpha
 	c.Alpha = old * (.5 + .5*en)
 	tcl := clampF(pos, 0, 1)
-	onC := withA(accentAt(.5), math.Max(.85, T.switchOn.A)) // the switch: an accent track (white: a white track)
+	onC := withA(accentOne(), math.Max(.85, T.switchOn.A)) // the switch: an accent track (white: a white track)
 	col := mixC(ink(38), onC, tcl)
 	u.paintGlass(c, track.x, track.y, track.w, track.h, TH/2, col, .22, .10)
 	if live { // the ripple, inside the rounded track only
-		fx.paint(u, c, [][]mPt{roundRect(track.x, track.y, track.w, track.h, TH/2)}, track, mixC(accentAt(.5), c8(255, 255, 255, 255), .45))
+		fx.paint(u, c, [][]mPt{roundRect(track.x, track.y, track.w, track.h, TH/2)}, track, mixC(accentOne(), c8(255, 255, 255, 255), .45))
 	}
 	kw := d + 8*s*pr
 	kx := track.x + 3*s + pos*(TW-kw-6*s)
@@ -1485,7 +1485,7 @@ func (u *UI) floatTint() mCol {
 
 // openPopup shows a menu with the floating window transition.
 func (u *UI) openPopup(p *popup) {
-	p.t0, p.fire, p.hov, p.clickRow = u.t, -1, map[int]float64{}, -1
+	p.t0, p.fire, p.glow, p.clickRow = u.t, -1, rowGlow{}, -1
 	if p.speed <= 0 {
 		p.speed = 1
 	}
@@ -1695,27 +1695,20 @@ func (u *UI) drawPopup(c *mCanvas) {
 	rowR := func(i int) rect {
 		return rect{viewport.x, viewport.y + (float64(i)-p.scrollPos)*rowH, viewport.w, rowH}
 	}
-	// hover: each row eases toward the pointer (exp, 18/s)
-	if u.rec && u.animF["pop#hov"] != u.frameNo {
+	// the highlight glides to the row under the pointer; a pick holds it on its row
+	if u.rec && u.animF["pop#hov"] != u.frameNo && !p.closing {
 		u.animF["pop#hov"] = u.frameNo
-		a := 1 - math.Exp(-math.Min(.05, u.dt)*18)
-		for i := start; i < end; i++ {
-			tg := b2f(interactive && !u.pressed("pop:scroll") && viewport.has(px, py) && rowR(i).has(px, py))
-			v := p.hov[i] + (tg-p.hov[i])*a
-			if math.Abs(tg-v) < .004 {
-				v = tg
-			}
-			if v != tg {
-				u.busy = true
-			}
-			p.hov[i] = v
+		row, on := float64(p.fire), p.fire >= 0
+		if interactive && !u.pressed("pop:scroll") && viewport.has(px, py) {
+			row, on = clampF(math.Floor((py-viewport.y)/rowH+p.scrollPos), 0, float64(n-1)), true
+		}
+		if p.glow.step(row, on, math.Min(.05, u.dt), speedOf(u.set.Glass.Motion)) {
+			u.busy = true
 		}
 	}
 	m := 10 * s
 	hh := newH().f(p.scrollPos*rowH, float64(n), w, barHeat, x, y, h) // (not op, scale or lift: those are composed)
-	for i := start; i < end; i++ {
-		hh.f(p.hov[i] * 100)
-	}
+	hh.f(p.glow.y*rowH, p.glow.a*100)
 	p.intro.hash(u, hh)
 	p.click.hash(u, hh)
 	samplePad := glassReadPad(14*s*1.15*u.gv.lensK, u.gv.blur*s)
@@ -1816,11 +1809,8 @@ func (u *UI) drawPopup(c *mCanvas) {
 		copy(p.layer, p.surface)
 	}
 	lc.setClip(viewport.x, viewport.y, viewport.x+viewport.w, viewport.y+viewport.h)
-	for i := start; i < end; i++ {
-		if a := p.hov[i]; a > .004 {
-			rr := rowR(i)
-			lc.fill([][]mPt{roundRect(rr.x+4*s, rr.y, rr.w-8*s, rr.h, 10*s)}, solid(ink(34*a)))
-		}
+	if a := p.glow.a; a > .004 {
+		lc.fill([][]mPt{roundRect(viewport.x+4*s, viewport.y+(p.glow.y-p.scrollPos)*rowH, viewport.w-8*s, rowH, 10*s)}, solid(ink(34*a)))
 	}
 	lc.resetClip()
 	if len(p.intro.rs) > 0 {
@@ -2884,4 +2874,4 @@ func (u *UI) warmUp() {
 }
 
 // accFx: the colour of a menu's ripples - the accent, lightened a little so it glows (white stays white)
-func accFx() mCol { return mixC(accentAt(.5), c8(255, 255, 255, 255), .3) }
+func accFx() mCol { return mixC(accentOne(), c8(255, 255, 255, 255), .3) }

@@ -39,14 +39,14 @@ static void fields(Ar& a, BlurSettings& s) {
 static void fields(Ar& a, BlendCfg& c) {
     fields(a, c.blur);
     a.all(c.customBase, c.suffix, c.fps, c.autoBlur, c.dynamicBlur, c.noBlocks, c.camMode, c.dragLock, c.evenTiming, c.hudSharp, c.linLight, c.autoConfig, c.pathDebug, c.av1, c.tIn, c.tOut,
-          c.mute, c.levels, c.mono, c.safeDecode, c.careful);
+          c.mute, c.levels, c.mono, c.safeDecode, c.careful, c.smartQuality);
 }
-// what one blur leaves for the next: the clips' motion statistics (Auto config), the GPU check
+// what one blur leaves for the next: the clips' motion statistics (Auto config), the GPU check, which build of each big kernel was faster
 static void fields(Ar& a, ScanCache& s) {
     std::lock_guard<std::mutex> l(s.m); size_t n = a.len(s.q.size()); if (!a.out) s.q.assign(std::min<size_t>(n, 8), {});
     for (auto& e : s.q) a.all(e.key, e.stats.src, e.stats.W, e.stats.H, e.stats.nFrames, e.stats.pairs, e.stats.cursorSteps);
 }
-static void check(Ar& a) { a.all(g_gpuCheck.done, g_gpuCheck.db, g_gpuCheck.was, g_gpuCheck.plan, g_gpuCheck.hud); }
+static void check(Ar& a) { a.all(g_gpuCheck.done, g_gpuCheck.db, g_gpuCheck.was, g_gpuCheck.plan, g_gpuCheck.hud, g_gpuCheck.split, g_gpuCheck.wide); for (auto& r : g_kernelRace) a.all(r.pick); }
 struct View {
     HANDLE h = nullptr; uint8_t* p = nullptr;
     Shm* s() const { return (Shm*)p; }
@@ -78,6 +78,7 @@ static int workerMain(const std::wstring& name) {
     Ar a; a.out = false; a.b.assign((const char*)v.p + kJobAt, s->jobLen); std::wstring in, part; BlendCfg c; int fault = 0;
     a.all(in, part, fault); fields(a, c); fields(a, g_scanCache); check(a);
     if (a.bad) { copyW(s->err, 2048, L"internal: blur job"); s->state = 2; return 0; }
+    int pick[4]; for (int k = 0; k < 4; k++) pick[k] = g_kernelRace[k].pick;
     static std::atomic<bool> cancel{false}, end{false};
     g_blendNote = [s](const std::wstring& m) { copyW(s->note, 512, m); s->noteSeq++; };
     g_liveTap.wanted = [s] { return s->picWanted.load() != 0; };
@@ -87,8 +88,9 @@ static int workerMain(const std::wstring& name) {
     std::thread mirror([s] { while (!end) { if (s->cancel) cancel = true; if (s->stopEarly) g_blendStopEarly = true; g_liveTap.intervalMs = s->live.load(); s->beat = g_blendBeat.load(); Sleep(8); } });
     if (fault) g_blendFault = fault;                                    // (the test's: crash / hang after this many pictures)
     bool ok; std::wstring err; std::string info;
-    { BlendRun r; r.cancel = &cancel; const std::function<void(double, double)> pr = [s](double p, double sp) { s->prog = std::llround(p * 1e6); s->speed = std::llround(sp * 1e6); s->progSeq++; };
-      ok = g_work ? g_work(r, in, part, c, pr) : r.run(in, part, c, pr); err = r.err; info = r.info; }
+    { BlendRun& r = *new BlendRun(); r.cancel = &cancel; const std::function<void(double, double)> pr = [s](double p, double sp) { s->prog = std::llround(p * 1e6); s->speed = std::llround(sp * 1e6); s->progSeq++; };
+      ok = g_work ? g_work(r, in, part, c, pr) : r.run(in, part, c, pr); err = r.err; info = r.info; }   // (never deleted: the result is noted first, and the process ends without the drivers' clean-up)
+    if (c.careful) for (int k = 0; k < 4; k++) g_kernelRace[k].pick = pick[k];   // (held to the plain builds then: not a result)
     Ar o; o.all(info); fields(o, g_scanCache); check(o);
     if (o.b.size() <= kBlob && v.put(kOutAt, o.b.data(), o.b.size())) s->outLen = (uint32_t)o.b.size();
     copyW(s->err, 2048, err); s->state = ok ? 1 : 2; end = true; mirror.join();
@@ -127,7 +129,7 @@ static int once(const std::wstring& in, const std::wstring& part, BlendCfg& c, i
         relay(); const ULONGLONG now = GetTickCount64();
         if (s->beat != beat) { beat = s->beat; beatAt = now; }
         if (cancel) { if (!cancelAt) cancelAt = now; if (now - cancelAt > 8000) TerminateProcess(pi.hProcess, 1); }
-        else if (beat && now - beatAt > g_hangMs) { hung = true; TerminateProcess(pi.hProcess, 1); }   // (stuck in a driver call: no picture decoded or blended all that time)
+        else if (now - beatAt > (beat ? g_hangMs : 3 * g_hangMs)) { hung = true; TerminateProcess(pi.hProcess, 1); }   // (stuck in a driver call: no picture decoded or blended all that time. Before the first one the driver may be compiling the kernels: longer)
     }
     relay(); DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hProcess); if (job) CloseHandle(job);
     s->err[2047] = 0; s->crash[255] = 0;
@@ -143,25 +145,33 @@ static void dropPart(const std::wstring& p) { for (int i = 0; i < 40 && !DeleteF
 static int g_known = 0, g_again = 0;                                    // BlendCfg::careful to start with (two blurs in a row needed it), for as long as Clipper runs
 static bool run(const std::wstring& in, const std::wstring& part, const BlendCfg& c0, std::atomic<bool>& cancel, std::function<void(double, double)> progress, std::wstring& err, std::string* info) {
     std::string in2; std::wstring why; int tries = 0, win = 0;           // win: Windows' decoder 1 wanted, -1 doesn't take this clip
+    bool stopped = false;                                                // the driver stopped a try (not: it said no to the clip, or had no memory for it)
     for (int care = g_known;; tries++) {
         BlendCfg c = c0; c.preview = nullptr; c.careful = care; c.safeDecode = win >= 0 && (win || care >= 2); err.clear(); in2.clear(); why.clear();
         const int r = once(in, part, c, g_testFault && tries < g_testFaults ? g_testFault : 0, cancel, progress, err, in2, why);
         if (r == NOSTART) {                                             // (a security program that won't let it start: here, as a last resort)
             fprintf(stderr, "blur: its own process didn't start (%lu)\n", GetLastError()); BlendRun b; b.cancel = &cancel; const bool ok = b.run(in, part, c, progress); err = b.err; if (info) *info = b.info; return ok; }
-        if (r == DONE) { if (!tries) g_again = 0; else if (++g_again > 1) g_known = care; if (info) *info = in2 + (tries ? ", done again after the graphics driver stopped" : ""); return true; }
+        if (r == DONE) { if (!stopped) g_again = 0; else if (++g_again > 1) g_known = care;
+            if (info) *info = in2 + (stopped ? "\nRetries: done again after the graphics driver stopped" : tries ? win > 0 ? "\nRetries: done again with Windows' decoder" : "\nRetries: done again" : ""); return true; }
         dropPart(part);
         if (cancel || err == L"cancelled") { err = L"cancelled"; return false; }
+        const bool dead = r == DIED || !why.empty(); auto say = [](const wchar_t* t) { if (g_blendNote) g_blendNote(t); };
+        if (!dead && (err.find(L"GPU memory") != err.npos || err.find(L"ut of memory") != err.npos)) {   // (NVIDIA's decoder keeps its pictures there too: once more without it)
+            fprintf(stderr, "blur: %ls, try %d\n", err.c_str(), tries + 1); fflush(stderr);
+            if (!win && tries < 2) { win = 1; say(L"Not enough graphics memory. Trying again with Windows' decoder..."); continue; }
+            err = L"Not enough free graphics memory for this clip. Close the game or whatever else is using the graphics card, then blur it again"; return false; }
         const bool dec = why.find(L"nvcuvid") != why.npos || err.find(L"NVDEC") != err.npos || err == L"Decode error.";
-        if (r == DIED || !why.empty()) { fprintf(stderr, "blur: the graphics driver stopped it (%ls), try %d%s%s\n", why.c_str(), tries + 1, care ? care > 1 ? ", plainest kernels" : ", one kernel at a time" : "", c.safeDecode ? ", Windows' decoder" : ""); fflush(stderr); }
+        fprintf(stderr, dead ? "blur: the graphics driver stopped it (%ls), try %d%s%s\n" : "blur: %ls, try %d%s%s\n", dead ? why.c_str() : err.c_str(), tries + 1, care ? care > 1 ? ", plainest kernels" : ", one kernel at a time" : "", c.safeDecode ? ", Windows' decoder" : ""); fflush(stderr);
         if (r == DIED && g_blendStopEarly) { err = L"the graphics driver stopped while finishing the shortened clip"; return false; }
-        if (r == FAILED && !dec && why.empty() && err.find(L"GPU error") == err.npos && err.find(L"NVENC") == err.npos) {   // it said what's wrong: that's the answer -
+        if (!dead && !dec && err.find(L"GPU error") == err.npos && err.find(L"NVENC") == err.npos) {   // it said what's wrong: that's the answer -
             if (tries && c.safeDecode && win >= 0) { win = -1; continue; }   // but Windows' decoder not taking the clip: with NVIDIA's again
             return false;
         }
-        if (tries >= 2 || (tries && care >= 2)) { if (r == DIED) err = L"the graphics driver stopped this blur " + std::to_wstring(tries + 1) + L" times (" + why + L"). Restart the PC or update the NVIDIA driver, then blur it again"; return false; }
-        if (dec && !win) win = 1;
-        care = std::min(2, care + 1);
-        if (g_blendNote) g_blendNote(L"The graphics driver stopped. Doing this clip again in a safer way...");
+        if (tries >= 2 || (tries && care >= 2)) { if (dead) err = L"the graphics driver stopped this blur " + std::to_wstring(tries + 1) + L" times (" + why + L"). Restart the PC or update the NVIDIA driver, then blur it again"; return false; }
+        const bool other = dec && !win; if (other) win = 1;
+        if (dead) { stopped = true; care = std::min(2, care + 1); say(L"The graphics driver stopped. Doing this clip again in a safer way..."); }
+        else if (other) { say(L"The graphics card doesn't decode this clip. Trying again with Windows' decoder..."); continue; }   // (HEVC on a GTX 970 / 980: they only encode it)
+        else say(L"Trying again...");
         for (int i = 0; i < 20 && !cancel; i++) Sleep(50);              // (a driver that was reset needs a moment)
     }
 }

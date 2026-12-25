@@ -1,4 +1,4 @@
-# Clipper 1.5
+# Clipper 1.6
 
 Clipper records your Windows desktop or a single game, keeps a replay buffer for instant clips, and lets you trim, blend
 (motion blur), export and share videos. It runs without an installer: one executable holds the Go interface and the C++
@@ -156,7 +156,7 @@ of its file at once.
 - Under that are play, mute, the master volume, the playback speeds, set start, set end, clear trim and the blur preview.
 
 **The column (right):**
-- **Blur:** the config (1-3), Edit config, Auto config, Smart Blur. (Drag lock, blend as light and the pixel debug view are in the
+- **Blur:** the config (1-3), Edit config, Auto config, Smart Blur and, under it, Smart Blur Quality. (Drag lock, blend as light and the pixel debug view are in the
   config: `drag lock: true`, `blend as light: false` and `pixel debug view: false` under `- clipper`.) The sharp HUD is always on.
 - **Audio tracks** (with a clip open): drag each slider to change its volume for blur, export and sequences. 0% removes the track, 100% keeps the original level and 200% doubles it. Use **Mono** beside a slider to send that track to both ears in the export. Tracks that cannot be decoded have only off and original levels.
 - **Export:** the output filename, size (with a Custom size slider), file type, 4K, copy when done and auto-create link. The
@@ -419,7 +419,7 @@ is required.
 Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configured like Blur:
 - **Configs:** three Blur-format configs, `blur-config.cfg`, `blur-config-2.cfg` and `blur-config-3.cfg` in
   `%APPDATA%\Clipper`. *Edit config* opens the config window over the app:
-  - Every setting is a row. A row opens a wheel of every value it takes; it scrolls endlessly (it wraps round), a
+  - Every setting is a row, and one highlight glides to the row under the pointer. A row opens a wheel of every value it takes; it scrolls endlessly (it wraps round), a
     mouse-wheel notch moves one value, a drag flings it and it settles on a value. Up / Down move the open wheel.
   - Every change is written to the file at once (it stays in Blur's format, so Blur can read it, and edits made in
     another editor show up in the window). *Open file* opens it in Notepad. The 1 / 2 / 3 switch picks the config.
@@ -453,6 +453,17 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
 - **Smart Blur** uses motion estimates from neighbouring frames to tell camera movement, moving objects and stationary
   interface apart. In a fast moment it can't follow, it smooths the motion field to avoid visible block edges; a fast moment
   it follows well keeps every edge. With Smart Blur on and Auto config off, a config with interpolation off still blends continuously.
+  - **Smart Blur Quality** (it slides out while Smart Blur is on)**:** three stops, **Fast**, **Middle** and **Perfect** (the default). They set how much work goes into each
+    frame: how finely motion is searched and cleaned up, how closely streaks are sampled, how carefully edges and the HUD are
+    told apart. Fast is the quickest and a little softer, Middle is halfway. The blur's strength is the same at every stop. Drag
+    it, click a stop, or press Tab and use the arrow keys, Home and End. It applies to the next clip that's blurred and is kept
+    apart from the three blur configs.
+  - **Your mouse:** clips recorded by Clipper carry the mouse's movement. Where the view turns with the mouse, the turn's
+    direction and speed come from it, corrected on the picture. How far a count of the mouse turns the view is learnt from the clip,
+    and again when it changes (another sensitivity, aiming). Everything that doesn't move with the mouse keeps the motion found in the picture: other
+    players, projectiles, your weapon, the HUD, a still scene under a moving cursor. Without mouse data, or with data that doesn't
+    match, the picture alone decides.
+  - **Turns that speed up or slow down** between two frames are blurred with that change, not at one even speed.
   - **High frame rates** (240, 360, 480 fps and up): between two frames most of the picture moves as one, by a few pixels.
     Those parts are found once per pair of frames and drawn straight away, and the work goes to where things move differently.
     Each output frame reads only the recorded frames its own time covers.
@@ -474,7 +485,8 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
   behind it moves: health, ammo, abilities, score, kill feed, minimap, crosshair and scope lines, text and icons, also thin,
   see-through and glowing ones.
   - The scene behind it is blurred as if the HUD weren't there, and the HUD goes on top as recorded, so there's no halo round it
-    and no smear out of it. A counter or an icon that changes shows its real states instead of a mix.
+    and no smear out of it. A see-through panel (minimap, scoreboard, chat box) keeps its colour while the scene behind it blurs:
+    how much shows through is measured on the picture as it passes behind the panel, and the panel's rim is drawn the same way. A counter or an icon that changes shows its real states instead of a mix.
   - It takes a moving view to tell a HUD from the scene. While nothing moves there's no blur to keep it out of either.
     Something in the scene that keeps its place on screen, like a weapon held steady, stays sharp too. Fast turns at low
     frame rates are the hardest case: check with **Preview blur** before rendering a long video.
@@ -484,9 +496,11 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
   unfinished file is deleted and the clip starts again by itself in a safer way, three tries at most; after that it stops and says why.
   A blur cut off by Clipper itself closing unexpectedly starts again the next time Clipper opens.
 - **First blur:** the GPU code for GTX 10 to RTX 50 cards comes ready-made, so a blur starts at once. On any other NVIDIA GPU
-  the driver compiles it once, in the background a few seconds after Clipper starts. The first blur after Clipper starts also
+  from the GTX 900 series on, or with a driver too old for the ready-made code, the driver compiles it once, in the background a few seconds after Clipper starts. The first blur after Clipper starts also
   tries two builds of its heaviest steps and keeps the ones your GPU runs faster, and checks the GPU's picture against the
-  same small scene worked out on the CPU. The result, and the time of each step on the GPU, are in the blurred clip's comment.
+  same small scene worked out on the CPU. The result is in the blurred clip's comment.
+- **The clip's comment** (Explorer: Properties → Details → Comments) starts with what matters: the mode, the frame rates and the
+  time it took (`0.15x real time`). Under a line, *Details* lists every setting Clipper chose, the GPU, the path the blur took, what it fell back to and why, and the time of each step.
 - **Output:** next to the original, e.g. `Overwatch 2_... (blur).mkv` or `(blur, trimmed).mkv`, or in the folder chosen for blurred videos.
 - **On AMD and Intel GPUs** blurring is currently not supported: files from the watch folder or the Explorer menu aren't blended.
 - **Delete original after export:** the original is moved to the Recycle Bin only after the output is checked: it opens,
@@ -692,8 +706,9 @@ picker are floating glass: frosted all through, bent only at the rim.
   ripple spreads across the track from where you pressed, and the knob glows.
 - **Buttons:** a press squishes the button and sends a ripple from the pointer; a glow fades out round it.
 - **Dropdowns and the right-click menu:** liquid glass like the buttons, frosted with the floating-glass
-  blur and tinted by the accent. They fade in sliding 8 px down, with a ripple from the pointer. Rows light up
-  under the pointer, and a picked row ripples before the menu fades and acts. Clicking away fades it out upwards.
+  blur and tinted by the accent. They fade in sliding 8 px down, with a ripple from the pointer. One highlight glides to
+  the row under the pointer, setting off in the same frame and at your screen's own refresh rate (in the tray icon's
+  menu, the config window's settings and the clips queue too), and a picked row ripples before the menu fades and acts. Clicking away fades it out upwards.
 - **The page dock:** each page has an icon and a label, Settings a gear after a divider. The pill
   slides to the open page, its leading edge first (250 ms) and the trailing one after (60 ms later, 330 ms), thinning a
   little while it's stretched; labels turn white exactly where it covers them. Hovering lifts and tints a label,
@@ -728,6 +743,7 @@ picker are floating glass: frosted all through, bent only at the rim.
 | The app's settings (theme, glass, window, live view) | `%APPDATA%\Clipper\app.json` |
 | Game profiles, folder history and blur destination | `%APPDATA%\Clipper\library-settings.json` |
 | Backup of the app's settings | `%APPDATA%\Clipper\app.json.bak` |
+| Second copy of all settings and blur configs, and the one before it | `%APPDATA%\Clipper Settings\current`, `previous` |
 | Overlay layouts and saved overlay images | `%APPDATA%\Clipper\scenes48` |
 | Logs (each saved clip, where it went and why, and what each captured frame cost with and without the preview, are in `engine.log`; what came before its last 4 MB in `engine.old.log`) | `%APPDATA%\Clipper\app.log`, `engine.log`, `engine.old.log` |
 | The unpacked engine | `%LOCALAPPDATA%\Clipper\engine\ClipperEngine-<version>.exe` (older versions are removed) |
@@ -736,6 +752,11 @@ picker are floating glass: frosted all through, bent only at the rim.
 | Library timeline thumbnails | `%LOCALAPPDATA%\Clipper\strips` |
 | Clips being finished | a hidden `.clipper-tmp` folder in the save folder (leftovers older than 30 minutes are cleared) |
 | Track WAVs for Resolve | `%TEMP%\Clipper\Audio tracks` |
+
+**Going back to an older Clipper** and returning keeps your settings. An older version drops the settings it doesn't know when it
+saves, so Clipper keeps a second copy of everything in a folder of its own, and at the start puts back what an older version left out or
+reset: settings, custom games with their names and colours, and the three blur configs. What you change or remove in this version stays that way.
+The file it replaces goes to `Clipper Settings\replaced`. Settings that only a newer version knows are left in the files.
 
 ## Interrupted saves
 
@@ -809,8 +830,8 @@ compares them with an earlier result; `sequence_mix.cpp` covers sequences; `blur
 (Windows) crashes, hangs and cancels a blur's process on purpose; `fidelity_check.cpp`
 covers banding and 4:4:4 colour, `sound_check.cpp` and `mix_check.cpp` the audio path, `mux_check.cpp` and `open_check.cpp`
 clip files, `ringtest.cpp` the replay buffer, `keepbuf.cpp` (Windows) kills and crashes an engine and checks that the next one has its
-buffer back byte for byte, `recording_recovery.cpp` (Windows) recovery limits, `artifacts.cpp` seams, borders, thin things and the
-HUD at every kind of frame rate ratio, `pointer.cpp` the pointer in recordings, through joins, cuts and other frame rates, `overlay_edge.cpp` and `hook_ring.cpp` (Windows) overlays and the game hook.
+buffer back byte for byte, `recording_recovery.cpp` (Windows) recovery limits, `artifacts.cpp` seams, borders, thin things, see-through panels and the
+HUD at every kind of frame rate ratio, `fps_matrix.cpp` sharpness and time for any input and output rate, `nvidia_paths.md` which GPU takes which path and NVIDIA's pages that say so, `lowmem.cpp` a blur running out of memory at any point, `mouse_menu.cpp` the mouse over a still menu, `pointer.cpp` the pointer in recordings, through joins, cuts and other frame rates, `overlay_edge.cpp` and `hook_ring.cpp` (Windows) overlays and the game hook.
 
 **App** (`app/`, Go 1.24+, with an amd64 assembly fast path):
 ```

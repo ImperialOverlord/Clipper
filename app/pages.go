@@ -15,6 +15,7 @@ import (
 )
 
 type appUI struct {
+	qual                       qualityCtl
 	masterDirty                bool   // the master volume was moved: saved when the slider is let go
 	lastScreen                 *Frame // 1.48: the screen view's last picture - held through a capture restart (a game switch)
 	lastScreenAt               time.Time
@@ -65,6 +66,7 @@ type appUI struct {
 	lastLiveMs    int
 	libSel        map[int]bool
 	libMq, clipMq marquee
+	clipGlow      listGlow // the highlight on the queue's row under the pointer
 	askLive       bool
 	drag          trackDrag
 	hellos        int
@@ -118,7 +120,7 @@ const noBlurTip = "This feature is not supported with your GPU."
 // noBlur: a control that only blurs, on a PC whose GPU can't
 func (a *appUI) noBlur(id int) bool {
 	switch id {
-	case IDE_BLUR, IDE_QUEUE, IDE_PREVIEW, IDC_CFGSEL, IDC_AUTOCFG, IDC_AUTO, IDC_WATCH, IDC_WATCHDIR, IDC_WATCHBR:
+	case IDE_BLUR, IDE_QUEUE, IDE_PREVIEW, IDC_CFGSEL, IDC_AUTOCFG, IDC_AUTO, IDC_SBQUAL, IDC_WATCH, IDC_WATCHDIR, IDC_WATCHBR:
 		return a.u.blurOff()
 	case IDC_BLEND: // (while something runs it's the Cancel button, for a plain export too)
 		c, _ := a.u.eng.st.Ctl(id)
@@ -483,7 +485,7 @@ var stateCols = func(st int) mCol {
 	case 0:
 		return T.amber
 	case 1:
-		return accentAt(.5)
+		return accentOne()
 	case 2:
 		return T.green
 	case 3:
@@ -571,6 +573,23 @@ func (a *appUI) clipList(c *mCanvas, r rect, q QState, ed EdState) {
 			return q.Items[i].ID, rect{listR.x, listR.y + oy + float64(i)*rowH, listR.w - 8*s, rowH - 4*s}
 		}
 		a.clipMq.selectItems(u, "clips", "q:", "qsel", listR, oy, sel, len(q.Items), row)
+		if n := len(q.Items); u.rec { // the highlight glides to the row under the pointer
+			at := func(i int) rect { return rect{listR.x, float64(i) * rowH, listR.w - 8*s, rowH - 4*s} }
+			on := u.rowAt("clips", n, func(i int) rect { _, r := row(i); return r })
+			for i, it := range q.Items {
+				if u.hovered("q:" + itoa(it.ID)) {
+					on = i
+				}
+			}
+			u.glide(&a.clipGlow, "clips", n, at, on, func(i int) (float64, rect) { return u.anim["q:"+itoa(q.Items[i].ID)+"#s"], at(i) })
+		}
+		if g := &a.clipGlow; g.alpha > .004 {
+			gr := rect{listR.x, listR.y + oy + g.y, listR.w - 8*s, rowH - 4*s}
+			u.mark("clips:glow", gr, newH().f(g.alpha).h)
+			if !c.NoDraw {
+				c.fill([][]mPt{roundRect(gr.x, gr.y, gr.w, gr.h, 14*s)}, solid(ink(14*g.alpha)))
+			}
+		}
 		for i, it := range q.Items {
 			_, rr := row(i)
 			if rr.y+rr.h < listR.y-rowH || rr.y > listR.y+listR.h+rowH {
@@ -599,7 +618,6 @@ func (a *appUI) clipRow(c *mCanvas, r rect, it QItem, sel bool, q QState) {
 	s := u.s
 	id := "q:" + itoa(it.ID)
 	u.piece(c, r)
-	hv := u.ease(id+"#h", b2f(u.hovered(id)), 18)
 	sk := u.ease(id+"#s", b2f(sel), 16)
 	name := stem(it.Path)
 	sub := it.Note
@@ -610,7 +628,7 @@ func (a *appUI) clipRow(c *mCanvas, r rect, it QItem, sel bool, q QState) {
 		sub = map[int]string{0: "Waiting in the queue", 1: "Working...", 2: "Done", 3: "Failed", 4: "Cancelled", 5: ""}[it.St]
 	}
 	px, bar := a.smoothProg(id, it.Prog, it.St == 1)
-	u.mark(id, r, newH().s(name, sub).f(hv, sk, float64(it.St), px, b2f(bar), r.w, b2f(bar)*u.t).h)
+	u.mark(id, r, newH().s(name, sub).f(sk, float64(it.St), px, b2f(bar), r.w, b2f(bar)*u.t).h)
 	u.addHit(id, r, true, "")
 	if u.clicked == id || u.dbl == id {
 		ids := []string{itoa(it.ID)}
@@ -637,8 +655,8 @@ func (a *appUI) clipRow(c *mCanvas, r rect, it QItem, sel bool, q QState) {
 	if c.NoDraw {
 		return
 	}
-	if sk > 0.01 || hv > 0.01 {
-		c.fill([][]mPt{roundRect(r.x, r.y, r.w, r.h, 14*s)}, solid(mixC(ink(14*hv), withA(u.accent, .22), sk)))
+	if sk > .01 {
+		c.fill([][]mPt{roundRect(r.x, r.y, r.w, r.h, 14*s)}, solid(withA(u.accent, .22*sk)))
 	}
 	col := stateCols(it.St)
 	c.fill([][]mPt{roundRect(r.x+8*s, r.y+12*s, 4*s, r.h-24*s, 2*s)}, solid(col))
@@ -1446,7 +1464,7 @@ func (a *appUI) inspector(c *mCanvas, r rect, ed EdState, q QState) {
 			a.cToggle(c, id, rect{x, y, w, 32 * s}, "")
 			y += 36 * s
 		}
-		y += 8 * s
+		y += a.qualityFold(c, x, y, w)
 		if ed.A == 1 && len(ed.Tr) > 0 {
 			y += a.section(c, "audio", x, y, w, "Audio tracks")
 			for i, t := range ed.Tr {
@@ -2411,7 +2429,7 @@ func (a *appUI) themeCard(c *mCanvas, r rect, t *Theme) {
 		c.text(u.fontR, 11.5*s, r.x+16*s, r.y+r.h-16*s, fitText(u.fontR, 11.5*s, t.blurb, r.w-32*s), withA(t.text, t.mutedA/255))
 	})
 	if on || hv > .01 {
-		c.outline(roundRect(r.x+1, r.y+1, r.w-2, r.h-2, 16*s), true, (1.5+1.5*b2f(on))*s, false, solid(withA(T.brand, math.Max(b2f(on), hv*.6))))
+		c.outline(roundRect(r.x+1, r.y+1, r.w-2, r.h-2, 16*s), true, (1.5+1.5*b2f(on))*s, false, solid(withA(u.accent, math.Max(b2f(on), hv*.6))))
 	}
 }
 
@@ -2791,6 +2809,9 @@ func (a *appUI) recordingMatches(c *mCanvas, r rect) float64 {
 // ================================================================== keys
 func (a *appUI) key(e event) {
 	u := a.u
+	if u.page == pageClips && !u.onHome() && a.qualityKey(e) {
+		return
+	}
 	if u.page == pageLibrary && !a.watch.clips && a.watchKey(e) {
 		return
 	}

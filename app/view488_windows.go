@@ -12,7 +12,7 @@ import (
 // watchWheel: the wheel over the open video (true: used)
 func (a *appUI) watchWheel(e event) bool {
 	v, u := &a.watch, a.u
-	if v.path == "" || u.page != pageLibrary && !v.clips || v.view.w <= 0 || !v.view.has(e.x, e.y) {
+	if v.path == "" || u.page != pageLibrary && !v.clips || v.view.w <= 0 || !v.view.has(e.x, e.y) || a.cfgOpen() || u.dialog != nil {
 		return false
 	}
 	v.zoom.wheel(e.d, (e.x-v.view.x)/v.view.w, (e.y-v.view.y)/v.view.h)

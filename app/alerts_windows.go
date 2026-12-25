@@ -206,7 +206,7 @@ func (a *saveAlerts) start(u *UI) {
 func renderAlertGlass(u *UI, t *trayMenu, dst []byte) {
 	g := u.set.Glass
 	shot := paintBackdrop(t.w, t.h, g.Grain, g.Dim, hx(g.Tint), g.TintAmt, nil, loadWall(g.Wallpaper), g.Blur*u.s)
-	drawTrayMenu(u, shot, dst, t.w, t.h, float64(t.m), nil, nil, &t.intro, &t.click, -1, nil)
+	drawTrayMenu(u, shot, dst, t.w, t.h, float64(t.m), nil, rowGlow{}, nil, &t.intro, &t.click, -1, nil)
 	alpha := uint32(256 * clampF(.73+.18*g.Glass+.12*g.Clarity, .58, .97))
 	for i, v := range dst {
 		dst[i] = byte(uint32(v) * alpha >> 8)

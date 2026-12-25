@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sync"
 	"syscall"
@@ -16,6 +17,7 @@ import (
 )
 
 type Settings struct {
+	SavedBy       string `json:"savedBy,omitempty"` // the version that wrote the file (keep.go: an older one drops this)
 	SequenceQueue bool
 	PastFolders   []string `json:"pastFolders,omitempty"` // other folders with clips: scanned for All clips, never shown as folders
 	NamesMoved    bool     `json:"namesMoved,omitempty"`  // the one-time clean-up of renamed game folders has run (gamerename.go)
@@ -177,11 +179,13 @@ type libraryPreferences struct {
 	BlurDir     string
 	BlurEnabled bool
 	NamesMoved  bool `json:",omitempty"`
+	SavedBy     string
 }
 
 func libraryPath(p string) string { return filepath.Join(filepath.Dir(p), "library-settings.json") }
 
 func writeSettings(p string, s Settings) error {
+	s.SavedBy = appVersion
 	b, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
@@ -193,6 +197,7 @@ func writeSettings(p string, s Settings) error {
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	b = withUnknown(b, old, reflect.TypeOf(s))
 	if len(old) > 0 && !bytes.Equal(old, b) {
 		if _, e := os.Stat(p + ".pre-1.48.2"); os.IsNotExist(e) {
 			if e = publishSettings(p+".pre-1.48.2", old); e != nil {
@@ -207,7 +212,7 @@ func writeSettings(p string, s Settings) error {
 	}
 	// A previous executable may rewrite app.json without these fields.
 	lp := libraryPath(p)
-	prefs, err := json.MarshalIndent(libraryPreferences{1, s.Profiles, s.PastFolders, s.SortGames, s.BlurDir, s.BlurEnabled, s.NamesMoved}, "", "  ")
+	prefs, err := json.MarshalIndent(libraryPreferences{1, s.Profiles, s.PastFolders, s.SortGames, s.BlurDir, s.BlurEnabled, s.NamesMoved, appVersion}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -215,6 +220,8 @@ func writeSettings(p string, s Settings) error {
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	prefs = withUnknown(prefs, prior, reflect.TypeOf(libraryPreferences{}))
+	defer keepSoon()
 	if !bytes.Equal(prior, prefs) {
 		if err = publishSettings(lp, prefs); err != nil {
 			return err

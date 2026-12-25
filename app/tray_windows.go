@@ -99,7 +99,8 @@ type trayMenu struct {
 	fire, clickRow int
 	ft0            float64
 	hot            int
-	hov            []float64
+	glow           rowGlow
+	base           []byte // the menu without its highlight and labels
 	intro, click   clickFx
 	started        bool
 	last           time.Time
@@ -132,7 +133,7 @@ func trayMenuProc(hwnd, msg, wp, lp uintptr) uintptr {
 			pTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tme)))
 			tm.tracking = true
 		}
-		tm.hot = tm.rowAt(x, y)
+		tm.hot = tm.rowNear(x, y)
 		return 0
 	case 0x02A3: // WM_MOUSELEAVE
 		tm.tracking = false
@@ -222,6 +223,21 @@ func (tm *trayMenu) rowAt(x, y float64) int {
 	return -1
 }
 
+// rowNear: the row the highlight goes to: between two of them (at a line) the nearer one, so it doesn't blink on the way
+func (tm *trayMenu) rowNear(x, y float64) int {
+	n := len(tm.items)
+	if a, b := tm.rowRect(0), tm.rowRect(n-1); x < a.x || x >= a.x+a.w || y < a.y || y >= b.y+b.h {
+		return -1
+	}
+	best, d := -1, 1e9
+	for i := range tm.items {
+		if v := math.Abs(tm.rowRect(i).cy() - y); v < d {
+			best, d = i, v
+		}
+	}
+	return best
+}
+
 // openTrayMenu: at the pointer (above it, the way the tray's menus open), the desktop under it caught first
 func openTrayMenu(owner uintptr) {
 	w := theWin
@@ -255,7 +271,7 @@ func openTrayMenu(owner uintptr) {
 	var cur [2]int32
 	pGetCursorPos.Call(uintptr(unsafe.Pointer(&cur)))
 	s := scaleAt488(cur[0], cur[1])
-	tm := &trayMenu{s: s, items: items, fire: -1, clickRow: -1, hot: -1, hov: make([]float64, len(items)), last: time.Now()}
+	tm := &trayMenu{s: s, items: items, fire: -1, clickRow: -1, hot: -1, last: time.Now()}
 	defer func(old float64) { u.s = old }(u.s)
 	u.s = s // (text measured at the menu's own scale)
 	tm.intro.dur, tm.click.dur = 1.1, .95
@@ -350,14 +366,12 @@ func trayTick() bool {
 	tm.last = now
 	tm.t += dt
 	k := tm.k()
-	a := 1 - math.Exp(-dt*18)
-	for i := range tm.hov {
-		tg := b2f(tm.hot == i && tm.items[i].on && !tm.closing && tm.fire < 0)
-		v := tm.hov[i] + (tg-tm.hov[i])*a
-		if math.Abs(tg-v) < .004 {
-			v = tg
+	if !tm.closing { // (a pick holds it on its row)
+		row := tm.hot
+		if tm.fire >= 0 {
+			row = tm.fire
 		}
-		tm.hov[i] = v
+		tm.glow.step(tm.rowRect(max(row, 0)).y, row >= 0, dt, speedOf(theWin.ui.set.Glass.Motion))
 	}
 	if tm.closing {
 		dur := math.Max(.07, .22*math.Max(tm.cop, .25)) * k
@@ -403,9 +417,7 @@ func (tm *trayMenu) render() {
 	u.t = tm.t
 	defer func() { u.t = ut }()
 	h := newH().f(math.Round(op*255), math.Round(dy*4))
-	for _, v := range tm.hov {
-		h.f(math.Round(v * 100))
-	}
+	h.f(tm.glow.y, math.Round(tm.glow.a*100))
 	tm.intro.hash(u, h)
 	tm.click.hash(u, h)
 	live := tm.intro.live(u) || tm.click.live(u)
@@ -423,7 +435,7 @@ func (tm *trayMenu) render() {
 		tm.intro.trigger(clampF(float64(int(pt[0])-tm.x), x, x+w), clampF(float64(int(pt[1])-tm.y), y, y+hh), tm.t)
 	}
 	clear(tm.bits)
-	drawTrayMenu(u, tm.shot, tm.bits, W, H, float64(tm.m), tm.items, tm.hov, &tm.intro, &tm.click, tm.clickRow, tm.rowRect)
+	drawTrayMenu(u, tm.shot, tm.bits, W, H, float64(tm.m), tm.items, tm.glow, &tm.base, &tm.intro, &tm.click, tm.clickRow, tm.rowRect)
 	// on the screen, faded and lifted as it opens and closes
 	sdc, _, _ := pGetDC.Call(0)
 	pos := [2]int32{int32(tm.x), int32(tm.y + int(math.Round(dy)))}
@@ -529,6 +541,7 @@ func exitAll48(u *UI) {
 	case <-time.After(1500 * time.Millisecond):
 	}
 	killHelpers48()
+	keepNow()
 	os.Exit(0)
 }
 

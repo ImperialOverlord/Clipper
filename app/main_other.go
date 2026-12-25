@@ -92,12 +92,11 @@ func main() {
 		intro.dur, click.dur = 1.1, .95
 		u.t = 0
 		intro.trigger(bd+30, float64(H)-bd-20, 0)
-		hov := []float64{0, 0, 1, 0, 0}
 		for i, t := range []float64{.2, 1.5} {
 			u.t = t
 			bits := make([]byte, W*H*4)
 			t0 := time.Now()
-			drawTrayMenu(u, shot, bits, W, H, bd, items, hov, &intro, &click, -1, rowRect)
+			drawTrayMenu(u, shot, bits, W, H, bd, items, rowGlow{y: rowRect(2).y, a: 1}, nil, &intro, &click, -1, rowRect)
 			fmt.Println("tray frame", time.Since(t0))
 			out := make([]byte, W*H*4)
 			for p := 0; p < W*H*4; p += 4 {
@@ -638,6 +637,7 @@ func sample(e *Engine) {
 	ctl(IDC_CLIP, "b", "Save clip now")
 	ctl(IDC_CFGSEL, "c", "", "s", 0, "o", []string{"Config 1: 180 fps, 50% shutter", "Config 2", "Config 3"})
 	ctl(IDC_AUTO, "k", "Smart Blur (best quality, slow)", "k", 0)
+	ctl(IDC_SBQUAL, "c", "", "s", 2, "o", []string{"Fast", "Middle", "Perfect"})
 	ctl(IDC_DYNBLUR, "k", "Dynamic config", "k", 1)
 	ctl(IDC_NOWDATE, "k", "Date exports now", "k", 1)
 	ctl(IDC_CAMAUTO, "c", "", "s", 2, "o", []string{"Off", "On", "Auto"})

@@ -375,7 +375,7 @@ func (a *appUI) customCard(c *mCanvas, r rect, ct *CustomTheme) {
 	c.text(u.font(true), 14*s, r.x+16*s, r.y+r.h-36*s, fitText(u.font(true), 14*s, ct.Name, r.w-32*s), base.text)
 	c.text(u.fontR, 11.5*s, r.x+16*s, r.y+r.h-16*s, fitText(u.fontR, 11.5*s, "Your theme · "+base.name, r.w-32*s), withA(base.text, base.mutedA/255))
 	if on || hv > .01 {
-		c.outline(roundRect(r.x+1, r.y+1, r.w-2, r.h-2, 16*s), true, (1.5+1.5*b2f(on))*s, false, solid(withA(T.brand, math.Max(b2f(on), hv*.6))))
+		c.outline(roundRect(r.x+1, r.y+1, r.w-2, r.h-2, 16*s), true, (1.5+1.5*b2f(on))*s, false, solid(withA(u.accent, math.Max(b2f(on), hv*.6))))
 	}
 }
 

@@ -20,6 +20,7 @@ static __device__ int gy() { return __nvvm_read_ptx_sreg_ctaid_y() * __nvvm_read
 static __device__ __attribute__((always_inline)) unsigned ic_atom_inc(unsigned* p) { return __atomic_fetch_add(p, 1u, __ATOMIC_RELAXED); }
 #else
 static __device__ __attribute__((always_inline)) unsigned ic_atom_inc(unsigned* p) { return (unsigned)__nvvm_atom_add_gen_i((int*)p, 1); }
+static __device__ __attribute__((always_inline)) void ic_atom_min(unsigned* p, unsigned v) { __nvvm_atom_min_gen_ui(p, v); }
 #endif
 G k_down(const ic_u8* s, int sp, int sw, int sh, ic_u8* d, int dp, int dw, int dh) {
     int x = gx(), y = gy(); if (x < dw && y < dh) ic_down(s, sp, sw, sh, d, dp, x, y);
@@ -29,6 +30,10 @@ G k_box(const ic_u8* S, ic_u8* D, int p, int w, int h, int b, int vert) {
 }
 G k_box2(const ic_u8* F, const ic_u8* S, ic_u8* D, int p, int w, int h, int b, int vert) {
     int x = gx(), y = gy(); if (x < w && y < h + h / 2) ic_box2_px(F, S, D, p, w, h, b, vert, x, y);
+}
+// four bytes a thread (k_box where prev is 0, else k_box2)
+G k_boxw(const ic_u8* S, const ic_u8* prev, ic_u8* D, int p, int w, int h, int b, int vert) {
+    int x = gx(), y = gy(); if (4 * x < w && y < h + h / 2) ic_box_word(S, prev, D, p, w, h, b, vert, x, y);
 }
 G k_ovl_hold(const ic_u8* N, ic_hold q, int p, int w, int h, int bw, int bh, ic_u8* H) {
     int x = gx(), y = gy(); if (x < w && y < h) ic_ovl_hold_px(N, &q, p, w, h, bw, bh, H, x, y);
@@ -61,7 +66,7 @@ EF(5, ic_box_smooth_block(in, out, bw, bh, bx, by, (float)vx0 * 0.001f, (const i
 EF(4, ic_edge_cam_block(A, B, p, w, h, in, out, bw, bh, bx, by, vx0, vy0, vx1, vy1, other))
 EF(3, ic_fb_fill_block(in, other, out, bw, bh, bx, by, gvx, gvy))
 EF(8, ic_resid_block(A, B, p, w, h, in, out, bw, bx, by))
-EF(9, ic_obj_search_block(A, B, p, w, h, in, other, out, bw, bh, bx, by))
+EF(9, ic_obj_search_block(A, B, p, w, h, in, other, out, bw, bh, bx, by, vx0))
 EF(11, ic_flat_fill_block(A, B, p, w, h, in, other, out, bw, bh, bx, by))
 EF(1, ic_search_keep_block(A, B, p, w, h, in, other, out, bw, bh, bx, by, vx0))
 EF(10, ic_still_keep_block(A, B, p, w, h, in, other, out, bw, bx, by))
@@ -203,3 +208,42 @@ G k_blk_grad(const ic_u8* A, int p, int w, int h, int bw, int bh, short* out) {
 G k_refine(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* f, short* o, const short* tiles, int sg, int bw, int bh, const ic_u8* ovl, int col) {
     int bx = gx(), by = gy(); if (bx < bw && by < bh) ic_refine_block(A, B, p, w, h, f, o, tiles, sg, bw, bh, bx, by, ovl, col);
 }
+G k_cam_vote(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* fab, const short* fba, int bw, int bh, const ic_sublist* sl) {
+    int qx = gx(), qy = gy(); if (qx < w / 2 && qy < h / 2) ((ic_u8*)sl->camB)[qy * (w / 2) + qx] = (ic_u8)ic_cam_vote(sl, A, B, p, w, h, fab, fba, bw, bh, 2.f * qx + 0.5f, 2.f * qy + 0.5f);
+}
+#if !defined(__AMDGCN__)
+// k_refine and k_ef_9 with their searches shared out (see ic_small_need): the blocks with something to look for on a list (list[0]: how many;
+// more than it holds: done here and now, the slow way) ...
+G k_refine_l(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* f, short* o, const short* tiles, int sg, int bw, int bh, const ic_u8* ovl, int col, unsigned* list, int cap) {
+    int bx = gx(), by = gy(); if (bx >= bw || by >= bh || !ic_refine_block_t<true>(A, B, p, w, h, f, o, tiles, sg, bw, bh, bx, by, ovl, col)) return;
+    const int i = by * bw + bx; const unsigned k = ic_atom_inc(list); if (k < (unsigned)cap) { list[1 + k] = (unsigned)i; return; }
+    int vx = o[2 * i], vy = o[2 * i + 1]; ic_small_fix(A, B, p, w, h, bx * 8, by * 8, 0, &vx, &vy, f, bw, bh); o[2 * i] = (short)vx; o[2 * i + 1] = (short)vy;
+}
+G k_obj_l(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* in, short* out, int bw, int bh, const short* res, unsigned* list, int cap, int R) {
+    int bx = gx(), by = gy(); if (bx >= bw || by >= bh) return;
+    const int i = by * bw + bx; out[2 * i] = in[2 * i]; out[2 * i + 1] = in[2 * i + 1]; ic_smallq q; if (!ic_obj_px(A, B, p, w, h, in, res, bw, bx, by, &q)) return;
+    const unsigned k = ic_atom_inc(list); if (k < (unsigned)cap) list[1 + k] = (unsigned)i; else ic_obj_search_block(A, B, p, w, h, in, res, out, bw, bh, bx, by, R);
+}
+// ... whose places many threads look at (k_small: x a share of them, y the block's place on the list), each leaving the best it saw ...
+G k_small(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* f, const short* o, int bw, int bh, const unsigned* list, int cap, unsigned* best, int step) {
+    const int c = gx(), k = gy(); if (c >= IC_SHARE || k >= cap || k >= (int)list[0]) return;
+    const int i = (int)list[1 + k]; const unsigned v = ic_small_part(A, B, p, w, h, i % bw, i / bw, o[2 * i], o[2 * i + 1], f, bw, bh, step, c, best[2 * k]); if (v != ~0u) ic_atom_min(best + 2 * k + step, v);
+}
+G k_obj(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* in, int bw, int bh, const short* res, const unsigned* list, int cap, unsigned* rows, int R) {
+    const int c = gx(), k = gy(); if (c >= IC_OBJ_D || k >= cap || k >= (int)list[0]) return;
+    const int i = (int)list[1 + k]; ic_obj_part(A, B, p, w, h, in, res, bw, bh, i % bw, i / bw, c, rows + 3 * IC_SHARE * k, R);
+}
+G k_obj2(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* in, int bw, int bh, const short* res, const unsigned* list, int cap, const unsigned* rows, unsigned* best) {
+    const int c = gx(), k = gy(); if (c >= 21 || k >= cap || k >= (int)list[0]) return;
+    const int i = (int)list[1 + k]; const unsigned v = ic_obj_part2(A, B, p, w, h, in, res, bw, bh, i % bw, i / bw, rows + 3 * IC_SHARE * k, c / 7, c % 7); if (v != ~0u) ic_atom_min(best + 3 * k + c / 7, v);
+}
+// ... and one thread a block (128 a row) puts together
+G k_small_end(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* f, short* o, int bw, int bh, const unsigned* list, int cap, const unsigned* best) {
+    const int k = gy() * 128 + gx(); if (gx() >= 128 || k >= cap || k >= (int)list[0]) return;
+    const int i = (int)list[1 + k]; ic_small_end(A, B, p, w, h, i % bw, i / bw, f, bw, bh, best + 2 * k, o + 2 * i);
+}
+G k_obj_end(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* in, short* out, int bw, int bh, const short* res, const unsigned* list, int cap, const unsigned* rows, const unsigned* best) {
+    const int k = gy() * 128 + gx(); if (gx() >= 128 || k >= cap || k >= (int)list[0]) return;
+    const int i = (int)list[1 + k]; ic_obj_end(A, B, p, w, h, in, res, out, bw, bh, i % bw, i / bw, rows + 3 * IC_SHARE * k, best + 3 * k);
+}
+#endif

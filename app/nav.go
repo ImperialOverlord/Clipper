@@ -221,9 +221,9 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 				ix = sl.cx()
 			}
 			cx, cy := ix+8.5*s, sl.cy()-7*s+3*s*(1-hk)
-			c.fill([][]mPt{roundRect(cx-6.5*s, cy-6.5*s, 13*s, 13*s, 6.5*s)}, solid(T.brand))
+			c.fill([][]mPt{roundRect(cx-6.5*s, cy-6.5*s, 13*s, 13*s, 6.5*s)}, solid(accentOne()))
 			c.outline(roundRect(cx-6.5*s, cy-6.5*s, 13*s, 13*s, 6.5*s), true, 1.2*s, false, solid(c8(255, 255, 255, 230)))
-			u.textC(c, rect{cx - 6.5*s, cy - 7*s, 13 * s, 13 * s}, itoa(i+1), 9.5, T.onAccent, true)
+			u.textC(c, rect{cx - 6.5*s, cy - 7*s, 13 * s, 13 * s}, itoa(i+1), 9.5, onAcc(1), true)
 		}
 		c.Alpha = old
 	}

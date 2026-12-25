@@ -54,6 +54,7 @@ func main() {
 		}
 		return
 	}
+	back := restoreSettings()
 	set := loadSettings()
 	if freshSetup() {
 		set.SetupPending = true
@@ -68,6 +69,9 @@ func main() {
 	}
 	e := newEngine(nil)
 	u := newUI(e, set)
+	if len(back) > 0 {
+		u.say("The settings an older Clipper had dropped are back")
+	}
 	e.st.onFront = bringToFront
 	e.start()
 	if files := blendArgs48(os.Args[1:]); len(files) > 0 { // (Explorer's menu, with Clipper closed)

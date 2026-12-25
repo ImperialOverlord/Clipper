@@ -10,7 +10,8 @@ static bool work(BlendRun& r, const std::wstring&, const std::wstring& part, con
     FILE* f = _wfopen(part.c_str(), L"wb"); if (!f) { r.err = L"no file"; return false; } std::vector<uint8_t> y(320 * 180 * 3 / 2);
     for (int k = 0; k < 60; k++) { blendBeat(); if (r.cancel && *r.cancel) { fclose(f); r.err = L"cancelled"; return false; } if (g_blendStopEarly) break;
         memset(y.data(), k + 1, y.size()); fwrite(y.data(), 1, y.size(), f); if (g_liveTap.due()) g_liveTap.publish(y.data(), 320, 320, 180, k); pr(k / 60., 2); Sleep(20); }
-    fclose(f); if (c.suffix == L"bad") { r.err = L"No video in this file."; return false; } r.info = std::string(c.safeDecode ? "windows decoder" : "nvdec") + ", careful " + std::to_string(c.careful); return true;
+    fclose(f); if (c.suffix == L"bad") { r.err = L"No video in this file."; return false; } if (c.suffix == L"nodec" && !c.safeDecode) { r.err = L"NVDEC couldn't create a decoder for this clip."; return false; }
+    g_kernelRace[1].pick = c.careful ? 0 : 1; r.info = std::string(c.safeDecode ? "windows decoder" : "nvdec") + ", careful " + std::to_string(c.careful); return true;
 }
 int main() {
     int argc = 0; LPWSTR* av = CommandLineToArgvW(GetCommandLineW(), &argc); int bad = 0;
@@ -29,6 +30,8 @@ int main() {
     const bool here = true; const long long want = 60LL * 320 * 180 * 3 / 2;
     g_blendExec = bp::run;
     pics = 0; r = blur(e, i); OK(!r.empty() == here && !there(part) && (!here || (std::llabs(size() - want) < want / 50 && pics > 0)), "in its own: same result (%lld bytes, %d live pictures) %ls", size(), pics, e.c_str());
+    OK(g_kernelRace[1].pick == 1, "which build of a kernel is faster: known to the next blur");
+    c.suffix = L"nodec"; for (int k = 0; k < 3; k++) { r = blur(e, i); OK(!r.empty() && i.find("windows decoder, careful 0") != i.npos && i.find("with Windows' decoder") != i.npos && bp::g_known == 0, "a clip NVIDIA's decoder doesn't take: Windows' decoder, nothing else switched off (%s)", i.c_str()); }
     c.suffix = L"bad"; r = blur(e, i); OK(r.empty() && e == L"No video in this file." && !there(part), "an ordinary error comes back at once: %ls", e.c_str()); c.suffix = L"";
     for (int f : {1, 9}) for (int n : {1, 2}) { bp::g_known = bp::g_again = 0; bp::g_testFault = f; bp::g_testFaults = n; note.clear(); r = blur(e, i);
         OK(!r.empty() == here && !there(part) && note.find(L"again") != note.npos && i.find("done again") != i.npos && i.find("careful " + std::to_string(n)) != i.npos, "%d crash(es) after %d picture(s): finished anyway, each try another way (%s) %ls", n, f, i.c_str(), e.c_str()); }

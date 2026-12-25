@@ -6,6 +6,7 @@
 // before anything is moved and put back after: the picture blurs behind it, the panel itself never does.
 #pragma once
 #include <vector>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -18,9 +19,9 @@ struct HudRegions {
     // take, and the a whose votes gather round one b wins. The two sides aren't the same spot of the picture, there's writing in the way,
     // something may be passing: those votes scatter, the panel's own always land in the same place, frame after frame
     static const int kA = 21, kB = 256, kW = 2;                      // a in steps of 0.05, b in steps of 2 levels (-256 .. 255), +-5 levels count
-    struct Pt { const uint8_t *in, *out; };
+    struct Pt { float in[3], out[3]; };
     struct Fit { int a = 0, lo = 0, hi = 0; float b = 0, in = 0; };  // lo..hi: every a that does about as well (a plain wall behind: any)
-    struct Reg { int area = 0, prev = 0, miss = 0; bool known = false, fresh = false; float a = 1, b[3] = {0, 0, 0}, w = 0; std::vector<float> h; bool plain() const { return a == 1 && b[0] == 0 && b[1] == 0 && b[2] == 0; } };
+    struct Reg { int area = 0, prev = 0, miss = 0, seen = 0, dx = 0, dy = 0; bool known = false, fresh = false; float a = 1, b[3] = {0, 0, 0}, w = 0; std::vector<float> h; bool plain() const { return a == 1 && b[0] == 0 && b[1] == 0 && b[2] == 0; } };
     struct Side { int r, q; const uint8_t *in, *out; };
     std::vector<std::vector<Pt>> pts;
     int w4 = 0, h4 = 0, found = 0; bool news = false; std::vector<uint8_t> lab, old, last, gap; std::vector<int32_t> wallAt, knownAt; int32_t tick = 0; static const int kLate = 12; std::vector<Reg> reg, was; std::vector<float> tab; std::vector<int> up, area; std::vector<Side> sides;
@@ -44,9 +45,11 @@ struct HudRegions {
         tick++; if ((int)wallAt.size() != n) { wallAt.assign(n, INT32_MIN / 2); knownAt.assign(n, INT32_MIN / 2); }
         { int g = 0; for (int i = 0; i < n; i++) if (edge(i)) { g += tick - wallAt[i] > kLate; wallAt[i] = tick; } news = g >= std::max(12, walls / 50); }
         if (walls >= 8) {
-            closeGaps(nw, nh, edge); up.resize(n); area.assign(n, 0); for (int i = 0; i < n; i++) up[i] = i;
-            for (int y = 0; y < nh; y++) for (int x = 0; x < nw; x++) { const int i = y * nw + x; if (wall(i)) continue; if (x && !wall(i - 1)) { const int a = root(i - 1), b = root(i); if (a != b) up[b] = a; } if (y && !wall(i - nw)) { const int a = root(i - nw), b = root(i); if (a != b) up[b] = a; } }
-            int big = -1; for (int i = 0; i < n; i++) if (!wall(i)) { const int r = root(i); if (++area[r] > (big < 0 ? 0 : area[big])) big = r; }
+            int big = -1; auto parts = [&] {                      // what the walls keep apart; big: the picture itself
+                up.resize(n); area.assign(n, 0); for (int i = 0; i < n; i++) up[i] = i; big = -1;
+                for (int y = 0; y < nh; y++) for (int x = 0; x < nw; x++) { const int i = y * nw + x; if (wall(i)) continue; if (x && !wall(i - 1)) { const int a = root(i - 1), b = root(i); if (a != b) up[b] = a; } if (y && !wall(i - nw)) { const int a = root(i - nw), b = root(i); if (a != b) up[b] = a; } }
+                for (int i = 0; i < n; i++) if (!wall(i)) { const int r = root(i); if (++area[r] > (big < 0 ? 0 : area[big])) big = r; } };
+            parts(); if (closeGaps(nw, nh, edge, [&](int i) { return root(i) == big; })) parts();
             std::vector<uint8_t> idx(n, 0); for (int i = 0; i < n; i++) if (!wall(i) && up[i] == i && i != big && area[i] >= 3 && area[i] * 20 <= n * 9 && (int)reg.size() <= kMax) { idx[i] = (uint8_t)reg.size(); Reg g; g.area = area[i]; reg.push_back(g); }
             for (int i = 0; i < n; i++) lab[i] = wall(i) ? 255 : idx[root(i)];
             joinGaps(nw, nh); keepLost(cells, nw, nh, edge); unframed(nw, nh);
@@ -58,8 +61,10 @@ struct HudRegions {
             for (int y = 0; y < nh; y++) for (int x = 0; x < nw; x++) { const int i = y * nw + x, r = lab[i]; if (!r || r == 255 || blind(i) || gap[i] || edge(i)) continue;
                 for (int d = 0; d < 4; d++) for (int k = 1; k <= 5; k++) { const int X = x + dx[d] * k, Y = y + dy[d] * k; if (X < 0 || Y < 0 || X >= nw || Y >= nh) break; const int j = Y * nw + X, q = lab[j]; if (q == 255 || (q != r && (blind(j) || edge(j)))) continue;
                     if (k > 1 && q != r) sides.push_back({r, q, cells + 4 * i, cells + 4 * j}); break; } }
-            if (pts.size() < reg.size()) pts.resize(reg.size()); for (auto& q : pts) q.clear(); for (auto& s : sides) if (!s.q) pts[s.r].push_back({s.in, s.out});
-            still(cells); for (int r = 1; r <= R; r++) solve(r);
+            if (pts.size() < reg.size()) pts.resize(reg.size()); for (auto& q : pts) q.clear(); passing(cells, nw, nh, R); for (auto& s : sides) if (!s.q && !moved[s.r]) pts[s.r].push_back({{(float)s.in[0], (float)s.in[1], (float)s.in[2]}, {(float)s.out[0], (float)s.out[1], (float)s.out[2]}});
+            // (a strip that's new, between a panel's rim and a line of text on it, isn't guessed at: it's the panel's, see below)
+            std::vector<uint8_t> strip(R + 1, 0); { std::vector<int> c((size_t)(R + 1) * (R + 1), 0); for (auto& s : sides) if (s.q && reg[s.q].area >= 4 * reg[s.r].area && ++c[(size_t)s.r * (R + 1) + s.q] == 3) strip[s.r] = 1; }
+            still(cells); for (int r = 1; r <= R; r++) if (!strip[r] || moved[r] || reg[r].prev) solve(r);
             // holes in letters and frames inside a panel: as the panel round them
             for (int it = 0; it < 3; it++) for (int r = 1; r <= R; r++) if (!reg[r].known) { int cnt[256] = {0}; double d[3] = {}; int bq = 0; for (auto& s : sides) if (s.r == r && s.q && reg[s.q].known && ++cnt[s.q] > cnt[bq]) bq = s.q; if (!bq || cnt[bq] < 3) continue;
                 for (auto& s : sides) if (s.r == r && s.q == bq) for (int c = 0; c < 3; c++) d[c] += (double)s.in[c] - s.out[c]; Reg& g = reg[r]; g.known = true; g.fresh = reg[bq].fresh; g.a = reg[bq].a; for (int c = 0; c < 3; c++) { const double m = d[c] / cnt[bq]; g.b[c] = reg[bq].b[c] + (float)(std::fabs(m) > 4 ? m : 0); } }
@@ -72,6 +77,36 @@ struct HudRegions {
         for (int r = 0; r < 256; r++) { float* t = &tab[4 * r]; t[0] = 1.f; if (r > 0 && r < (int)reg.size() && reg[r].known && !reg[r].plain()) { const Reg& g = reg[r]; t[0] = g.a < IC_HUD_OPAQUE ? 0.f : g.a; t[1] = g.b[0]; t[2] = g.b[1]; t[3] = g.b[2]; found++; } }
         old = lab; was = reg; out.resize((size_t)ic_hud_reg_bytes(W, H)); memcpy(out.data(), lab.data(), n); memcpy(out.data() + ic_al16(n), tab.data(), 256 * 16); return found > 0;
     }
+    // The picture going by: a spot of it seen beside a panel in one frame is behind it in the next (or the other way round) - the same spot, so
+    // what the panel makes of it is known to the level. Two spots at the same moment on both sides of the rim are not the same, and their
+    // votes make every panel look less see-through than it is: an empty frame (a white line round nothing) passed for a plate, and stood in
+    // the blur as a sharp box. moved: which panels have such pairs in this frame. How far the picture went is found on the map itself, for
+    // each panel from what's round it, first near where it went the frame before
+    std::vector<uint8_t> moved;
+    void passing(const uint8_t* cells, int nw, int nh, int R) {
+        moved.assign(R + 1, 0); const int n = nw * nh; if (last.size() != (size_t)4 * n || (int)old.size() != n || (int)knownAt.size() != n) return; const uint8_t* was0 = last.data();
+        std::vector<std::array<int, 4>> bx(R + 1, {nw, nh, -1, -1}); for (int y = 0; y < nh; y++) for (int x = 0; x < nw; x++) { const int r = lab[y * nw + x]; if (!r || r == 255) continue; auto& b = bx[r]; b[0] = std::min(b[0], x); b[1] = std::min(b[1], y); b[2] = std::max(b[2], x); b[3] = std::max(b[3], y); }
+        auto freeNow = [&](int x, int y) { const int i = y * nw + x; return lab[i] == 0 && cells[4 * i + 3] == 0; }; auto freeWas = [&](int x, int y) { const int i = y * nw + x; return old[i] == 0 && was0[4 * i + 3] == 0; };
+        for (int r = 1; r <= R; r++) { Reg& g = reg[r]; if (g.prev) { g.seen = was[g.prev].seen; g.dx = was[g.prev].dx; g.dy = was[g.prev].dy; } if (g.area < 12) continue;
+            const auto b = bx[r]; const int M = 6; std::vector<std::array<int, 2>> at; const int per = 2 * (b[2] - b[0] + b[3] - b[1] + 4 * M) * M, step = std::max(1, per / 160); int c = 0;
+            for (int y = std::max(0, b[1] - M); y <= std::min(nh - 1, b[3] + M); y++) for (int x = std::max(0, b[0] - M); x <= std::min(nw - 1, b[2] + M); x++) { if (x == b[0] && y >= b[1] && y <= b[3]) x = b[2] + 1; if (x < nw && freeNow(x, y) && !(c++ % step)) at.push_back({x, y}); }
+            if (at.size() < 24) continue;
+            // how far (whole cells): the least difference, among those that most of the spots can answer for
+            auto cost = [&](int dx, int dy) { int e = 0, k = 0; for (auto& a : at) { const int X = a[0] - dx, Y = a[1] - dy; if (X < 0 || Y < 0 || X >= nw || Y >= nh || !freeWas(X, Y)) continue; e += std::abs((int)cells[4 * (a[1] * nw + a[0])] - was0[4 * (Y * nw + X)]); k++; } return k * 3 >= (int)at.size() ? (float)e / k : 1e9f; };
+            const float none = cost(0, 0); if (none < 3.f) continue; float e = 1e9f; int dx = 0, dy = 0; auto look = [&](int cx, int cy, int rx, int ry) { for (int y = cy - ry; y <= cy + ry; y++) for (int x = cx - rx; x <= cx + rx; x++) { const float q = cost(x, y); if (q < e) { e = q; dx = x; dy = y; } } };
+            look(g.dx, g.dy, 3, 2); if (e > .5f * none) look(0, 0, std::min(28, nw / 6), std::min(16, nh / 6)); if (e > .5f * none || e > 12.f) continue;
+            // ... to a quarter of a cell
+            auto mix = [&](const uint8_t* m, auto ok, float x, float y, float* o) { const int X = (int)std::floor(x), Y = (int)std::floor(y); if (X < 0 || Y < 0 || X + 1 >= nw || Y + 1 >= nh) return false; const float fx = x - X, fy = y - Y; o[0] = o[1] = o[2] = 0;
+                for (int k = 0; k < 4; k++) { const float w = ((k & 1) ? fx : 1 - fx) * ((k >> 1) ? fy : 1 - fy); if (w < .02f) continue; if (!ok(X + (k & 1), Y + (k >> 1))) return false; const uint8_t* v = m + 4 * ((Y + (k >> 1)) * nw + X + (k & 1)); for (int c = 0; c < 3; c++) o[c] += w * v[c]; } return true; };
+            float fx = (float)dx, fy = (float)dy, fe = 1e9f; const float cx = fx, cy = fy; for (int j = -4; j <= 4; j++) for (int i = -4; i <= 4; i++) { const float X = cx + .25f * i, Y = cy + .25f * j; float s = 0; int k = 0; for (auto& a : at) { float o[3]; if (!mix(was0, freeWas, a[0] - X, a[1] - Y, o)) continue; s += std::fabs(o[0] - cells[4 * (a[1] * nw + a[0])]); k++; } if (k * 3 >= (int)at.size() && s / k < fe) { fe = s / k; fx = X; fy = Y; } }
+            if (fe > .35f * none || fe > 6.f) continue; g.dx = dx; g.dy = dy;
+            // (same as before: only what the picture has passed counts, not every spot of the panel; both ways, and only spots inside then and now)
+            auto& q = pts[r]; const size_t had = q.size();
+            for (int y = b[1]; y <= b[3]; y++) for (int x = b[0]; x <= b[2]; x++) { const int i = y * nw + x; float o[3]; if (lab[i] != r) continue; const uint8_t* v = cells + 4 * i;
+                if (!v[3] && mix(was0, freeWas, x - fx, y - fy, o)) q.push_back({{(float)v[0], (float)v[1], (float)v[2]}, {o[0], o[1], o[2]}});
+                v = was0 + 4 * i; if (!v[3] && g.prev && old[i] == g.prev && mix(cells, freeNow, x + fx, y + fy, o)) q.push_back({{(float)v[0], (float)v[1], (float)v[2]}, {o[0], o[1], o[2]}}); }
+            if (q.size() - had >= 12) { moved[r] = 1; g.seen++; } else q.resize(had); }
+    }
     // how much a panel's inside changed since the frame before, and the picture right outside it
     std::vector<double> din, cin, dout, cout;
     void still(const uint8_t* cells) {
@@ -79,10 +114,18 @@ struct HudRegions {
         for (int i = 0; i < n; i++) if (lab[i] && lab[i] != 255 && !cells[4 * i + 3] && !last[4 * i + 3]) { din[lab[i]] += std::abs((int)cells[4 * i] - last[4 * i]); cin[lab[i]]++; }
         for (auto& s : sides) if (!s.q) { const size_t j = s.out - cells; if (!last[j + 3]) { dout[s.r] += std::abs((int)cells[j] - last[j]); cout[s.r]++; } }
     }
-    // a stretch of a panel's rim that can't be seen just now (what's behind has its colour): a straight gap between two runs of rim counts as rim
-    template <class E> void closeGaps(int nw, int nh, E edge) {
-        for (int v = 0; v < 2; v++) { const int L = v ? nw : nh, M = v ? nh : nw, st = v ? nw : 1; for (int l = 0; l < L; l++) { const int b0 = v ? l : l * nw; int run = 0, end = -1, len = 0;
-            for (int k = 0; k < M; k++) { if (!edge(b0 + k * st)) { if (run) { end = k; len = run; } run = 0; continue; } if (++run == 3 && end >= 0 && len >= 3 && k - 2 - end <= kGap) for (int g = end; g < k - 2; g++) gap[b0 + g * st] = 1; } } }
+    // a stretch of a panel's rim that can't be seen just now (what's behind has its colour): a straight gap between two runs of rim counts as
+    // rim. Only out in the picture (what's closed already needs no closing: such a line across a round panel cut it up, one between two lines
+    // of text cut a strip out of theirs), and not where the rim turns a corner at both ends (two panels side by side, the picture between them)
+    template <class E, class O> bool closeGaps(int nw, int nh, E edge, O outside) {
+        std::vector<int> at; auto on = [&](int x, int y) { return x >= 0 && y >= 0 && x < nw && y < nh && edge(y * nw + x); };
+        for (int v = 0; v < 2; v++) { const int L = v ? nw : nh, M = v ? nh : nw, st = v ? nw : 1;
+            auto turns = [&](int l, int k) { for (int s = -1; s <= 1; s += 2) { int c = 0; for (int j = 1; j <= 4; j++) { bool e = false; for (int q = -1; q <= 1; q++) e = e || (v ? on(l + s * j, k + q) : on(k + q, l + s * j)); c += e; } if (c == 4) return true; } return false; };
+            for (int l = 0; l < L; l++) { const int b0 = v ? l : l * nw; int run = 0, end = -1, len = 0;
+                for (int k = 0; k < M; k++) { if (!edge(b0 + k * st)) { if (run) { end = k; len = run; } run = 0; continue; }
+                    if (++run != 3 || end < 0 || len < 3 || k - 2 - end > kGap || (turns(l, end - 1) && turns(l, k - 2))) continue;
+                    for (int g = end; g < k - 2; g++) if (outside(b0 + g * st)) at.push_back(b0 + g * st); } } }
+        for (int i : at) gap[i] = 1; return !at.empty();
     }
     // a stretch of picture that only such lines close in (between the crosshair and a line of text under it) isn't a panel: most of a panel's
     // frame has been seen, or it was one before
@@ -119,6 +162,9 @@ struct HudRegions {
         if (n < 6) { if (p) { keep(p->miss); g.h = p->h; g.w = p->w; } return; }
         std::vector<float> cur(kA * kB, 0.f); for (auto& s : q) for (int a = 0; a < kA; a++) cur[a * kB + bin(s.in[0] - (float)a / (kA - 1) * s.out[0])] += 1.f;
         const std::vector<float>* ph = g.prev && !was[g.prev].h.empty() ? &was[g.prev].h : nullptr; g.h = cur; g.w = n; if (ph) { for (size_t i = 0; i < g.h.size(); i++) g.h[i] += 0.95f * (*ph)[i]; g.w += 0.95f * was[g.prev].w; }
+        // (closed in for the first time it may as well be a thing on its way across, whose outline happens to close on this map for a frame: a
+        //  player standing still in a turn lost half its body to what was behind it. A panel is there in the next frame too)
+        if (!g.prev && !last.empty()) return;
         Fit f = best(g.h); bool fade = false;
         if (n >= 20 && ph) { const Fit c = best(cur); if (c.in >= 0.6f * n && at(cur, f.a, f.b) < 0.5f * c.in) { fade = true; f = c; g.h = cur; g.w = n; } }   // not what it was: fading in or out, another colour
         // the picture right outside changes, the inside doesn't: nothing of what's behind shows through (something held still in front of a

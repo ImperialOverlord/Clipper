@@ -57,6 +57,10 @@ func newEngine(wake func()) *Engine {
 }
 
 func (e *Engine) Send(f ...string) {
+	switch f[0] {
+	case "set", "click", "cfgreset", "confirm": // (what the engine writes into its settings for)
+		keepSoon()
+	}
 	select {
 	case e.out <- cmdLine(f...):
 	default:
