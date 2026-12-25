@@ -300,6 +300,7 @@ func (s *sceneEditor) tellEngine() {
 	if cur := ovSnap48.Load(); s.loaded && s.target == "" && (cur == nil || !sameLayers48(*cur, s.Layers)) {
 		snap := append([]layer48(nil), s.Layers...)
 		ovSnap48.Store(&snap)
+		wakePump48()
 	}
 }
 
@@ -327,9 +328,9 @@ func (s *sceneEditor) paint(a *appUI, c *mCanvas, id string, dr rect, f *Frame) 
 			continue
 		}
 		var pic *Frame
+		status := ""
 		key := id + ":overlay:" + itoa(i)
 		if l.Web != "" {
-			var status string
 			pic, status = s.browserFrame(u, l.Web)
 			if pic == nil {
 				if status != "" {
@@ -387,7 +388,7 @@ func (s *sceneEditor) paint(a *appUI, c *mCanvas, id string, dr rect, f *Frame) 
 			if engineDraws {
 				seq = 0 // (the picture isn't drawn here)
 			}
-			u.mark(key, box, newH().f(box.x, box.y, box.w, box.h, float64(seq), float64(s.selected)).s(l.Path, l.Web).h)
+			u.mark(key, box, newH().f(box.x, box.y, box.w, box.h, float64(seq), float64(s.selected)).s(l.Path, l.Web, status).h)
 			u.addHit(key, box, true, "Drag to move. Drag the lower right corner to resize.")
 			if s.selected == i {
 				u.addHit(key+":size", grip, true, "Resize overlay")
@@ -416,6 +417,9 @@ func (s *sceneEditor) paint(a *appUI, c *mCanvas, id string, dr rect, f *Frame) 
 		} else if !c.NoDraw {
 			if !engineDraws {
 				composite48(c, box, pic)
+			}
+			if status != "" { // (its server isn't there: only here, never in a clip)
+				u.textC(c, rect{box.x, box.y + box.h - 24*u.s, box.w, 20 * u.s}, u.fit(status, 12, box.w, true), 12, c8(255, 255, 255, 230), true)
 			}
 			if i == s.selected {
 				c.fill([][]mPt{roundRect(grip.x, grip.y, grip.w, grip.h, 4*u.s)}, solid(c8(62, 206, 245, 235)))

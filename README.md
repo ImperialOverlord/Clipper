@@ -403,12 +403,14 @@ uses are removed when Clipper starts.
 ### Web browser
 
 1. In **Clips → Add overlay → Web browser**, paste a trusted HTTPS or local HTTP widget URL and click **Add**. Clipper opens the live screen preview for future captures. Wait for the widget to load before saving a clip.
-2. Drag it into place and resize it with the lower-right handle. Press **×** on its row in **Layers** to stop that browser. Hiding the preview keeps the layer: it's still recorded. Switching the layer off closes its browser completely; switched on again it's back in about a second. Its browser runs only while the replay buffer or a recording is on, or the preview is on screen; otherwise it closes after a few seconds and is back about a second after it's needed.
+2. Drag it into place and resize it with the lower-right handle. Press **×** on its row in **Layers** to remove it. Hiding the preview keeps the layer: it's still recorded. Switched on, it's in what's recorded at once, whether the screen is shown or not. A page that needs a browser takes about a second to come back, and switching its layer off closes that browser completely. The browser runs only while the replay buffer or a recording is on, or the preview is on screen; otherwise it closes after a few seconds and is back about a second after it's needed.
 3. Record or save a replay. Open the resulting clip and choose **Blur now** or **Export only**. Share the exported video to include the widget.
 
 For [GirlGlock Input Overlay](https://overlay.girlglock.com/), start **input-overlay-ws** on the same PC and copy the generated browser source URL with its local port. When Clipper asks, choose **Allow & remember** only if you trust the site. This lets that origin reach services on this PC for this layer, including the input server. The permission is scoped to that site and layer and restored when Clipper starts. Remove the layer to revoke access. Each browser session uses a temporary profile. Cancel leaves your URL in the editor. If a browser layer fails, press **↻** (Retry browser) on its row in **Layers**. A failed initial connection retries once automatically.
 
-The browser is a muted, isolated Chrome session with Edge as a fallback. One of those browsers must be installed in its standard Windows location. Clipper clears the page and body backgrounds. Elements drawn by the widget itself can still be opaque. The browser viewport is 800 × 450 and its picture refreshes up to 60 times a second. Use a URL intended for browser sources. A keyboard display needs a service that supplies its own input. Clipper does not forward game keypresses, mouse input or your normal browser cookies to the page. Pages requiring focus or a login may not work. Only load pages you trust.
+Clipper draws an Input Overlay link itself, without a browser: its page is opened once, for a few seconds, to take a picture of every key, button and the mouse pad, idle and pressed (kept in `scenes48/input`; taken ahead of time for a layer that's switched off). From then on Clipper listens to input-overlay-ws, puts those pictures together up to 60 times a second, draws the mouse trail, and does nothing at all while nothing is pressed or moved. The layer is there the moment it's switched on. If input-overlay-ws isn't running, the live preview says so (a clip never shows that) and Clipper connects when it is. Links with gamepad parts, analog key depth, an input history, side buttons in one block, the mouse distance or an animated mouse pad run in the browser like any other page.
+
+Every other page runs in a browser: a muted, isolated Chrome session with Edge as a fallback. One of those browsers must be installed in its standard Windows location. Clipper clears the page and body backgrounds. Elements drawn by the widget itself can still be opaque. The browser viewport is 800 × 450 and its picture refreshes up to 60 times a second. Use a URL intended for browser sources. A keyboard display needs a service that supplies its own input. Clipper does not forward game keypresses, mouse input or your normal browser cookies to the page. Pages requiring focus or a login may not work. Only load pages you trust.
 
 FFmpeg and ffprobe are included in Clipper. They unpack on demand under `%LOCALAPPDATA%\Clipper\media`. No PATH setup
 is required.
@@ -538,8 +540,9 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
 - **In the tray with the buffer off** Clipper rests: no engine process, no timers and no processor time. With the buffer on, only
   capture runs, and the app looks after it once a second.
 - **Only what's on the page is kept up to date.** Your audio devices are listened to for level meters only while meters are
-  showing, an overlay's browser runs only while the overlay is switched on and recorded or in view (switched off in Layers it's
-  closed completely), it's started without anything a page doesn't need, and an unchanged page does next to no work.
+  showing. Input overlays are drawn by Clipper itself, only where something changed. Any other web overlay's browser runs only
+  while the overlay is switched on and recorded or in view, without anything a page doesn't need, and an unchanged page does
+  next to no work.
 - **Clipper's helpers** (FFmpeg, ffprobe, overlay browsers) run at below-normal priority and end with Clipper.
 
 ## Exports
@@ -746,6 +749,7 @@ picker are floating glass: frosted all through, bent only at the rim.
 | Backup of the app's settings | `%APPDATA%\Clipper\app.json.bak` |
 | Second copy of all settings and blur configs, and the one before it | `%APPDATA%\Clipper Settings\current`, `previous` |
 | Overlay layouts and saved overlay images | `%APPDATA%\Clipper\scenes48` |
+| How your input overlay's keys look (safe to delete: taken again) | `%APPDATA%\Clipper\scenes48\input` |
 | Logs (each saved clip, where it went and why, and what each captured frame cost with and without the preview, are in `engine.log`; what came before its last 4 MB in `engine.old.log`) | `%APPDATA%\Clipper\app.log`, `engine.log`, `engine.old.log` |
 | The unpacked engine | `%LOCALAPPDATA%\Clipper\engine\ClipperEngine-<version>.exe` (older versions are removed) |
 | FFmpeg and ffprobe | `%LOCALAPPDATA%\Clipper\media` |
@@ -855,7 +859,8 @@ memory `Local\ClipperEngine-<token>`; see `src/engine_ipc.h`. Started on its own
   unpacks and invokes these unmodified, separate programs. See the [GPL v3 license](third_party/ffmpeg/LICENSE),
   [build details](third_party/ffmpeg/README.txt) and [FFmpeg source revision](https://github.com/FFmpeg/FFmpeg/tree/74e4393595).
   The bundled archive omits ffplay.
-- **Gorilla WebSocket** v1.5.3 provides the browser control connection. See the
+- **Input Overlay** by GirlGlock is a separate project: Clipper connects to its server and pictures its page, and contains none of its code.
+- **Gorilla WebSocket** v1.5.3 provides the browser control connection and the one to input-overlay-ws. See the
   [BSD license](app/vendor/github.com/gorilla/websocket/LICENSE) and [authors](app/vendor/github.com/gorilla/websocket/AUTHORS).
 - **Microsoft Edge** and **Google Chrome** are used from the system installation under their own terms.
 - **NVENC header:** `src/nvEncodeAPI.h` and the `ffnvcodec` headers are NVIDIA's MIT-licensed headers from

@@ -94,6 +94,25 @@ func (p *ovPump48) close() {
 
 func (p *ovPump48) u32(off int) *uint32 { return (*uint32)(unsafe.Add(p.base, off)) }
 
+// wakePump48: a layer or a web page's picture changed
+func wakePump48() {
+	select {
+	case pumpWake48 <- struct{}{}:
+	default:
+	}
+}
+
+var pumpWake48 = make(chan struct{}, 1)
+
+func (p *ovPump48) rest(most time.Duration) {
+	t := time.NewTimer(most)
+	defer t.Stop()
+	select {
+	case <-pumpWake48:
+	case <-t.C:
+	}
+}
+
 func (p *ovPump48) run() {
 	for {
 		var layers []layer48
@@ -119,7 +138,7 @@ func (p *ovPump48) run() {
 				}
 			}
 			if webNeeded48.Load() {
-				time.Sleep(200 * time.Millisecond)
+				p.rest(time.Second)
 			} else {
 				capturing48.wait() // (no looking around meanwhile)
 			}
@@ -137,7 +156,16 @@ func (p *ovPump48) run() {
 			p.hellos = p.e.st.Hellos()
 		}
 		p.publish(layers)
-		time.Sleep(4 * time.Millisecond) // (a picture changes at most every 4 ms: 240 fps overlays)
+		// (videos are asked for their picture of now: up to 240 fps. Web pages and pictures say when there's a new one)
+		media := false
+		for _, l := range layers {
+			media = media || !l.Off && l.Web == ""
+		}
+		if media {
+			time.Sleep(4 * time.Millisecond)
+		} else {
+			p.rest(250 * time.Millisecond)
+		}
 	}
 }
 

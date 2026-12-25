@@ -26,6 +26,7 @@ type webFeed48 struct {
 	frames        []shot48
 	pic           *Frame
 	failure       error
+	note          string // why nothing moves on it (its server isn't running)
 	raw           string
 	allow         bool
 	cancel        context.CancelFunc
@@ -33,6 +34,7 @@ type webFeed48 struct {
 	files         map[string]bool // a saved scene owns this image
 	disk          sync.Mutex      // (taken before the feed's own) what's written: unsaved, stored
 	unsaved       []byte          // the picture showing, not in the history yet
+	unsavedPic    *Frame          // the same, of an overlay Clipper draws itself
 	stored        int
 	unsavedPremul bool
 	flush         func()
@@ -122,6 +124,11 @@ func openFeed48(raw string, e *Engine, allow bool, keep time.Duration, off bool)
 		f.flush = func() { // recording began: the picture showing now is the history's first
 			f.disk.Lock()
 			defer f.disk.Unlock()
+			if p := f.unsavedPic; p != nil && !f.off.Load() && keepsWeb48() && ctx.Err() == nil {
+				if b, err := framePNG48(p); err == nil && store(b, false) == nil {
+					f.unsavedPic = nil
+				}
+			}
 			if b := f.unsaved; b != nil && !f.off.Load() && keepsWeb48() && ctx.Err() == nil {
 				f.unsaved = nil
 				if err := store(b, f.unsavedPremul); err != nil {
@@ -130,6 +137,16 @@ func openFeed48(raw string, e *Engine, allow bool, keep time.Duration, off bool)
 			}
 		}
 		close(ready)
+		put := func(pic *Frame) {
+			f.Lock()
+			first := f.pic == nil || f.pic.W != pic.W || f.pic.H != pic.H
+			f.pic = pic
+			f.Unlock()
+			wakePump48()
+			if webShown48.Load() && (first || !(webNeeded48.Load() && ovEngine48.Load())) { // (the engine's picture has it already)
+				wake()
+			}
+		}
 		save := func(b []byte, premul bool) error {
 			seq++
 			pic, err := pngFrame48(b, seq, premul)
@@ -137,23 +154,39 @@ func openFeed48(raw string, e *Engine, allow bool, keep time.Duration, off bool)
 				return err
 			}
 			f.disk.Lock()
-			f.unsaved, f.unsavedPremul = b, premul
+			f.unsaved, f.unsavedPremul, f.unsavedPic = b, premul, nil
 			if keepsWeb48() {
 				f.unsaved = nil
 				err = store(b, premul)
 			}
 			f.disk.Unlock()
-			if err != nil {
-				return err
+			if err == nil {
+				put(pic)
 			}
-			f.Lock()
-			first := f.pic == nil || f.pic.W != pic.W || f.pic.H != pic.H
-			f.pic = pic
-			f.Unlock()
-			if webShown48.Load() && (first || !(webNeeded48.Load() && ovEngine48.Load())) { // (the engine's picture has it already)
-				wake()
+			return err
+		}
+		savePic := func(pic *Frame) error { // (drawn by Clipper: a file only where the history needs one)
+			seq++
+			pic.Seq = seq
+			f.disk.Lock()
+			f.unsaved, f.unsavedPic = nil, pic
+			var err error
+			if keepsWeb48() {
+				f.unsavedPic = nil
+				var b []byte
+				if b, err = framePNG48(pic); err == nil {
+					err = store(b, false)
+				}
 			}
-			return nil
+			f.disk.Unlock()
+			if err == nil {
+				put(pic)
+			}
+			return err
+		}
+		own := inputFor48(raw, allow)
+		if own != nil {
+			own.ahead(ctx, f)
 		}
 		// The browser runs while its frames can be recorded (the buffer or a recording on) or the overlay is on the page the
 		// window shows; otherwise it's closed entirely (no process, no memory) after a few seconds, and opened again the
@@ -202,10 +235,20 @@ func openFeed48(raw string, e *Engine, allow bool, keep time.Duration, off bool)
 				}
 			}()
 			before, began := seq, time.Now()
-			err = browse48(run, raw, allow, save)
+			if own != nil {
+				err = own.run(run, savePic, func(s string) { f.Lock(); f.note = s; f.Unlock(); wake() })
+				if errors.Is(err, errInput48) { // (something it can't draw: the page in a browser, as any other)
+					log.Printf("input overlay: %v", err)
+					own, err = nil, nil
+					stopRun()
+					continue
+				}
+			} else {
+				err = browse48(run, raw, allow, save)
+			}
 			// Use the other installed browser on retry, with its own disposable profile.
 			var pe *os.PathError
-			if seq == 0 && run.Err() == nil && err != nil && !errors.As(err, &pe) && !errors.Is(err, errStorage48) && !errors.Is(err, errPermission48) {
+			if own == nil && seq == 0 && run.Err() == nil && err != nil && !errors.As(err, &pe) && !errors.Is(err, errStorage48) && !errors.Is(err, errPermission48) {
 				select {
 				case <-run.Done():
 				case <-time.After(time.Second):
@@ -525,10 +568,10 @@ func (s *sceneEditor) browserFrame(u *UI, id string) (*Frame, string) {
 				return nil, browserMessage48(f.failure)
 			}
 			if f.pic != nil {
-				return f.pic, ""
+				return f.pic, f.note
 			}
 		}
-		return nil, "Connecting to browser…"
+		return nil, "Getting the overlay ready…"
 	}
 	frames := s.Web[id]
 	i := shotIndex48(frames, s.clock)

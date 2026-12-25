@@ -47,8 +47,6 @@ func browserPath48() string {
 	return ""
 }
 
-const widgetOrigin48 = "https://overlay.girlglock.com"
-
 // Only offer loopback access for a direct link to the supported widget.
 // Chromium scopes this permission to the origin, not an individual port.
 func localWidget48(raw string) bool {
@@ -201,6 +199,11 @@ func runPage48(parent context.Context, raw string, allow bool, onFrame func([]by
 	return runBrowser483(parent, raw, allow, onFrame, 0)
 }
 func runBrowser483(parent context.Context, raw string, allow bool, onFrame func([]byte, bool) error, attempt int) error {
+	return openPage48(parent, raw, allow, attempt, func(ctx context.Context, p *page48) error { return streamPage48(ctx, p, onFrame) })
+}
+
+// openPage48: a browser of its own with the page in it, for as long as use runs
+func openPage48(parent context.Context, raw string, allow bool, attempt int, use func(context.Context, *page48) error) error {
 	if !validURL48(raw) {
 		return errors.New("use an HTTP or HTTPS widget URL")
 	}
@@ -304,7 +307,7 @@ func runBrowser483(parent context.Context, raw string, allow bool, onFrame func(
 	if err = p.call("Runtime.evaluate", map[string]any{"expression": "new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))", "awaitPromise": true}, nil); err != nil {
 		return err
 	}
-	return streamPage48(ctx, p, onFrame)
+	return use(ctx, p)
 }
 
 // streamPage48 (1.48): the page's own compositor pushes every frame it draws (Page.startScreencast) - the widget's full
@@ -328,6 +331,11 @@ func streamPage48(ctx context.Context, p *page48, onFrame func([]byte, bool) err
 		if cast {
 			last = &lastCast
 		}
+		if !cast && !sure && len(lastCast) > 0 { // (a page standing still: the two are of the same picture)
+			if m, ok := multiplied48(b, lastCast); ok {
+				premul, sure = m, true
+			}
+		}
 		if len(b) == 0 || bytes.Equal(*last, b) {
 			return nil
 		}
@@ -340,7 +348,9 @@ func streamPage48(ctx context.Context, p *page48, onFrame func([]byte, bool) err
 			// at with every frame, twice - over half of what an overlay cost)
 			looks++
 			looked = now
-			if straight48(b) {
+			if m, ok := multiplied48(lastShot, b); ok {
+				premul, sure = m, true
+			} else if straight48(b) {
 				sure = true
 			} else {
 				if shotSays == 0 {
@@ -476,6 +486,37 @@ func streamPage48(ctx context.Context, p *page48, onFrame func([]byte, bool) err
 			}
 		}
 	}
+}
+
+// multiplied48: a screenshot and a frame of the same picture, side by side: are the frame's colours multiplied by their opacity?
+func multiplied48(shot, cast []byte) (yes, ok bool) {
+	a, e1 := png.Decode(bytes.NewReader(shot))
+	b, e2 := png.Decode(bytes.NewReader(cast))
+	m, ok1 := a.(*image.NRGBA)
+	n, ok2 := b.(*image.NRGBA)
+	if e1 != nil || e2 != nil || !ok1 || !ok2 || m.Rect != n.Rect || len(m.Pix) != len(n.Pix) {
+		return false, false
+	}
+	off, asIs, times, seen := 0, 0, 0, 0
+	dif := func(a, b int) int { return max(a-b, b-a) }
+	for i := 0; i+3 < len(m.Pix); i += 4 {
+		o := int(m.Pix[i+3])
+		if dif(o, int(n.Pix[i+3])) > 2 {
+			off++
+		} else if o > 8 && o < 247 {
+			for k := i; k < i+3; k++ {
+				if c := int(m.Pix[k]); c-c*o/255 > 5 { // (black is black either way)
+					seen++
+					asIs += dif(c, int(n.Pix[k]))
+					times += dif(c*o/255, int(n.Pix[k]))
+				}
+			}
+		}
+	}
+	if off > len(m.Pix)/4/500 || seen < 60 || max(asIs, times) < 3*seen {
+		return false, false // (it moved meanwhile, or nothing to tell them apart by)
+	}
+	return times < asIs, true
 }
 
 // straight48: see-through pixels are brighter than their opacity (more than rounding makes them), so the colours aren't

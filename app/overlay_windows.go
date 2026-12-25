@@ -355,6 +355,7 @@ func (s *sceneEditor) commit(u *UI) {
 	history48.live = append([]layer48(nil), s.Layers...)
 	history48.Unlock()
 	switchWeb48(s.Layers)
+	s.tellEngine() // (at once: it was only told while the screen was shown, and a layer switched on stayed out of what's recorded until then)
 	u.keepLive48(s.Layers)
 }
 
