@@ -39,6 +39,7 @@ type QItem struct {
 	OutT float64 `json:"b"`
 	Blur int     `json:"bl"`
 	FPS  int     `json:"f"`
+	Made string  `json:"mk"` // while it's blurred: what's made of the clip, for the live view's bar (livebar.go)
 }
 
 type QState struct {
@@ -141,6 +142,9 @@ type EngineState struct {
 	gen        atomic.Uint64  // bumped on every change
 	libGen     int
 	pend       map[int]pending // what the app just set, shown until the engine confirms
+	last       bool            // shown from last time until the engine answers (laststate.go)
+	lastQ      bool            // the clips list, and the library's, are still last time's
+	lastLib    bool
 	onFront    func()
 	hellos     int // engine starts seen (a restarted engine is told the app's choices again)
 }
@@ -174,6 +178,10 @@ func (st *EngineState) apply(line []byte) {
 		case "hello":
 			st.viewport = ""
 			st.up, st.err = true, ""
+			for id, p := range st.pend { // (what was set before it answered reaches it now)
+				p.until = time.Now().Add(1500 * time.Millisecond)
+				st.pend[id] = p
+			}
 			st.hellos++
 		case "front":
 			if st.onFront != nil {
@@ -186,7 +194,7 @@ func (st *EngineState) apply(line []byte) {
 				for _, c := range l {
 					n[c.I] = c
 				}
-				st.ctl = n
+				st.ctl, st.last = n, false
 			}
 		case "tips":
 			var t map[string]string
@@ -199,6 +207,7 @@ func (st *EngineState) apply(line []byte) {
 			}
 		case "q":
 			json.Unmarshal(v, &st.q)
+			st.lastQ = false
 		case "ed":
 			var e EdState
 			if json.Unmarshal(v, &e) == nil {
@@ -215,6 +224,7 @@ func (st *EngineState) apply(line []byte) {
 					st.libGen = l.Gen
 				}
 				st.lib = l
+				st.lastLib = false
 			}
 		case "misc":
 			json.Unmarshal(v, &st.misc)
@@ -284,7 +294,7 @@ func (st *EngineState) Ctl(id int) (Ctl, bool) {
 	defer st.mu.Unlock()
 	c, ok := st.ctl[id]
 	if p, ok2 := st.pend[id]; ok2 {
-		if time.Now().After(p.until) {
+		if time.Now().After(p.until) && st.up {
 			delete(st.pend, id)
 		} else {
 			switch c.C {

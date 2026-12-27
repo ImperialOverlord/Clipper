@@ -255,6 +255,8 @@ type UI struct {
 	pieceRec                 bool
 	pieces                   []piece
 	noPiece                  int
+	bleed                    float64 // the next scroll area may draw this far past its sides (glows, up to its panel's edge)
+	glowIn                   *rect   // the panel (20 px corners) a switch's glow stays inside
 	hclip                    *rect   // hits are kept inside this (a scroll area's view)
 	cardRefH                 float64 // > 0: the next card is drawn stretched from one this tall
 	flatGlass                int     // glass in its plain look (long lists of it)
@@ -511,7 +513,7 @@ func (u *UI) layout(c *mCanvas) {
 	u.rec = true
 	c.NoDraw = true
 	c.resetClip()
-	u.hclip, u.glassDY = nil, 0 // (a draw that stopped part way - a recovered panic - can't leave hits clipped)
+	u.hclip, u.glassDY, u.bleed, u.glowIn = nil, 0, 0, nil // (a draw that stopped part way - a recovered panic - can't leave hits clipped)
 	u.settingsView = rect{}
 	u.items = u.items[:0]
 	u.opaque = u.opaque[:0]
@@ -1356,11 +1358,11 @@ func (u *UI) toggle(c *mCanvas, id string, r rect, label string, on, enabled boo
 	h := newH().s(label).f(pos, pr, en, r.w, b2f(on))
 	fx.hash(u, h)
 	u.mark(id, rect{r.x - glowM, r.y - glowM, r.w + 2*glowM, r.h + 2*glowM}, h.h)
-	hit := r
-	if strings.HasPrefix(id, "hdr:") { // in the title bar only the switch itself: its label is part of the drag area
-		hit = rect{track.x - 4*s, track.y - 4*s, track.w + 8*s, track.h + 8*s}
+	// only the switch itself is pressed. Its name just says what it does (in the title bar it's part of the drag area)
+	if label != "" && !strings.HasPrefix(id, "hdr:") {
+		u.addHit(id+"#name", r, false, tip)
 	}
-	u.addHit(id, hit, enabled, tip)
+	u.addHit(id, track, enabled, tip)
 	if c.NoDraw {
 		return flip
 	}
@@ -1384,8 +1386,12 @@ func (u *UI) toggle(c *mCanvas, id string, r rect, label string, on, enabled boo
 		cx, cy := knob.x+knob.w/2, knob.y+knob.h/2
 		gc := tc(170, 240, 210, 120*g)
 		hb, hk, kr := knob.w/2, knob.h/2, d/2
+		in := u.glowIn
 		c.fill([][]mPt{circlePoly(cx, cy, glowM)}, fnPaint(func(x, y float64) mCol {
 			if sdBox(x-cx, y-cy, hb, hk, kr) < 0 {
+				return mCol{}
+			}
+			if p := in; p != nil && sdBox(x-p.cx(), y-p.cy(), p.w/2, p.h/2, 20*s) > -.5 {
 				return mCol{}
 			}
 			return withA(gc, gc.A*(1-math.Min(1, math.Hypot(x-cx, y-cy)/glowM)))
@@ -1969,11 +1975,14 @@ func (u *UI) textBox(c *mCanvas, id string, r rect, val string, numeric, enabled
 		if !enabled {
 			c.Alpha = old * .45
 		}
-		rad := 10 * u.s
-		if u.boxSuffix != "" {
-			rad = r.h / 2
+		rad, px, bold := 10*u.s, 13.0, false
+		if u.boxSuffix != "" { // (as the wheel's middle row is written)
+			rad, px, bold = r.h/2, 16, true
 		}
 		box := func(c *mCanvas, x, y float64) {
+			if u.boxSuffix != "" { // (its button is there already, with the outline)
+				return
+			}
 			c.fill([][]mPt{roundRect(x, y, r.w, r.h, rad)}, solid(surface(14+8*hv)))
 			c.outline(roundRect(x+.5, y+.5, r.w-1, r.h-1, rad), true, 1, false, solid(mixC(ink(30), withA(u.accent, .9), f)))
 		}
@@ -1983,11 +1992,11 @@ func (u *UI) textBox(c *mCanvas, id string, r rect, val string, numeric, enabled
 			box(c, r.x, r.y)
 		}
 		tx := r.x + 10*u.s
-		disp := u.fit(shown, 13, r.w-20*u.s, false)
+		disp := u.fit(shown, px, r.w-20*u.s, bold)
 		if sx := u.boxSuffix; sx != "" {
-			w := u.tw(shown, 13, false)
-			tx = math.Max(tx, r.cx()-(w+u.tw(sx, 13, false))/2)
-			u.textAt(c, tx+w, r.cy(), sx, 13, muted(), false)
+			w := u.tw(shown, px, bold)
+			tx = math.Max(tx, r.cx()-(w+u.tw(sx, px, bold))/2)
+			u.textAt(c, tx+w, r.cy(), sx, px, textC(), bold)
 		}
 		if shown == "" && ph != "" && !editing {
 			u.textAt(c, tx, r.cy(), u.fit(ph, 13, r.w-20*u.s, false), 13, faint(), false)
@@ -1995,19 +2004,19 @@ func (u *UI) textBox(c *mCanvas, id string, r rect, val string, numeric, enabled
 		if editing {
 			oc := c.clip
 			c.setClip(math.Max(tx, float64(oc[0])), float64(oc[1]), math.Min(r.x+r.w-8*u.s, float64(oc[2])), float64(oc[3]))
-			width := func(i int) float64 { return u.tw(string(u.edit.text[:i]), 13, false) }
+			width := func(i int) float64 { return u.tw(string(u.edit.text[:i]), px, bold) }
 			cx := width(u.edit.caret)
 			tx -= math.Max(0, cx-r.w+23*u.s)
 			if lo < hi {
-				rrFill(c, tx+width(lo), r.cy()-9*u.s, width(hi)-width(lo), 18*u.s, 0, withA(u.accent, .45), nil, 0)
+				rrFill(c, tx+width(lo), r.cy()-(px-4)*u.s, width(hi)-width(lo), 2*(px-4)*u.s, 0, withA(u.accent, .45), nil, 0)
 			}
-			u.textAt(c, tx, r.cy(), shown, 13, textC(), false)
+			u.textAt(c, tx, r.cy(), shown, px, textC(), bold)
 			if caret >= 0 {
-				rrFill(c, tx+cx, r.cy()-8*u.s, 1.4*u.s, 16*u.s, 0, u.accent, nil, 0)
+				rrFill(c, tx+cx, r.cy()-(px-5)*u.s, 1.4*u.s, 2*(px-5)*u.s, 0, u.accent, nil, 0)
 			}
 			c.clip = oc
 		} else {
-			u.textAt(c, tx, r.cy(), disp, 13, textC(), false)
+			u.textAt(c, tx, r.cy(), disp, px, textC(), bold)
 		}
 		c.Alpha = old
 	}
@@ -2242,8 +2251,9 @@ func (u *UI) scrollArea(c *mCanvas, id string, r rect, draw func(c *mCanvas, oy 
 		}
 	}
 	u.addHit("scroll:"+id, r, false, "")
-	oc := c.clip
-	c.setClip(math.Max(r.x, float64(oc[0])), math.Max(r.y, float64(oc[1])), math.Min(r.x+r.w, float64(oc[2])), math.Min(r.y+r.h, float64(oc[3])))
+	oc, side := c.clip, u.bleed
+	u.bleed = 0
+	c.setClip(math.Max(r.x-side, float64(oc[0])), math.Max(r.y, float64(oc[1])), math.Min(r.x+r.w+side, float64(oc[2])), math.Min(r.y+r.h, float64(oc[3])))
 	if c.clip[2] > c.clip[0] && c.clip[3] > c.clip[1] || c.NoDraw {
 		oh, ogd := u.hclip, u.glassDY
 		hc := r

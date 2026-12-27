@@ -22,6 +22,11 @@ static __device__ __attribute__((always_inline)) unsigned ic_atom_inc(unsigned* 
 static __device__ __attribute__((always_inline)) unsigned ic_atom_inc(unsigned* p) { return (unsigned)__nvvm_atom_add_gen_i((int*)p, 1); }
 static __device__ __attribute__((always_inline)) void ic_atom_min(unsigned* p, unsigned v) { __nvvm_atom_min_gen_ui(p, v); }
 #endif
+#if !defined(__AMDGCN__)
+static __device__ __attribute__((always_inline)) void ic_atom_max(unsigned* p, unsigned v) { __nvvm_atom_max_gen_ui(p, v); }
+#define IC_ATOM_MAX(p, v) ic_atom_max((p), (v))
+#include "interp_lite.h"
+#endif
 G k_down(const ic_u8* s, int sp, int sw, int sh, ic_u8* d, int dp, int dw, int dh) {
     int x = gx(), y = gy(); if (x < dw && y < dh) ic_down(s, sp, sw, sh, d, dp, x, y);
 }
@@ -36,19 +41,26 @@ G k_boxw(const ic_u8* S, const ic_u8* prev, ic_u8* D, int p, int w, int h, int b
     int x = gx(), y = gy(); if (4 * x < w && y < h + h / 2) ic_box_word(S, prev, D, p, w, h, b, vert, x, y);
 }
 G k_ovl_hold(const ic_u8* N, ic_hold q, int p, int w, int h, int bw, int bh, ic_u8* H) {
-    int x = gx(), y = gy(); if (x < w && y < h) ic_ovl_hold_px(N, &q, p, w, h, bw, bh, H, x, y);
+    int x = gx(), y = gy(); if (8 * x < w && y < h) ic_ovl_hold_oct(N, &q, p, w, h, bw, bh, H, x, y);
 }
 G k_ovl_sharp(float* accY, float* accUV, const ic_u8* F, const ic_u8* L, const ic_u8* H, const ic_u8* R, const short* f0, const short* f1, int p, int w, int h, int bw, int bh, int lin, int dbg) {
-    int qx = gx(), qy = gy(); if (qx < w / 2 && qy < h / 2) ic_ovl_sharp_quad(accY, accUV, F, L, H, R, f0, f1, p, w, h, bw, bh, lin, dbg, qx, qy);
+    int qx = gx(), qy = gy(); if (8 * qx < w && qy < h / 2) ic_ovl_sharp_oct(accY, accUV, F, L, H, R, f0, f1, p, w, h, bw, bh, lin, dbg, qx, qy);
 }
-G k_hud_vec(const ic_u8* S, const ic_u8* O, const short* f, int sg, int p, int w, int h, int bw, int bh, short* out) {
-    int bx = gx(), by = gy(); if (bx < bw && by < bh) ic_hud_vec_block(S, O, f, sg, p, w, h, bw, bh, out, bx, by);
+G k_hud_vec(const ic_u8* S, const ic_u8* O, const short* f, const ic_u8* V, int sg, int p, int w, int h, int bw, int bh, short* out) {
+    int bx = gx(), by = gy(); if (bx < bw && by < bh) ic_hud_vec_block(S, O, f, V, sg, p, w, h, bw, bh, out, bx, by);
 }
-G k_hud_plate(const ic_u8* S, ic_u8* D, const short* f0, const short* f1, const ic_u8* O0, const ic_u8* O1, const short* V0, const short* V1, const ic_u8* R, int p, int w, int h, int bw, int bh) {
-    int qx = gx(), qy = gy(); if (qx < w / 2 && qy < h / 2) ic_hud_plate_quad(S, D, f0, f1, O0, O1, V0, V1, R, p, w, h, bw, bh, qx, qy);
+G k_hud_see(const ic_u8* S, const short* f0, const short* f1, const ic_u8* R, int p, int w, int h, int bw, int bh, ic_u8* V) {
+    int x = gx(), y = gy(); if (4 * x < w && y < h) ic_hud_see_word(S, f0, f1, R, p, w, h, bw, bh, V, x, y);
+}
+G k_hud_hid(const ic_u8* S, const ic_u8* V, ic_u8* D, const ic_u8* R, int p, int w, int h, int bw, int bh) {
+    int bx = gx(), by = gy(); if (bx < bw && by < bh) ic_hud_hid_block(S, V, D, R, p, w, h, bw, bh, bx, by);
+}
+G k_hud_fill(ic_u8* D, int p, int h, int bw, int bh) { int bx = gx(), by = gy(); if (bx < bw && by < bh) ic_hud_fill_block(D, p, h, bw, bh, bx, by); }
+G k_hud_plate(const ic_u8* S, ic_u8* D, const ic_u8* V, const ic_u8* O0, const ic_u8* O1, const short* V0, const short* V1, const ic_u8* R, int how, int p, int w, int h, int bw, int bh) {
+    int qx = gx(), qy = gy(); if (8 * qx < w && qy < h / 2) ic_hud_plate_oct(S, D, V, O0, O1, V0, V1, R, how, p, w, h, bw, bh, qx, qy);
 }
 G k_hud_back(const ic_u8* A, const ic_u8* B, short* fq, const short* fn, int p, int w, int h, int bw, int bh) {
-    int x = gx(), y = gy(); if (x < w && y < h) ic_hud_back_px(A, B, fq, fn, p, w, h, bw, bh, x, y);
+    int x = gx(), y = gy(); if (8 * x < w && y < h) ic_hud_back_oct(A, B, fq, fn, p, w, h, bw, bh, x, y);
 }
 G k_hud_cells(const ic_u8* F, const short* f, int p, int w, int h, int bw, int bh, ic_u8* out) {
     int x = gx(), y = gy(); if (x < ic_ovl_b4w(w) && y < ic_ovl_b4h(h)) ic_hud_cell4(F, f, p, w, h, bw, bh, out, x, y);
@@ -77,34 +89,76 @@ G k_median(const short* in, short* out, int bw, int bh) {
     int bx = gx(), by = gy(); if (bx < bw && by < bh) ic_median_block(in, out, bw, bh, bx, by);
 }
 // Smart Blur in two (see ic_synth_quad_t): what a pair of frames needs, once ...
-G k_plan(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* fab, const short* fba, int bw, int bh, const ic_sublist* sl, int hasCur, ic_curpair cp, float* plan) {
-    int qx = gx(), qy = gy(); if (qx < w / 2 && qy < h / 2) ic_plan_quad(A, B, p, w, h, fab, fba, bw, bh, sl, qx, qy, hasCur ? &cp : 0, plan);
+// (list 0: every other quad each way; then those of the ones between that ic_plan_fill has put on the list)
+G k_plan(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* fab, const short* fba, int bw, int bh, const ic_sublist* sl, int hasCur, ic_curpair cp, float* plan, const unsigned* list) {
+    int qx = 2 * gx(), qy = 2 * gy();
+    if (list) { const unsigned i = (unsigned)(gy() * (w / 2) + gx()); if (gx() >= w / 2 || i >= list[0]) return; const int q = (int)list[1 + i]; qx = q % (w / 2); qy = q / (w / 2); }
+    if (qx < w / 2 && qy < h / 2) ic_plan_quad(A, B, p, w, h, fab, fba, bw, bh, sl, qx, qy, hasCur ? &cp : 0, plan);
+}
+G k_plan_fill(int w, int h, float* plan, unsigned* list) {
+    const int qx = gx(), qy = gy(); if (qx >= w / 2 || qy >= h / 2 || !((qx | qy) & 1)) return; if (!ic_plan_fill(w, h, qx, qy, plan)) list[1 + ic_atom_inc(list)] = (unsigned)(qy * (w / 2) + qx);
 }
 // ... and the samples, per output frame. The quads left over go on a list (list[0]: how many), packed: the full kernel, whose threads run
 // in groups that finish together, then has groups full of work instead of one busy thread among thirty idle ones
 static __device__ __attribute__((always_inline)) void left(ic_u8* done, unsigned* list, int q, int r) { done[q] = (ic_u8)r; if (r != 1) list[1 + ic_atom_inc(list)] = (unsigned)q; }
+// (list2: those interp_lite.h draws, sl->liteFor, and + SMEAR those it draws a share of, ic_smear_share. A quad is on it once)
+#define SMEAR 0x80000000u
+#define ALONE 0x40000000u                                          // (that share is all it does)
+static __device__ __attribute__((always_inline)) void left2(ic_u8* done, unsigned* list, unsigned* list2, const ic_sublist* sl, int q, int r, float s) {
+    const bool lite = r != 1 && sl->lite && (sl->liteFor >> r & 1); if (!lite) left(done, list, q, r); else done[q] = (ic_u8)r;
+    if (lite || s > 0.f) list2[1 + ic_atom_inc(list2)] = (unsigned)q | (s > 0.f ? lite ? SMEAR : SMEAR | ALONE : 0u);
+}
 #define DRAW_ARGS const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* fab, const short* fba, int bw, int bh, int cut, const ic_sublist* sl, float* accY, float* accUV, \
-                  int hasCur, ic_curpair cp, ic_u8* done, unsigned* list, const float* plan
+                  int hasCur, ic_curpair cp, ic_u8* done, unsigned* list, const float* plan, unsigned* list2
 // k_draw_cam goes first, over the quads that follow the turn only; k_draw does the plain ones and lists what neither can
 G k_draw_cam(DRAW_ARGS) {
     int qx = gx(), qy = gy(); if (qx >= w / 2 || qy >= h / 2 || plan[((long long)qy * (w / 2) + qx) * IC_PLAN + 15] != 5.f) return;
-    left(done, list, qy * (w / 2) + qx, ic_draw_quad<true>(A, B, p, w, h, fab, fba, bw, bh, cut, sl, plan, accY, accUV, qx, qy, hasCur ? &cp : 0));
+    const float s = ic_smear_share(w, h, bw, bh, cut, sl, qx, qy, hasCur ? &cp : 0); float was[6]; int r = 1; if (s > 0.f) ic_quad_get(accY, accUV, w, qx, qy, was);
+    if (s < 1.f) r = ic_draw_quad<true>(A, B, p, w, h, fab, fba, bw, bh, cut, sl, plan, accY, accUV, qx, qy, hasCur ? &cp : 0);
+    if (s > 0.f) ic_quad_keep(accY, accUV, w, qx, qy, was, 1.f - s); left2(done, list, list2, sl, qy * (w / 2) + qx, r, s);
 }
 G k_draw(DRAW_ARGS) {
     int qx = gx(), qy = gy(); if (qx >= w / 2 || qy >= h / 2) return;
-    int r = ic_draw_quad<false>(A, B, p, w, h, fab, fba, bw, bh, cut, sl, plan, accY, accUV, qx, qy, hasCur ? &cp : 0);
-    if (r != 5) left(done, list, qy * (w / 2) + qx, r);
+    if (sl->cam && !cut && plan[((long long)qy * (w / 2) + qx) * IC_PLAN + 15] == 5.f) return;   // (k_draw_cam's)
+    const float s = ic_smear_share(w, h, bw, bh, cut, sl, qx, qy, hasCur ? &cp : 0); float was[6]; int r = 1; if (s > 0.f) ic_quad_get(accY, accUV, w, qx, qy, was);
+    if (s < 1.f) r = ic_draw_quad<false>(A, B, p, w, h, fab, fba, bw, bh, cut, sl, plan, accY, accUV, qx, qy, hasCur ? &cp : 0);
+    if (s > 0.f) ic_quad_keep(accY, accUV, w, qx, qy, was, 1.f - s); left2(done, list, list2, sl, qy * (w / 2) + qx, r, s);
 }
 G k_synth_fast(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* fab, const short* fba, int bw, int bh, int cut, const ic_sublist* sl, float* accY, float* accUV,
                int hasCur, ic_curpair cp, ic_u8* done, unsigned* list) {
     int qx = gx(), qy = gy();
     if (qx < w / 2 && qy < h / 2) left(done, list, qy * (w / 2) + qx, ic_synth_fast(A, B, p, w, h, fab, fba, bw, bh, cut, sl, accY, accUV, qx, qy, hasCur ? &cp : 0));
 }
+#if !defined(__AMDGCN__)
+// Fast (interp_lite.h): the pair's two layers, a block a thread, and the picture from them
+G k_lite_own(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* fab, const short* fba, int bw, int bh, const ic_sublist* sl, short* L, int pass) {
+    int bx = gx(), by = gy(); if (bx < bw && by < bh) ic_lite_own(A, B, p, w, h, fab, fba, bw, bh, sl, L, pass, bx, by);
+}
+G k_lite_vote(int bw, int bh, const ic_sublist* sl, short* L) { int bx = gx(), by = gy(); if (bx < bw && by < bh) ic_lite_vote(bw, bh, sl, L, bx, by); }
+G k_strip(const ic_u8* S, ic_u8* D, int p, int w, int h, int vert, int k) { ic_strip_word(S, D, p, w, h, vert, k, gx(), gy()); }
+G k_lite_spread(int w, int h, int bw, int bh, short* L) { int bx = gx(), by = gy(); if (bx < bw && by < bh) ic_lite_spread(w, h, bw, bh, L, bx, by); }
+G k_lite_done(int bw, int bh, short* L) { int bx = gx(), by = gy(); if (bx < bw && by < bh) ic_lite_done(bw, bh, L, bx, by); }
+G k_lite_mask(const ic_u8* A, const ic_u8* B, int p, int w, int h, short* L, int bw, int bh, const ic_sublist* sl) {
+    int qx = gx(), qy = gy(); if (qx < w / 2 && qy < h / 2) ic_lite_mask_quad(A, B, p, w, h, L, bw, bh, sl, qx, qy);
+}
+// ... the quads on a list (list2), packed; the full kernel's list takes what's the pointer's or dragged
+G k_lite_l(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* L, int bw, int bh, int cut, const ic_sublist* sl, float* accY, float* accUV, int hasCur, ic_curpair cp, ic_u8* done, unsigned* list, const unsigned* list2) {
+    const unsigned i = (unsigned)(gy() * (w / 2) + gx()); if (gx() >= w / 2 || i >= list2[0]) return; const unsigned e = list2[1 + i]; const int q = (int)(e & ~(SMEAR | ALONE)), qx = q % (w / 2), qy = q / (w / 2); const ic_curpair* c = hasCur ? &cp : 0;
+    const float s = e & SMEAR ? ic_smear_share(w, h, bw, bh, cut, sl, qx, qy, c) : 0.f; float was[6];
+    for (int k = e & ALONE ? 1 : 0; k < (e & SMEAR ? 2 : 1); k++) {     // its own way, then the share
+        if (s > 0.f) ic_quad_get(accY, accUV, w, qx, qy, was); const int r = ic_lite_quad(A, B, p, w, h, L, bw, bh, cut, sl, accY, accUV, qx, qy, c, k != 0);
+        if (s > 0.f) ic_quad_keep(accY, accUV, w, qx, qy, was, k ? s : 1.f - s); if (!k && r != 1) left(done, list, q, r); }
+}
+G k_lite(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* L, int bw, int bh, int cut, const ic_sublist* sl, float* accY, float* accUV, int hasCur, ic_curpair cp, ic_u8* done, unsigned* list) {
+    int qx = gx(), qy = gy(); if (qx < w / 2 && qy < h / 2) left(done, list, qy * (w / 2) + qx, ic_lite_quad(A, B, p, w, h, L, bw, bh, cut, sl, accY, accUV, qx, qy, hasCur ? &cp : 0));
+}
+#endif
 G k_synth(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* fab, const short* fba, int bw, int bh, int cut, const ic_sublist* sl, float* accY, float* accUV,
           int hasCur, ic_curpair cp, const ic_u8* spA, const ic_u8* spB, const ic_u8* bg, const unsigned* list) {
     unsigned i = (unsigned)(gy() * (w / 2) + gx()); if (gx() >= w / 2 || i >= list[0]) return;
     int q = (int)list[1 + i], qx = q % (w / 2), qy = q / (w / 2);
-    ic_synth_quad(A, B, p, w, h, fab, fba, bw, bh, cut, sl, accY, accUV, qx, qy, hasCur ? &cp : 0, spA, spB, bg);
+    const float s = ic_smear_share(w, h, bw, bh, cut, sl, qx, qy, hasCur ? &cp : 0); float was[6]; if (s > 0.f) ic_quad_get(accY, accUV, w, qx, qy, was);
+    ic_synth_quad(A, B, p, w, h, fab, fba, bw, bh, cut, sl, accY, accUV, qx, qy, hasCur ? &cp : 0, spA, spB, bg); if (s > 0.f) ic_quad_keep(accY, accUV, w, qx, qy, was, 1.f - s);
 }
 G k_c444(const ic_u8* U, const ic_u8* V, int sp, int w, int h, ic_u8* uv, int dp) {
     int x = gx(), y = gy(); if (x < w / 2 && y < h / 2) { uv[y * dp + 2 * x] = ic_c444(U, sp, w, h, x, y); uv[y * dp + 2 * x + 1] = ic_c444(V, sp, w, h, x, y); }
@@ -155,11 +209,12 @@ G k_cam_fix(short* F, const ic_u8* A, const ic_u8* B, int p, int w, int h, int b
     if (bx < bw && by < bh) ic_cam_fix_block(F, A, B, p, w, h, bw, bh, bx, by, Hm, OM, strict);
 }
 // small things followed as things (ic_trk_*): the patches of a frame, their partners in the other, the tiles' lists
-G k_trk_desc(const ic_u8* S, const ic_u8* O, int p, int w, int h, const short* tiles, int sg, short* out, int bw, int bh) {
-    int bx = gx(), by = gy(); if (bx < bw && by < bh) ic_trk_desc(S, O, p, w, h, tiles, sg, out, bw, bh, bx, by);
+G k_trk_desc(const ic_u8* S, const ic_u8* O, int p, int w, int h, const short* tiles, int sg, short* out, int bw, int bh, unsigned* list, int cap) {
+    int bx = gx(), by = gy(); if (bx >= bw || by >= bh) return; ic_trk_desc(S, O, p, w, h, tiles, sg, out, bw, bh, bx, by); const int i = by * bw + bx;
+    if (list && out[2 * i] > 0) { const unsigned k = ic_atom_inc(list); if (k < (unsigned)cap) list[1 + k] = (unsigned)i; }
 }
-G k_trk_match(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* tiles, const short* DA, const short* DB, short* out, int bw, int bh) {
-    int bx = gx(), by = gy(); if (bx < bw && by < bh) ic_trk_match(A, B, p, w, h, tiles, DA, DB, out, bw, bh, bx, by);
+G k_trk_match(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* tiles, const short* DA, const short* DB, short* out, int bw, int bh, const unsigned* LA, const unsigned* LB, int cap) {
+    int bx = gx(), by = gy(); if (bx < bw && by < bh) ic_trk_match(A, B, p, w, h, tiles, DA, DB, out, bw, bh, bx, by, LA, LB, cap);
 }
 G k_trk_tile(const short* V, const short* DA, short* tiles, int bw, int bh) {
     int tx = gx(), ty = gy(); if (tx < ic_tiles_w(bw) && ty < (bh + IC_TILE - 1) / IC_TILE) ic_trk_tile(V, DA, tiles, bw, bh, tx, ty);
@@ -172,28 +227,28 @@ G k_hud_cell(const short* fab, int bw, int bh, int w, int h) {
     int x = gx(), y = gy(); const int tw = ic_ovl_tw(w); if (x < tw && y < ic_ovl_th(h)) ic_hud_cell(fab, bw, bh, ic_ovl_cells(fab, bw, bh, w, h) + 3 * (y * tw + x), x, y);
 }
 G k_hud_edge(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* fab, int bw, int bh, ic_u8* C) {
-    int x = gx(), y = gy(); if (x < w && y < h) ic_hud_edge_px(A, B, p, w, h, fab, bw, bh, C, x, y);
+    int x = gx(), y = gy(); if (8 * x < w && y < h) ic_hud_edge_oct(A, B, p, w, h, fab, bw, bh, C, x, y);
 }
 G k_hud_line(const ic_u8* B, int p, int w, int h, ic_u8* C) {
-    int x = gx(), y = gy(); if (x < w && y < h) ic_hud_line_px(B, p, w, h, C, x, y);
+    int x = gx(), y = gy(); if (8 * x < w && y < h) ic_hud_line_oct(B, p, w, h, C, x, y);
 }
 G k_ovl_mask(ic_u8* C, const short* fab, int bw, int bh, int w, int h) {
-    int x = gx(), y = gy(); if (x < w && y < h) ic_ovl_mask_px(C, fab, bw, bh, w, h, x, y);
+    int x = gx(), y = gy(); if (8 * x < w && y < h) ic_ovl_mask_oct(C, fab, bw, bh, w, h, x, y);
 }
 G k_ovl_commit(ic_u8* C, const short* fab, int bw, int bh, int w, int h) {
-    int x = gx(), y = gy(); if (x < w && y < h) ic_ovl_commit_px(C, fab, bw, bh, w, h, x, y);
+    int x = gx(), y = gy(); if (8 * x < w && y < h) ic_ovl_commit_oct(C, fab, bw, bh, w, h, x, y);
 }
 G k_ovl_scatter(ic_u8* C, const short* fab, int bw, int bh, int w, int h) {
-    int x = gx(), y = gy(); if (x < w && y < h) ic_ovl_scatter_px(ic_ovl_mask(fab, bw, bh), ic_ovl_flags(fab, bw, bh, w, h), ic_ovl_pflags(C, w, h), w, h, x, y);
+    int x = gx(), y = gy(); if (8 * x < w && y < h) ic_ovl_scatter_oct(ic_ovl_mask(fab, bw, bh), ic_ovl_flags(fab, bw, bh, w, h), ic_ovl_pflags(C, w, h), w, h, x, y);
 }
 G k_ovl_count(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* fab, int bw, int bh, ic_u8* C) {
-    int x = gx(), y = gy(); if (x < w && y < h) ic_ovl_count(A, B, p, w, h, fab, bw, bh, C, x, y);
+    int x = gx(), y = gy(); if (8 * x < w && y < h) ic_ovl_count_oct(A, B, p, w, h, fab, bw, bh, C, x, y);
 }
 G k_ovl_ctx(const short* fab, int bw, int bh, ic_u8* C, int w, int h, const ic_u8* A, const ic_u8* B, int p) {
     int bx = gx(), by = gy(); if (bx < bw && by < bh) ic_ovl_ctx_block(fab, bw, bh, C, w, h, A, B, p, bx, by);
 }
 G k_ovl_fill(const ic_u8* C, const short* fab, int bw, int bh, int w, int h, const ic_u8* A, const ic_u8* B, int p) {
-    int x = gx(), y = gy(); if (x < w && y < h) ic_ovl_fill_px(C, ic_ovl_mask(fab, bw, bh), A, B, p, w, h, x, y);
+    int x = gx(), y = gy(); if (8 * x < w && y < h) ic_ovl_fill_oct(C, ic_ovl_mask(fab, bw, bh), A, B, p, w, h, x, y);
 }
 // things moving on their own (ic_own_*), step 0 find, 1 fill in, 2 mark their way; side 0: A's blocks, 1: B's
 G k_own(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* f, const short* o, int bw, int bh, int gx_, int gy_, ic_u8* m, int side, int step) {
@@ -209,7 +264,7 @@ G k_refine(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* f, 
     int bx = gx(), by = gy(); if (bx < bw && by < bh) ic_refine_block(A, B, p, w, h, f, o, tiles, sg, bw, bh, bx, by, ovl, col);
 }
 G k_cam_vote(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* fab, const short* fba, int bw, int bh, const ic_sublist* sl) {
-    int qx = gx(), qy = gy(); if (qx < w / 2 && qy < h / 2) ((ic_u8*)sl->camB)[qy * (w / 2) + qx] = (ic_u8)ic_cam_vote(sl, A, B, p, w, h, fab, fba, bw, bh, 2.f * qx + 0.5f, 2.f * qy + 0.5f);
+    int qx = 2 * gx(), qy = 2 * gy(); if (qx < w / 2 && qy < h / 2) ((ic_u8*)sl->camB)[qy * (w / 2) + qx] = (ic_u8)ic_cam_vote(sl, A, B, p, w, h, fab, fba, bw, bh, 2.f * qx + 0.5f, 2.f * qy + 0.5f);
 }
 #if !defined(__AMDGCN__)
 // k_refine and k_ef_9 with their searches shared out (see ic_small_need): the blocks with something to look for on a list (list[0]: how many;
@@ -221,7 +276,7 @@ G k_refine_l(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* f
 }
 G k_obj_l(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* in, short* out, int bw, int bh, const short* res, unsigned* list, int cap, int R) {
     int bx = gx(), by = gy(); if (bx >= bw || by >= bh) return;
-    const int i = by * bw + bx; out[2 * i] = in[2 * i]; out[2 * i + 1] = in[2 * i + 1]; ic_smallq q; if (!ic_obj_px(A, B, p, w, h, in, res, bw, bx, by, &q)) return;
+    const int i = by * bw + bx; out[2 * i] = in[2 * i]; out[2 * i + 1] = in[2 * i + 1]; if (ic_obj_skip(R, bx, by)) return; ic_smallq q; if (!ic_obj_px(A, B, p, w, h, in, res, bw, bx, by, &q)) return;
     const unsigned k = ic_atom_inc(list); if (k < (unsigned)cap) list[1 + k] = (unsigned)i; else ic_obj_search_block(A, B, p, w, h, in, res, out, bw, bh, bx, by, R);
 }
 // ... whose places many threads look at (k_small: x a share of them, y the block's place on the list), each leaving the best it saw ...

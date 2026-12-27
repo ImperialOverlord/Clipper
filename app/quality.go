@@ -130,7 +130,7 @@ func (a *appUI) qualitySlider(c *mCanvas, x, y, w float64) float64 {
 	defer func() { c.Alpha = old }()
 	u.textAt(c, r.x+2*s, r.y+8*s, "Smart Blur Quality", 13, textC(), false)
 
-	// one shape each for what's chosen and what's left of the track: see-through as the switches above, nothing shows through twice
+	// one shape each for what's chosen and what's left of the track, so where they meet nothing is drawn twice
 	pos := clampF(st.x, -.06, 2.06) // (a little past the end stops, as springs do)
 	kx, rad := at(pos), (9+1.1*hv+.9*pr)*s
 	var on1, left [][]mPt
@@ -151,7 +151,7 @@ func (a *appUI) qualitySlider(c *mCanvas, x, y, w float64) float64 {
 			left = append(left, circlePoly(x, cy, 5*f*s))
 		}
 	}
-	lit := withA(accentOne(), .96*math.Max(.85, T.switchOn.A)) // (as the switches above it)
+	lit := withA(accentOne(), 1) // (the accent itself, all of it: bar, dots and knob)
 	if len(left) > 0 {
 		c.fill(left, solid(mixC(T.base, withA(T.text, 1), .34)))
 	}

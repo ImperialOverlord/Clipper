@@ -542,6 +542,7 @@ func exitAll48(u *UI) {
 	}
 	killHelpers48()
 	keepNow()
+	u.eng.st.saveLast()
 	os.Exit(0)
 }
 

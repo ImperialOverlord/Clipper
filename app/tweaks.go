@@ -75,20 +75,7 @@ func (a *appUI) tweakSection(c *mCanvas, id string, x, y, w float64, glyph, titl
 				}
 				fullH += h + math.Max(1, math.Round(s))
 			}
-			if sc := u.scroll[a.secScroll]; sc != nil {
-				m := 10 * s
-				top := y - a.secView.y + sc.pos
-				want := sc.target
-				switch {
-				case fullH > a.secView.h-2*m:
-					want = top - m
-				case top+fullH > sc.target+a.secView.h-m:
-					want = top + fullH - a.secView.h + m
-				case top < sc.target:
-					want = top - m
-				}
-				a.wantScroll, a.wantScrollID = math.Max(0, want), a.secScroll
-			}
+			a.showWhole(a.secScroll, a.secView, y, fullH)
 		}
 		if !st.anim {
 			st.anim = true
@@ -649,6 +636,26 @@ func drawGlyph(c *mCanvas, name string, cx, cy, size float64, col mCol, s float6
 	}
 }
 
+// showWhole: something that opens at y in a scrolled area comes into view, fullH tall once it's open (its top first, when it's taller)
+func (a *appUI) showWhole(id string, view rect, y, fullH float64) {
+	sc := a.u.scroll[id]
+	if sc == nil || view.h <= 0 {
+		return
+	}
+	m := 10 * a.u.s
+	top := y - view.y + sc.pos
+	want := sc.target
+	switch {
+	case fullH > view.h-2*m:
+		want = top - m
+	case top+fullH > sc.target+view.h-m:
+		want = top + fullH - view.h + m
+	case top < sc.target:
+		want = top - m
+	}
+	a.wantScroll, a.wantScrollID = math.Max(0, want), id
+}
+
 // followScroll: while a folder opens, keep steering its page toward showing it (the page only gets tall enough as
 // the folder unrolls, so the goal is set again every frame until it's reached)
 func (a *appUI) followScroll() {
@@ -661,7 +668,7 @@ func (a *appUI) followScroll() {
 		a.wantScrollID = ""
 		return
 	}
-	busy := false
+	busy := a.folding
 	for _, st := range a.secs {
 		busy = busy || st.anim
 	}

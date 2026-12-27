@@ -347,6 +347,7 @@ type cfgWheel struct {
 	n                int
 	vals             []string // the values, kept while it's in use (an odd value from the file stays in the list)
 	ready            bool
+	rowH             float64 // (0: cfgItemH)
 }
 
 const (
@@ -519,7 +520,6 @@ func (a *appUI) cfgSwitch(i int) {
 	w.file = loadCfgFile(i + 1)
 	w.wheels = map[string]*cfgWheel{}
 	w.switchT = a.u.t
-	a.u.recentConfig(i)
 	a.u.eng.Set(IDC_CFGSEL, strconv.Itoa(i))
 	a.cfgChanged()
 }
@@ -1268,7 +1268,7 @@ func (a *appUI) cfgRender() {
 	if l <= 0 {
 		l = 3
 	}
-	u.eng.Send("preview", fmtF(l, 1))
+	u.eng.Send("preview", fmtF(l, 1), "solo")
 	w.pending = false
 	w.sentPreview = u.t
 }
@@ -1310,6 +1310,10 @@ func (a *appUI) cfgKey(e event) bool {
 
 // cfgWheelInput: the mouse wheel over a wheel (true: it was one)
 func (a *appUI) cfgWheelInput(id string, d float64) bool {
+	if id == homeRateID { // (Home's recording rate)
+		a.rate.wh.turn(a.u, d)
+		return true
+	}
 	w := a.cfg
 	if w == nil || !w.open {
 		return false
@@ -1324,14 +1328,7 @@ func (a *appUI) cfgWheelInput(id string, d float64) bool {
 	if wh == nil {
 		return false
 	}
-	if math.Abs(d) >= .99 {
-		wh.target = math.Round(wh.target) - math.Round(d)
-	} else {
-		wh.target -= d
-	}
-	wh.rate = 22
-	wh.lastWheel = a.u.t
-	a.u.busy = true
+	wh.turn(a.u, d)
 	return true
 }
 
@@ -1599,19 +1596,43 @@ func (a *appUI) cfgList(c *mCanvas, lr rect, oy float64, live bool) float64 {
 	return y - top
 }
 
-// a wheel: the drum of values, the band in the middle, the value under it saved as it changes
+// a wheel in the config window: the value under the band is the setting (written as it changes)
 func (a *appUI) cfgWheelDraw(c *mCanvas, d *cfgDef, wh *cfgWheel, vals []string, r rect, vis float64, live bool) {
-	u := a.u
 	w := a.cfg
+	a.u.wheelDraw(c, wh, "cfgw:"+d.key, "", d.name, vals, r, vis, live, 1, func(i int) {
+		w.file.set(d.key, d.sec, vals[i])
+		a.cfgChanged()
+	})
+	if a.u.rec {
+		w.hl.f(wh.pos, vis)
+	}
+}
+
+// turn: the mouse wheel over a wheel
+func (wh *cfgWheel) turn(u *UI, d float64) {
+	if math.Abs(d) >= .99 {
+		wh.target = math.Round(wh.target) - math.Round(d)
+	} else {
+		wh.target -= d
+	}
+	wh.rate = 22
+	wh.lastWheel = u.t
+	u.busy = true
+}
+
+// a wheel: the drum of values, the band in the middle; picked: another value came under the band. band 0: none drawn
+func (u *UI) wheelDraw(c *mCanvas, wh *cfgWheel, id, tip string, name func(string) string, vals []string, r rect, vis float64, live bool, band float64, picked func(i int)) {
 	s := u.s
 	n := len(vals)
 	ih := cfgItemH * s
+	if wh.rowH > 0 {
+		ih = wh.rowH * s
+	}
 	rad := ih / cfgStep
 	cy := r.cy()
-	id := "cfgw:" + d.key
 	if u.rec {
 		if live {
-			u.addHit(id, rect{r.x, r.y, r.w, vis}, true, "")
+			u.addHit(id, rect{r.x, r.y, r.w, vis}, true, tip)
 		}
 		// a press: hold it; a drag turns it; letting go flings it and it settles on a value; a tap picks a row
 		if live && u.ev != nil && u.ev.k == evDown && u.act == id {
@@ -1682,13 +1703,10 @@ func (a *appUI) cfgWheelDraw(c *mCanvas, d *cfgDef, wh *cfgWheel, vals []string,
 		if wh.drag || wh.pos != wh.target || wh.vel != 0 {
 			u.busy = true
 		}
-		// the value under the band is the setting (written as it changes)
 		if i := cfgMod(int(math.Round(wh.pos)), n); i != cfgMod(wh.idx, n) {
 			wh.idx = i
-			w.file.set(d.key, d.sec, vals[i])
-			a.cfgChanged()
+			picked(i)
 		}
-		w.hl.f(wh.pos, vis)
 	}
 	if c.NoDraw || vis < 1 {
 		return
@@ -1697,7 +1715,9 @@ func (a *appUI) cfgWheelDraw(c *mCanvas, d *cfgDef, wh *cfgWheel, vals []string,
 	c.setClip(math.Max(r.x-10*s, float64(oc[0])), math.Max(r.y, float64(oc[1])), math.Min(r.x+r.w+10*s, float64(oc[2])), math.Min(r.y+vis, float64(oc[3])))
 	if c.clip[2] > c.clip[0] && c.clip[3] > c.clip[1] {
 		// the band
-		c.fill([][]mPt{roundRect(r.x, cy-ih/2, r.w, ih, 10*s)}, solid(ink(16)))
+		if band > 0 {
+			c.fill([][]mPt{roundRect(r.x, cy-ih/2, r.w, ih, 10*s)}, solid(ink(16*band)))
+		}
 		base := math.Floor(wh.pos)
 		for j := -6; j <= 7; j++ {
 			i := base + float64(j)
@@ -1713,7 +1733,7 @@ func (a *appUI) cfgWheelDraw(c *mCanvas, d *cfgDef, wh *cfgWheel, vals []string,
 			col.A *= math.Pow(cs, 1.6)
 			edge := clampF((yy-r.y)/(ih*.9), 0, 1) * clampF((r.y+r.h-yy)/(ih*.9), 0, 1)
 			col.A *= .25 + .75*edge
-			txt := d.name(vals[cfgMod(int(i), n)])
+			txt := name(vals[cfgMod(int(i), n)])
 			txt = u.fit(txt, px, r.w-24*s, near > .5)
 			u.textC(c, rect{r.x, yy - ih/2, r.w, ih}, txt, px, col, near > .5)
 		}

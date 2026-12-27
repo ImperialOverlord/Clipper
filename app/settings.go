@@ -35,7 +35,6 @@ type Settings struct {
 	Extend        int
 	Keys          [32]int
 	Favorites     [3]bool
-	Recent        [3]int
 	SetupPending  bool                     `json:"setupPending,omitempty"`
 	Sounds        [3]int                   `json:"sounds"`
 	ShowSave      bool                     `json:"showSave"`

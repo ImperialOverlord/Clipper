@@ -1,4 +1,4 @@
-# Clipper 1.61
+# Clipper 1.7
 
 Clipper records your Windows desktop or a single game, keeps a replay buffer for instant clips, and lets you trim, blend
 (motion blur), export and share videos. It runs without an installer: one executable holds the Go interface and the C++
@@ -63,7 +63,7 @@ tray menu can reopen Clipper, save a replay, start or stop recording, toggle the
 
 In the tray with the replay buffer off and nothing left to do (no recording, blur, upload or watch folder), Clipper rests: its
 engine closes and the app sleeps without a single timer until Windows has something for it. Opening it, the tray menu or
-starting Clipper again wakes it in about a second, with the page, the clip list and the open clip as you left them.
+starting Clipper again wakes it within a second, with the page, the clip list and the open clip as you left them.
 
 Drag empty header space to move the window or double-click it to maximize. The minimum window size is 900 × 600 at 100%
 display scaling. The page tabs stay centred on every page; on narrow windows the buttons on the right shorten their labels
@@ -137,7 +137,7 @@ of its file at once.
   picked clips while any are picked, **Clear done** once there are finished ones.
 - **Blend queue** blurs every queued clip. While a blur runs it splits in two: **Cancel** (stops it and deletes the
   unfinished file) and **Keep progress** (stops it where it is and finishes the file properly as `... (partial)`, audio cut
-  to the same length, ready to watch; waiting clips stay in the list).
+  to the same length, ready to watch; with Turbo that's what is in one piece from the start; waiting clips stay in the list).
 - **Copy file** copies the picked clips to the clipboard: a done clip's export, any other clip (raw recordings too) as it
   is.
 - **Create link**, **To DaVinci** and **Remove** act on the picked clips. **Open folder** becomes **Show in folder** while a clip
@@ -156,14 +156,14 @@ of its file at once.
 - Under that are play, mute, the master volume, the playback speeds, set start, set end, clear trim and the blur preview.
 
 **The column (right):**
-- **Blur:** the config (1-3), Edit config, Auto config, Smart Blur and, under it, Smart Blur Quality. (Drag lock, blend as light and the pixel debug view are in the
+- **Blur:** the config (1, 2 or 3; a star marks your favorite), Edit config, Auto config, Smart Blur and, under it, Smart Blur Quality and Turbo. (Drag lock, blend as light and the pixel debug view are in the
   config: `drag lock: true`, `blend as light: false` and `pixel debug view: false` under `- clipper`.) The sharp HUD is always on.
 - **Audio tracks** (with a clip open): drag each slider to change its volume for blur, export and sequences. 0% removes the track, 100% keeps the original level and 200% doubles it. Use **Mono** beside a slider to send that track to both ears in the export. Tracks that cannot be decoded have only off and original levels.
 - **Export:** the output filename, size (with a Custom size slider), file type, 4K, copy when done and auto-create link. The
   filename shows the suggested name: enter your own, or clear the field for the automatic one. The format determines the
   extension.
-- **More options** under Export: AV1 (smaller files, RTX 40-series and newer), date exports now, delete original after export
-  and Sequence queue. The button says how many are on.
+- **More options** under Export: AV1 (smaller files, RTX 40-series and newer), date exports now, delete original after export,
+  Sequence queue and [Config chain](#config-chain). Opening it scrolls all of it into view. The button says how many are on.
 - **Blur now**, **Add to queue** and **Export only** (export without blur). Once the blur is done and the export runs, the live view goes blank and says "Blur done - exporting...".
 
 **Keys:**
@@ -186,7 +186,7 @@ The keys work whenever you aren't typing in a box.
 
 ### Live
 
-Watch an active blur and its progress in **Live**. The list above the picture sets how often it refreshes: Off, every 1 s, every 0.5 s or every frame. Lower rates reduce preview work. **Settings → Interface** can also show progress as numbers.
+Watch an active blur and its progress in **Live**. The list above the picture sets how often it refreshes: Off, every 1 s, every 0.5 s or every frame. With "every frame" the picture is always the newest one made. Lower rates reduce preview work. The bar under the picture is the clip from end to end, filled up to the frame you see; with Turbo several stretches of it fill at once and a dot marks the one the picture is from. The export after the blur has the bar to itself. **Settings → Interface** can also show progress as numbers.
 
 Clips can show the render in the clip player too; Clipper asks the first time. The list beside **Layers** on the Clips page turns it on or off and sets how often it refreshes; off there leaves the Live page on. Clipper remembers your choice across updates.
 
@@ -210,7 +210,8 @@ Together they hold the monitor, capture method, resolution, fps, clip length, cu
 bitrate or quality, preset, full-colour 4:4:4, audio format, hotkeys, save folder, watch folder, the Explorer menu, the
 recorded audio devices and every game's own settings. Changes are used at once, or when a running recording stops. Footage already in
 the replay buffer is kept. The recording FPS is also on **Home**, beside **Save clip** and
-**Record**.
+**Record**: scroll or drag its wheel, or click it and type. It only takes effect with **Apply**, which comes up to its
+right while the rate shown isn't the saved one.
 
 **Audio tracks** defaults to desktop audio. Add a microphone to include your voice. The **+** opens a list of your audio
 devices; each one you pick becomes a track, and the **+** moves below it. Drag a track by its handle to reorder; each has
@@ -457,9 +458,17 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
   it follows well keeps every edge. With Smart Blur on and Auto config off, a config with interpolation off still blends continuously.
   - **Smart Blur Quality** (it slides out while Smart Blur is on)**:** three stops, **Fast**, **Middle** and **Perfect** (the default). They set how much work goes into each
     frame: how finely motion is searched and cleaned up, how closely streaks are sampled, how carefully edges and the HUD are
-    told apart. Fast is the quickest and a little softer, Middle is halfway. The blur's strength is the same at every stop. Drag
-    it, click a stop, or press Tab and use the arrow keys, Home and End. It applies to the next clip that's blurred and is kept
+    told apart. **Fast** draws the blur a lighter way of its own, several times quicker: a little softer, and where motion can't be told
+    it smooths rather than guesses. **Middle** and **Perfect** draw every streak pixel by pixel and smooth only
+    where nothing in one frame looks like anything in the next; Middle cleans up the motion once, Perfect twice and with a closer look for small things. The blur's
+    strength is the same at every stop. Drag it, click a stop, or press Tab and use the arrow keys, Home and End. It applies to the next clip that's blurred and is kept
     apart from the three blur configs.
+  - **Turbo** (off by default, under Smart Blur Quality) uses as much of the PC as it safely can, at any stop, for when little else is
+    open. The clip is blurred in several stretches at once and put together in order; each stretch first looks at the frames before
+    it, so that it knows the HUD and the view by its first picture. The settings and the quality are the same as without. How many run at once is found by trying: one more is
+    added while that makes the blur faster and leaves at least 2 GB of memory (or an eighth), 768 MB of graphics memory (or a tenth), two processor threads and an
+    encoder free, and dropped again when it doesn't. When memory runs low, or a recording or the replay buffer starts (two at most then), the others wait. Nothing is changed that outlasts the
+    blur. If anything goes wrong the clip starts again without Turbo.
   - **Your mouse:** clips recorded by Clipper carry the mouse's movement. Where the view turns with the mouse, the turn's
     direction and speed come from it, corrected on the picture. How far a count of the mouse turns the view is learnt from the clip,
     and again when it changes (another sensitivity, aiming). Everything that doesn't move with the mouse keeps the motion found in the picture: other
@@ -478,6 +487,13 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
 - **Smooth gradients:** with an automatic mode on, slow gradients (skies, fog, dark walls) get less than one level of fine
   noise as the blurred frame is rounded to 8 bits, so they don't show bands. That's only where one level is at least about four
   pixels wide; steeper gradients, detail and flat areas are left alone.
+- <a id="config-chain"></a>**Config chain** (Export → More options) runs two or three configs one after the other on a clip: it starts empty, **+** lists the configs to
+  pick from, **×** takes one out, and the rows are dragged into order. With one in it, clips are blurred with that one; with none, with the config picked above. For example a 60 fps clip through a config at 360 fps, then one at 60, then one at 24. Each step works on what the step before gives, at its own config's output fps;
+  the clip is encoded once, with the last one's rate and export settings.
+  - All steps are worked out first and drawn as one blur straight from the recorded frames: the result is what the steps would give, without
+    the copies of copies between them. The mouse, the HUD and the timing stay the recording's own, the HUD is handled once, and it takes little longer than a single config with the same shutter.
+  - Auto config and Smart Blur work at every step. Length, sound and frame count are right for uneven steps too (60 → 24, 23.976, 59.94).
+  - The clip's comment lists each step. Your configs aren't changed.
 - **Manual blending:** turn off both automatic modes to blend exactly as the config says, one real or interpolated frame per
   weight, with nothing added.
 - **Any frame rate to any other:** input and output rates don't have to divide (100 → 60, 144 → 60, 59.94 → 60, 30 → 60). In a
@@ -489,6 +505,8 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
   - The scene behind it is blurred as if the HUD weren't there, and the HUD goes on top as recorded, so there's no halo round it
     and no smear out of it. A see-through panel (minimap, scoreboard, chat box) keeps its colour while the scene behind it blurs:
     how much shows through is measured on the picture as it passes behind the panel, and the panel's rim is drawn the same way. A counter or an icon that changes shows its real states instead of a mix.
+  - Something that pops in, disappears or jumps to another place (a row of the kill feed) is known from the first frame it's in: the blur looks a few
+    frames ahead, and a box near the HUD whose change has nothing to do with the picture's motion is shown as recorded.
   - It takes a moving view to tell a HUD from the scene. While nothing moves there's no blur to keep it out of either.
     Something in the scene that keeps its place on screen, like a weapon held steady, stays sharp too. Fast turns at low
     frame rates are the hardest case: check with **Preview blur** before rendering a long video.
@@ -547,7 +565,7 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
 
 ## Exports
 
-Pin a favorite blur configuration with the star. Other configs appear in recent order. The time remaining estimate updates after the renderer reports enough progress.
+Mark a favorite blur configuration with the star; the configs are always listed 1, 2, 3. The time remaining estimate updates after the renderer reports enough progress.
 
 Open **Sequence** beneath the clip list. Add selected clips, arrange the rows and export a combined stereo MKV. Use two to 128 entries with the same resolution. Repeated entries share source trims and levels. Compatible full clips copy video. Precise trims use H.264. Loud moments are turned down just before they come, so the mix never crackles. Use PCM or FLAC audio and set unsupported tracks to 0%. Open the saved MKV to apply blur.
 
@@ -702,7 +720,7 @@ sigma / 3, a 13-tap gaussian there, read back with bilinear filtering (sigma = G
 picker are floating glass: frosted all through, bent only at the rim.
 
 **Animations:**
-- **Opening the window:** a ripple opens it from the pointer, with rings riding its edge (1.35 s).
+- **Opening the window:** a soft ring of light runs out from the pointer over the page, with rings riding its edge (0.7 s). The page is there, and can be used, from the first picture.
 - **Opening a page:** its cards, and a list's rows one by one, rise 22 px into place and fade in (420 ms each, 32 ms
   apart; 70 ms on Recording). Turn this off with *Page intros*.
 - **Changing theme:** the diagonal wipe, with its glow, sheen and sparks.
@@ -727,8 +745,13 @@ picker are floating glass: frosted all through, bent only at the rim.
   the window is on. It caches reusable shapes and refreshes glass only when the pixels behind it change. Menus are drawn once
   into their own layer, so opening, hovering and ripples never repaint the page underneath. Layers are put together four pixels
   at a time with SSE2. Direct3D 11 accelerates theme wipes and large glass blur passes, with CPU paths as a fallback.
+- **Starting:** the window is there with its whole page in its first picture. What the page showed last time (its settings, the clip list, the newest clips) is kept
+  in a small cache and used until the engine has answered, a moment later; clicks on settings made before that are carried out then. The cache is ignored if it's damaged, from another
+  version, or older than the settings. Capture, the replay buffer and the shortcuts start with the engine and wait for nothing in the window.
+  The tray icon, the overlays, sounds, the update check and the libraries come after the first picture. How long each start took is in `app.log`.
 - **The engine** runs in a separate process. Commands travel through a queue; pictures come through shared memory. Work that can
   wait on a drive, the network or another program is kept off both programs' main threads.
+  It tells the app only what changed: with nothing going on it doesn't ask its controls, or a big library's list, again.
 - **Capture comes first:** its thread runs in Windows' own priority class for capture and only hands frames to the encoder;
   NVENC's finished frames are collected on a thread of their own. Overlays and the pointer are drawn
   on the GPU, the screen view has a thread and a GPU device of its own, and nothing on the capture path waits for the
@@ -753,6 +776,7 @@ picker are floating glass: frosted all through, bent only at the rim.
 | Logs (each saved clip, where it went and why, and what each captured frame cost with and without the preview, are in `engine.log`; what came before its last 4 MB in `engine.old.log`) | `%APPDATA%\Clipper\app.log`, `engine.log`, `engine.old.log` |
 | The unpacked engine | `%LOCALAPPDATA%\Clipper\engine\ClipperEngine-<version>.exe` (older versions are removed) |
 | FFmpeg and ffprobe | `%LOCALAPPDATA%\Clipper\media` |
+| What the window showed last (safe to delete) | `%LOCALAPPDATA%\Clipper\cache\window.dat` |
 | Game Capture's hook | `%LOCALAPPDATA%\Clipper\hook48_<id>.dll` |
 | Library timeline thumbnails | `%LOCALAPPDATA%\Clipper\strips` |
 | Clips being finished | a hidden `.clipper-tmp` folder in the save folder (leftovers older than 30 minutes are cleared) |
@@ -806,19 +830,18 @@ Clipper checks GitHub for updates on startup. You can also open **Settings → U
 
 *For the author and people with written permission only - see [LICENSE](LICENSE).*
 
-On Windows, run `build-windows.ps1` with x64 UCRT LLVM-MinGW and Go 1.24 or newer. Keep `app/ffmpeg48.zip.part0` to `part3` (the FFmpeg archive in parts under 25 MB, embedded and read as one) and `app/vendor` with the source. The script rebuilds the native engine, packs it, runs tests and writes `Clipper.exe` in this folder. Set `CLIPPER_BROWSER_TEST=1` to include the local headless browser tests.
+On Windows, run `build-windows.ps1` with x64 UCRT LLVM-MinGW and Go 1.24 or newer. Keep `app/media48.part0` and `part1` (FFmpeg and ffprobe, packed together in parts under 25 MB; `go run ./cmd/packff ffmpeg.exe ffprobe.exe` in `app` makes them, with `xz`) and `app/vendor` with the source. The script rebuilds the native engine, packs it, runs tests and writes `Clipper.exe` in this folder. Set `CLIPPER_BROWSER_TEST=1` to include the local headless browser tests.
 
 **Engine** (`src/`, C++17)
 - Linux: `sh build.sh` with [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) on the `PATH`. It builds the engine, `ClipperEngine.exe`,
   and then the app, `Clipper.exe`.
-- Windows: `build.bat` from an "x64 Native Tools" prompt. The MSVC build isn't tested and can't embed the AMD kernels, so AMD
-  then has none.
+- Windows: `build.bat` from an "x64 Native Tools" prompt. The MSVC build isn't tested.
 
 **GPU kernels:**
-- `python3 gen_ptx.py` regenerates `src/kernels_ptx.h`. It needs clang with the NVPTX backend; no CUDA toolkit.
-  With `PTXAS=<path to ptxas>` (pip package `nvidia-cuda-nvcc-cu12`) it also makes `src/kernels_sm*.cubin`, the ready-made
-  code for each NVIDIA generation.
-- `python3 gen_hip.py` regenerates `src/kernels.hipfb` (AMD kernels; not used while blurring is NVIDIA-only). It needs clang 18+ with the AMDGPU target.
+- `python3 gen_ptx.py` regenerates `src/kernels_ptx.z` (and `kernels_ptx.h`, the same for compilers without `.incbin`). It needs clang with the NVPTX backend; no CUDA toolkit.
+  With `PTXAS=<path to ptxas>` (pip package `nvidia-cuda-nvcc-cu12`) it also makes `src/kernels_sm*.z`, the ready-made
+  code for each NVIDIA generation. They are packed; `src/unpack.h` opens the one a GPU needs when a blur starts.
+- `python3 gen_hip.py` regenerates `src/kernels.hipfb` (AMD kernels; not in the program: blurring is NVIDIA-only). It needs clang 18+ with the AMDGPU target.
 - Run both after changing `kernels.cu` or `interp_core.h`. Both outputs are checked in.
 
 **Game Capture hook:** `src/hook48_dll.h` is `hook48.dll`, built from `src/hook48/hook48.cpp` and embedded in the engine

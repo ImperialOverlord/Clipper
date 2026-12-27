@@ -185,7 +185,7 @@ static std::string engQueue() {
     for (int id : g_lbIds) for (auto& q : g_queue) if (q.id == id) {
         if (!first) o += ','; first = false;
         o += "{\"id\":" + std::to_string(q.id) + ",\"p\":" + jS(q.path) + ",\"o\":" + jS(q.out) + ",\"s\":" + std::to_string(q.state) + ",\"g\":" + jD(q.prog) +
-             ",\"n\":" + jS(q.note) + ",\"a\":" + jD(q.tIn) + ",\"b\":" + jD(q.tOut) + ",\"bl\":" + std::to_string(q.blur ? 1 : 0) + ",\"f\":" + std::to_string(q.fps) + "}";
+             ",\"n\":" + jS(q.note) + ",\"a\":" + jD(q.tIn) + ",\"b\":" + jD(q.tOut) + ",\"bl\":" + std::to_string(q.blur ? 1 : 0) + ",\"f\":" + std::to_string(q.fps) + (q.state == Q_RUN && !q.made.empty() ? ",\"mk\":\"" + q.made + "\"" : std::string()) + "}";
     }
     return o + "]}";
 }
@@ -346,13 +346,26 @@ static MeterMon g_meterMon;
 // The app hears from the engine every 33 ms while something's going on (a save, a blur, the editor playing, or
 // anything the engine was told or found out in the last 1.5 s), every 80 ms while it only captures or shows levels, and
 // every 250 ms when nothing does. Building the state means reading every control back from its window, so that's only done
-// when a message could have changed one (engHeard), or now and then to be sure.
+// when one was changed (engSaw) or a message could have done it (engHeard), or now and then to be sure.
 static bool g_appAway = false;                                         // the app's window isn't showing (op away): once a second is plenty
 static ULONGLONG g_engHot = 0; static UINT g_engEvery = 33; static bool g_engDirty = true, g_engBusy = true;
+static bool g_engCtl = true, g_engLib = true;                          // of all that, the controls and the library's list: hundreds of questions, thousands with a big library
+// What's sent to the window's controls, by any thread: the messages that change what engControls and engLibrary tell
+static LRESULT CALLBACK engSaw(int c, WPARAM w, LPARAM l) {
+    if (c >= 0) switch (((const CWPRETSTRUCT*)l)->message) {
+        case WM_SETTEXT: case WM_ENABLE: case WM_SHOWWINDOW: case WM_WINDOWPOSCHANGED: case WM_STYLECHANGED: case BM_SETCHECK:
+        case CB_ADDSTRING: case CB_INSERTSTRING: case CB_DELETESTRING: case CB_RESETCONTENT: case CB_SETCURSEL:
+        case LB_ADDSTRING: case LB_INSERTSTRING: case LB_DELETESTRING: case LB_RESETCONTENT: case LB_SETCURSEL: case LB_SETSEL:
+        case TBM_SETPOS: case TBM_SETRANGE: case TBM_SETRANGEMAX: case HKM_SETHOTKEY: g_engCtl = true; break;
+        case LVM_SETITEMSTATE: case LVM_INSERTITEMW: case LVM_DELETEITEM: case LVM_DELETEALLITEMS: case LVM_SORTITEMS: g_engLib = true; break;
+    }
+    return CallNextHookEx(nullptr, c, w, l);
+}
 static void engHeard(const MSG& m) {                                 // the message loop: something other than the tick itself ran
-    if (m.message == WM_TIMER && m.wParam == 61) return;
+    if (m.message == WM_TIMER && m.wParam == 61 || m.message == WM_ENGINE_CMD && m.wParam) return;   // (the tick; "are you there?")
     g_engDirty = true;
     if (m.message == WM_TIMER || !g_wnd) return;                       // (the clockwork: sent with the next tick)
+    g_engCtl = g_engLib = true;
     g_engHot = GetTickCount64();
     if (g_engEvery > 33 && !g_appAway) { g_engEvery = 1; SetTimer(g_wnd, 61, 1, nullptr); }
 }
@@ -411,10 +424,11 @@ static void engTick() {                                              // on the e
     }
     static ULONGLONG sureAt = 0;                                       // (a control set straight from another thread: seen within a second)
     if (g_engDirty || g_engBusy || now >= sureAt) {
+    static ULONGLONG allAt = 0; if (now >= allAt) { allAt = now + 10000; g_engCtl = g_engLib = true; }
     g_engDirty = false; sureAt = now + 1000;
-    engSection(0, "ctl", engControls());
+    if (g_engCtl) { g_engCtl = false; engSection(0, "ctl", engControls()); }
     if (engSection(1, "q", engQueue()) | engSection(2, "ed", engEditor())) sessionSave();
-    if (g_page == 1 || g_lib.active) engSection(3, "lib", engLibrary());
+    if ((g_page == 1 || g_lib.active) && g_engLib) { g_engLib = false; engSection(3, "lib", engLibrary()); }
     engWave();
     engSharpTick();
     }
@@ -576,7 +590,7 @@ static void engReader() {
     while (h && h != INVALID_HANDLE_VALUE && ReadFile(h, tmp, sizeof tmp, &n, nullptr) && n > 0) {
         buf.append(tmp, n);
         size_t p;
-        while ((p = buf.find('\n')) != std::string::npos) { PostMessageW(g_wnd, WM_ENGINE_CMD, 0, (LPARAM)new std::string(buf.substr(0, p))); buf.erase(0, p + 1); }
+        while ((p = buf.find('\n')) != std::string::npos) { auto* c = new std::string(buf.substr(0, p)); PostMessageW(g_wnd, WM_ENGINE_CMD, *c == "ping", (LPARAM)c); buf.erase(0, p + 1); }
     }
     PostMessageW(g_wnd, WM_CLOSE, 0, 0);                            // the app closed its end: quit (recordings are saved first)
 }
@@ -624,6 +638,7 @@ static void engCommand(const std::string& line) {
     std::vector<std::wstring> a = engSplit(line);
     if (a.empty()) return;
     const std::wstring& op = a[0];
+    if (op == L"ping") { keep::beat(); return; }                       // (this thread is alive: see keepbuf.h)
     g_engHot = GetTickCount64();                                      // (an answer comes at once, not at the idle pace)
     if (g_engEvery != 33 && g_wnd) { g_engEvery = 1; SetTimer(g_wnd, 61, 1, nullptr); }
     auto I = [&](size_t k) { return k < a.size() ? _wtoi(a[k].c_str()) : 0; };
@@ -679,7 +694,7 @@ static void engCommand(const std::string& line) {
     else if (op == L"edext") { g_edExt = I(1) != 0; if (g_edExt) edStop(); g_sharpAskGen = -1; }   // the app's own player has the open clip (or gives it back)
     else if (op == L"edpos") { if (g_ed.active) { edStop(); edSetPos((int)std::lround(D(1) * g_ed.R), false); } }
     else if (op == L"speed") { const double v = std::clamp(D(1), 0.05, 8.0); if (v != g_edSpeed) { g_edSpeed = v; if (g_ed.play) { const int k = g_ed.pvFrame; const bool pv = g_ed.play == 2; edStop(); edPlay(); if (pv && g_ed.play == 2) { g_ed.pvFrame = k; g_ed.playStartAt = k; } } } }
-    else if (op == L"preview") { if (g_ed.active) edPreview(a.size() > 1 && D(1) > 0 ? D(1) : 2.5); }
+    else if (op == L"preview") { if (g_ed.active) edPreview(a.size() > 1 && D(1) > 0 ? D(1) : 2.5, a.size() > 2 && a[2] == L"solo"); }
     else if (op == L"pvexport") edExportPreview();
     else if (op == L"mixclips") g_mixClips = I(1) != 0;
     else if (op == L"capview") { const bool on = I(1) != 0; if (on && !g_capView.load()) g_pvReset = true; g_capView = on;
@@ -795,7 +810,6 @@ static void engCommand(const std::string& line) {
         engWrite(std::string("{\"rest\":") + (why ? "0,\"why\":" + jS(why) : std::string("1")) + "}");
         if (!why) { sessionSave(); fwprintf(stderr, L"resting: nothing to do\n"); fflush(stderr); g_meterMon.stop(); DestroyWindow(g_wnd); }
     }
-    else if (op == L"ping") keep::beat();                             // (this thread is alive: see keepbuf.h)
     else if (op == L"quit") { g_meterMon.stop(); { std::lock_guard<std::mutex> l(g_burnM); g_appGone = true; } g_burnCv.notify_all(); engQuitWatch48(); DestroyWindow(g_wnd); }
     else if (op == L"gamesrc") { g_gsPid = (uint32_t)I(2); g_gsMode = std::clamp(I(1), 0, 2); }   // 1.48 Game Capture: 0 off, 1 window, 2 hook
     else if (op == L"burned") { { std::lock_guard<std::mutex> l(g_burnM); if (g_burnRes.count(a.size() > 1 ? a[1] : L"")) g_burnRes[a[1]] = I(2) == 1 ? 1 : 2; } g_burnCv.notify_all(); }
@@ -834,6 +848,7 @@ static void engAbort() {
     CONTEXT c{}; RtlCaptureContext(&c); crashWay(c); TerminateProcess(GetCurrentProcess(), 0xE06D7363);
 }
 static void engStart() {
+    SetWindowsHookExW(WH_CALLWNDPROCRET, engSaw, nullptr, GetCurrentThreadId());
     engShmOpen(); engViewOpen();
     g_liveTap.wanted = []() { EngSlot* s = engSlot(2); return s && s->taken == s->seq; };   // the app took the last one
     g_liveTap.publish = [](const uint8_t* y, int pitch, int w, int h, int64_t k) { if(!g_capView) engPublish(2, y, y + (size_t)pitch * h, pitch, w, h, k, g_liveItem.load()); };

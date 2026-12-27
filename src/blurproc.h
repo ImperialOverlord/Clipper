@@ -13,11 +13,11 @@ static bool (*g_work)(BlendRun&, const std::wstring&, const std::wstring&, const
 static int g_testFault = 0, g_testFaults = 0; static unsigned g_hangMs = 300000;   // (tests: see blendBeat; the first so many tries)
 static const uint32_t kMagic = 0x42503531; static const size_t kBlob = 4u << 20, kPic = 8192u * 8192u * 3 / 2;
 struct Shm {
-    uint32_t magic; std::atomic<int> cancel, stopEarly, live, picWanted, state;   // state: 0 working, 1 done, 2 failed (err)
+    uint32_t magic; std::atomic<int> cancel, stopEarly, live, state;   // state: 0 working, 1 done, 2 failed (err)
     std::atomic<uint32_t> beat, progSeq, noteSeq, picSeq; std::atomic<int64_t> prog, speed;   // prog, speed: millionths
-    wchar_t note[512], err[2048], crash[256]; uint32_t jobLen, outLen; int picP, picW, picH; int64_t picK; GpuTrace trace;
+    std::atomic<int> ease; wchar_t note[512], err[2048], crash[256]; uint32_t jobLen, outLen; struct { int P, W, H; int64_t k; } pic[3]; GpuTrace trace; char made[256];   // picSeq: the newest picture, in place picSeq % 3 (the one before stays whole while it's read)
 };
-static const size_t kHead = (sizeof(Shm) + 65535) & ~(size_t)65535, kJobAt = kHead, kOutAt = kHead + kBlob, kPicAt = kHead + 2 * kBlob, kAll = kPicAt + kPic;
+static const size_t kHead = (sizeof(Shm) + 65535) & ~(size_t)65535, kJobAt = kHead, kOutAt = kHead + kBlob, kPicAt = kHead + 2 * kBlob, kAll = kPicAt + 3 * kPic;
 
 // both ways in one list of fields: a field added to BlurSettings / BlendCfg goes in here too (test/blur_process.cpp counts on it)
 struct Ar {
@@ -28,6 +28,7 @@ struct Ar {
     void operator()(std::string& s) { s.resize(len(s.size())); raw(&s[0], s.size()); }
     void operator()(std::wstring& s) { size_t n = len(s.size()); if (n * 2 > b.size() && !out) { bad = true; n = 0; } s.resize(n); raw(&s[0], n * sizeof(wchar_t)); }
     template <class T> void operator()(std::vector<T>& v) { size_t n = len(v.size()); if (!out) v.assign(n, T()); for (auto& x : v) (*this)(x); }
+    void operator()(BlurSettings& s);
     void operator()(TrackLevels& m) { size_t n = len(m.size()); if (out) { for (auto& q : m) { uint64_t k = q.first; int v = q.second; (*this)(k); (*this)(v); } } else { m.clear(); for (size_t i = 0; i < n && !bad; i++) { uint64_t k = 0; int v = 0; (*this)(k); (*this)(v); m[k] = v; } } }
     template <class T, class... R> void all(T& a, R&... r) { (*this)(a); if constexpr (sizeof...(r) > 0) all(r...); }
 };
@@ -36,17 +37,18 @@ static void fields(Ar& a, BlurSettings& s) {
           s.interpolate, s.interpolatedFps, s.deduplicate, s.advanced, s.dedupRange, s.dedupThreshold, s.advRange, s.advThreshold, s.preInterpolate, s.preInterpolatedFps, s.interpMethod,
           s.overlayDebug, s.camModel, s.dragLock, s.pathDebug, s.gpu, s.retime, s.hudSharp, s.linearLight, s.cbr, s.bitrateMbps, s.maxrateMbps, s.cq, s.preset, s.notes);
 }
+inline void Ar::operator()(BlurSettings& s) { fields(*this, s); }
 static void fields(Ar& a, BlendCfg& c) {
     fields(a, c.blur);
     a.all(c.customBase, c.suffix, c.fps, c.autoBlur, c.dynamicBlur, c.noBlocks, c.camMode, c.dragLock, c.evenTiming, c.hudSharp, c.linLight, c.autoConfig, c.pathDebug, c.av1, c.tIn, c.tOut,
-          c.mute, c.levels, c.mono, c.safeDecode, c.careful, c.smartQuality);
+          c.mute, c.levels, c.mono, c.safeDecode, c.careful, c.smartQuality, c.chain, c.names, c.turbo);
 }
 // what one blur leaves for the next: the clips' motion statistics (Auto config), the GPU check, which build of each big kernel was faster
 static void fields(Ar& a, ScanCache& s) {
     std::lock_guard<std::mutex> l(s.m); size_t n = a.len(s.q.size()); if (!a.out) s.q.assign(std::min<size_t>(n, 8), {});
     for (auto& e : s.q) a.all(e.key, e.stats.src, e.stats.W, e.stats.H, e.stats.nFrames, e.stats.pairs, e.stats.cursorSteps);
 }
-static void check(Ar& a) { a.all(g_gpuCheck.done, g_gpuCheck.db, g_gpuCheck.was, g_gpuCheck.plan, g_gpuCheck.hud, g_gpuCheck.split, g_gpuCheck.wide); for (auto& r : g_kernelRace) a.all(r.pick); }
+static void check(Ar& a) { a.all(g_gpuCheck.done, g_gpuCheck.liteDone, g_gpuCheck.lite, g_gpuCheck.db, g_gpuCheck.was, g_gpuCheck.plan, g_gpuCheck.hud, g_gpuCheck.split, g_gpuCheck.wide); for (auto& r : g_kernelRace) a.all(r.pick); for (int& n : g_turboBest) a.all(n); }
 struct View {
     HANDLE h = nullptr; uint8_t* p = nullptr;
     Shm* s() const { return (Shm*)p; }
@@ -81,14 +83,14 @@ static int workerMain(const std::wstring& name) {
     int pick[4]; for (int k = 0; k < 4; k++) pick[k] = g_kernelRace[k].pick;
     static std::atomic<bool> cancel{false}, end{false};
     g_blendNote = [s](const std::wstring& m) { copyW(s->note, 512, m); s->noteSeq++; };
-    g_liveTap.wanted = [s] { return s->picWanted.load() != 0; };
+    static const HANDLE fresh = OpenEventW(EVENT_MODIFY_STATE, FALSE, (name + L"_pic").c_str()); static std::mutex picM;   // (Turbo's parts take turns)
     g_liveTap.publish = [s, &v](const uint8_t* y, int P, int W, int H, int64_t k) {
-        const size_t n = (size_t)P * H * 3 / 2; if (n > kPic || !s->picWanted.load() || !v.put(kPicAt, y, n)) return;
-        s->picP = P; s->picW = W; s->picH = H; s->picK = k; s->picWanted = 0; s->picSeq++; };
-    std::thread mirror([s] { while (!end) { if (s->cancel) cancel = true; if (s->stopEarly) g_blendStopEarly = true; g_liveTap.intervalMs = s->live.load(); s->beat = g_blendBeat.load(); Sleep(8); } });
+        std::lock_guard<std::mutex> l(picM); const size_t n = (size_t)P * H * 3 / 2; const uint32_t q = s->picSeq + 1; if (n > kPic || !v.put(kPicAt + q % 3 * kPic, y, n)) return;
+        auto& i = s->pic[q % 3]; i.P = P; i.W = W; i.H = H; i.k = k; s->picSeq = q; if (fresh) SetEvent(fresh); };
+    std::thread mirror([s] { while (!end) { if (s->cancel) cancel = true; if (s->stopEarly) g_blendStopEarly = true; g_turboEase = s->ease.load(); g_liveTap.intervalMs = s->live.load(); s->beat = g_blendBeat.load(); Sleep(8); } });
     if (fault) g_blendFault = fault;                                    // (the test's: crash / hang after this many pictures)
     bool ok; std::wstring err; std::string info;
-    { BlendRun& r = *new BlendRun(); r.cancel = &cancel; const std::function<void(double, double)> pr = [s](double p, double sp) { s->prog = std::llround(p * 1e6); s->speed = std::llround(sp * 1e6); s->progSeq++; };
+    { BlendRun& r = *new BlendRun(); r.cancel = &cancel; const std::function<void(double, double)> pr = [s](double p, double sp) { snprintf(s->made, sizeof s->made, "%s", g_liveMade.get().c_str()); s->prog = std::llround(p * 1e6); s->speed = std::llround(sp * 1e6); s->progSeq++; };
       ok = g_work ? g_work(r, in, part, c, pr) : r.run(in, part, c, pr); err = r.err; info = r.info; }   // (never deleted: the result is noted first, and the process ends without the drivers' clean-up)
     if (c.careful) for (int k = 0; k < 4; k++) g_kernelRace[k].pick = pick[k];   // (held to the plain builds then: not a result)
     Ar o; o.all(info); fields(o, g_scanCache); check(o);
@@ -104,12 +106,18 @@ static std::wstring place(const GpuTrace& t) {                          // where
     std::wstring o = fmt(L", picture %d", t.picture.load()); if (t.stage[0]) o += L", " + w(t.stage); if (t.kernel[0]) o += L", " + w(t.kernel) + fmt(L" (%u)", t.launches.load());
     if (t.error) o += fmt(L", error %d in ", t.error.load()) + w(t.failed); return o;
 }
+inline bool (*g_capturing)() = nullptr;                              // the engine's: a recording or the replay buffer is on
+// Turbo's blur isn't put behind everything else, unless something is being recorded. On the GPU it's beside Clipper's own window, never ahead of it. Of its process alone: gone with it
+static void blurPriority(HANDLE p, bool fast) {
+    SetPriorityClass(p, fast ? NORMAL_PRIORITY_CLASS : BELOW_NORMAL_PRIORITY_CLASS);
+    if (HMODULE g = GetModuleHandleW(L"gdi32.dll")) if (auto f = (LONG(APIENTRY*)(HANDLE, int))(void*)GetProcAddress(g, "D3DKMTSetProcessSchedulingPriorityClass")) f(p, 2);   // (normal; Clipper's own recording has 4)
+}
 static int once(const std::wstring& in, const std::wstring& part, BlendCfg& c, int fault, std::atomic<bool>& cancel, const std::function<void(double, double)>& progress, std::wstring& err, std::string& info, std::wstring& why) {
     static std::atomic<int> serial{0}; const std::wstring name = L"Local\\ClipperBlur_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(++serial);
     View v; if (!v.open(name, true)) return NOSTART;
     Shm* s = v.s(); s->live = g_liveTap.intervalMs.load();
     { Ar a; std::wstring i2 = in, p2 = part; a.all(i2, p2, fault); fields(a, c); fields(a, g_scanCache); check(a); if (a.b.size() > kBlob || !v.put(kJobAt, a.b.data(), a.b.size())) return NOSTART; s->jobLen = (uint32_t)a.b.size(); }
-    s->magic = kMagic;
+    s->magic = kMagic; struct Ev { HANDLE h; ~Ev() { if (h) CloseHandle(h); } } ev{CreateEventW(nullptr, FALSE, FALSE, (name + L"_pic").c_str())}; const HANDLE fresh = ev.h;
     wchar_t exe[MAX_PATH * 2]; if (!GetModuleFileNameW(nullptr, exe, MAX_PATH * 2)) return NOSTART;
     std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --blur-worker " + name; STARTUPINFOW si{}; si.cb = sizeof si; PROCESS_INFORMATION pi{};
     HANDLE job = CreateJobObjectW(nullptr, nullptr); JOBOBJECT_EXTENDED_LIMIT_INFORMATION jl{}; jl.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
@@ -117,20 +125,23 @@ static int once(const std::wstring& in, const std::wstring& part, BlendCfg& c, i
     if (!CreateProcessW(exe, &cmd[0], nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &si, &pi)) { if (job) CloseHandle(job); return NOSTART; }
     if (job) AssignProcessToJobObject(job, pi.hProcess);
     ResumeThread(pi.hThread); CloseHandle(pi.hThread);
-    uint32_t ps = 0, ns = 0, fs = 0, beat = 0; ULONGLONG beatAt = GetTickCount64(), cancelAt = 0; bool hung = false;
+    int ease = -1; uint32_t ps = 0, ns = 0, fs = 0, beat = 0; ULONGLONG beatAt = GetTickCount64(), cancelAt = 0; bool hung = false;
     auto relay = [&] {
+        if (c.turbo) { const int e = g_capturing && g_capturing(); s->ease = e; if (e != ease) blurPriority(pi.hProcess, !e); ease = e; }
         s->stopEarly = g_blendStopEarly ? 1 : 0; s->live = g_liveTap.intervalMs.load(); if (cancel) s->cancel = 1;
         if (s->noteSeq != ns) { ns = s->noteSeq; s->note[511] = 0; if (g_blendNote) g_blendNote(s->note); }
-        if (s->progSeq != ps) { ps = s->progSeq; progress(s->prog / 1e6, s->speed / 1e6); }
-        if (s->picSeq != fs) { fs = s->picSeq; const size_t n = (size_t)std::max(0, s->picP) * std::max(0, s->picH) * 3 / 2; if (n && n <= kPic && s->picW <= s->picP && g_liveTap.publish) g_liveTap.publish(v.p + kPicAt, s->picP, s->picW, s->picH, s->picK); }
-        if (!s->picWanted && g_liveTap.publish && (!g_liveTap.wanted || g_liveTap.wanted())) s->picWanted = 1;
+        if (s->progSeq != ps) { ps = s->progSeq; { char b[256]; memcpy(b, s->made, sizeof b); b[255] = 0; g_liveMade.set(b); } progress(s->prog / 1e6, s->speed / 1e6); }
+        if (s->picSeq != fs && g_liveTap.publish && g_liveTap.taken()) {   // (the newest there is by the time the last one was taken)
+            fs = s->picSeq; const auto i = s->pic[fs % 3]; const size_t n = (size_t)std::max(0, i.P) * std::max(0, i.H) * 3 / 2; if (n && n <= kPic && i.W <= i.P) g_liveTap.publish(v.p + kPicAt + fs % 3 * kPic, i.P, i.W, i.H, i.k); }
     };
-    while (WaitForSingleObject(pi.hProcess, 12) == WAIT_TIMEOUT) {
+    const HANDLE both[2] = {pi.hProcess, fresh};                         // (a picture is handed on the moment it's there)
+    for (DWORD w; (w = WaitForMultipleObjects(fresh ? 2 : 1, both, FALSE, 12)) == WAIT_TIMEOUT || w == WAIT_OBJECT_0 + 1;) {
         relay(); const ULONGLONG now = GetTickCount64();
         if (s->beat != beat) { beat = s->beat; beatAt = now; }
         if (cancel) { if (!cancelAt) cancelAt = now; if (now - cancelAt > 8000) TerminateProcess(pi.hProcess, 1); }
         else if (now - beatAt > (beat ? g_hangMs : 3 * g_hangMs)) { hung = true; TerminateProcess(pi.hProcess, 1); }   // (stuck in a driver call: no picture decoded or blended all that time. Before the first one the driver may be compiling the kernels: longer)
     }
+    if (fs != s->picSeq && g_liveTap.publish) for (int i = 0; i < 25 && !g_liveTap.taken(); i++) Sleep(4);   // (the last picture is shown too)
     relay(); DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hProcess); if (job) CloseHandle(job);
     s->err[2047] = 0; s->crash[255] = 0;
     if (s->state == 0) {
@@ -146,15 +157,17 @@ static int g_known = 0, g_again = 0;                                    // Blend
 static bool run(const std::wstring& in, const std::wstring& part, const BlendCfg& c0, std::atomic<bool>& cancel, std::function<void(double, double)> progress, std::wstring& err, std::string* info) {
     std::string in2; std::wstring why; int tries = 0, win = 0;           // win: Windows' decoder 1 wanted, -1 doesn't take this clip
     bool stopped = false;                                                // the driver stopped a try (not: it said no to the clip, or had no memory for it)
+    bool turbo = c0.turbo;                                               // (once: whatever stopped it, the clip starts again without, and has all its tries)
     for (int care = g_known;; tries++) {
         BlendCfg c = c0; c.preview = nullptr; c.careful = care; c.safeDecode = win >= 0 && (win || care >= 2); err.clear(); in2.clear(); why.clear();
-        const int r = once(in, part, c, g_testFault && tries < g_testFaults ? g_testFault : 0, cancel, progress, err, in2, why);
+        c.turbo = turbo; const int r = once(in, part, c, g_testFault && tries < g_testFaults ? g_testFault : 0, cancel, progress, err, in2, why);
         if (r == NOSTART) {                                             // (a security program that won't let it start: here, as a last resort)
-            fprintf(stderr, "blur: its own process didn't start (%lu)\n", GetLastError()); BlendRun b; b.cancel = &cancel; const bool ok = b.run(in, part, c, progress); err = b.err; if (info) *info = b.info; return ok; }
+            fprintf(stderr, "blur: its own process didn't start (%lu)\n", GetLastError()); BlendRun b; b.cancel = &cancel; c.turbo = false; const bool ok = b.run(in, part, c, progress); err = b.err; if (info) *info = b.info; return ok; }
         if (r == DONE) { if (!stopped) g_again = 0; else if (++g_again > 1) g_known = care;
             if (info) *info = in2 + (stopped ? "\nRetries: done again after the graphics driver stopped" : tries ? win > 0 ? "\nRetries: done again with Windows' decoder" : "\nRetries: done again" : ""); return true; }
         dropPart(part);
         if (cancel || err == L"cancelled") { err = L"cancelled"; return false; }
+        if (turbo) { turbo = false; tries--; fprintf(stderr, "blur: Turbo: %ls %ls\n", err.c_str(), why.c_str()); fflush(stderr); if (g_blendStopEarly) return false; if (g_blendNote) g_blendNote(L"Trying again without Turbo..."); for (int i = 0; i < 20 && !cancel; i++) Sleep(50); continue; }
         const bool dead = r == DIED || !why.empty(); auto say = [](const wchar_t* t) { if (g_blendNote) g_blendNote(t); };
         if (!dead && (err.find(L"GPU memory") != err.npos || err.find(L"ut of memory") != err.npos)) {   // (NVIDIA's decoder keeps its pictures there too: once more without it)
             fprintf(stderr, "blur: %ls, try %d\n", err.c_str(), tries + 1); fflush(stderr);

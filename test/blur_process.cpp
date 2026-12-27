@@ -11,7 +11,7 @@ static bool work(BlendRun& r, const std::wstring&, const std::wstring& part, con
     for (int k = 0; k < 60; k++) { blendBeat(); if (r.cancel && *r.cancel) { fclose(f); r.err = L"cancelled"; return false; } if (g_blendStopEarly) break;
         memset(y.data(), k + 1, y.size()); fwrite(y.data(), 1, y.size(), f); if (g_liveTap.due()) g_liveTap.publish(y.data(), 320, 320, 180, k); pr(k / 60., 2); Sleep(20); }
     fclose(f); if (c.suffix == L"bad") { r.err = L"No video in this file."; return false; } if (c.suffix == L"nodec" && !c.safeDecode) { r.err = L"NVDEC couldn't create a decoder for this clip."; return false; }
-    g_kernelRace[1].pick = c.careful ? 0 : 1; r.info = std::string(c.safeDecode ? "windows decoder" : "nvdec") + ", careful " + std::to_string(c.careful); return true;
+    g_kernelRace[1].pick = c.careful ? 0 : 1; r.info = std::string(c.safeDecode ? "windows decoder" : "nvdec") + ", careful " + std::to_string(c.careful) + (c.turbo ? ", turbo" : ""); return true;
 }
 int main() {
     int argc = 0; LPWSTR* av = CommandLineToArgvW(GetCommandLineW(), &argc); int bad = 0;
@@ -21,20 +21,23 @@ int main() {
       OK(!z.bad && z.at == z.b.size() && a2.b == a.b && d.levels[2] == 150 && d.suffix == c.suffix && d.blur.notes.size() == 2, "job there and back (%d bytes)", (int)a.b.size());
       bool safe = true; for (size_t n = 0; n < a.b.size(); n++) { bp::Ar y; y.out = false; y.b = a.b.substr(0, n); BlendCfg e; bp::fields(y, e); safe &= y.bad; } OK(safe, "a cut-off job is refused"); }
     if (argc < 2) return bad;
-    const std::wstring in = av[1]; std::atomic<bool> cancel{false}; int pics = 0; std::wstring note; g_blendNote = [&](const std::wstring& m) { note = m; };
+    const std::wstring in = av[1]; std::atomic<bool> cancel{false}; int pics = 0; int64_t lastK = -1; std::wstring note; g_blendNote = [&](const std::wstring& m) { note = m; };
     c = BlendCfg(); c.blur.outFps = 30; c.blur.interpolate = false; c.autoConfig = c.autoBlur = false; c.customBase = in.substr(0, in.find_last_of(L'.')) + L"-out";
-    g_liveTap.intervalMs = 0; g_liveTap.publish = [&](const uint8_t* y, int P, int W, int H, int64_t) { pics += P >= W && H > 0 && y[0] + 1 > 0; };
+    g_liveTap.intervalMs = 0; g_liveTap.publish = [&](const uint8_t* y, int P, int W, int H, int64_t k) { pics += P >= W && H > 0 && y[0] == (uint8_t)(k + 1) && k > lastK; lastK = k; };
     const std::wstring out = c.customBase + L".mkv", part = out + L".part"; auto blur = [&](std::wstring& e, std::string& i) { DeleteFileW(out.c_str()); return blendClip(in, c, cancel, [](double, double) {}, e, &i); };
     auto size = [&] { WIN32_FILE_ATTRIBUTE_DATA a{}; GetFileAttributesExW(out.c_str(), GetFileExInfoStandard, &a); return (long long)a.nFileSizeLow; };
     std::wstring e, r; std::string i;
     const bool here = true; const long long want = 60LL * 320 * 180 * 3 / 2;
     g_blendExec = bp::run;
-    pics = 0; r = blur(e, i); OK(!r.empty() == here && !there(part) && (!here || (std::llabs(size() - want) < want / 50 && pics > 0)), "in its own: same result (%lld bytes, %d live pictures) %ls", size(), pics, e.c_str());
+    pics = 0; lastK = -1; r = blur(e, i); OK(!r.empty() == here && !there(part) && (!here || (std::llabs(size() - want) < want / 50 && pics > 55 && lastK == 59)), "in its own: same result (%lld bytes, %d live pictures) %ls", size(), pics, e.c_str());
     OK(g_kernelRace[1].pick == 1, "which build of a kernel is faster: known to the next blur");
     c.suffix = L"nodec"; for (int k = 0; k < 3; k++) { r = blur(e, i); OK(!r.empty() && i.find("windows decoder, careful 0") != i.npos && i.find("with Windows' decoder") != i.npos && bp::g_known == 0, "a clip NVIDIA's decoder doesn't take: Windows' decoder, nothing else switched off (%s)", i.c_str()); }
     c.suffix = L"bad"; r = blur(e, i); OK(r.empty() && e == L"No video in this file." && !there(part), "an ordinary error comes back at once: %ls", e.c_str()); c.suffix = L"";
     for (int f : {1, 9}) for (int n : {1, 2}) { bp::g_known = bp::g_again = 0; bp::g_testFault = f; bp::g_testFaults = n; note.clear(); r = blur(e, i);
         OK(!r.empty() == here && !there(part) && note.find(L"again") != note.npos && i.find("done again") != i.npos && i.find("careful " + std::to_string(n)) != i.npos, "%d crash(es) after %d picture(s): finished anyway, each try another way (%s) %ls", n, f, i.c_str(), e.c_str()); }
+    bp::g_known = bp::g_again = 0; c.turbo = true; bp::g_testFaults = 0; r = blur(e, i); OK(!r.empty() && i.find("careful 0, turbo") != i.npos, "Turbo (%s)", i.c_str());
+    bp::g_testFault = 1; bp::g_testFaults = 1; note.clear(); r = blur(e, i); OK(!r.empty() && !there(part) && note.find(L"again") != note.npos && i.find("careful 1") != i.npos && i.find("turbo") == i.npos, "Turbo and the try after it crash: the third is another way (%s)", i.c_str());
+    c.suffix = L"bad"; r = blur(e, i); OK(r.empty() && !there(part), "Turbo, and something wrong with the clip: %ls", e.c_str()); c.suffix = L""; c.turbo = false;
     bp::g_known = bp::g_again = 0; bp::g_testFaults = 99; { const ULONGLONG t0 = GetTickCount64(); r = blur(e, i); OK(r.empty() && !there(part) && !there(out) && e.find(L"stopped this blur 3 times") != e.npos && GetTickCount64() - t0 < 30000, "crashing every time: given up after three, nothing left behind: %ls", e.c_str()); }
     bp::g_testFaults = 1; r = blur(e, i); r = blur(e, i); OK(bp::g_known == 1, "two clips in a row needed it: the next starts that way"); bp::g_testFaults = 0; r = blur(e, i); OK(!r.empty() && i.find("careful 1") != i.npos && i.find("done again") == i.npos, "and it did (%s)", i.c_str());
     bp::g_known = bp::g_again = 0;

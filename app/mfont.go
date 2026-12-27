@@ -24,7 +24,7 @@ type ttFont struct {
 	mu             sync.Mutex
 	gidCache       map[rune]uint16
 	masks          map[glyphKey]*glyphMask
-	Fallback       *ttFont // for symbols this font doesn't have
+	Fallback       func() *ttFont // for symbols this font doesn't have
 }
 
 // pick returns the font that has r (this one or its fallback) and the glyph.
@@ -33,7 +33,10 @@ func (f *ttFont) pick(r rune) (*ttFont, uint16) {
 	if g := f.gid(r); g != 0 || f.Fallback == nil {
 		return f, g
 	}
-	fb := f.Fallback
+	fb := f.Fallback()
+	if fb == nil {
+		return f, 0
+	}
 	fb.mu.Lock()
 	g := fb.gid(r)
 	fb.mu.Unlock()

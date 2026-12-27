@@ -62,6 +62,7 @@ type appUI struct {
 	seekSent       time.Time
 	// the smooth progress bar
 	sbItem int
+	lbar   liveBarCtl
 
 	lastLiveMs    int
 	libSel        map[int]bool
@@ -69,6 +70,12 @@ type appUI struct {
 	clipGlow      listGlow // the highlight on the queue's row under the pointer
 	askLive       bool
 	drag          trackDrag
+	chain         chainCtl
+	rate          homeRateCtl
+	folding       bool // More options is on its way open or shut (followScroll)
+	inspView      rect
+	moreH         float64 // how tall More options is, and the chain in it once it's out
+	chainWide     float64
 	hellos        int
 	addAt         float64 // when clips were last brought in (dropped, Add to clip list): the clips page follows once they arrive
 	qLen          int
@@ -120,7 +127,7 @@ const noBlurTip = "This feature is not supported with your GPU."
 // noBlur: a control that only blurs, on a PC whose GPU can't
 func (a *appUI) noBlur(id int) bool {
 	switch id {
-	case IDE_BLUR, IDE_QUEUE, IDE_PREVIEW, IDC_CFGSEL, IDC_AUTOCFG, IDC_AUTO, IDC_SBQUAL, IDC_WATCH, IDC_WATCHDIR, IDC_WATCHBR:
+	case IDE_BLUR, IDE_QUEUE, IDE_PREVIEW, IDC_CFGSEL, IDC_AUTOCFG, IDC_AUTO, IDC_SBQUAL, IDC_CHAIN, IDC_CHAINLIST, IDC_TURBO, IDC_WATCH, IDC_WATCHDIR, IDC_WATCHBR:
 		return a.u.blurOff()
 	case IDC_BLEND: // (while something runs it's the Cancel button, for a plain export too)
 		c, _ := a.u.eng.st.Ctl(id)
@@ -249,7 +256,7 @@ func (a *appUI) draw(c *mCanvas) {
 		}
 	}
 	a.syncLive()
-	up, why := u.eng.st.Up()
+	up, why := u.eng.st.Ready()
 	// header
 	hh := 60 * s
 	a.header(c, rect{0, 0, W, hh})
@@ -1404,6 +1411,12 @@ func (a *appUI) inspector(c *mCanvas, r rect, ed EdState, q QState) {
 	}
 	actH := 132 * s
 	sr := rect{r.x + 6*s, r.y + 10*s, r.w - 12*s, r.h - actH - 16*s}
+	a.inspView = sr
+	if a.wantScrollID == "insp" {
+		a.followScroll()
+	}
+	u.bleed, u.glowIn = 6*s, &r // (a switch's glow reaches the panel's edge)
+	defer func() { u.glowIn = nil }()
 	u.scrollArea(c, "insp", sr, func(c *mCanvas, oy float64) float64 {
 		x, w := sr.x+12*s, sr.w-24*s
 		y := sr.y + oy + 6*s
@@ -1427,6 +1440,8 @@ func (a *appUI) inspector(c *mCanvas, r rect, ed EdState, q QState) {
 			y += 36 * s
 		}
 		y += a.qualityFold(c, x, y, w)
+		a.cToggle(c, IDC_TURBO, rect{x, y, w, 32 * s}, "")
+		y += 44 * s
 		if ed.A == 1 && len(ed.Tr) > 0 {
 			y += a.section(c, "audio", x, y, w, "Audio tracks")
 			for i, t := range ed.Tr {
@@ -1535,33 +1550,55 @@ func (a *appUI) inspector(c *mCanvas, r rect, ed EdState, q QState) {
 func (a *appUI) moreExport(c *mCanvas, x, y, w float64) float64 {
 	u, s := a.u, a.u.s
 	ids := []int{IDC_AV1, IDC_NOWDATE, IDC_DELORIG}
-	on := int(b2f(u.set.SequenceQueue && !u.blurOff()))
+	on := int(b2f(u.set.SequenceQueue && !u.blurOff())) + int(b2f(a.chainOn()))
 	for _, id := range ids {
 		on += int(b2f(a.ctl(id).K == 1))
 	}
-	label := "More options"
+	label, opened := "More options", false
 	if a.exportMore {
 		label = "Fewer options"
 	} else if on > 0 {
 		label += "  ·  " + itoa(on) + " on"
 	}
-	if u.btn(c, "export:more", rect{x, y, w, 30 * s}, label, stQuiet, true, "AV1, file dates, deleting the original, joining a queue into one video") {
+	if u.btn(c, "export:more", rect{x, y, w, 30 * s}, label, stQuiet, true, "Several configs in a row, AV1, file dates, deleting the original, joining a queue into one video") {
 		a.exportMore = !a.exportMore
 		u.changed = true
+		opened = a.exportMore
 	}
 	top := y
 	y += 36 * s
 	k := u.tween("export:more:open", b2f(a.exportMore), 240, curveCubic)
-	if k < .002 {
+	if u.rec {
+		a.folding = k != b2f(a.exportMore)
+	}
+	if k < .002 && !opened {
 		return y - top
 	}
-	full := float64(len(ids)+1) * 34 * s
-	h := full * k
-	u.mark("export:more:rows", rect{x, y, w, h}, newH().f(k).h)
 	oc, alpha := c.clip, c.Alpha
-	c.setClip(math.Max(x-12*s, float64(oc[0])), math.Max(y, float64(oc[1])), math.Min(x+w+12*s, float64(oc[2])), math.Min(y+h, float64(oc[3])))
+	clip := func(h float64) {
+		c.setClip(math.Max(x-12*s, float64(oc[0])), math.Max(y, float64(oc[1])), math.Min(x+w+12*s, float64(oc[2])), math.Min(y+h, float64(oc[3])))
+	}
 	c.Alpha *= k
 	ry := y - (1-k)*20*s
+	if k < 1 {
+		clip(a.moreH * k)
+	}
+	now, whole := a.chainRows(c, x, ry, w)
+	a.folding = a.folding || u.rec && a.chain.moving
+	ry += now
+	full := now + float64(len(ids)+1)*34*s
+	a.moreH = full
+	h := full * k
+	if opened { // the options come into view as they fold out
+		a.showWhole("insp", a.inspView, top, y-top+whole+float64(len(ids)+1)*34*s)
+	} else if chainWas := a.chainWide; whole > chainWas+1 && chainWas > 0 && k > .998 {
+		a.showWhole("insp", a.inspView, top, y-top+whole+float64(len(ids)+1)*34*s)
+	}
+	a.chainWide = whole
+	if k < 1 { // (all out: nothing cuts off the switches' glow. The chain keeps its own rows in)
+		clip(h)
+	}
+	u.mark("export:more:rows", rect{x, y, w, h}, newH().f(k).h)
 	for _, id := range ids {
 		a.cToggle(c, id, rect{x, ry, w, 30 * s}, "")
 		ry += 34 * s
@@ -1758,7 +1795,7 @@ func (a *appUI) live(c *mCanvas, r rect) {
 			u.textC(c, br, txt, 14, textC(), true)
 		}
 	} else {
-		a.scanBar(c, br, it.ID, p, run)
+		a.liveBar(c, br, it, p, run)
 	}
 }
 
@@ -2009,13 +2046,17 @@ func (u *UI) progressTrack(c *mCanvas, track rect, x float64, run bool) {
 	if c.NoDraw || track.w <= 0 {
 		return
 	}
-	phase, s, hgt := u.t, u.s, track.h
+	phase, hgt := u.t, track.h
 	c.fill([][]mPt{roundRect(track.x, track.y, track.w, track.h, hgt/2)}, solid(ink(20)))
 	if !run && (x <= 0 || x >= 1) {
 		return
 	}
-	fw := math.Max(hgt, track.w*x)
-	fill := rect{track.x, track.y, fw, hgt}
+	u.progressFill(c, track, rect{track.x, track.y, math.Max(hgt, track.w*x), hgt}, phase)
+}
+
+// progressFill: what's done of it, coloured by where on the whole track it is
+func (u *UI) progressFill(c *mCanvas, track, fill rect, phase float64) {
+	s, hgt := u.s, fill.h
 	c.fill([][]mPt{roundRect(fill.x, fill.y, fill.w, fill.h, hgt/2)}, linear(mPt{track.x, 0}, mPt{track.x + track.w, 0}, accentAt(0), accentAt(1)))
 	sx := fill.x + math.Mod(phase*.9, 1)*(fill.w+60*s) - 60*s
 	oc := c.clip
@@ -2071,7 +2112,11 @@ func (a *appUI) library(c *mCanvas, r rect) {
 			}
 			u.mark("lib:empty", inner, newH().h)
 			if !c.NoDraw {
-				u.textC(c, rect{inner.x, inner.y + 40*s, inner.w, 20 * s}, "No clips here yet. Check the folder and search above.", 13, muted(), false)
+				say := "No clips here yet. Check the folder and search above."
+				if lib.Gen == 0 { // (a hard drive just woken, a folder on the network: the first look can take a while)
+					say = "Looking through your folders..."
+				}
+				u.textC(c, rect{inner.x, inner.y + 40*s, inner.w, 20 * s}, say, 13, muted(), false)
 			}
 			return 0
 		}
@@ -2935,114 +2980,53 @@ func (a *appUI) audioTracks(c *mCanvas, x, y, w float64) float64 {
 	}
 	top := y
 	n := len(rows)
-	// the drag
-	if d.from >= n {
-		d.from, d.on = -1, false
-	}
-	to := -1
-	if u.rec && u.ev != nil && d.from >= 0 && u.down {
-		if !d.on && math.Abs(u.my-d.startY) > 4*s {
-			d.on = true
-		}
-	}
-	if d.from >= 0 && d.on {
-		d.y = clampF(u.my-d.grab, top-rowH*.3, top+float64(n-1)*(rowH+gap)+rowH*.3)
-		to = clampI(int(math.Round((d.y-top)/(rowH+gap))), 0, n-1)
-		u.busy = true
-	}
-	if u.rec && d.from >= 0 && !u.down { // dropped
-		if d.on && to >= 0 && to != d.from {
-			from := rows[d.from].idx
-			moved := append([]trackRow{}, rows...)
-			r := moved[d.from]
-			moved = append(moved[:d.from], moved[d.from+1:]...)
-			moved = append(moved[:to], append([]trackRow{r}, moved[to:]...)...)
-			d.order = nil
-			for _, m := range moved {
-				d.order = append(d.order, m.key)
+	a.dragList(c, d, "rtrk:", rect{x, top, w, rowH}, gap, n, "Drag to change the track order. Track 1 is what most players play.", dragRows{
+		key:  func(j int) string { return rows[j].key },
+		hash: func(j int) uint64 { return newH().s(rows[j].name, rows[j].info).b(rows[j].mono).h },
+		draw: func(rr rect, j int, hv, lift float64) { a.trackRowDraw(c, rr, rows[j], j, hv, lift) },
+		moved: func(from, to int, order []string) {
+			d.order, d.orderFor, d.until = order, append([]string(nil), k.O...), time.Now().Add(2*time.Second)
+			u.eng.Send("trkmove", itoa(rows[from].idx), itoa(to))
+		},
+		controls: func(rr rect, j int, id string, held bool) {
+			r := rows[j]
+			if !held {
+				u.meter(c, r, rr, id)
 			}
-			d.orderFor, d.until = append([]string(nil), k.O...), time.Now().Add(2*time.Second)
-			u.eng.Send("trkmove", itoa(from), itoa(to))
-		}
-		d.from, d.on = -1, false
-		u.changed = true
-	}
-	// where each row sits (the held one excluded; the rest make room at its place)
-	slot := func(j int) int {
-		if d.from < 0 || !d.on {
-			return j
-		}
-		p := j
-		if j > d.from {
-			p--
-		}
-		if p >= to {
-			p++
-		}
-		return p
-	}
-	for j, r := range rows {
-		id := "rtrk:" + r.key
-		ty := float64(slot(j)) * (rowH + gap)
-		ry := top + u.ease(id+"#y", ty, 24) // eased inside the list (scrolling moves the list, not the rows in it)
-		held := d.from == j && d.on
-		if held {
-			ry = d.y
-			u.anim[id+"#y"] = d.y - top
-		}
-		lift := u.ease(id+"#lift", b2f(held), 20)
-		rr := rect{x, ry, w, rowH}
-		hv := u.ease(id+"#h", b2f(u.hovered(id) || held), 18)
-		u.mark(id, rect{rr.x - 12*s, rr.y - 12*s, rr.w + 24*s, rr.h + 24*s}, newH().s(r.name, r.info).f(ry, hv, lift).b(r.mono).h)
-		u.addHit(id, rr, true, "Drag to change the track order. Track 1 is what most players play.")
-		if u.rec && u.ev != nil && u.ev.k == evDown && u.act == id {
-			d.from, d.on, d.grab, d.startY = j, false, u.my-ry, u.my
-		}
-		if !c.NoDraw && !held {
-			a.trackRowDraw(c, rr, r, j, hv, lift)
-		}
-		if !held {
-			u.meter(c, r, rr, id)
-		}
-		// its own controls (on top of the row)
-		if vw := u.trackVol488(rr.w); vw > 0 {
-			key := "vol:" + r.key
-			bx := rr.x + rr.w - 176*s - 64*s
-			u.slider(c, key+":slider", rect{bx - 10*s - vw, rr.y + (rowH-34*s)/2, vw, 34 * s}, float64(u.gainFor(r.key)), 0, 300, !d.on, volTip488, func(v float64) { u.setGain(r.key, int(math.Round(v))) })
-			u.textBox(c, key, rect{bx, rr.y + (rowH-32*s)/2, 46 * s, 32 * s}, itoa(u.gainFor(r.key)), true, !d.on, volTip488, func(v string) {
-				n, err := strconv.Atoi(v)
-				if err != nil || n < 0 || n > 300 {
-					u.say("Choose 0 to 300 percent")
-					return
+			// its own controls (on top of the row)
+			if vw := u.trackVol488(rr.w); vw > 0 {
+				key := "vol:" + r.key
+				bx := rr.x + rr.w - 176*s - 64*s
+				u.slider(c, key+":slider", rect{bx - 10*s - vw, rr.y + (rowH-34*s)/2, vw, 34 * s}, float64(u.gainFor(r.key)), 0, 300, !d.on, volTip488, func(v float64) { u.setGain(r.key, int(math.Round(v))) })
+				u.textBox(c, key, rect{bx, rr.y + (rowH-32*s)/2, 46 * s, 32 * s}, itoa(u.gainFor(r.key)), true, !d.on, volTip488, func(v string) {
+					n, err := strconv.Atoi(v)
+					if err != nil || n < 0 || n > 300 {
+						u.say("Choose 0 to 300 percent")
+						return
+					}
+					u.setGain(r.key, n)
+				})
+				if !c.NoDraw {
+					u.textAt(c, bx+50*s, rr.cy(), "%", 12, muted(), false)
 				}
-				u.setGain(r.key, n)
-			})
-			if !c.NoDraw {
-				u.textAt(c, bx+50*s, rr.cy(), "%", 12, muted(), false)
 			}
-		}
-		mr := rect{rr.x + rr.w - 166*s, rr.y + (rowH-30*s)/2, 116 * s, 30 * s}
-		if compact {
-			mr = rect{rr.x + 12*s, rr.y + 54*s, rr.w - 24*s, 30 * s}
-		}
-		if u.toggle(c, "rtm:"+r.key, mr, "Mono", r.mono, !d.on, "Record this track in mono: the same sound in both ears.") {
-			v := "1"
-			if r.mono {
-				v = "0"
+			mr := rect{rr.x + rr.w - 166*s, rr.y + (rowH-30*s)/2, 116 * s, 30 * s}
+			if compact {
+				mr = rect{rr.x + 12*s, rr.y + 54*s, rr.w - 24*s, 30 * s}
 			}
-			u.eng.Send("trkmono", itoa(r.idx), v)
-		}
-		xr := rect{rr.x + rr.w - 44*s, rr.y + 11*s, 32 * s, 32 * s}
-		if u.btn(c, "rtx:"+r.key, xr, "×", stQuiet, !d.on, "Remove this track") {
-			u.eng.Send("trkdel", itoa(r.idx))
-		}
-	}
-	// the held row on top of everything, lifted
-	if d.from >= 0 && d.on && !c.NoDraw {
-		r := rows[d.from]
-		rr := rect{x, d.y, w, rowH}
-		a.trackRowDraw(c, rr, r, d.from, 1, u.ease("rtrk:"+r.key+"#lift", 1, 20))
-	}
+			if u.toggle(c, "rtm:"+r.key, mr, "Mono", r.mono, !d.on, "Record this track in mono: the same sound in both ears.") {
+				v := "1"
+				if r.mono {
+					v = "0"
+				}
+				u.eng.Send("trkmono", itoa(r.idx), v)
+			}
+			xr := rect{rr.x + rr.w - 44*s, rr.y + 11*s, 32 * s, 32 * s}
+			if u.btn(c, "rtx:"+r.key, xr, "×", stQuiet, !d.on, "Remove this track") {
+				u.eng.Send("trkdel", itoa(r.idx))
+			}
+		},
+	})
 	y = top + float64(n)*(rowH+gap)
 	// the +: in the middle of the empty list, below the last track otherwise
 	py := y
@@ -3085,19 +3069,20 @@ func (u *UI) trackText488(w float64) float64 {
 	return w - 242*u.s
 }
 
-func (a *appUI) trackRowDraw(c *mCanvas, rr rect, r trackRow, j int, hv, lift float64) {
-	u := a.u
-	s := u.s
+// rowGlass, rowHandle: a dragged list's row; its handle and number
+func (a *appUI) rowGlass(c *mCanvas, rr rect, hv, lift float64) {
+	s := a.u.s
 	if lift > .01 { // a soft shadow under a held row
 		for i := 1; i <= 3; i++ {
 			g := float64(i) * 4 * s * lift
 			c.fill([][]mPt{roundRect(rr.x-g/2, rr.y+g, rr.w+g, rr.h+g/2, 14*s+g)}, solid(withA(T.shadow, .07*lift*T.shadowK)))
 		}
 	}
-	u.paintGlass(c, rr.x, rr.y, rr.w, rr.h, 14*s, mixC(surface(16), surface(30), math.Max(hv, lift)), .22, .10)
-	if u.onHome() && u.setup == 0 {
-		rr.h = 54 * s
-	}
+	a.u.paintGlass(c, rr.x, rr.y, rr.w, rr.h, 14*s, mixC(surface(16), surface(30), math.Max(hv, lift)), .22, .10)
+}
+
+func (a *appUI) rowHandle(c *mCanvas, rr rect, j int) {
+	u, s := a.u, a.u.s
 	// the handle: two columns of dots
 	for i := 0; i < 3; i++ {
 		for k := 0; k < 2; k++ {
@@ -3109,6 +3094,16 @@ func (a *appUI) trackRowDraw(c *mCanvas, rr rect, r trackRow, j int, hv, lift fl
 	c.fill([][]mPt{circlePoly(cx, rr.cy(), 12*s)}, solid(ink(40*(1-accK))))
 	c.fill([][]mPt{circlePoly(cx, rr.cy(), 12*s)}, linear(mPt{cx - 12*s, 0}, mPt{cx + 12*s, 0}, accA(0, 1), accA(1, 1)))
 	u.textC(c, rect{cx - 12*s, rr.cy() - 12*s, 24 * s, 24 * s}, itoa(j+1), 12, onAcc(1), true)
+}
+
+func (a *appUI) trackRowDraw(c *mCanvas, rr rect, r trackRow, j int, hv, lift float64) {
+	u := a.u
+	s := u.s
+	a.rowGlass(c, rr, hv, lift)
+	if u.onHome() && u.setup == 0 {
+		rr.h = 54 * s
+	}
+	a.rowHandle(c, rr, j)
 	tx := rr.x + 66*s
 	tw := u.trackText488(rr.w)
 	name := r.name
@@ -3429,25 +3424,6 @@ func (a *appUI) recordTip(m Misc) string {
 	return a.u.eng.st.Tip(IDC_RECORD)
 }
 
-// homeRate: the recording rate beside Record - a button like its neighbours, the number typed right in it
-func (a *appUI) homeRate(c *mCanvas, r rect) {
-	u, k := a.u, a.ctl(IDC_FPS)
-	id := "c" + itoa(IDC_FPS)
-	if u.edit != nil && u.edit.id == id {
-		u.boxSuffix = " FPS"
-		a.cEdit(c, IDC_FPS, r)
-		u.boxSuffix = ""
-	} else if u.btn(c, id, r, k.T+" FPS", stGlass, k.E != 0, "Recording frame rate. Click to type another.") {
-		n := len([]rune(k.T))
-		u.edit = &textEdit{id: id, text: []rune(k.T), caret: n, numeric: true, commit: func(v string) {
-			if v != k.T {
-				u.eng.Set(IDC_FPS, v)
-			}
-		}}
-		u.changed = true
-	}
-}
-
 // Use the same settings, device picker and capture stream as Recording.
 func (a *appUI) home(c *mCanvas, r rect) {
 	u := a.u
@@ -3468,6 +3444,12 @@ func (a *appUI) home(c *mCanvas, r rect) {
 					title string
 				}{{IDC_FPS, "Recording FPS"}, {IDC_LEN, "Clip length (seconds)"}} {
 					y += a.hintLine(c, "home:field"+itoa(field.id), x, y, w, field.title)
+					if field.id == IDC_FPS { // (the wheel, and beside it the place Apply comes up in)
+						a.homeRate(c, rect{x, y + 16*s, w - 72*s, 34 * s})
+						a.homeApply(c, rect{x + w - 64*s, y + 16*s, 64 * s, 34 * s})
+						y += 78 * s
+						continue
+					}
 					a.cEdit(c, field.id, rect{x, y, w, 34 * s})
 					y += 44 * s
 				}
@@ -3506,14 +3488,16 @@ func (a *appUI) home(c *mCanvas, r rect) {
 	}
 	y += 52 * s
 	// the actions, and the rate it records at (with Home's panels open it's in the Recording one)
-	fw := 0.
+	fw, aw := 0., 0.
 	if !u.set.HomeFull {
-		fw = 112 * s
+		fw, aw = 112*s, 96*s // (aw: Apply's place to the right of it, there or not, so nothing moves when it comes and goes)
 	}
-	bw := math.Min(200*s, (w-12*s-fw)/2)
-	bx := x + (w-2*bw-12*s-fw)/2
+	bw := math.Min(200*s, (w-12*s-fw-aw)/2)
+	bx := x + math.Min((w-2*bw-12*s-fw)/2, w-2*bw-12*s-fw-aw)
 	if fw > 0 {
-		a.homeRate(c, rect{bx + 2*bw + 24*s, y, fw - 12*s, 44 * s})
+		rx := bx + 2*bw + 24*s
+		a.homeRate(c, rect{rx, y, 100 * s, 44 * s})
+		a.homeApply(c, rect{rx + 112*s, y, 84 * s, 44 * s})
 	}
 	if u.btn(c, "home:clip", rect{bx, y, bw, 44 * s}, "Save clip", stPrimary, a.ctl(IDC_CLIP).E != 0, u.eng.st.Tip(IDC_CLIP)) {
 		u.eng.Click(IDC_CLIP)

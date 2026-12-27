@@ -276,35 +276,21 @@ func (f *clickFx) paint(u *UI, c *mCanvas, shape [][]mPt, b rect, col mCol) {
 	}))
 }
 
-// ---- IntroRipple: the window's entrance (1350 ms). From the pointer, a veil in the theme's deep colour opens
-// out across the window with a soft lit edge, four rings ride the edge, and a flash marks where it began.
-type introFx struct {
-	t0, ox, oy float64
-	ready      bool    // the page behind is drawn (its glass and cards built): the ripple's clock runs from then
-	w0         float64 // when it started waiting
-}
+// ---- IntroRipple: the window's entrance (700 ms). The page is there from its first picture and can be used at once: over it a soft
+// lit edge with four rings runs out from the pointer, and a flash marks where it began.
+type introFx struct{ t0, ox, oy float64 }
 
 func (u *UI) startIntro(x, y float64) {
 	if speedOf(u.set.Glass.Motion) <= .001 {
 		return
 	}
-	u.intro = &introFx{t0: u.t, ox: x, oy: y, w0: u.t}
+	u.intro = &introFx{t0: u.t, ox: x, oy: y}
 	u.busy = true
 }
 
 func (u *UI) composeIntro(win *mCanvas) bool {
 	p := u.intro
-	// the first frames build the page (glass, cards, the engine's first state): the ripple waits on its first frame - the
-	// window veiled - until that's done (at most 1.2 s), then runs at full frame rate from the start
-	if !p.ready {
-		up, _ := u.eng.st.Up()
-		if (u.frameNo >= 3 && len(u.redo) == 0 && up && u.dt < .025) || u.t-p.w0 > 1.2 {
-			p.ready, p.t0 = true, u.t
-		} else {
-			p.t0 = u.t
-		}
-	}
-	t := (u.t - p.t0) / (1.35 * speedOf(u.set.Glass.Motion))
+	t := (u.t - p.t0) / (.7 * speedOf(u.set.Glass.Motion))
 	if t >= 1 {
 		u.intro = nil
 		return false
@@ -322,61 +308,34 @@ func (u *UI) composeIntro(win *mCanvas) bool {
 	}
 	e := 1 - math.Pow(1-t, 2.6)
 	R := 8*s + e*reach*1.25
-	feather := (110 + 160*e) * s
-	inner := math.Max(0, R-feather)
-	fade := 1.0
-	if t >= .8 {
-		fade = math.Max(0, (1-t)/.2)
-	}
-	va := 238 * fade
 	env := math.Pow(1-t, 1.1)
-	veil := tc(16, 19, 42, va)
 	sh0, sh1 := tc(150, 185, 255, 0), tc(190, 212, 255, 90*env)
-	R50 := R + 50*s
-	in2, out2 := inner*inner, R50*R50
-	vA := uint32(veil.A * 256)
-	vpk := uint32(veil.B) | uint32(veil.G)<<8 | uint32(veil.R)<<16 | 0xFF000000
-	flat := make([]uint32, W)
-	for x := range flat {
-		flat[x] = vpk
-	}
-	far := math.Max(out2, R*R)
 	// the soft edge depends on the distance alone: worked out once, in eighths of a pixel
+	inner, outer := math.Max(0, R-70*s), R+50*s
 	type tint struct{ px, k uint32 }
-	edge := make([]tint, int((math.Sqrt(far)-inner)*8)+2)
+	edge := make([]tint, int((outer-inner)*8)+2)
 	for i := range edge {
 		d := inner + (float64(i)+.5)/8
-		a := 1.0 // the veil: clear inside, the deep colour from inner out to R
-		if d < R {
-			a = (d - inner) / math.Max(1e-6, R-inner)
-		}
 		var acc pm
-		acc.over(withA(veil, veil.A*a))
-		if d < R50 && d > R-70*s { // the lit edge
-			st := (R - 70*s) / R50
-			acc.over(grad3(d/R50, st, sh0, R/R50, sh1, 1, withA(sh0, 0)))
-		}
+		acc.over(grad3(d/outer, inner/outer, sh0, R/outer, sh1, 1, withA(sh0, 0)))
 		col := acc.col()
 		edge[i] = tint{uint32(clampF(col.B, 0, 255)) | uint32(clampF(col.G, 0, 255))<<8 | uint32(clampF(col.R, 0, 255))<<16 | 0xFF000000, uint32(clampF(col.A, 0, 1)*256 + .5)}
 	}
+	in2, out2 := inner*inner, outer*outer
 	parallelRows(0, H, func(y0, y1 int) {
 		for y := y0; y < y1; y++ {
-			row := px488(win.Pix, y*W*4, W)
 			dy := float64(y) + .5 - o.Y
-			// from the left: fully veiled up to l, from r on again, and nothing at all between i0 and i1; the rest pixel by pixel
-			l, r, i0, i1 := W, W, W, W
-			if q := far - dy*dy; q > 0 {
+			q := out2 - dy*dy
+			if q <= 0 {
+				continue
+			}
+			row := px488(win.Pix, y*W*4, W)
+			h := math.Sqrt(q)
+			l, r := clampI(int(o.X-h), 0, W), clampI(int(o.X+h)+1, 0, W)
+			i0, i1 := W, W // nothing at all between the two sides of the edge
+			if q := in2 - dy*dy; q > 16 {
 				h := math.Sqrt(q)
-				l, r = clampI(int(o.X-h)-2, 0, W), clampI(int(o.X+h)+2, 0, W)
-			}
-			if q := in2 - dy*dy; q > 0 {
-				if h := math.Sqrt(q); h > 4 {
-					i0, i1 = clampI(int(o.X-h)+3, 0, W), clampI(int(o.X+h)-3, 0, W)
-				}
-			}
-			if vA != 0 {
-				mixRow(row[:l], row[:l], flat, vA)
-				mixRow(row[r:], row[r:], flat, vA)
+				i0, i1 = clampI(int(o.X-h)+3, 0, W), clampI(int(o.X+h)-3, 0, W)
 			}
 			for x := l; x < r; x++ {
 				if x == i0 && i1 > i0 {
@@ -384,18 +343,10 @@ func (u *UI) composeIntro(win *mCanvas) bool {
 					continue
 				}
 				dx := float64(x) + .5 - o.X
-				d2 := dx*dx + dy*dy
-				if d2 <= in2 {
-					continue
+				if d2 := dx*dx + dy*dy; d2 > in2 && d2 < out2 {
+					q := &edge[min(int((math.Sqrt(d2)-inner)*8), len(edge)-1)]
+					row[x] = mix32(row[x], q.px, q.k)
 				}
-				if d2 >= out2 && d2 >= R*R { // fully veiled: one colour at one alpha
-					if vA != 0 {
-						row[x] = mix32(row[x], vpk, vA)
-					}
-					continue
-				}
-				q := &edge[min(int((math.Sqrt(d2)-inner)*8), len(edge)-1)]
-				row[x] = mix32(row[x], q.px, q.k)
 			}
 		}
 	})

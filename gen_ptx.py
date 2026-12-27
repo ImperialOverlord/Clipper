@@ -1,5 +1,5 @@
 # Regenerates src/kernels_ptx.h from src/kernels.cu (needs clang with the NVPTX backend; no CUDA toolkit).
-import subprocess, sys, os, re
+import subprocess, struct, sys, os, re, zlib
 here = os.path.dirname(os.path.abspath(__file__)); src = os.path.join(here, 'src')
 ptx = subprocess.run(['clang++', '-x', 'cuda', '--cuda-device-only', '-nocudainc', '-nocudalib', '--cuda-gpu-arch=sm_52', '-O3',
                       '-Xclang', '-target-feature', '-Xclang', '+ptx64', '-S', os.path.join(src, 'kernels.cu'), '-o', '-'],
@@ -33,6 +33,12 @@ def direct(text):
     return text
 
 
+def pack(name, data):                              # for src/unpack.h
+    z = zlib.compressobj(9, zlib.DEFLATED, -15); packed = z.compress(data) + z.flush()
+    with open(os.path.join(src, name), 'wb') as f: f.write(struct.pack('<II', len(data), zlib.crc32(data)) + packed)
+    print('%s: %d bytes, packed %d' % (name, len(data), len(packed)))
+
+
 text = direct(text)
 text += lean(text, 'k_synth_fast', 128) + lean(text, 'k_synth', 128) + lean(text, 'k_draw', 64) + lean(text, 'k_plan', 96)
 with open(os.path.join(src, 'kernels_ptx.h'), 'w') as f:
@@ -41,7 +47,7 @@ with open(os.path.join(src, 'kernels_ptx.h'), 'w') as f:
         chunk = text[i:i + 2000].replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n"\n"')
         f.write('"' + chunk + '"\n')
     f.write(';\n')
-print('kernels_ptx.h: %d bytes of PTX' % len(text))
+pack('kernels_ptx.z', text.encode())               # (kernels_ptx.h: for compilers without .incbin)
 
 # Ready-made GPU code for each NVIDIA generation (GTX 10, RTX 20 / GTX 16, 30, 40, 50): no compile on the user's PC. Needs ptxas
 # (PTXAS=path; pip install nvidia-cuda-nvcc-cu12). Without it the driver compiles the PTX above, as it does for any other GPU.
@@ -51,8 +57,9 @@ if ptxas:
     with tempfile.NamedTemporaryFile('w', suffix='.ptx', delete=False) as t:
         t.write(text)
     for sm in ('61', '75', '86', '89', '120'):
-        out = os.path.join(src, 'kernels_sm%s.cubin' % sm)
+        out = t.name + sm
         r = subprocess.run([ptxas, '-m64', '-O3', '--gpu-name=sm_' + sm, t.name, '-o', out], capture_output=True, text=True)
         if r.returncode: sys.exit(r.stdout + r.stderr)
-        print('%s: %d bytes' % (os.path.basename(out), os.path.getsize(out)))
+        with open(out, 'rb') as f: pack('kernels_sm%s.z' % sm, f.read())
+        os.remove(out)
     os.remove(t.name)

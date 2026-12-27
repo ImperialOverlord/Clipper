@@ -54,7 +54,11 @@ func main() {
 		}
 		return
 	}
-	back := restoreSettings()
+	startClock()
+	startMark("main")
+	fonts := readFonts()
+	back := bringBack()
+	keepSoon() // (the copy is brought up to date a moment later)
 	set := loadSettings()
 	if freshSetup() {
 		set.SetupPending = true
@@ -67,18 +71,24 @@ func main() {
 	if set.SetupPending {
 		saveSettings(set)
 	}
+	startMark("settings")
 	e := newEngine(nil)
+	e.st.loadLast()
+	keep := e.st.saveLast
+	stateKept.Store(&keep)
+	time.AfterFunc(12*time.Second, func() { defer caught48("last state"); keep() })
 	u := newUI(e, set)
 	if len(back) > 0 {
 		u.say("The settings an older Clipper had dropped are back")
 	}
 	e.st.onFront = bringToFront
+	startMark("interface")
 	e.start()
 	if files := blendArgs48(os.Args[1:]); len(files) > 0 { // (Explorer's menu, with Clipper closed)
 		e.Send(append([]string{"blend"}, files...)...)
 	}
 	startOvPump48(e)                                                           // 1.48: the live overlays, handed to the engine (drawn into the frames on the GPU)
 	job48("overlays", func() { time.Sleep(15 * time.Second); burnResume48() }) // (overlays not yet drawn into clips when Clipper last closed)
-	runWindow(u, e)
+	runWindow(u, e, fonts)
 	exitAll48(u)
 }

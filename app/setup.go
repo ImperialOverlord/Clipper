@@ -164,6 +164,7 @@ func (u *UI) drawSetup(c *mCanvas) {
 	if step == 8 {
 		area.h += 10 * s
 	}
+	u.bleed = 26 * s // (the dialog's own margin: a switch's glow has room)
 	u.scrollArea(c, "setup"+itoa(step), area, func(c *mCanvas, oy float64) float64 {
 		top := area.y + oy + 6*s
 		yy := top

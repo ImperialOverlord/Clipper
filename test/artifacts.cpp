@@ -123,7 +123,7 @@ static double db(double s, double n) { return n > 0 ? std::min(99., 10 * std::lo
 static std::vector<double> times(double src, double len, bool vfr) { std::vector<double> t; for (int i = 0; i / src < len; i++) { if (vfr && i > 1 && hs(i, 7) < .12f) continue; t.push_back((i + (vfr ? .6 * hs(i, 3) : 0)) / src); } return t; }
 static Res one(int sc, double src, double out, bool vfr, const char* dump) {
     Res R{}; const auto T0 = std::chrono::steady_clock::now(); const double len = (getenv("LEN") ? atof(getenv("LEN")) : .22) + 4 / src, off = 0;
-    BlurSettings b; b.outFps = (int)out; b.weighting = "equal"; b.interpolate = true; b.retime = true; b.hudSharp = true; b.camModel = 1; BlendCfg c; c.autoConfig = c.autoBlur = true; c.dynamicBlur = getenv("DYN") != nullptr;
+    BlurSettings b; b.outFps = (int)out; b.weighting = "equal"; b.interpolate = true; b.retime = true; b.hudSharp = true; b.camModel = 1; BlendCfg c; c.autoConfig = c.autoBlur = true; c.dynamicBlur = getenv("DYN") != nullptr; if (const char* q = getenv("QUALITY")) c.smartQuality = atoi(q);
     { char f[32]; snprintf(f, sizeof f, "%.0f", gaplessFps(src, out)); b.interpolatedFps = f; }
     InterpSettings is; double pre = 0; std::wstring e; if (!blurSetup(b, c, src, out, false, is, pre, e)) { printf("setup failed\n"); exit(1); }
     CpuBackend cpu; if (const char* n = getenv("THREADS")) cpu.threads = atoi(n); InterpPipeline eng; if (!eng.init(&cpu, W, H, W, is, pre, nullptr, nullptr)) { printf("init failed\n"); exit(1); }

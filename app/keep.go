@@ -156,10 +156,14 @@ func keepSoon() {
 		defer caught48("settings copy")
 		keepDue.Store(false)
 		keepNow()
+		if f := stateKept.Load(); f != nil {
+			(*f)()
+		}
 	})
 }
 
-var keepReady atomic.Bool // (set once the start has looked at both)
+var stateKept atomic.Pointer[func()] // (laststate.go)
+var keepReady atomic.Bool            // (set once the start has looked at both)
 
 func keepNow() {
 	if !keepReady.Load() {
@@ -173,7 +177,13 @@ func keepNow() {
 // ---- at the start
 
 // restoreSettings brings back what an older Clipper dropped (before anything reads the settings)
-func restoreSettings() (back []string) {
+func restoreSettings() []string {
+	back := bringBack()
+	keepNow()
+	return back
+}
+
+func bringBack() (back []string) {
 	defer caught48("settings copy")
 	defer keepReady.Store(true)
 	dir, root := settingsDir(), keptDir()
@@ -200,9 +210,6 @@ func restoreSettings() (back []string) {
 		if len(back) > 0 {
 			log.Print("Settings brought back after an older version: ", strings.Join(back, ", "))
 		}
-	}
-	if err := keepSettings(dir, root); err != nil {
-		log.Print("Settings copy: ", err)
 	}
 	return back
 }
@@ -613,7 +620,7 @@ func iniWith(b []byte, wide bool, add map[string]string) []byte {
 
 // iniDefaults: what the engine takes for a setting that isn't there (main.cpp's loadSettings)
 var iniDefaults = map[string]string{"monitor": "0", "width": "0", "height": "0", "fps": "60", "bitrate_mbps": "50", "preset": "1", "clip_seconds": "30", "show_cursor": "1",
-	"rate_control": "0", "cq": "24", "buffer_temp_file": "0", "audio_pcm": "0", "delete_originals": "0", "blur_config": "1", "fps_mode": "0", "auto_blur": "1", "smart_blur_quality": "2",
+	"rate_control": "0", "cq": "24", "buffer_temp_file": "0", "audio_pcm": "0", "delete_originals": "0", "blur_config": "1", "fps_mode": "0", "auto_blur": "1", "smart_blur_quality": "2", "config_chain": "0", "turbo": "0",
 	"dynamic_blur": "1", "cam_model": "1", "no_blocks": "1", "export_now_date": "1", "drag_lock": "1", "even_timing": "1", "hud_sharp": "1", "linear_light": "0", "auto_config": "1",
 	"path_debug": "0", "av1_output": "0", "rec_h264": "0", "watch_on": "0", "custom_mb": "25", "copy_when_done": "0", "export_4k": "0", "file_type_on": "0", "file_type": "0", "track_wavs": "0",
 	"resolve_key": "0", "record_key": "0", "clipping": "1", "capture_method": "1"}

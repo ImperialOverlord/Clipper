@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -122,6 +123,8 @@ type msgT struct {
 func u16(s string) *uint16 { p, _ := syscall.UTF16PtrFromString(s); return p }
 
 type win struct {
+	drew               bool       // (its first picture is out)
+	placed, shown      bool       // it has its place and size; it's on the screen
 	pace               refresh488 // its monitor's refreshes (nextRefresh)
 	hidden             bool       // minimized or in the tray
 	inFrame            bool       // a frame is being drawn: anything that would start another (a resize) waits for it
@@ -171,7 +174,19 @@ func newDIB(width, height int) (dc, bmp, old uintptr, bits []byte) {
 	return dc, bmp, old, unsafe.Slice(p, width*height*4)
 }
 
-func loadFonts(u *UI) {
+// readFonts: read while the settings are, so that the window doesn't wait for them
+func readFonts() chan [2]*ttFont {
+	got := make(chan [2]*ttFont, 1)
+	go func() {
+		var f [2]*ttFont
+		defer func() { got <- f }()
+		defer caught48("fonts")
+		f = theFonts()
+	}()
+	return got
+}
+
+func theFonts() (f [2]*ttFont) {
 	dir := filepath.Join(os.Getenv("WINDIR"), "Fonts")
 	if os.Getenv("WINDIR") == "" {
 		dir = `C:\Windows\Fonts`
@@ -182,17 +197,18 @@ func loadFonts(u *UI) {
 		}
 		return n
 	}
-	u.fontR = loadFont(j("segoeui.ttf", "arial.ttf")...)
-	u.fontB = loadFont(j("seguisb.ttf", "segoeuib.ttf", "arialbd.ttf", "segoeui.ttf")...)
-	if u.fontB == nil {
-		u.fontB = u.fontR
+	f[0] = loadFont(j("segoeui.ttf", "arial.ttf")...)
+	f[1] = loadFont(j("seguisb.ttf", "segoeuib.ttf", "arialbd.ttf", "segoeui.ttf")...)
+	if f[1] == nil {
+		f[1] = f[0]
 	}
-	sym := loadFont(j("seguisym.ttf")...)
-	for _, f := range []*ttFont{u.fontR, u.fontB} {
+	symbols := sync.OnceValue(func() *ttFont { return loadFont(j("seguisym.ttf")...) }) // (2.5 MB: read when a symbol asks for it)
+	for _, f := range f {
 		if f != nil {
-			f.Fallback = sym
+			f.Fallback = symbols
 		}
 	}
+	return
 }
 
 func (w *win) applyDWM() {
@@ -207,7 +223,7 @@ func (w *win) applyDWM() {
 	pDwmSetAttr.Call(w.hwnd, 36, uintptr(unsafe.Pointer(&txt)), 4)
 }
 
-func runWindow(u *UI, e *Engine) {
+func runWindow(u *UI, e *Engine, fonts chan [2]*ttFont) {
 	runtime.LockOSThread()
 	// the window's thread first: menus, the tray's menu and the glass keep their frame rate while a blur works the CPU
 	// (the engine is another process at normal priority; this one is just above it)
@@ -242,6 +258,7 @@ func runWindow(u *UI, e *Engine) {
 		}
 	}
 	theWin = w
+	startMark("window made")
 	e.links.hwnd.Store(h)
 	var alerts saveAlerts
 	picks := u.set.Sounds
@@ -253,7 +270,9 @@ func runWindow(u *UI, e *Engine) {
 	u.previewEffect = func(kind int, demo bool) { alerts.trigger(u, kind, demo) }
 	defer alerts.close()
 	job48("update check", func() { startupUpdateCheck(w.ui) }) // every start: a newer release asks to update
-	loadFonts(u)
+	f := <-fonts
+	u.fontR, u.fontB = f[0], f[1]
+	startMark("fonts")
 	u.onTheme = w.applyDWM
 	w.applyDWM()
 	// the app draws its own title bar (the header): the system's caption goes, the frame's shadow and the
@@ -275,16 +294,7 @@ func runWindow(u *UI, e *Engine) {
 	}
 	u.winClose = func() { pPostMessageW.Call(h, 0x0010, 0, 0) }
 	u.isMax = func() bool { z, _, _ := pIsZoomed.Call(h); return z != 0 }
-	pDragAcceptFiles.Call(h, 1)
-	allowMsg := user32.NewProc("ChangeWindowMessageFilterEx")
-	for _, m := range []uintptr{0x0233, 0x0049, 0x004A} { // (files dropped or handed over while Clipper runs as administrator)
-		allowMsg.Call(h, m, 1, 0)
-	}
-	trayAdd(h, icon)
 	e.wake = func() { pPostMessageW.Call(h, wmWake, 0, 0) }
-	if err := restoreLive487(u); err != nil {
-		u.say("Could not restore all overlays. Check Layers and browser availability.")
-	}
 	// size: the last one, else a comfortable one for this screen
 	dpi, _, _ := pGetDpiForWindow.Call(h)
 	if dpi == 0 {
@@ -299,15 +309,14 @@ func runWindow(u *UI, e *Engine) {
 		ww, hh = min(int(1480*sc), int(sw)-40), min(int(940*sc), int(sh)-80)
 		x, y = (int(sw)-ww)/2, (int(sh)-hh)/2
 	}
-	pSetWindowPos.Call(h, 0, uintptr(x), uintptr(y), uintptr(ww), uintptr(hh), 0x0004|0x0010)
-	u.autoStart, u.setAutoStart, u.openFolder = autoStartOn, setAutoStart, openFolder
-	if autoStartOn() { // keep the Run entry pointing at this exe (it may have been moved or renamed)
-		setAutoStart(true, u.set.StartShown)
-	}
 	quiet := false
 	for _, a := range os.Args[1:] {
 		quiet = quiet || a == "--tray"
 	}
+	u.autoStart, u.setAutoStart, u.openFolder = autoStartOn, setAutoStart, openFolder
+	w.placed = !quiet && !u.set.Maximized // (its first picture is made once, at the size it's shown at)
+	pSetWindowPos.Call(h, 0, uintptr(x), uintptr(y), uintptr(ww), uintptr(hh), 0x0004|0x0010)
+	w.placed = true
 	// Tray startup takes the same hidden transition as minimizing, including
 	// discarding surfaces created by the initial WM_SIZE.
 	if !quiet {
@@ -317,6 +326,24 @@ func runWindow(u *UI, e *Engine) {
 			pShowWindow.Call(h, 1)
 		}
 		pSetForegroundWindow.Call(h)
+	}
+	startMark("window shown")
+	if !quiet {
+		w.shown = true
+		w.frame()
+	}
+	// what the first picture doesn't need: Explorer, the registry and the overlays' links can each take their time after a restart
+	pDragAcceptFiles.Call(h, 1)
+	allowMsg := user32.NewProc("ChangeWindowMessageFilterEx")
+	for _, m := range []uintptr{0x0233, 0x0049, 0x004A} { // (files dropped or handed over while Clipper runs as administrator)
+		allowMsg.Call(h, m, 1, 0)
+	}
+	trayAdd(h, icon)
+	if err := restoreLive487(u); err != nil {
+		u.say("Could not restore all overlays. Check Layers and browser availability.")
+	}
+	if autoStartOn() { // keep the Run entry pointing at this exe (it may have been moved or renamed)
+		setAutoStart(true, u.set.StartShown)
 	}
 	u.ctrlHeld = func() bool {
 		k, _, _ := pGetKeyState2.Call(0x11)
@@ -376,6 +403,9 @@ func runWindow(u *UI, e *Engine) {
 		vis, _, _ := pIsWindowVisible.Call(h)
 		if hidden := ic != 0 || vis == 0; hidden != w.hidden {
 			w.hidden = hidden
+			if hidden {
+				job48("last state", e.st.saveLast)
+			}
 			e.setHidden(hidden)
 			u.eng.Send("away", itoa(int(b2f(hidden)))) // (its ticks slow down while nobody looks)
 			if hidden && u.ui.watch.path != "" {
@@ -490,6 +520,9 @@ func (w *win) releaseBitmap() {
 }
 
 func (w *win) frame() {
+	if !w.placed {
+		return
+	}
 	if w.inFrame {
 		w.ui.full = true
 		pPostMessageW.Call(w.hwnd, wmWake, 0, 0)
@@ -542,6 +575,15 @@ func (w *win) frame() {
 	}
 	w.ui.ui.watch.display.leaveNow()
 	w.ui.ui.scr.leaveNow()
+	if w.shown && startPending() {
+		if !w.drew {
+			w.drew = true
+			startMark("first picture")
+		}
+		if up, _ := w.ui.eng.st.Ready(); up && w.ui.ui.ctl(IDC_CFGSEL).E != 0 {
+			startDone()
+		}
+	}
 }
 
 func mods() uintptr {

@@ -298,6 +298,7 @@ func engineLog(dir string) *os.File {
 
 // runEngine: one engine process, from start to end
 func (e *Engine) runEngine(path, logDir string, keep *keepRoot) (r engineEnd) {
+	startMark("engine asked for")
 	r.started = time.Now()
 	tok := make([]byte, 8)
 	rand.Read(tok)
@@ -359,6 +360,7 @@ func (e *Engine) runEngine(path, logDir string, keep *keepRoot) (r engineEnd) {
 			switch e.engineLine(b, enqueueScene) {
 			case "hello":
 				r.hello = true
+				startMark("engine answered")
 			case "rest":
 				r.rested = true
 			}

@@ -58,6 +58,9 @@ func newEngine(wake func()) *Engine {
 }
 
 func (e *Engine) Send(f ...string) {
+	if e.st.notYet(f...) {
+		return
+	}
 	switch f[0] {
 	case "set", "click", "cfgreset", "confirm": // (what the engine writes into its settings for)
 		keepSoon()
@@ -81,6 +84,9 @@ var allowFgHook = func() {}
 
 func (e *Engine) Click(id int) { allowFgHook(); e.Send("click", strconv.Itoa(id)) }
 func (e *Engine) Set(id int, v string) {
+	if e.st.notYet("set", strconv.Itoa(id)) {
+		return
+	}
 	e.st.setPending(id, v)
 	e.Send("set", strconv.Itoa(id), v)
 }

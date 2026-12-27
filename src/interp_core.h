@@ -17,6 +17,7 @@
 #else
 #define IC_HD inline
 #include <cstdint>
+#include <cstring>
 #endif
 
 typedef unsigned char ic_u8;
@@ -83,6 +84,22 @@ IC_HD unsigned long long ic_px8(const ic_u8* q) {
     const unsigned long long v = ((unsigned long long)a[0] | (unsigned long long)a[1] << 32) >> (8u * k);
     return k ? v | (unsigned long long)a[2] << (64u - 8u * k) : v;
 }
+// (these two where every row starts on a multiple of eight: w is one)
+IC_HD unsigned long long ic_ld8(const ic_u8* p) {
+#ifdef __CUDA_ARCH__
+    return *(const unsigned long long*)p;
+#else
+    unsigned long long v; memcpy(&v, p, 8); return v;
+#endif
+}
+IC_HD void ic_st8(ic_u8* p, unsigned long long v) {
+#ifdef __CUDA_ARCH__
+    *(unsigned long long*)p = v;
+#else
+    memcpy(p, &v, 8);
+#endif
+}
+IC_HD void ic_st44(ic_u8* p, unsigned long long v) { ((unsigned*)p)[0] = (unsigned)v; ((unsigned*)p)[1] = (unsigned)(v >> 32); }   // ... on a multiple of four
 // ---- 2x downsample (box), one destination pixel
 IC_HD void ic_down(const ic_u8* s, int sp, int sw, int sh, ic_u8* d, int dp, int x, int y) {
     int x0 = ic_clampi(2 * x, 0, sw - 1), x1 = ic_clampi(2 * x + 1, 0, sw - 1), y0 = ic_clampi(2 * y, 0, sh - 1), y1 = ic_clampi(2 * y + 1, 0, sh - 1);
@@ -109,7 +126,8 @@ IC_HD ic_sz ic_ovl_off_pf(int w, int h) { return ic_al16(ic_ovl_off_ctx(w, h) + 
 IC_HD ic_sz ic_hud_off_g(int w, int h) { return ic_al16(ic_ovl_off_pf(w, h) + (ic_sz)ic_ovl_tw(w) * ic_ovl_th(h)); }
 IC_HD ic_sz ic_hud_off_mv(int w, int h) { return ic_al16(ic_hud_off_g(w, h) + (ic_sz)w * h * 3); }
 IC_HD ic_sz ic_hud_off_rate(int w, int h) { return ic_al16(ic_hud_off_mv(w, h) + (ic_sz)((w + 7) / 8) * ((h + 7) / 8)); }
-IC_HD ic_sz ic_ovl_state_bytes(int w, int h) { return ic_hud_off_rate(w, h) + 16; }
+IC_HD ic_sz ic_ovl_off_ref(int w, int h) { return ic_hud_off_rate(w, h) + 16; }
+IC_HD ic_sz ic_ovl_state_bytes(int w, int h) { return ic_al16(ic_ovl_off_ref(w, h) + (ic_sz)w * h); }
 // how fast frames follow each other: 4 = 60 a second or fewer, 16 = 240. And how long what stands still has to do so to be the HUD's: a frame or two,
 // but where something moved on its own just now (the mv plane, by blocks: ic_ovl_ctx_block) as long as those would last at 60 a second - at 240
 // whoever turns round stands still for a few as well
@@ -1257,6 +1275,9 @@ IC_HD void ic_top_add(ic_top3* t, int c, int x, int y) {
 }
 IC_HD void ic_top_none(ic_top3* t) { for (int k = 0; k < 3; k++) { t->c[k] = 0x7fffffff; t->x[k] = t->y[k] = 0; } }
 #define IC_OBJ_D (2 * IC_OBJ_R + 1)
+#define IC_OBJ_HALF 256                                       // with the reach: every other block only (a thing covers several, and those beside one that found it take it over: a second look, reach 0)
+#define IC_OBJ_QUARTER 512                                    // ... every other one each way (Fast)
+IC_HD bool ic_obj_skip(int R, int bx, int by) { return ((R & IC_OBJ_HALF) && ((bx ^ by) & 1)) || ((R & IC_OBJ_QUARTER) && ((bx | by) & 1)); }
 // one row of the blocks round this one: where the other frame's motion leaves something unexplained too
 IC_HD void ic_obj_row(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* in, const short* resB, int bw, int bh, int bx, int by, const ic_smallq* q, int row, ic_top3* t, int R) {   // R: blocks round it that are looked at, at most IC_OBJ_R
     const int qy = by - IC_OBJ_R + row, vx = in[2 * (by * bw + bx)], vy = in[2 * (by * bw + bx) + 1]; if (qy < 0 || qy >= bh || ic_absi(qy - by) > R) return;
@@ -1296,9 +1317,11 @@ IC_HD void ic_obj_take(const ic_u8* A, const ic_u8* B, int p, int w, int h, cons
 IC_HD void ic_obj_search_block(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* in, const short* resB, short* out, int bw, int bh, int bx, int by, int R) {
     const int i = by * bw + bx, vx = in[2 * i], vy = in[2 * i + 1];
     out[2 * i] = (short)vx; out[2 * i + 1] = (short)vy;
+    if (ic_obj_skip(R, bx, by)) return;
+    const int far_ = R & 255; if (!far_) { bool any = false; for (int k = 0; k < 9 && !any; k++) { const int qx = bx + k % 3 - 1, qy = by + k / 3 - 1; if (qx < 0 || qy < 0 || qx >= bw || qy >= bh) continue; const short* u = in + 2 * (qy * bw + qx); any = ic_absi(u[0] - vx) > 8 || ic_absi(u[1] - vy) > 8; } if (!any) return; }   // (nothing to take over: ic_obj_nbs)
     ic_smallq q; if (!ic_obj_px(A, B, p, w, h, in, resB, bw, bx, by, &q)) return;
     ic_top3 t; ic_top_none(&t);
-    for (int row = 0; row < IC_OBJ_D; row++) ic_obj_row(A, B, p, w, h, in, resB, bw, bh, bx, by, &q, row, &t, R);
+    if (far_) for (int row = 0; row < IC_OBJ_D; row++) ic_obj_row(A, B, p, w, h, in, resB, bw, bh, bx, by, &q, row, &t, far_);
     ic_obj_nbs(A, B, p, w, h, in, bw, bh, bx, by, &q, &t);
     int wb = 0x7fffffff, wx = vx, wy = vy;
     for (int k = 0; k < 3 && t.c[k] != 0x7fffffff; k++) {
@@ -1367,7 +1390,7 @@ IC_HD void ic_proj_fill_block(const ic_u8* A, const ic_u8* B, int p, int w, int 
 // GPU thread came first: the same clip came out a little different every time, and still parts could shimmer from frame to frame)
 // SPLIT: true where ic_small_fix has something to look for: left to others (ic_small_part), o: the motion so far
 template <bool SPLIT> IC_HD bool ic_refine_block_t(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* f, short* o, const short* tiles, int sg, int bw, int bh, int bx, int by, const ic_u8* ovl, int col) {
-    int i = 2 * (by * bw + bx), vx = f[i], vy = f[i + 1];
+    int i = 2 * (by * bw + bx), vx = f[i], vy = f[i + 1]; const bool small = !(col & 2); col &= 1;   // (+2: small things aren't looked for)
     if (((bx + by) & 1) != col) { o[i] = (short)vx; o[i + 1] = (short)vy; return false; }
     int x0 = bx * 8, y0 = by * 8; const ic_u8* M = ic_ovl_prior(ovl, w, h, bx, by);
     if (M && ic_masked_frac(M, w, h, x0, y0) >= 38 && (!IC_OVL_STILLCHK || ic_sad8(A, B, p, w, h, x0, y0, 0, 0, 1 << 30) <= 64 * 6)) { o[i] = 0; o[i + 1] = 0; return false; }   // (as in ic_me_block)
@@ -1387,7 +1410,7 @@ template <bool SPLIT> IC_HD bool ic_refine_block_t(const ic_u8* A, const ic_u8* 
             int c = IC_SADX(ux, uy, best - 8 * k) + 8 * k;
             if (c < best) { best = c; bvx = ux; bvy = uy; }
         }
-        const bool more = SPLIT && ic_small_need(A, B, p, w, h, x0, y0, M, &bvx, &bvy, f, bw, bh); if (!SPLIT) ic_small_fix(A, B, p, w, h, x0, y0, M, &bvx, &bvy, f, bw, bh);
+        const bool more = SPLIT && small && ic_small_need(A, B, p, w, h, x0, y0, M, &bvx, &bvy, f, bw, bh); if (!SPLIT && small) ic_small_fix(A, B, p, w, h, x0, y0, M, &bvx, &bvy, f, bw, bh);
         o[i] = (short)bvx; o[i + 1] = (short)bvy; return more;
     }
     int grad = 0;
@@ -1418,7 +1441,7 @@ template <bool SPLIT> IC_HD bool ic_refine_block_t(const ic_u8* A, const ic_u8* 
             if (cb * 2 <= sb * 3) { bvx = cx; bvy = cy; }
         }
     }
-    const bool more = SPLIT && ic_small_need(A, B, p, w, h, x0, y0, M, &bvx, &bvy, f, bw, bh); if (!SPLIT) ic_small_fix(A, B, p, w, h, x0, y0, M, &bvx, &bvy, f, bw, bh);
+    const bool more = SPLIT && small && ic_small_need(A, B, p, w, h, x0, y0, M, &bvx, &bvy, f, bw, bh); if (!SPLIT && small) ic_small_fix(A, B, p, w, h, x0, y0, M, &bvx, &bvy, f, bw, bh);
     o[i] = (short)bvx; o[i + 1] = (short)bvy; return more;
 }
 IC_HD void ic_refine_block(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* f, short* o, const short* tiles, int sg, int bw, int bh, int bx, int by, const ic_u8* ovl, int col) { ic_refine_block_t<false>(A, B, p, w, h, f, o, tiles, sg, bw, bh, bx, by, ovl, col); }
@@ -1650,50 +1673,55 @@ IC_HD int ic_ovl_pred9(const ic_u8* A, const ic_u8* B, int p, int w, int h, int 
     }
     ea = (ea + 4) / 9; eb = (eb + 4) / 9; return ea < eb ? ea : eb;
 }
+// a pixel known as a function of what's behind it, where the motion says nothing (a slow or still picture, HUD all round): what's behind it is what
+// the nearest clear pixels show. Not true any more: the function is far off what's there for all of them, and it looks like one of them itself (an
+// icon by the crosshair fades out slowly, frame by frame less than any change counts for: its brightest pixels stood there as white specks for good)
+IC_HD int ic_ovl_gone(const ic_u8* F, const ic_u8* P, int p, int w, int h, int x, int y, float al, float be) {
+    const float v = (float)F[y * p + x]; int n = 0, like = 0; float miss = 1e9f;
+    for (int d = 0; d < 4; d++) for (int k = 1; k <= 16; k++) { const int X = x + k * ((d == 0) - (d == 1)), Y = y + k * ((d == 2) - (d == 3)); if (X < 0 || Y < 0 || X >= w || Y >= h) break; if (P[(ic_sz)Y * w + X] > 100) continue;
+        const float u = (float)F[Y * p + X]; n++; miss = ic_minf(miss, ic_absf(ic_clampf(al * u + be, 0.f, 255.f) - v)); like += ic_absf(u - v) <= 10.f; break; }
+    return n && like && miss > 24.f;
+}
 IC_HD void ic_ovl_count(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* fab, int bw, int bh, ic_u8* C, int x, int y) {
     ic_sz N = (ic_sz)w * h, o = (ic_sz)y * w + x;
     int a = A[y * p + x], b = B[y * p + x], d = ic_absi(a - b), c = C[o];
     ic_u8* Q = C + 2 * N; Q[o] = 0;
     const short* ctx = ic_ovl_ctx(C, w, h) + 3 * ((y >> 3) * bw + (x >> 3));
     int cvx = ctx[0], cvy = ctx[1];
+    // what's known is known of a value: once it has crept away from it (a slow fade: every step too small to count as a change) only new evidence counts
+    ic_u8* ref = C + ic_ovl_off_ref(w, h) + o; if (!c) *ref = (ic_u8)b; const int crept = c && ic_absi(b - (int)*ref) > IC_OVL_RESET;
     if (!ctx[2]) {
         // the picture around isn't clearly moving: nothing new is learned, but known overlays are kept - unchanged, or changing in
         // place (a pulsing / glowing number, a ticking counter) better than the small local motion explains. Without this, a
-        // slow drift drags a pulsing HUD number by a pixel or two (doubled edges, specks). Changed pixels next to a known overlay
-        // that the local motion doesn't explain are marked for the fill pass (new / vanished digit strokes).
+        // slow drift drags a pulsing HUD number by a pixel or two (doubled edges, specks).
         int bi = 2 * (ic_clampi(y >> 3, 0, bh - 1) * bw + ic_clampi(x >> 3, 0, bw - 1)), lvx = fab[bi], lvy = fab[bi + 1];
         int moving = ic_absi(lvx) + ic_absi(lvy) >= 1, same = d <= IC_OVL_SAME, inPlace = 0;
-        if (!same && moving && d <= 80) {
+        const int held = C[N + o] > 100;
+        if (held && !same && moving && d <= 80) {
             int ip = ic_ovl_pred9(A, B, p, w, h, x, y, 0, 0), mp = ic_ovl_pred9(A, B, p, w, h, x, y, lvx, lvy);
             inPlace = ip + 6 < mp && 2 * ip < mp;
-            int ea = ic_absi(b - ic_px(A, p, w, h, x - lvx, y - lvy)), eb = ic_absi(a - ic_px(B, p, w, h, x + lvx, y + lvy));
-            if ((ea > eb ? ea : eb) >= 40) Q[o] |= 64;
-        } else if (!moving && d >= 40) Q[o] |= 64;                    // no motion at all: a big change in place (a digit stroke)
-        int held = C[N + o] > 100;
+        }
         if (d > IC_OVL_RESET && !(inPlace && held)) c = 0;
         if (same) Q[o] |= 1;
         if (held && (same || inPlace)) Q[o] |= 4;
-        if (inPlace && held) Q[o] |= 16 | 32;
+        if (inPlace && held) { Q[o] |= 32; *ref = (ic_u8)b; } else if (crept) c = 0;
+        if (held && ic_ovl_centre(w, h, x, y)) { const ic_sz so = ic_ovl_so(w, h, x, y); const int ai = ((const signed char*)(C + ic_ovl_off_AI(w, h)))[so], bi = ((const short*)(C + ic_ovl_off_BI(w, h)))[so];
+            if ((ai || bi) && ic_ovl_gone(B, C + N, p, w, h, x, y, ai * 0.01f, bi * 0.125f)) { Q[o] = (ic_u8)((Q[o] & ~4) | 2); c = 0; float* S = ic_ovl_S(C, w, h); const ic_sz sN = ic_ovl_SN(w, h); for (int k = 0; k < 6; k++) S[k * sN + so] = 0.f; } }
         C[o] = (ic_u8)c; return;
     }   // still: hold what was learned (nothing to check it against)                      // the picture around isn't moving: keep what we know
+    const int U = d <= IC_OVL_SAME, inS = ic_ovl_centre(w, h, x, y), held = C[N + o] > 100;
+    if (!U && !c && !held && !inS) { C[o] = 0; return; }              // (changed, and nothing known of it: nearly every pixel in a turn)
     int lo = 255, hi = 0;                                          // detail around the pixel (5x5 window, 9 samples)
     for (int k = 0; k < 9; k++) { int v = ic_px(A, p, w, h, x + (k % 3 - 1) * 2, y + (k / 3 - 1) * 2); lo = v < lo ? v : lo; hi = v > hi ? v : hi; }
-    int T = hi - lo >= 20, U = d <= IC_OVL_SAME;
-    int pe = ic_ovl_pred(A, B, p, w, h, x, y, a, b, cvx, cvy);     // how the context's motion predicts this pixel
+    const int T = hi - lo >= 20;
     // changed, but in place: the 3x3 patch is predicted clearly better by "it stayed here" than by the motion around it - an
     // overlay fading in or out, pulsing, or a HUD number ticking. Still an overlay; it's gone once the motion explains it better
     int ipb = 0;
-    if (!U && T && d <= 80) { int ip = ic_ovl_pred9(A, B, p, w, h, x, y, 0, 0), mp = ic_ovl_pred9(A, B, p, w, h, x, y, cvx, cvy); ipb = ip + 6 < mp && 2 * ip < mp; }
+    if ((c || held) && !U && T && d <= 80) { int ip = ic_ovl_pred9(A, B, p, w, h, x, y, 0, 0), mp = ic_ovl_pred9(A, B, p, w, h, x, y, cvx, cvy); ipb = ip + 6 < mp && 2 * ip < mp; }
     // Preserve a confirmed centre contour through a colour switch for
     // one pair. No unbounded hold if it vanishes or the scene changes.
     if(d>IC_OVL_RESET && c>=2 && C[N+o]>=254 && ic_ovl_xhair(w,h,x,y) && T) Q[o]|=32;
-    if (d > IC_OVL_RESET && !(ipb && C[N + o] > 100)) c = 0;          // in place keeps confidence only for an overlay already protected
-    if (ipb) Q[o] |= 16;
-    {   // changed, and the motion around doesn't explain it in one of the two directions (a digit ticking: new strokes aren't predicted
-        // forwards, vanished ones aren't predicted backwards)
-        int ea = ic_absi(b - ic_px(A, p, w, h, x - cvx, y - cvy)), eb = ic_absi(a - ic_px(B, p, w, h, x + cvx, y + cvy));
-        if (!U && (ea > eb ? ea : eb) >= 40) Q[o] |= 64;
-    }
+    if (d > IC_OVL_RESET && !(ipb && held)) c = 0;          // in place keeps confidence only for an overlay already protected
     // 1. constant overlay: only for an unchanged pixel with detail around it, judged on the 3x3 patch against the context's
     // motion and the blocks next to it (the best of them)
     if (U && T) {
@@ -1708,6 +1736,7 @@ IC_HD void ic_ovl_count(const ic_u8* A, const ic_u8* B, int p, int w, int h, con
             && ic_ovl_pred9(A,B,p,w,h,x,y,0,0)*3 < pp) c=1;
         if (pp >= 10) { c = c < 64 ? c + 1 : 64; Q[o] |= 8; } else if (pp <= 3 && c > 0) c--;   // 8: overlay evidence in THIS pair   // capped: a long-still thing (3rd-person body) is forgotten in ~64 pairs, not 255
     }
+    if (ipb || (Q[o] & 8)) *ref = (ic_u8)b; else if (crept) c = 0;
     C[o] = (ic_u8)c;
     if (U) Q[o] |= 1;
     // candidate solid overlay pixel this pair: fresh evidence twice in a row, or confirmed and unchanged, or confirmed, already
@@ -1715,7 +1744,9 @@ IC_HD void ic_ovl_count(const ic_u8* A, const ic_u8* B, int p, int w, int h, con
     const int hq = c < 2 ? 1000 : ic_hud_wait(C, w, h, bw, x, y) / 2; if (((Q[o] & 8) && c >= hq) || (c >= hq + 2 && U) || (c >= hq && ipb && C[N + o] > 100)) Q[o] |= 32;                                               // unchanged while the picture moves: part of an overlay if enclosed by one
     // 2. fixed function of the background
     int vx = cvx, vy = cvy;
-    const ic_u8* P = C + N; float* S = ic_ovl_S(C, w, h); const int inS = ic_ovl_centre(w, h, x, y); const ic_sz sN = ic_ovl_SN(w, h), so = inS ? ic_ovl_so(w, h, x, y) : 0;
+    const ic_u8* P = C + N;
+    if (!inS) { if (held && d > 20 && !ipb && !(Q[o] & 32)) { Q[o] |= 2; C[o] = 0; } return; }   // (away from the crosshair nothing has a function: solid, and a real change that isn't in place - gone)
+    float* S = ic_ovl_S(C, w, h); const ic_sz sN = ic_ovl_SN(w, h), so = ic_ovl_so(w, h, x, y);
     int px = x - vx, py = y - vy, qx = x + vx, qy = y + vy;
     // a prediction is only usable if it comes from background (not from the overlay itself, e.g. along a crosshair arm)
     int okP = px >= 0 && py >= 0 && px < w && py < h && !ic_mnear(P, w, h, px, py);
@@ -1724,7 +1755,7 @@ IC_HD void ic_ovl_count(const ic_u8* A, const ic_u8* B, int p, int w, int h, con
     // that no longer matches its function (crosshair gone: 3rd person, menu, death screen, scene cut), is dropped at once
     // instead of fading out over several pairs (flag bit 2, applied in the mask pass: no race with neighbours reading P)
     if (P[o] > 100) {
-        int ai = inS ? ((const signed char*)(C + ic_ovl_off_AI(w, h)))[so] : 0, bi = inS ? ((const short*)(C + ic_ovl_off_BI(w, h)))[so] : 0;
+        int ai = ((const signed char*)(C + ic_ovl_off_AI(w, h)))[so], bi = ((const short*)(C + ic_ovl_off_BI(w, h)))[so];
         float al = ai * 0.01f, be = bi * 0.125f;
         int bad = 0, hold = 0;
         if (ai == 0 && bi == 0) bad = d > 20 && !ipb && !(Q[o]&32);                // solid: a real change that isn't in place (fading stays, gone is gone)                       // solid, from the unchanged-pixel counter: a big change (translucent HUD and inverted-over-dark wobble less)
@@ -1740,15 +1771,14 @@ IC_HD void ic_ovl_count(const ic_u8* A, const ic_u8* B, int p, int w, int h, con
                                 nb++; nbad += ef > 28.f || (em <= 10.f && ef > em + 6.f); nbg += em <= 10.f;
             }
             if (!nb && ai == 0) { nb = 1; nbad = ic_absf((float)a - be) > 28.f && ic_absf((float)b - be) > 28.f; }   // nothing to compare with
-            bad = nb && nbad == nb;
+            bad = (nb && nbad == nb) || (!(nb && nbg == 0) && ic_ovl_gone(B, P, p, w, h, x, y, al, be));
             hold = !bad && nbg == 0;                                   // held only on positive evidence (or nothing to check against)
         }
-        if (bad) { Q[o] |= 2; if (inS) for (int k = 0; k < 6; k++) S[k * sN + so] = 0.f; C[o] = 0; return; }
+        if (bad) { Q[o] |= 2; for (int k = 0; k < 6; k++) S[k * sN + so] = 0.f; C[o] = 0; return; }
         if (hold) Q[o] |= 4;                                       // a learned function not contradicted: hold it (no fade while turns slow down)
     }
-    if (!inS) return;                                              // function fit only around the crosshair (see ic_ovl_centre)
     if (!T || (!okP && !okQ)) {                                    // no detail: nothing to learn; clearly background: forget
-        if (pe <= 5 && ic_absi(vx) + ic_absi(vy) >= 4) for (int k = 0; k < 6; k++) S[k * sN + so] *= 0.5f;
+        if (ic_absi(vx) + ic_absi(vy) >= 4 && ic_ovl_pred(A, B, p, w, h, x, y, a, b, vx, vy) <= 5) for (int k = 0; k < 6; k++) S[k * sN + so] *= 0.5f;
         return;
     }
     float g = IC_OVL_G, ep = 0, eq = 0;
@@ -1771,6 +1801,7 @@ IC_HD void ic_ovl_count(const ic_u8* A, const ic_u8* B, int p, int w, int h, con
 // else in its place; and a pair in which the motion does explain the edge takes some of it back.
 #define IC_HUD_T 6
 #define IC_HUD_PAIR 3                                      // the most one pair counts for (px), until the edge is known
+#define IC_GHOSTS 1
 #define IC_HUD_G 12                                        // the least edge looked at (levels)
 // the picture's motion around a 32x32 tile: what most of what moves near it does (blocks of the HUD hold still: not asked), else what most
 // of the whole picture does. {x, y, speed}; the speed is negative when most of the picture stands still (somebody runs past a wall: the wall
@@ -1804,14 +1835,15 @@ IC_HD int ic_hud_same(int ax, int ay, int bx, int by) {
     return aa >= IC_HUD_G * IC_HUD_G && bb >= IC_HUD_G * IC_HUD_G && ab > 0 && aa <= 9 * bb && bb <= 9 * aa && (float)ab * (float)ab >= 0.74f * (float)aa * (float)bb;
 }
 IC_HD int ic_hud_like(int ax, int ay, int bx, int by) { return 5 * (ic_absi(ax - bx) + ic_absi(ay - by)) <= 2 * (ic_absi(bx) + ic_absi(by)); }   // the same strength too (motion moves an edge as it is)
-IC_HD void ic_hud_edge_px(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* fab, int bw, int bh, ic_u8* C, int x, int y) {
+// (ax, ay, bx, by: A's and B's gradient there)
+IC_HD void ic_hud_edge_px(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* fab, int bw, int bh, ic_u8* C, int x, int y, int ax, int ay, int bx, int by) {
     const ic_sz N = (ic_sz)w * h, o = (ic_sz)y * w + x; signed char* G = ic_hud_g(C, w, h); ic_u8* T = (ic_u8*)G + 2 * N; ic_u8* Q = C + 2 * N;
-    int ax, ay, bx, by; ic_hud_grad(B, p, w, h, x, y, &bx, &by); const bool eb = bx * bx + by * by >= IC_HUD_G * IC_HUD_G;
-    if (T[o] == 0 && !eb) return;
-    ic_hud_grad(A, p, w, h, x, y, &ax, &ay); const int kx = 2 * G[o], ky = 2 * G[N + o]; bool on = ic_hud_same(ax, ay, bx, by);
+    const bool eb = bx * bx + by * by >= IC_HUD_G * IC_HUD_G; const int kx = 2 * G[o], ky = 2 * G[N + o]; bool on = ic_hud_same(ax, ay, bx, by);
     if (T[o] > IC_HUD_T) {                                          // known: there while either frame shows it. Neither does (what's behind has its colour just now, or
         if (!ic_hud_same(kx, ky, bx, by) && !ic_hud_same(kx, ky, ax, ay)) {   // something passed): it's remembered a while, as part of its frame only
-            T[o] = (ic_u8)(eb && on ? 0 : eb ? T[o] / 4 : T[o] - 1 - T[o] / 32); if (T[o] <= IC_HUD_T) T[o] = 0; return; }
+            // (... unless none of what was known round it was to be seen in the last pair either: then it isn't hidden, it has gone - a row of the kill feed, an icon)
+            int see = 0, ghost = 0; const ic_u8* P = C + N; if (P[o] == 2) for (int k = 0; k < 49 && !see; k++) { const int X = x + 6 * (k % 7 - 3), Y = y + 6 * (k / 7 - 3); if (X < 0 || Y < 0 || X >= w || Y >= h) continue; const int m = P[(ic_sz)Y * w + X]; see += m >= 252; ghost += m == 2; }
+            T[o] = (ic_u8)(eb && on ? 0 : eb ? T[o] / 4 : P[o] == 2 && !see && ghost >= IC_GHOSTS ? T[o] / 2 : T[o] - 1 - T[o] / 32); if (T[o] <= IC_HUD_T) T[o] = 0; return; }
     } else {
         // (while it isn't known yet, no more than 2.2x as strong or weak either: a picture's edge that happens to lie where the one before was)
         const int aa = ax * ax + ay * ay, bb = bx * bx + by * by, kk = T[o] ? kx * kx + ky * ky : bb; on = on && aa <= 5 * bb && bb <= 5 * aa && kk <= 5 * bb && bb <= 5 * kk;
@@ -1966,7 +1998,7 @@ IC_HD void ic_ovl_fill_px(const ic_u8* C, ic_u8* M, const ic_u8* A, const ic_u8*
             if (P[q] >= 180) { f = P[q]; break; }
             if (!(Q[q] & 1)) break;                                // the run of unchanged pixels must be unbroken
         }
-        found[d4] = f;
+        found[d4] = f; if (!f && !(d4 & 1)) found[++d4] = 0;            // (nothing one way: the other doesn't matter)
     }
     int hh = found[0] < found[1] ? found[0] : found[1], vv = found[2] < found[3] ? found[2] : found[3], m = hh > vv ? hh : vv;
     // a changed pixel within 8 px of a confirmed overlay that, in one of the two frames, has that overlay's colour (a counter's new or
@@ -2006,6 +2038,51 @@ IC_HD void ic_ovl_scatter_px(const ic_u8* M, ic_u8* F, ic_u8* PF, int w, int h, 
     for (int j = 0; j < 4; j++) { const int t = ic_clampi((y + (j & 2 ? 16 : -16)) >> 5, 0, th - 1) * tw + ic_clampi((x + (j & 1 ? 16 : -16)) >> 5, 0, tw - 1); F[t] = 1; PF[t] = 1; }
 }
 
+// ---- the same, eight pixels at a time (x = 8 * ox and on): nearly everywhere there's no HUD, and one look at eight pixels' worth says so
+IC_HD unsigned long long ic_over8(unsigned long long v, int t) { const unsigned long long k = 0x0101010101010101ull; return (((v & 0x7f * k) + (unsigned long long)(127 - t) * k) | v) & 0x80 * k; }   // the bytes above t (< 127): their top bits
+IC_HD void ic_ovl_count_oct(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* fab, int bw, int bh, ic_u8* C, int ox, int y) { for (int x = 8 * ox; x < 8 * ox + 8 && x < w; x++) ic_ovl_count(A, B, p, w, h, fab, bw, bh, C, x, y); }
+// three rows of ten pixels, from the one left of x on: a gradient from three words instead of eight pixels
+struct ic_win8 { unsigned long long lo[3], hi[3]; };
+IC_HD void ic_win_at(ic_win8* q, const ic_u8* F, int p, int x, int y) { for (int r = 0; r < 3; r++) { const ic_u8* f = F + (ic_sz)(y + r - 1) * p + x - 1; q->lo[r] = ic_px8(f); q->hi[r] = ic_px8(f + 4); } }
+IC_HD void ic_win_grad(const ic_win8* q, int i, int* gx, int* gy) {
+    const unsigned t = (unsigned)((i < 4 ? q->lo[0] : q->hi[0]) >> 8 * (i & 3)), m = (unsigned)((i < 4 ? q->lo[1] : q->hi[1]) >> 8 * (i & 3)), b = (unsigned)((i < 4 ? q->lo[2] : q->hi[2]) >> 8 * (i & 3));
+    const int a0 = (int)(t & 255u), a1 = (int)(t >> 8 & 255u), a2 = (int)(t >> 16 & 255u), b0 = (int)(b & 255u), b1 = (int)(b >> 8 & 255u), b2 = (int)(b >> 16 & 255u);
+    *gx = (a2 - a0 + 2 * ((int)(m >> 16 & 255u) - (int)(m & 255u)) + b2 - b0) / 4; *gy = (b0 - a0 + 2 * (b1 - a1) + b2 - a2) / 4;
+}
+IC_HD void ic_hud_edge_oct(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* fab, int bw, int bh, ic_u8* C, int ox, int y) {
+    const int x0 = 8 * ox; const ic_u8* T = (const ic_u8*)ic_hud_g(C, w, h) + 2 * (ic_sz)w * h + (ic_sz)y * w; const bool in = x0 >= 8 && x0 + 16 <= w && y > 0 && y + 1 < h; ic_win8 a, b; bool have = false; if (in) ic_win_at(&b, B, p, x0, y);
+    for (int x = x0; x < x0 + 8 && x < w; x++) {
+        int ax, ay, bx, by; if (in) ic_win_grad(&b, x - x0, &bx, &by); else ic_hud_grad(B, p, w, h, x, y, &bx, &by); if (T[x] == 0 && bx * bx + by * by < IC_HUD_G * IC_HUD_G) continue;
+        if (in) { if (!have) { ic_win_at(&a, A, p, x0, y); have = true; } ic_win_grad(&a, x - x0, &ax, &ay); } else ic_hud_grad(A, p, w, h, x, y, &ax, &ay);
+        if (T[x] == 0 && !ic_hud_same(ax, ay, bx, by)) continue;       // (an edge that wasn't there before: nearly all of them in a turn)
+        ic_hud_edge_px(A, B, p, w, h, fab, bw, bh, C, x, y, ax, ay, bx, by);
+    }
+}
+IC_HD void ic_hud_line_oct(const ic_u8* B, int p, int w, int h, ic_u8* C, int ox, int y) {
+    const ic_sz N = (ic_sz)w * h, o = (ic_sz)y * w + 8 * ox; if (!(w & 7) && !ic_ld8((const ic_u8*)ic_hud_g(C, w, h) + 2 * N + o)) return;
+    for (int x = 8 * ox; x < 8 * ox + 8 && x < w; x++) ic_hud_line_px(B, p, w, h, C, x, y);
+}
+IC_HD void ic_ovl_mask_oct(ic_u8* C, const short* fab, int bw, int bh, int w, int h, int ox, int y) {
+    const int x0 = 8 * ox; const ic_sz N = (ic_sz)w * h, o = (ic_sz)y * w + x0; const unsigned long long k = 0x0101010101010101ull; const ic_u8* Q = C + 2 * N;
+    if (!(w & 7) && x0 >= 8 && x0 + 16 <= w && !ic_ovl_centre(w, h, x0, y) && !ic_ovl_centre(w, h, x0 + 7, y) && !(ic_ld8(Q + o) & 0x24 * k) && !ic_over8(ic_ld8((const ic_u8*)ic_hud_g(C, w, h) + 2 * N + o), IC_HUD_T)) {
+        unsigned long long e = 0; for (int r = -2; r <= 2; r++) { const ic_u8* q = Q + (ic_sz)ic_clampi(y + r, 0, h - 1) * w + x0; e |= ic_ld8(q) & 0x80 * k; e |= (unsigned long long)((q[-2] | q[-1] | q[8] | q[9]) & 0x80); }
+        if (!e) { ic_st8(C + N + o, 0); ic_st44(ic_ovl_mask(fab, bw, bh) + o, 0); return; }
+    }
+    for (int x = x0; x < x0 + 8 && x < w; x++) ic_ovl_mask_px(C, fab, bw, bh, w, h, x, y);
+}
+IC_HD void ic_ovl_fill_oct(const ic_u8* C, ic_u8* M, const ic_u8* A, const ic_u8* B, int p, int w, int h, int ox, int y) {
+    const int tw = ic_ovl_tw(w), th = ic_ovl_th(h); if (!ic_ovl_pflags((ic_u8*)C, w, h)[ic_clampi(y >> 5, 0, th - 1) * tw + ic_clampi(ox >> 2, 0, tw - 1)]) return;
+    for (int x = 8 * ox; x < 8 * ox + 8 && x < w; x++) ic_ovl_fill_px(C, M, A, B, p, w, h, x, y);
+}
+IC_HD void ic_ovl_commit_oct(ic_u8* C, const short* fab, int bw, int bh, int w, int h, int ox, int y) {
+    const int x0 = 8 * ox; const ic_sz N = (ic_sz)w * h, o = (ic_sz)y * w + x0; const ic_u8* M = ic_ovl_mask(fab, bw, bh);
+    if (!(w & 7) && x0 >= 8 && x0 + 16 <= w) { unsigned long long e = 0; for (int r = -1; r <= 1; r++) { const ic_u8* m = M + (ic_sz)ic_clampi(y + r, 0, h - 1) * w + x0; e |= ic_px8(m) | (unsigned long long)(m[-1] | m[8]); } if (!e) { ic_st8(C + N + o, 0); return; } }
+    for (int x = x0; x < x0 + 8 && x < w; x++) ic_ovl_commit_px(C, fab, bw, bh, w, h, x, y);
+}
+IC_HD void ic_ovl_scatter_oct(const ic_u8* M, ic_u8* F, ic_u8* PF, int w, int h, int ox, int y) {
+    if (!(w & 7) && !ic_over8(ic_px8(M + (ic_sz)y * w + 8 * ox), 2)) return; for (int x = 8 * ox; x < 8 * ox + 8 && x < w; x++) ic_ovl_scatter_px(M, F, PF, w, h, x, y);
+}
+
 #if defined(__CUDA__) || defined(__CUDACC__) || defined(__HIP__)
 #define IC_NOINL __device__ __attribute__((noinline))
 #else
@@ -2022,7 +2099,8 @@ struct ic_sublist {
     ic_cursor c0[IC_MAXSUB], c1[IC_MAXSUB]; unsigned long long s0[IC_MAXSUB], s1[IC_MAXSUB];
     // streak copies of A and B (see ic_box_px): [0..4] along x, box 2/4/8/16/32 px; [5..9] along y. sbOk = present
     // (each only where the motion is long enough for it, else 0)
-    unsigned long long sA[10], sB[10]; int sbOk;
+    // (Fast: [0] the strips along x, [1] along y; strips a bit for each level, 4 and 4: interp_lite.h)
+    unsigned long long sA[10], sB[10]; int sbOk, strips;
     // dragged object (moves exactly with the mouse, see ic_warp_drag): shift A -> B (whole px), the area it sweeps (luma px,
     // inclusive-exclusive) and its pixel mask on A's grid (W x H, 255 = object)
     int drag; float dgx, dgy; int dbx0, dby0, dbx1, dby1; unsigned long long dmask;
@@ -2045,14 +2123,20 @@ struct ic_sublist {
     float copyFrom, copyCam, copyPart, farFrom, farRate; int edge;
     float ea, eb;                                            // how fast the view was at A and at B (1: as fast as between them): the moments t are places along its way already (InterpEngine::easeOf)
     unsigned long long own;                                  // where something moves on its own in this pair (map S above), 0: none
-    unsigned long long camB;                                 // per quad: does the picture follow the turn there (ic_cam_vote; 0: not worked out)
+    unsigned long long camB;                                 // per quad: does the picture follow the turn there (ic_cam_vote, for every other one each way; 0: not worked out)
     float smk;                                               // "Never show blocks": how far the motion is smoothed for this pair (0..1, ic_box_smooth_block)
     int rgbGamma; // manual mode only
     // the entries summed up once for all quads (ic_sub_sum; sum 0: not done, an entry is an instant): the weights of A and of B as they are (w0, w1)
     // and faded into each other (wa, wb), the time the rest covers, how much weight lies before each 64th of it, and where the pointer goes
     int sum; float w0, w1, wa, wb, tmin, tmax, cum[65], cbox[4];
     unsigned long long plan; int planNew;                    // Smart Blur: this pair's plan (ic_plan_quad), and whether it has to be made first
+    unsigned long long cover;                                // where the HUD goes over the finished picture (ic_ovl_hold_px; 0: nowhere): what's under it whole isn't drawn
+    unsigned long long hidA, hidB;                           // the two frames' blocks: how many of the 64 pixels the HUD hides (0: there's none; ic_hud_hid_block)
+    unsigned long long lite; int liteNew, liteFor;           // (liteFor: with a plan, the quads drawn that way, a bit for each reason: IC_LITE_LOW)                    // Fast: the pair's two layers (interp_lite.h; ~0: a real frame as it is, needs none), and whether they have to be worked out first
 };
+IC_HD bool ic_covered(const ic_sublist* sl, int w, int qx, int qy) {
+    if (!sl->cover) return false; const ic_u8* H = (const ic_u8*)sl->cover + (ic_sz)(2 * qy) * w + 2 * qx; return (H[0] & H[1] & H[w] & H[w + 1]) == 255;
+}
 inline void ic_sub_sum(ic_sublist* s, bool cut) {
     s->sum = 0; s->w0 = s->w1 = s->wa = s->wb = 0.f; s->tmin = 2.f; s->tmax = -1.f; s->cbox[0] = s->cbox[1] = 1e9f; s->cbox[2] = s->cbox[3] = -1e9f; int nm = 0;
     for (int j = 0; j < s->n; j++) { const float t0 = s->t0[j], t1 = s->t1[j], w = s->w[j], tm = 0.5f * (t0 + t1);
@@ -2915,7 +2999,7 @@ IC_HD float ic_smk_at(const ic_sublist* sl, int bw, int bh, float cx, float cy) 
 #define IC_SUREV 4
 #endif
 #define IC_CAM_ALLV(sl) ((sl)->camB != 0)
-// one spot's own check, forward (2) and backward (4); 1: there is one. Found once a quad (k_cam_vote): the quads round it ask for the same
+// one spot's own check, forward (2) and backward (4); 1: there is one. Found once for every four quads (k_cam_vote): the ones round it ask for the same
 IC_HD int ic_cam_vote(const ic_sublist* sl, const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* fab, const short* fba, int bw, int bh, float px, float py, bool fwd = true, bool back = true) {
     float bx, by, ax, ay, fx, fy; int v = 1;
     if (!ic_cam_pt(sl, px, py, 1.f, &bx, &by) || !ic_cam_pt(sl, px, py, -1.f, &ax, &ay)) return 0;
@@ -2940,7 +3024,7 @@ IC_HD bool ic_cam_quad(const ic_sublist* sl, const ic_u8* A, const ic_u8* B, int
     for (int k = 0; k < 5; k++) {
         const float ox = k == 1 ? -4.f : k == 2 ? 4.f : 0.f, oy = k == 3 ? -4.f : k == 4 ? 4.f : 0.f, px = cx + ox, py = cy + oy;
         const int nx = ((int)cx >> 1) + (k == 1 ? -2 : k == 2 ? 2 : 0), ny = ((int)cy >> 1) + (k == 3 ? -2 : k == 4 ? 2 : 0);
-        const int v = sl->camB && nx >= 0 && ny >= 0 && nx < w / 2 && ny < h / 2 ? ((const ic_u8*)sl->camB)[ny * (w / 2) + nx] : ic_cam_vote(sl, A, B, p, w, h, fab, fba, bw, bh, px, py, inB, inA);
+        const int v = sl->camB && nx >= 0 && ny >= 0 && nx < w / 2 && ny < h / 2 ? ((const ic_u8*)sl->camB)[(ny & ~1) * (w / 2) + (nx & ~1)] : ic_cam_vote(sl, A, B, p, w, h, fab, fba, bw, bh, px, py, inB, inA);
         if ((v & 1) && (!inB || (v & 2)) && (!inA || (v & 4))) votes += k == 0 ? 2 : 1;   // own check counts double
     }
     // graded, not on / off: every spot round agreeing (6 votes) draws the turn exactly (ic_warp_cam); fewer pull the spot's
@@ -3385,11 +3469,12 @@ IC_HD bool ic_obj_shows(const ic_u8* A, const ic_u8* B, int p, int w, int h, flo
     }
     return false;
 }
-IC_HD bool ic_obj_probe(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* fab, const short* fba, int bw, int bh, int qx, int qy, float cx, float cy, float v1x, float v1y, float v2x, float v2y) {
+// 1: something that moves on its own is there, 2: flying past - 64 px a frame against what's round it, or more: a casing, no part of a hand or a gun
+IC_HD int ic_obj_probe(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* fab, const short* fba, int bw, int bh, int qx, int qy, float cx, float cy, float v1x, float v1y, float v2x, float v2y) {
     const short* T = ic_tiles_of(fab, bw, bh) + ((qy / (4 * IC_TILE)) * ic_tiles_w(bw) + (qx / (4 * IC_TILE))) * IC_TSTRIDE;
-    if (T[0] <= 0) return false;
+    if (T[0] <= 0) return 0;
     const float dx0 = (float)T[2], dy0 = (float)T[3];
-    if (ic_absf(dx0) > (float)IC_OBJ_LBGMAX || ic_absf(dy0) > (float)IC_OBJ_LBGMAX) return false;   // past even a fast turn's things: the turn's own logic
+    if (ic_absf(dx0) > (float)IC_OBJ_LBGMAX || ic_absf(dy0) > (float)IC_OBJ_LBGMAX) return 0;   // past even a fast turn's things: the turn's own logic
     const bool fastT = ic_absf(dx0) > (float)IC_OBJ_BGMAX || ic_absf(dy0) > (float)IC_OBJ_BGMAX;   // (a fast turn: things that move a lot only)
     float cvx[2 + IC_TCAND], cvy[2 + IC_TCAND]; int nc = 0;
     cvx[nc] = v1x; cvy[nc] = v1y; nc++; cvx[nc] = v2x; cvy[nc] = v2y; nc++;
@@ -3401,10 +3486,10 @@ IC_HD bool ic_obj_probe(const ic_u8* A, const ic_u8* B, int p, int w, int h, con
         for (int j = 1; j <= 7; j++) {                              // (any of the 2x2 blocks nearest each end: the thing covers
             const float t = 0.125f * (float)j, s = 1.f - t;           //  parts of blocks, and only some of them found its motion)
             if (ic_vec_near(fab, bw, bh, cx - t * vx, cy - t * vy, vx, vy) && ic_vec_near(fba, bw, bh, cx + s * vx, cy + s * vy, -vx, -vy) &&
-                ic_obj_shows(A, B, p, w, h, cx - t * vx, cy - t * vy, cx + s * vx, cy + s * vy, dx0, dy0)) return true;
+                ic_obj_shows(A, B, p, w, h, cx - t * vx, cy - t * vy, cx + s * vx, cy + s * vy, dx0, dy0)) return ic_maxf(ic_absf(vx - dx0), ic_absf(vy - dy0)) >= 64.f ? 2 : 1;
         }
     }
-    return false;
+    return 0;
 }
 // ---- the object layer. Things moving on their own (a casing, a marker over a player) are drawn from their own pixels along
 // the straight line between where they are in A and where they are in B - one continuous streak, like a camera's exposure -
@@ -3733,13 +3818,29 @@ IC_HD float ic_trk_cost(const ic_trkw* a, const ic_u8* B, const ic_u8* A, int p,
 IC_HD void ic_trk_at(const short* D, int bw, int bx, int by, int* n, int* cx, int* cy, int* hx, int* hy) {
     const int i = 2 * (by * bw + bx), q = (int)D[i + 1] & 0xffff; *n = D[i]; *cx = bx * 8 + (q & 7); *cy = by * 8 + ((q >> 3) & 7); *hx = (q >> 6) & 31; *hy = (q >> 11) & 31;
 }
-// the best partner in the other frame of the patch block (bx, by) owns
-IC_HD float ic_trk_best(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* tiles, int sg, const short* DA, const short* DB, int bw, int bh, int bx, int by, int* ox, int* oy) {
+// the best partner in the other frame of the patch block (bx, by) owns. LB: the other frame's blocks with a patch, in any order (LB[0]: how many. 0, or more than
+// cap: every block round there is looked at) - there are a few dozen in 4000 blocks
+#define IC_TRK_TRY 24
+IC_HD int ic_trk_ring(int dx, int dy) {                              // where a block comes, nearest first, ring by ring
+    const int r = ic_max2i(ic_absi(dx), ic_absi(dy)); return !r ? 0 : 512 * r + (dy == -r && dx < r ? dx + r : dx == r && dy < r ? 2 * r + dy + r : dy == r && dx > -r ? 4 * r + r - dx : 6 * r + r - dy);
+}
+IC_HD float ic_trk_best(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* tiles, int sg, const short* DA, const short* DB, int bw, int bh, int bx, int by, int* ox, int* oy, const unsigned* LB, int cap) {
     int n, cx, cy, hx, hy; ic_trk_at(DA, bw, bx, by, &n, &cx, &cy, &hx, &hy); if (n <= 0) return 1.f;
     const short* T = tiles + ((by / IC_TILE) * ic_tiles_w(bw) + bx / IC_TILE) * IC_TSTRIDE; const int gx = sg * T[2], gy = sg * T[3];
     ic_trkw a; if (!ic_trk_win(A, B, p, w, h, gx, gy, cx - IC_TRK_W / 2, cy - IC_TRK_W / 2, &a)) return 1.f;
     float best = 1.f; int tried = 0;
-    for (int r = 0; r <= IC_TRK_R && tried < 24; r++) for (int k = 0; k < (r ? 8 * r : 1) && tried < 24; k++) {   // nearest first, ring by ring
+    if (LB && LB[0] <= (unsigned)cap) {
+        int key[IC_TRK_TRY], at[IC_TRK_TRY], m = 0;                  // the nearest that will do, in order
+        for (unsigned j = 1; j <= LB[0]; j++) {
+            const int q = (int)LB[j], qx = q % bw, qy = q / bw, k = ic_trk_ring(qx - bx, qy - by); if (k >= 512 * (IC_TRK_R + 1) || (m == IC_TRK_TRY && k >= key[m - 1])) continue;
+            int c, ux, uy, kx, ky; ic_trk_at(DB, bw, qx, qy, &c, &ux, &uy, &kx, &ky); if (c * 5 < n * 2 || n * 5 < c * 2 || (ic_absi(ux - cx - gx) <= 3 && ic_absi(uy - cy - gy) <= 3)) continue;
+            int i = m < IC_TRK_TRY ? m++ : m - 1; for (; i > 0 && key[i - 1] > k; i--) { key[i] = key[i - 1]; at[i] = at[i - 1]; } key[i] = k; at[i] = q;
+        }
+        for (int i = 0; i < m; i++) { int c, ux, uy, kx, ky; ic_trk_at(DB, bw, at[i] % bw, at[i] / bw, &c, &ux, &uy, &kx, &ky);
+            const float e = ic_trk_cost(&a, B, A, p, w, h, gx, gy, ux - IC_TRK_W / 2, uy - IC_TRK_W / 2, best) + 0.15f * (float)(key[i] >> 9) / (float)IC_TRK_R; if (e < best) { best = e; *ox = ux - cx; *oy = uy - cy; } }
+        return best;
+    }
+    for (int r = 0; r <= IC_TRK_R && tried < IC_TRK_TRY; r++) for (int k = 0; k < (r ? 8 * r : 1) && tried < IC_TRK_TRY; k++) {   // nearest first, ring by ring
         const int e = r ? k / (2 * r) : 0, f = r ? k % (2 * r) : 0, dx = !r ? 0 : e == 0 ? -r + f : e == 1 ? r : e == 2 ? r - f : -r, dy = !r ? 0 : e == 0 ? -r : e == 1 ? -r + f : e == 2 ? r : r - f;
         const int qx = bx + dx, qy = by + dy; if (qx < 0 || qy < 0 || qx >= bw || qy >= bh || DB[2 * (qy * bw + qx)] <= 0) continue;
         int m, ux, uy, kx, ky; ic_trk_at(DB, bw, qx, qy, &m, &ux, &uy, &kx, &ky);
@@ -3752,14 +3853,14 @@ IC_HD float ic_trk_best(const ic_u8* A, const ic_u8* B, int p, int w, int h, con
     }
     return best;
 }
-IC_HD void ic_trk_match(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* tiles, const short* DA, const short* DB, short* out, int bw, int bh, int bx, int by) {
+IC_HD void ic_trk_match(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* tiles, const short* DA, const short* DB, short* out, int bw, int bh, int bx, int by, const unsigned* LA = 0, const unsigned* LB = 0, int cap = 0) {
     const int i = 2 * (by * bw + bx); out[i] = 0; out[i + 1] = 0;
     if (DA[i] <= 0) return;
-    int vx = 0, vy = 0, rx = 0, ry = 0; const float c = ic_trk_best(A, B, p, w, h, tiles, 1, DA, DB, bw, bh, bx, by, &vx, &vy);
+    int vx = 0, vy = 0, rx = 0, ry = 0; const float c = ic_trk_best(A, B, p, w, h, tiles, 1, DA, DB, bw, bh, bx, by, &vx, &vy, LB, cap);
     if (c > IC_TRK_ACC + 0.1f) return;
     int n, cx, cy, hx, hy; ic_trk_at(DA, bw, bx, by, &n, &cx, &cy, &hx, &hy);
     const int qx = (cx + vx) >> 3, qy = (cy + vy) >> 3;
-    if (ic_trk_best(B, A, p, w, h, tiles, -1, DB, DA, bw, bh, qx, qy, &rx, &ry) > 1.f || ic_absi(rx + vx) > 1 || ic_absi(ry + vy) > 1) return;   // its partner prefers another
+    if (ic_trk_best(B, A, p, w, h, tiles, -1, DB, DA, bw, bh, qx, qy, &rx, &ry, LA, cap) > 1.f || ic_absi(rx + vx) > 1 || ic_absi(ry + vy) > 1) return;   // its partner prefers another
     // to the pixel: the centres are rounded, and a turning thing's shifts a little
     const short* T = tiles + ((by / IC_TILE) * ic_tiles_w(bw) + bx / IC_TILE) * IC_TSTRIDE; const int gx = T[2], gy = T[3];
     ic_trkw a; if (!ic_trk_win(A, B, p, w, h, gx, gy, cx - IC_TRK_W / 2, cy - IC_TRK_W / 2, &a)) return;
@@ -3927,6 +4028,13 @@ IC_HD void ic_calm_block(const short* fab, const short* fba, const ic_u8* cA, co
         if (ic_trk_near((float)(8 * bx) + 3.5f, (float)(8 * by) + 3.5f, (float)e[0], (float)e[1], (float)e[2], (float)e[3], (float)e[4] + 19.f, (float)e[5] + 19.f)) return; }
     out[i] = m <= 16 ? 2 : 1;                                        // 2: and so does the picture wherever it comes from (ic_side_k)
 }
+// why a quad has no plan (the full kernel's work, or interp_lite.h's): 0 other, 3 the pointer, 4 dragged, 6 what's there moves on its own, 7 something flies by, 8 a small thing is followed
+// there, 9 by the picture's edge, 10 its blocks don't agree, 11 fades in place, 12 between two motions, 13 as 6, flying (a casing). Which of them interp_lite.h draws at least as well (measured: test/fps_matrix),
+// at up to 100 fps and above - there a pair's motion is short, and what moves on its own better found pixel by pixel
+#ifndef IC_LITE_LOW
+#define IC_LITE_LOW (1 << 6 | 1 << 7 | 1 << 9)
+#define IC_LITE_HIGH (1 << 7 | 1 << 9)
+#endif
 #define IC_SLIM(c, k) do { if (PLAN && (c)) { pl[15] = (float)(k); return (k); } } while (0)
 #ifndef IC_X_CTOP
 #define IC_X_CTOP 4
@@ -4012,13 +4120,13 @@ template <bool PLAN> IC_HD int ic_synth_quad_t(const ic_u8* A, const ic_u8* B, i
 #endif
     // the motions around disagree AND the search isn't sure of them (low confidence: lost at speed, repeating texture). A clean
     // edge between two well-found motions (a dragged window, a gun) keeps the occlusion-aware warps, which draw it sharp
-    const bool objQ = IC_OBJ_PROBE && !cut && !calm && sl->hq && smk <= 0.f && !drg && ic_obj_probe(A, B, p, w, h, fab, fba, bw, bh, qx, qy, cxp, cyp, v1x, v1y, v2x, v2y);
+    const int objQ = IC_OBJ_PROBE && !cut && !calm && sl->hq && smk <= 0.f && !drg ? ic_obj_probe(A, B, p, w, h, fab, fba, bw, bh, qx, qy, cxp, cyp, v1x, v1y, v2x, v2y) : 0;
     const bool obm = !cut && !calm && !drg && !stq && !camQ && !objQ && ic_local_kinds(fab, fba, bw, bh, cxp, cyp) >= 3 &&
                      (!sl->confA || !sl->confB || ic_conf_at((const ic_u8*)sl->confA, bw, bh, cxp, cyp) < IC_OBMC_CONF || ic_conf_at((const ic_u8*)sl->confB, bw, bh, cxp, cyp) < IC_OBMC_CONF);
 #else
     const bool obm = false;
 #endif
-    IC_SLIM(objQ && !IC_PLANSEL, 0);
+    IC_SLIM(objQ && !IC_PLANSEL, objQ > 1 ? 13 : 6);
     ic_obmc obq; obq.n = 0;
     // high quality: this pixel's two estimates + the distinct motions of its tile neighbourhood (>= 2 px apart)
     float kvx[IC_TCAND + 8], kvy[IC_TCAND + 8]; int nk = 0; float mvMax = 0;
@@ -4070,7 +4178,7 @@ template <bool PLAN> IC_HD int ic_synth_quad_t(const ic_u8* A, const ic_u8* B, i
             const int n0 = nk; nk = ic_sel_prune(A, B, Auv, Buv, bg, BGuv, p, w, h, qx, qy, 0.f, 1.f, kvx, kvy, nk, fab, fba, bw, bh, 0, spA, spB);
             unsigned m = 0; for (int k = 0, j = 0; k < n0 && j < nk; k++) if (ox[k] == kvx[j] && oy[k] == kvy[j]) { m |= 1u << k; j++; }
             pl[1] = (float)m; } }
-    IC_SLIM(objQ, 0);
+    IC_SLIM(objQ, objQ > 1 ? 13 : 6);
     ic_occ occ; occ.fab = fab; occ.fba = fba; occ.bw = bw; occ.bh = bh; occ.w = w; occ.h = h;
     const ic_u8 *wA = A, *wB = B, *wAuv = Auv, *wBuv = Buv;         // what the warps read: the frames, or their streak copies
     // motion confidence fallback (ic_conf_block): not with the pointer around (the plain mix would show its painted copies), not
@@ -4093,7 +4201,7 @@ template <bool PLAN> IC_HD int ic_synth_quad_t(const ic_u8* A, const ic_u8* B, i
         objL.each = !sl->hq; if(objL.n>0) ic_obj_paths(&objL,qx,qy,sl,w,h);
         if (objL.n > 0) ic_objl_curve(&objL, (const short*)sl->fP, (const short*)sl->fN, qx, qy, sl->ea, sl->eb); }
     ic_trk trk; trk.n = 0; if (IC_OBJ_LAYER && !cut && !calm && !drg && !cpw && sl->hq) ic_trk_init(&trk, fab, bw, bh, qx, qy);   // small things passing here
-    IC_SLIM(objL.n > 0 || trk.n > 0, 0);
+    IC_SLIM(objL.n > 0 || trk.n > 0, trk.n > 0 ? 8 : 7);
     if (PLAN && IC_PLANSEL && boundary && nk == 1 && pl[1] > 0.f) { boundary = false; v1x = v2x = kvx[0]; v1y = v2y = kvy[0]; cfq.c = cfq.cmax = 1.f; }
     float ay[4], ac[2];
     for (int i = 0; i < 4; i++) ay[i] = 0; ac[0] = ac[1] = 0;
@@ -4236,7 +4344,7 @@ template <bool PLAN> IC_HD int ic_synth_quad_t(const ic_u8* A, const ic_u8* B, i
         if (camF) for (int k = 0; k < 3 && !two; k++) {
             float y_[4], c_[2]; const int g = ic_warp_cam(sl, A, B, Auv, Buv, fab, fba, bw, bh, p, w, h, qx, qy, 0.5f * (float)k, y_, c_, false, IC_CMPAX); two = !g; same = same && g > 1;
         }
-        IC_SLIM(!cover && (obm || boundary || two || (cfOn && cfq.ks < 1.f)), 0);   // (the last: fading in place - rare, and many samples each)
+        IC_SLIM(!cover && (obm || boundary || two || (cfOn && cfq.ks < 1.f)), obm ? 10 : boundary ? 9 : two ? 12 : 11);   // (the last: fading in place - rare, and many samples each)
         pl[0] = 0.5f * (v1x + v2x); pl[1] = 0.5f * (v1y + v2y); pl[2] = ic_sqrtf(m1_ > m2_ ? m1_ : m2_);
         pl[4] = cfOn ? 1.f - cfq.c : 0.f; pl[5] = cfOn ? cfq.vx : 0.f; pl[6] = cfOn ? cfq.vy : 0.f;
         pl[7] = coK > 0.f ? 1.f - (1.f - coK) : 0.f; pl[8] = coK > 0.f ? coq.vx : 0.f; pl[9] = coK > 0.f ? coq.vy : 0.f; pl[10] = jrK; pl[11] = jvx; pl[12] = jvy;
@@ -4400,6 +4508,23 @@ IC_HD void ic_synth_quad(const ic_u8* A, const ic_u8* B, int p, int w, int h, co
 IC_HD void ic_plan_quad(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* fab, const short* fba, int bw, int bh, const ic_sublist* sl, int qx, int qy, const ic_curpair* cp, float* plan) {
     ic_synth_quad_t<true>(A, B, p, w, h, fab, fba, bw, bh, 0, sl, 0, 0, qx, qy, cp, 0, 0, 0, plan + ((long long)qy * (w / 2) + qx) * IC_PLAN);
 }
+// Most of the picture moves as one: a quad's plan is what lies between its neighbours'. Every other quad each way is planned first (ic_plan_quad on
+// the even ones); the ones between take the mean of the planned ones round them where those are the same but for a hair (false: they aren't)
+#ifndef IC_FILL_V
+#define IC_FILL_V 4.f
+#define IC_FILL_W .2f
+#endif
+IC_HD bool ic_plan_fill(int w, int h, int qx, int qy, float* plan) {
+    const int W = w / 2, x0 = qx & ~1, y0 = qy & ~1, x1 = qx & 1 ? x0 + 2 : x0, y1 = qy & 1 ? y0 + 2 : y0; if (x1 >= W || y1 >= h / 2) return false;
+    const float *a = plan + ((ic_sz)y0 * W + x0) * IC_PLAN, *b = plan + ((ic_sz)y0 * W + x1) * IC_PLAN, *c = plan + ((ic_sz)y1 * W + x0) * IC_PLAN, *d = plan + ((ic_sz)y1 * W + x1) * IC_PLAN;
+    const float k = a[15]; if (b[15] != k || c[15] != k || d[15] != k || (k != 1.f && k != 5.f)) return false;
+    const float* q[3] = {b, c, d};
+    for (int i = 0; i < 3; i++) { const float* e = q[i]; if (e[3] != a[3] || e[13] != a[13] || e[14] != a[14]) return false;
+        if (ic_absf(e[0] - a[0]) > IC_FILL_V || ic_absf(e[1] - a[1]) > IC_FILL_V) return false;
+        for (int l = 4; l <= 10; l += 3) if (e[l] != a[l] ? ic_absf(e[l] - a[l]) > IC_FILL_W || e[l] * a[l] <= 0.f || ic_absf(e[l + 1] - a[l + 1]) > IC_FILL_V || ic_absf(e[l + 2] - a[l + 2]) > IC_FILL_V : a[l] > 0.f && (ic_absf(e[l + 1] - a[l + 1]) > IC_FILL_V || ic_absf(e[l + 2] - a[l + 2]) > IC_FILL_V)) return false; }
+    float* o = plan + ((ic_sz)qy * W + qx) * IC_PLAN; for (int i = 0; i < 13; i++) o[i] = .25f * (a[i] + b[i] + c[i] + d[i]);
+    o[3] = a[3]; o[13] = a[13]; o[14] = a[14]; o[15] = k; return true;
+}
 #ifndef IC_X_KTOP
 #define IC_X_KTOP 2
 #endif
@@ -4414,6 +4539,7 @@ IC_HD bool ic_inside(int w, int h, float x, float y, float vx, float vy, float t
 // CAM: the quads that follow the camera's turn (a kernel of their own: the turn's warp is as big as all the rest)
 template <bool CAM> IC_HD int ic_draw_quad(const ic_u8* A, const ic_u8* B, int p, int w, int h, const short* fab, const short* fba, int bw, int bh, int cut, const ic_sublist* sl, const float* plan,
                        float* accY, float* accUV, int qx, int qy, const ic_curpair* cp) {
+    if (ic_covered(sl, w, qx, qy)) return 1;
     const float* pl = cut ? plan : plan + ((long long)qy * (w / 2) + qx) * IC_PLAN;                 // (a cut has none)
     const int kind = cut ? 1 : (int)pl[15]; if (kind != (CAM ? 5 : 1)) return kind;
     const float cxp = 2.f * qx + 0.5f, cyp = 2.f * qy + 0.5f;
@@ -4647,6 +4773,8 @@ IC_HD int ic_synth_fast(const ic_u8* A, const ic_u8* B, int p, int w, int h, con
     return 1;
 }
 
+// Eight pixels at once: nearly everywhere there's no HUD, and a thread each to find that out cost more than the HUD itself. The same results.
+// (w a multiple of 8: every plane they read then starts its rows on one)
 // ---- the HUD at one moment. A shutter spans several recorded frames; what's drawn over the picture and changes meanwhile (a digit, a
 // line popping in, a subtitle going) came out as a mix of its states: half see-through for a frame. It's shown whole instead, as it stands
 // in the real frame nearest the shutter's middle (N): there one frame, gone the next. H = 255 where N has a piece of it:
@@ -4655,7 +4783,7 @@ IC_HD int ic_synth_fast(const ic_u8* A, const ic_u8* B, int p, int w, int h, con
 //  - (64: a crosshair that follows what's behind it - inverted, see-through - drawn as its own function of the blurred picture)
 //  - in a still picture: a pixel that switches once and holds before and after (a digit, an icon, a menu) - nothing there has a streak to lose
 #define IC_HOLD_N 8
-struct ic_hold { int n, still, at; unsigned long long A[IC_HOLD_N + 1], f[IC_HOLD_N]; };   // pairs in time order: A[i] -> A[i + 1] (N is A[at]), where f[i] is 0 the two aren't neighbours
+struct ic_hold { int n, still, at; unsigned long long A[IC_HOLD_N + 1], f[IC_HOLD_N], L[IC_HOLD_N + 1]; };   // pairs in time order: A[i] -> A[i + 1] (N is A[at]), where f[i] is 0 the two aren't neighbours; L: the frames without their HUD
 IC_HD void ic_ovl_hold_px(const ic_u8* N, const ic_hold* q, int p, int w, int h, int bw, int bh, ic_u8* H, int x, int y) {
     const long long o = (long long)y * w + x; const int tw = ic_ovl_tw(w), t = ic_clampi(y >> 5, 0, ic_ovl_th(h) - 1) * tw + ic_clampi(x >> 5, 0, tw - 1);
     const int v = N[y * p + x], mid = ic_ovl_centre(w, h, x, y); int ring = 0, on = 0, soft = 0;
@@ -4692,7 +4820,8 @@ IC_HD void ic_ovl_hold_px(const ic_u8* N, const ic_hold* q, int p, int w, int h,
         if (off(0, q->n) >= 16) {
             int at = -1; for (int i = 0; i < q->n && at > -2; i++) { const int d = off(i, i + 1); if (d >= 16) at = at < 0 ? i : -2; else if (d > 8) at = -2; }
             if (at >= 0) { on = 1; const int bx = ic_clampi(x >> 3, 0, bw - 1), by = ic_clampi(y >> 3, 0, bh - 1);
-                for (int i = 0; i < q->n && on; i++) { const short* f = (const short*)q->f[i]; if (!f) { on = 0; break; } if (i == at) continue;
+                for (int i = 0; i < q->n && on; i++) { const short* f = (const short*)q->f[i]; if (!f || ic_ovl_cells(f, bw, bh, w, h)[3 * t + 2] > 0) { on = 0; break; } if (i == at) continue;   // (nor most of the picture: a plain wall coming in with a turn has no motion to be found either)
+                   
                     for (int k = 0; k < 9; k++) { const int j = 2 * (ic_clampi(by + k / 3 - 1, 0, bh - 1) * bw + ic_clampi(bx + k % 3 - 1, 0, bw - 1)); if (f[j] | f[j + 1]) { on = 0; break; } } } }
         }
     }
@@ -4701,6 +4830,29 @@ IC_HD void ic_ovl_hold_px(const ic_u8* N, const ic_hold* q, int p, int w, int h,
     int d0 = 99, d1 = 99; if (on && q->n) { if (q->at > 0) d0 = ic_absi(v - (int)((const ic_u8*)q->A[q->at - 1])[y * p + x]); if (q->at < q->n) d1 = ic_absi(v - (int)((const ic_u8*)q->A[q->at + 1])[y * p + x]); if (q->at <= 0) d0 = d1; if (q->at >= q->n) d1 = d0; }
     const bool pass = on && q->n && ic_min2(d0, d1) >= 3 && ic_max2i(d0, d1) >= 6;
     H[o] = on || ring >= 2 ? (pass ? 200 : 255) : soft ? 128 : 0;   // 128: the soft rim of a piece in N itself
+    // How much of the picture shows through it: the frames of the shutter tell. What's behind changes from one to the next, and the pixel with it by
+    // its share (0: solid, keeps its value; 1: a glow added on top). Known, it's drawn as it was with that share of what the blur changed behind
+    // it - right for a thin white ring at a quarter's strength as for a letter's edge. (Such a ring was drawn as recorded: a row of dark and bright dots,
+    // each its own piece of the unblurred picture.) Together with the pixels of the piece beside it: one pixel's few values are too noisy
+    if (H[o] && H[o] != 255 && q->n >= 2) {
+        float suu = 0.f, suv = 0.f, svv = 0.f, own = 0.f, back = 0.f; int solid = 0; bool step = false;   // step: it changed once, and stood before and after (a row of text moving up): solid
+        for (int k = 0; k < 9; k++) { const int X = x + k % 3 - 1, Y = y + k / 3 - 1; if (X < 0 || Y < 0 || X >= w || Y >= h) continue; const long long z = (long long)Y * w + X;
+            if (k != 4) { bool in = false; for (int i = q->at - 1; i <= q->at && !in; i++) if (i >= 0 && i < q->n && q->f[i]) in = ic_ovl_mask((const short*)q->f[i], bw, bh)[z] >= 251; if (!in) continue; }
+            float u[IC_HOLD_N + 1], g[IC_HOLD_N + 1], mu = 0.f, mg = 0.f; for (int i = 0; i <= q->n; i++) { u[i] = (float)((const ic_u8*)q->L[i])[Y * p + X]; g[i] = (float)((const ic_u8*)q->A[i])[Y * p + X]; mu += u[i]; mg += g[i]; }
+            const float in = 1.f / (float)(q->n + 1), wt = k == 4 ? 2.f : 1.f; mu *= in; mg *= in; float ow = 0.f, bk = 0.f; for (int i = 0; i <= q->n; i++) { suu += wt * (u[i] - mu) * (u[i] - mu); suv += wt * (u[i] - mu) * (g[i] - mg); svv += wt * (g[i] - mg) * (g[i] - mg); ow += (g[i] - mg) * (g[i] - mg); bk += (u[i] - mu) * (u[i] - mu); }
+            if (k == 4) { own = ow; back = bk; float top = 0.f, next = 0.f; for (int i = 1; i <= q->n; i++) { const float d = ic_absf(g[i] - g[i - 1]); if (d > top) { next = top; top = d; } else if (d > next) next = d; } step = top >= 12.f && next <= 3.f; } else if (ow <= 4.f * (float)(q->n + 1) && bk >= 8.f * ow) solid = 1; }
+        const float all = (float)(q->n + 1); if (step) H[o] = 255; else if (own <= 4.f * all) { if (back >= 60.f * all) H[o] = 255; }            // (keeps its own value whatever goes by behind. Right beside one that does - a letter's edge - its share is told by that one's colour, ic_ovl_sharp_quad: a few noisy values know less)
+        else if (!solid && suu >= 60.f * all) { const float sl = suv / suu, left = svv - sl * suv; if (sl >= 0.12f && left <= 0.6f * svv) H[o] = (ic_u8)(130 + (int)(63.f * ic_clampf(sl, 0.f, 1.f) + 0.5f)); else if (svv <= 9.f * all) H[o] = 255; }
+    }
+}
+IC_HD void ic_ovl_hold_oct(const ic_u8* N, const ic_hold* q, int p, int w, int h, int bw, int bh, ic_u8* H, int ox, int y) {
+    const int x0 = 8 * ox;
+    if (!(w & 7) && !(q->still && q->n >= 3)) {                      // no pair saw any of the HUD near: nothing (what's still is asked pixel by pixel)
+        const int t = ic_clampi(y >> 5, 0, ic_ovl_th(h) - 1) * ic_ovl_tw(w) + (x0 >> 5); bool any = false;
+        for (int i = 0; i < q->n && !any; i++) any = q->f[i] && ic_ovl_flags((const short*)q->f[i], bw, bh, w, h)[t];
+        if (!any) { ic_st8(H + (ic_sz)y * w + x0, 0); return; }
+    }
+    for (int x = x0; x < x0 + 8 && x < w; x++) ic_ovl_hold_px(N, q, p, w, h, bw, bh, H, x, y);
 }
 // ---- the picture without its HUD. Everything that moves pixels (the search's clean-ups, the turn, every way of drawing) works on this copy of
 // a frame: where the pairs before and after it found the HUD, the picture behind it - from the frame after or before, where the turn has
@@ -4717,15 +4869,21 @@ IC_HD void ic_hud_back_px(const ic_u8* A, const ic_u8* B, short* fq, const short
     if (!on) return; *M = (ic_u8)(v == 254 ? 255 : v); const int tw = ic_ovl_tw(w), th = ic_ovl_th(h); ic_u8* F = ic_ovl_flags(fq, bw, bh, w, h);
     for (int j = 0; j < 4; j++) { const int X = x + (j & 1 ? 16 : -16), Y = y + (j & 2 ? 16 : -16); F[ic_clampi(Y >> 5, 0, th - 1) * tw + ic_clampi(X >> 5, 0, tw - 1)] = 1; }
 }
-// the small map the panels are worked out from: per 4x4 pixels the mean colour of those that aren't the HUD's edges, and how many are
+IC_HD void ic_hud_back_oct(const ic_u8* A, const ic_u8* B, short* fq, const short* fn, int p, int w, int h, int bw, int bh, int ox, int y) {
+    const int x0 = 8 * ox; if (!ic_ovl_flags(fn, bw, bh, w, h)[(y >> 5) * ic_ovl_tw(w) + (x0 >> 5)]) return;   // (none of its mask near)
+    for (int x = x0; x < x0 + 8 && x < w; x++) ic_hud_back_px(A, B, fq, fn, p, w, h, bw, bh, x, y);
+}
+// the small map the panels are worked out from: per 4x4 pixels the mean colour of those that aren't the HUD's edges, and how many are; after it
+// the mean brightness of all sixteen (a byte each)
 IC_HD void ic_hud_cell4(const ic_u8* F, const short* f, int p, int w, int h, int bw, int bh, ic_u8* out, int cx, int cy) {
-    int s = 0, n = 0, m = 0, u = 0, v = 0, c = 0;
-    for (int k = 0; k < 16; k++) { const int x = 4 * cx + (k & 3), y = 4 * cy + (k >> 2); if (x >= w || y >= h) continue; const int e = ic_ovl_mask(f, bw, bh)[(ic_sz)y * w + x]; m += e >= 252 || e == 2; if (e < 3) { s += F[y * p + x]; n++; } }
+    int s = 0, n = 0, m = 0, g = 0, u = 0, v = 0, c = 0, a = 0, all = 0;
+    for (int k = 0; k < 16; k++) { const int x = 4 * cx + (k & 3), y = 4 * cy + (k >> 2); if (x >= w || y >= h) continue; const int e = ic_ovl_mask(f, bw, bh)[(ic_sz)y * w + x]; m += e >= 252 || e == 2; g += e == 2; a += F[y * p + x]; all++; if (e < 3) { s += F[y * p + x]; n++; } }
     for (int k = 0; k < 4; k++) { const int x = 2 * cx + (k & 1), y = 2 * cy + (k >> 1); if (2 * x >= w || 2 * y >= h) continue; const ic_u8* q = F + p * h + y * p + 2 * x; u += q[0]; v += q[1]; c++; }
-    ic_u8* o = out + 4 * (cy * ic_ovl_b4w(w) + cx); o[0] = n ? (ic_u8)((s + n / 2) / n) : 0; o[1] = c ? (ic_u8)((u + c / 2) / c) : 128; o[2] = c ? (ic_u8)((v + c / 2) / c) : 128; o[3] = m ? (ic_u8)m : n ? 0 : 255;   // 255: nothing to see here, though not an edge
+    ic_u8* o = out + 4 * (cy * ic_ovl_b4w(w) + cx); if (all) out[4 * (ic_sz)ic_ovl_b4w(w) * ic_ovl_b4h(h) + cy * ic_ovl_b4w(w) + cx] = (ic_u8)((a + all / 2) / all); o[0] = n ? (ic_u8)((s + n / 2) / n) : 0; o[1] = c ? (ic_u8)((u + c / 2) / c) : 128; o[2] = c ? (ic_u8)((v + c / 2) / c) : 128; o[3] = m ? (ic_u8)(g == m ? m + 16 : m) : n ? 0 : 255;   // 17..32: edges remembered only, none to be seen now; 255: nothing to see here, though not an edge
 }
 // what the CPU sends back: per 4x4 pixels which panel (0 none, 255 a cell with edges in it), and per panel {a, b of Y, U, V}; a = 0: solid
 #define IC_HUD_OPAQUE 0.25f
+#define IC_HUD_BOX 254                                      // (HudRegions::switches)
 IC_HD ic_sz ic_hud_reg_bytes(int w, int h) { return ic_al16((ic_sz)ic_ovl_b4w(w) * ic_ovl_b4h(h)) + 256 * 16; }
 struct ic_hudreg { const ic_u8 *R, *F, *m0, *m1; int p, w, h; };   // m0, m1: the masks of the pairs before and after (0: none)
 IC_HD const float* ic_hud_tab(const ic_hudreg* q, int lab) { return (const float*)(q->R + ic_al16((ic_sz)ic_ovl_b4w(q->w) * ic_ovl_b4h(q->h))) + 4 * lab; }
@@ -4742,8 +4900,11 @@ IC_HD int ic_hud_lab(const ic_hudreg* q, int x, int y) {           // the panel 
 // where the picture behind the HUD in an 8x8 block of S is to be found in the neighbour O: the motion, of those around, under which what can be
 // seen around the block fits best there. {x, y}, x = 32767: none does. sg: 1 O is the later frame, -1 the earlier; both raw
 #define IC_HUD_NOVEC 32767
-IC_HD void ic_hud_vec_block(const ic_u8* S, const ic_u8* O, const short* f, int sg, int p, int w, int h, int bw, int bh, short* out, int bx, int by) {
-    short* v = out + 2 * (by * bw + bx); v[0] = IC_HUD_NOVEC; v[1] = 0; const int t = (by >> 2) * ic_ovl_tw(w) + (bx >> 2); if (!ic_ovl_flags(f, bw, bh, w, h)[t]) return;
+// V (ic_hud_see_word; 0: not known yet): only blocks with something hidden in them are asked, and what's hidden isn't compared
+IC_HD void ic_hud_vec_block(const ic_u8* S, const ic_u8* O, const short* f, const ic_u8* V, int sg, int p, int w, int h, int bw, int bh, short* out, int bx, int by) {
+    short* v = out + 2 * (by * bw + bx); v[0] = IC_HUD_NOVEC; v[1] = 0; const int t = (by >> 2) * ic_ovl_tw(w) + (bx >> 2);
+    if (V) { bool any = false; for (int y = 8 * by; y < 8 * by + 8 && y < h && !any; y++) for (int x = 8 * bx; x < 8 * bx + 8 && x < w; x++) any = any || !V[(ic_sz)y * w + x]; if (!any) return; }
+    else if (!ic_ovl_flags(f, bw, bh, w, h)[t]) return;
     const ic_u8* M = ic_ovl_mask(f, bw, bh); const short* c = ic_ovl_cells(f, bw, bh, w, h) + 3 * t; const short* tl = ic_tiles_of(f, bw, bh) + IC_TSTRIDE * (ic_clampi(by / IC_TILE, 0, (bh + IC_TILE - 1) / IC_TILE - 1) * ic_tiles_w(bw) + ic_clampi(bx / IC_TILE, 0, ic_tiles_w(bw) - 1));
     float best = 1e9f; int still = 0, sn = 0;
     for (int k = -2; k < IC_TCAND && k < tl[0]; k++) {
@@ -4760,42 +4921,94 @@ IC_HD void ic_hud_vec_block(const ic_u8* S, const ic_u8* O, const short* f, int 
 }
 // a value no picture could give through this panel is something on it (an icon's inside), not the picture
 IC_HD int ic_hud_through(const float* g, int v) { const float t = ((float)v - g[1]) / g[0]; return t >= -12.f && t <= 267.f; }
-// S: the frame, D: the copy; V0/V1: ic_hud_vec_block towards O0/O1; f0/O0: the pair before it and that pair's first frame, f1/O1: the pair after it and its second (0: none; both without their HUD already)
-IC_HD void ic_hud_plate_quad(const ic_u8* S, ic_u8* D, const short* f0, const short* f1, const ic_u8* O0, const ic_u8* O1, const short* V0, const short* V1, const ic_u8* R, int p, int w, int h, int bw, int bh, int qx, int qy) {
-    const int tw = ic_ovl_tw(w), t = (qy >> 4) * tw + (qx >> 4), x0 = 2 * qx, y0 = 2 * qy; const ic_u8* Suv = S + p * h; ic_u8* Duv = D + p * h;
-    if (!((f0 && ic_ovl_flags(f0, bw, bh, w, h)[t]) || (f1 && ic_ovl_flags(f1, bw, bh, w, h)[t])) && !(R && R[(y0 >> 2) * ic_ovl_b4w(w) + (x0 >> 2)])) {   // nowhere near any
-        for (int i = 0; i < 4; i++) { const int x = x0 + (i & 1), y = y0 + (i >> 1); if (x < w && y < h) D[y * p + x] = S[y * p + x]; } Duv[qy * p + x0] = Suv[qy * p + x0]; Duv[qy * p + x0 + 1] = Suv[qy * p + x0 + 1]; return; }
-    const int bi = 2 * (ic_clampi(qy >> 2, 0, bh - 1) * bw + ic_clampi(qx >> 2, 0, bw - 1)); const short* c1 = f1 && V1[bi] != IC_HUD_NOVEC ? V1 + bi : 0; const short* c0 = f0 && V0[bi] != IC_HUD_NOVEC ? V0 + bi : 0; ic_hudreg q; q.R = R; q.F = S; q.m0 = f0 ? ic_ovl_mask(f0, bw, bh) : 0; q.m1 = f1 ? ic_ovl_mask(f1, bw, bh) : 0; q.p = p; q.w = w; q.h = h;
-    // is there picture at (x, y), and through what panel (its line, 0: hidden)
-    auto see = [&](int x, int y) -> const float* { if (ic_hud_edge(&q, x, y)) return 0; const int l = ic_hud_lab(&q, x, y); if (!l) return R ? ic_hud_tab(&q, 0) : (const float*)1; const float* g = ic_hud_tab(&q, l); return g[0] > 0.f && ic_hud_through(g, S[y * p + x]) ? g : 0; };
-    const float* g4[4]; int hid = 0; const int W4 = ic_ovl_b4w(w);
+// how many bytes of eight are 0 before the first that isn't (8 .. : none is), and the same from the other end, + 1
+IC_HD int ic_first8(unsigned long long v) { if (!v) return 8; int n = 0; if (!(v & 0xffffffffull)) { n += 4; v >>= 32; } if (!(v & 0xffffull)) { n += 2; v >>= 16; } return v & 0xffull ? n : n + 1; }
+IC_HD int ic_last8(unsigned long long v) { if (!v) return 9; int n = 1; if (!(v >> 32)) { n += 4; v <<= 32; } if (!(v >> 48)) { n += 2; v <<= 16; } return v >> 56 ? n : n + 1; }
+// where there's picture to be seen, for every pixel once: 0 hidden by the HUD, else 1 + the panel it's seen through (1: none). Four pixels at a
+// time: nearly everywhere there's nothing near. (ic_hud_plate_quad asked it anew for every pixel it looked at on its way to clear ones, up to
+// 200 times over: a quarter of all the time a blur took)
+IC_HD void ic_hud_see_word(const ic_u8* S, const short* f0, const short* f1, const ic_u8* R, int p, int w, int h, int bw, int bh, ic_u8* V, int x4, int y) {
+    const int x0 = 4 * x4, tw = ic_ovl_tw(w), t = (y >> 5) * tw + (x0 >> 5), cell = R ? R[(y >> 2) * ic_ovl_b4w(w) + x4] : 0; ic_u8* o = V + (ic_sz)y * w + x0;
+    if (!cell && !(f0 && ic_ovl_flags(f0, bw, bh, w, h)[t]) && !(f1 && ic_ovl_flags(f1, bw, bh, w, h)[t])) { for (int i = 0; i < 4 && x0 + i < w; i++) o[i] = 1; return; }
+    ic_hudreg q; q.R = R; q.F = S; q.m0 = f0 ? ic_ovl_mask(f0, bw, bh) : 0; q.m1 = f1 ? ic_ovl_mask(f1, bw, bh) : 0; q.p = p; q.w = w; q.h = h;
+    for (int i = 0; i < 4 && x0 + i < w; i++) { const int x = x0 + i; if (ic_hud_edge(&q, x, y)) { o[i] = 0; continue; } const int l = ic_hud_lab(&q, x, y); if (!l) { o[i] = 1; continue; } const float* g = ic_hud_tab(&q, l); o[i] = g[0] > 0.f && ic_hud_through(g, S[y * p + x]) ? (ic_u8)(1 + l) : 0; }
+}
+// ... per 8x8 block, after the copy's own picture (ic_hud_tail, 4 bytes each): how many of its pixels are hidden, and (+128: seen through a panel, some of it) what the others show on average (Y, U, V, the
+// panels' colour off). Then once more: what a hidden block may show, from the nearest open ones each way
+IC_HD ic_sz ic_hud_tail(int bw, int bh) { return (ic_sz)bw * bh * 8; }
+IC_HD float ic_hud_off(const float* T, float v, int l, int c) { if (l < 2) return v; const float* g = T + 4 * (l - 1); if (g[0] == 1.f && g[1 + c] == 0.f) return v; return ic_clampf((v - g[1 + c]) / g[0], 0.f, 255.f); }
+IC_HD void ic_hud_hid_block(const ic_u8* S, const ic_u8* V, ic_u8* D, const ic_u8* R, int p, int w, int h, int bw, int bh, int bx, int by) {
+    const float* T = R ? (const float*)(R + ic_al16((ic_sz)ic_ovl_b4w(w) * ic_ovl_b4h(h))) : 0; int n = 0, m = 0, c = 0, pan = 0; float a = 0.f, u = 0.f, v = 0.f;
+    for (int y = 8 * by; y < 8 * by + 8 && y < h; y++) for (int x = 8 * bx; x < 8 * bx + 8 && x < w; x++) { const int l = V[(ic_sz)y * w + x]; if (!l) { n++; continue; } pan |= l > 1; m++; a += ic_hud_off(T, S[y * p + x], l, 0); }
+    if (m) for (int y = 4 * by; y < 4 * by + 4 && y < h / 2; y++) for (int x = 4 * bx; x < 4 * bx + 4 && x < w / 2; x++) { const ic_u8* z = V + (ic_sz)(2 * y) * w + 2 * x; const int l = z[0]; if (!l || !z[1] || !z[w] || !z[w + 1]) continue; const ic_u8* q = S + p * h + y * p + 2 * x; u += ic_hud_off(T, q[0], l, 1); v += ic_hud_off(T, q[1], l, 2); c++; }
+    ic_u8* o = D + (ic_sz)p * h * 3 / 2 + 4 * ((ic_sz)by * bw + bx); if (m && !c) { m = 0; if (n < 64) n = 64 - 1; }
+    o[0] = (ic_u8)(n | pan << 7); o[1] = m ? (ic_u8)(a / m + .5f) : 0; o[2] = m ? (ic_u8)(u / c + .5f) : 128; o[3] = m ? (ic_u8)(v / c + .5f) : 128;
+}
+IC_HD void ic_hud_fill_block(ic_u8* D, int p, int h, int bw, int bh, int bx, int by) {
+    const ic_u8* M = D + (ic_sz)p * h * 3 / 2; const ic_u8* m = M + 4 * ((ic_sz)by * bw + bx); ic_u8* o = D + (ic_sz)p * h * 3 / 2 + 4 * ((ic_sz)(bh + by) * bw + bx); if ((m[0] & 127) < 48) { o[0] = m[0] & 127; o[1] = m[1]; o[2] = m[2]; o[3] = m[3]; return; }
+    float s[3] = {0.f, 0.f, 0.f}, n = 0.f; int J = 16;
+    for (int k = 0; k < 8; k++) { const int dx = k == 0 || k == 1 || k == 7 ? 1 : k >= 3 && k <= 5 ? -1 : 0, dy = k >= 1 && k <= 3 ? 1 : k >= 5 ? -1 : 0;
+        for (int j = 1; j <= J; j++) { const int X = bx + j * dx, Y = by + j * dy; if (X < 0 || Y < 0 || X >= bw || Y >= bh) break; const ic_u8* q = M + 4 * ((ic_sz)Y * bw + X); if ((q[0] & 127) >= 48) continue; const float e = 1.f / (float)(j * j * (dx && dy ? 2 : 1)); s[0] += e * q[1]; s[1] += e * q[2]; s[2] += e * q[3]; n += e; J = ic_min2(J, 4 * j); break; } }
+    o[0] = n > 0.f ? 64 : 255; for (int c = 0; c < 3; c++) o[1 + c] = n > 0.f ? (ic_u8)(s[c] / n + .5f) : c ? 128 : 0;
+}
+// ... at (x, y), component c; -1: nothing is known round there
+IC_HD float ic_hud_fill_at(const ic_u8* D, int p, int h, int bw, int bh, float x, float y, int c) {
+    const ic_u8* F = D + (ic_sz)p * h * 3 / 2 + 4 * (ic_sz)bh * bw; float fx = ic_clampf((x - 3.5f) * .125f, 0.f, (float)(bw - 1)), fy = ic_clampf((y - 3.5f) * .125f, 0.f, (float)(bh - 1)); const int x0 = (int)fx, y0 = (int)fy; fx -= x0; fy -= y0; float s = 0.f, n = 0.f;
+    for (int k = 0; k < 4; k++) { const int X = ic_min2(x0 + (k & 1), bw - 1), Y = ic_min2(y0 + (k >> 1), bh - 1); const ic_u8* q = F + 4 * ((ic_sz)Y * bw + X); if (q[0] == 255) continue; const float e = (k & 1 ? fx : 1.f - fx) * (k & 2 ? fy : 1.f - fy) + 1e-4f; s += e * q[1 + c]; n += e; }
+    return n > 0.f ? s / n : -1.f;
+}
+// S: the frame, D: the copy; V: ic_hud_see_word; V0/V1: ic_hud_vec_block towards O0/O1; f0/O0: the pair before it and that pair's first frame, f1/O1: the pair after it and its second (0: none; both without their HUD already ; how: 1 O1 is as recorded, its panels' colour still on it; 4 O0 is; 2 quick - what's hidden deep in the HUD comes from the blocks round it: ic_hud_fill_block; 8 four ways looked, not eight (Fast))
+IC_HD void ic_hud_plate_quad(const ic_u8* S, ic_u8* D, const ic_u8* V, const ic_u8* O0, const ic_u8* O1, const short* V0, const short* V1, const ic_u8* R, int how, int p, int w, int h, int bw, int bh, int qx, int qy) {
+    const bool raw = (how & 1) != 0, quick = (how & 2) != 0, raw0 = (how & 4) != 0, four = (how & 8) != 0;
+    const int x0 = 2 * qx, y0 = 2 * qy; const ic_u8* Suv = S + p * h; ic_u8* Duv = D + p * h; int all = 1;
+    for (int i = 0; i < 4 && all; i++) { const int x = x0 + (i & 1), y = y0 + (i >> 1); if (x < w && y < h) all = V[(ic_sz)y * w + x] == 1; }
+    if (all) { for (int i = 0; i < 4; i++) { const int x = x0 + (i & 1), y = y0 + (i >> 1); if (x < w && y < h) D[y * p + x] = S[y * p + x]; } Duv[qy * p + x0] = Suv[qy * p + x0]; Duv[qy * p + x0 + 1] = Suv[qy * p + x0 + 1]; return; }   // (the picture as it is)
+    const int bi = 2 * (ic_clampi(qy >> 2, 0, bh - 1) * bw + ic_clampi(qx >> 2, 0, bw - 1)); const short* c1 = V1 && V1[bi] != IC_HUD_NOVEC ? V1 + bi : 0; const short* c0 = V0 && V0[bi] != IC_HUD_NOVEC ? V0 + bi : 0;
+    const float* T = R ? (const float*)(R + ic_al16((ic_sz)ic_ovl_b4w(w) * ic_ovl_b4h(h))) : 0;
+    // the picture behind, at (x, y) of plane F, component c of the panel's line (0 luma)
+    auto off = [&](float v, int l, int c) -> float { if (l < 2) return v; const float* g = T + 4 * (l - 1); if (g[0] == 1.f && g[1 + c] == 0.f) return v; return ic_clampf((v - g[1 + c]) / g[0], 0.f, 255.f); };
+    const int kx = ic_clampi(qx >> 2, 0, bw - 1), ky = ic_clampi(qy >> 2, 0, bh - 1); const ic_u8* hm = D + (ic_sz)p * h * 3 / 2; bool deep = quick && (hm[4 * (ky * bw + kx)] & 127) >= 64;   // (well inside: nothing open within reach)
+    for (int k = 0; k < 9 && deep; k++) deep = (hm[4 * (ic_clampi(ky + k / 3 - 1, 0, bh - 1) * bw + ic_clampi(kx + k % 3 - 1, 0, bw - 1))] & 127) >= 64;
+    int l4[4], hid = 0;
     for (int i = 0; i < 4; i++) {
-        const int x = x0 + (i & 1), y = y0 + (i >> 1); g4[i] = 0; if (x >= w || y >= h) continue;
-        const float* g = see(x, y); g4[i] = g; const float v = S[y * p + x];
-        if (g) { D[y * p + x] = !R || (g[0] == 1.f && g[1] == 0.f) ? S[y * p + x] : (ic_u8)(ic_clampf((v - g[1]) / g[0], 0.f, 255.f) + 0.5f); continue; }
+        const int x = x0 + (i & 1), y = y0 + (i >> 1); l4[i] = -1; if (x >= w || y >= h) continue;
+        const int l = V[(ic_sz)y * w + x]; l4[i] = l; if (l) { D[y * p + x] = l == 1 ? S[y * p + x] : (ic_u8)(off(S[y * p + x], l, 0) + 0.5f); continue; }
         hid++; float sum = 0.f, n = 0.f;
-        if (c1) { const int X = x + c1[0], Y = y + c1[1]; if (X >= 0 && Y >= 0 && X < w && Y < h && see(X, Y)) { sum += O1[Y * p + X]; n += 1.f; } }
-        if (c0) { const int X = x + c0[0], Y = y + c0[1]; if (X >= 0 && Y >= 0 && X < w && Y < h && see(X, Y)) { sum += O0[Y * p + X]; n += 1.f; } }
-        if (n <= 0.f) { int open = 255, J = 64; for (int j = 1; j <= J && open; j += j < 8 ? 1 : j < 16 ? 2 : 4) for (int k = 0; k < 8; k++) {   // from around: the first clear pixel each way, the near ones most (one much further off than the nearest wouldn't count; far off, not every pixel is looked at)
+        if (c1) { const int X = x + c1[0], Y = y + c1[1]; if (X >= 0 && Y >= 0 && X < w && Y < h && V[(ic_sz)Y * w + X]) { sum += raw ? off(O1[Y * p + X], V[(ic_sz)Y * w + X], 0) : (float)O1[Y * p + X]; n += 1.f; } }
+        if (c0) { const int X = x + c0[0], Y = y + c0[1]; if (X >= 0 && Y >= 0 && X < w && Y < h && V[(ic_sz)Y * w + X]) { sum += raw0 ? off(O0[Y * p + X], V[(ic_sz)Y * w + X], 0) : (float)O0[Y * p + X]; n += 1.f; } }
+        if (n <= 0.f) {
+            // (the first clear one to the right and to the left out of eight looked at at once, then up and down (and slantwise) no further than counts)
+            int J = 8; if (quick && !deep) { auto take = [&](int X, int Y, int j) { const int z = V[(ic_sz)Y * w + X]; const float u = 1.f / (float)(j * j); sum += u * (z == 1 ? (float)S[Y * p + X] : ic_clampf(((float)S[Y * p + X] - T[4 * z - 3]) / T[4 * z - 4], 0.f, 255.f)); n += u; J = ic_min2(J, 4 * j); };
+                const ic_u8* o = V + (ic_sz)y * w + x; if (x + 11 < w) { const int j = ic_first8(ic_px8(o + 1)) + 1; if (j <= 8) take(x + j, y, j); } if (x >= 8) { const int j = ic_last8(ic_px8(o - 8)); if (j <= 8) take(x - j, y, j); }
+                for (int k = 0; k < (four ? 2 : 6); k++) for (int j = 1; j <= J; j++) { const int X = k < 2 ? x : k & 2 ? x + j : x - j, Y = k & 1 ? y + j : y - j; if (X < 0 || Y < 0 || X >= w || Y >= h) break; if (V[(ic_sz)Y * w + X]) { take(X, Y, j); break; } } }
+            if (!quick) { int open = 255; J = 64; for (int j = 1; j <= J && open; j += j < 8 ? 1 : j < 16 ? 2 : 4) for (int k = 0; k < 8; k++) {   // from around: the first clear pixel each way, the near ones most (one much further off than the nearest wouldn't count; far off, not every pixel is looked at)
             if (!(open >> k & 1)) continue; const int X = x + j * ((k & 1) ? (k < 4 ? 1 : -1) : (k == 0 ? 1 : k == 4 ? -1 : 0)), Y = y + j * ((k & 1) ? (k == 1 || k == 7 ? 1 : -1) : (k == 2 ? 1 : k == 6 ? -1 : 0));
-            if (X < 0 || Y < 0 || X >= w || Y >= h) { open &= ~(1 << k); continue; } const float* z = see(X, Y); if (!z) continue;
-            const float u = 1.f / (float)(j * j); sum += u * (R ? ic_clampf(((float)S[Y * p + X] - z[1]) / z[0], 0.f, 255.f) : (float)S[Y * p + X]); n += u; open &= ~(1 << k); J = ic_min2(J, 4 * j); } }
+            if (X < 0 || Y < 0 || X >= w || Y >= h) { open &= ~(1 << k); continue; } const int z = V[(ic_sz)Y * w + X]; if (!z) continue;
+            const float u = 1.f / (float)(j * j); sum += u * (z == 1 ? (float)S[Y * p + X] : ic_clampf(((float)S[Y * p + X] - T[4 * z - 3]) / T[4 * z - 4], 0.f, 255.f)); n += u; open &= ~(1 << k); J = ic_min2(J, 4 * j); } }
+            const float e = 1.f / 100.f, z = quick ? ic_hud_fill_at(D, p, h, bw, bh, (float)x, (float)y, 0) : -1.f; if (z >= 0.f) { sum += e * z; n += e; } }   // (further off: from the open blocks)
         D[y * p + x] = n > 0.f ? (ic_u8)(sum / n + 0.5f) : S[y * p + x];
     }
     if (hid < 4 && hid * 2 <= 4) {                                   // enough of the quad is picture: its colour, off the panel's
-        const float* g = 0; for (int i = 0; i < 4; i++) if (g4[i]) g = g4[i];
-        for (int c = 0; c < 2; c++) { const float v = Suv[qy * p + x0 + c]; Duv[qy * p + x0 + c] = !R || (g[0] == 1.f && g[2 + c] == 0.f) ? Suv[qy * p + x0 + c] : (ic_u8)(ic_clampf((v - g[2 + c]) / g[0], 0.f, 255.f) + 0.5f); }
+        int l = 1; for (int i = 0; i < 4; i++) if (l4[i] > 0) l = l4[i];
+        for (int c = 0; c < 2; c++) { const float v = Suv[qy * p + x0 + c]; const float* g = l > 1 ? T + 4 * (l - 1) : 0; Duv[qy * p + x0 + c] = !g || (g[0] == 1.f && g[2 + c] == 0.f) ? Suv[qy * p + x0 + c] : (ic_u8)(ic_clampf((v - g[2 + c]) / g[0], 0.f, 255.f) + 0.5f); }
         if (!hid) return;
     }
-    auto quad = [&](int X, int Y) -> const float* { const float* g = see(X, Y); return g && see(X + 1, Y) && see(X, Y + 1) && see(X + 1, Y + 1) ? g : 0; };
+    auto quad = [&](int X, int Y) -> int { const ic_u8* z = V + (ic_sz)Y * w + X; return z[0] && z[1] && z[w] && z[w + 1] ? z[0] : 0; };
     float u = 0.f, v = 0.f, n = 0.f;
-    if (c1) { const int X = (x0 + c1[0]) & ~1, Y = (y0 + c1[1]) & ~1; if (X >= 0 && Y >= 0 && X + 1 < w && Y + 1 < h && quad(X, Y)) { const ic_u8* z = O1 + p * h + (Y / 2) * p + X; u += z[0]; v += z[1]; n += 1.f; } }
-    if (c0) { const int X = (x0 + c0[0]) & ~1, Y = (y0 + c0[1]) & ~1; if (X >= 0 && Y >= 0 && X + 1 < w && Y + 1 < h && quad(X, Y)) { const ic_u8* z = O0 + p * h + (Y / 2) * p + X; u += z[0]; v += z[1]; n += 1.f; } }
-    if (n <= 0.f) { int open = 15, J = 32; for (int j = 1; j <= J && open; j += j < 8 ? 1 : j < 16 ? 2 : 4) for (int k = 0; k < 4; k++) {
+    if (c1) { const int X = (x0 + c1[0]) & ~1, Y = (y0 + c1[1]) & ~1; if (X >= 0 && Y >= 0 && X + 1 < w && Y + 1 < h && quad(X, Y)) { const ic_u8* z = O1 + p * h + (Y / 2) * p + X; const int l = raw ? quad(X, Y) : 0; u += l ? off(z[0], l, 1) : (float)z[0]; v += l ? off(z[1], l, 2) : (float)z[1]; n += 1.f; } }
+    if (c0) { const int X = (x0 + c0[0]) & ~1, Y = (y0 + c0[1]) & ~1; if (X >= 0 && Y >= 0 && X + 1 < w && Y + 1 < h && quad(X, Y)) { const ic_u8* z = O0 + p * h + (Y / 2) * p + X; const int l = raw0 ? quad(X, Y) : 0; u += l ? off(z[0], l, 1) : (float)z[0]; v += l ? off(z[1], l, 2) : (float)z[1]; n += 1.f; } }
+    if (n <= 0.f) { int open = deep ? 0 : 15, J = quick ? 6 : 32; for (int j = 1; j <= J && open; j += j < 8 ? 1 : j < 16 ? 2 : 4) for (int k = 0; k < 4; k++) {
         if (!(open >> k & 1)) continue; const int X = x0 + 2 * j * ((k == 0) - (k == 1)), Y = y0 + 2 * j * ((k == 2) - (k == 3)); if (X < 0 || Y < 0 || X + 1 >= w || Y + 1 >= h) { open &= ~(1 << k); continue; }
-        const float* g = quad(X, Y); if (!g) continue; const float e = 1.f / (float)(j * j); const ic_u8* z = Suv + (Y / 2) * p + X; const bool pl = !R || g[0] == 1.f;
-        u += e * (pl && (!R || g[2] == 0.f) ? (float)z[0] : ic_clampf(((float)z[0] - g[2]) / g[0], 0.f, 255.f)); v += e * (pl && (!R || g[3] == 0.f) ? (float)z[1] : ic_clampf(((float)z[1] - g[3]) / g[0], 0.f, 255.f)); n += e; open &= ~(1 << k); J = ic_min2(J, 4 * j); } }
+        const int l = quad(X, Y); if (!l) continue; const float e = 1.f / (float)(j * j); const ic_u8* z = Suv + (Y / 2) * p + X; u += e * off(z[0], l, 1); v += e * off(z[1], l, 2); n += e; open &= ~(1 << k); J = ic_min2(J, 4 * j); }
+        const float e = 1.f / 36.f, zu = quick ? ic_hud_fill_at(D, p, h, bw, bh, x0 + .5f, y0 + .5f, 1) : -1.f; if (zu >= 0.f) { u += e * zu; v += e * ic_hud_fill_at(D, p, h, bw, bh, x0 + .5f, y0 + .5f, 2); n += e; } }
     Duv[qy * p + x0] = n > 0.f ? (ic_u8)(u / n + 0.5f) : Suv[qy * p + x0]; Duv[qy * p + x0 + 1] = n > 0.f ? (ic_u8)(v / n + 0.5f) : Suv[qy * p + x0 + 1];
+}
+IC_HD void ic_hud_plate_oct(const ic_u8* S, ic_u8* D, const ic_u8* V, const ic_u8* O0, const ic_u8* O1, const short* V0, const short* V1, const ic_u8* R, int how, int p, int w, int h, int bw, int bh, int ox, int qy) {
+    const int x0 = 8 * ox, y0 = 2 * qy; const unsigned long long one = 0x0101010101010101ull;
+    if (!(w & 7) && y0 + 1 < h && ic_ld8(V + (ic_sz)y0 * w + x0) == one && ic_ld8(V + (ic_sz)(y0 + 1) * w + x0) == one) {   // (the picture as it is)
+        ic_st8(D + (ic_sz)y0 * p + x0, ic_ld8(S + (ic_sz)y0 * p + x0)); ic_st8(D + (ic_sz)(y0 + 1) * p + x0, ic_ld8(S + (ic_sz)(y0 + 1) * p + x0));
+        const ic_sz c = (ic_sz)(h + qy) * p + x0; ic_st8(D + c, ic_ld8(S + c)); return; }
+    for (int qx = 4 * ox; qx < 4 * ox + 4 && qx < w / 2; qx++) ic_hud_plate_quad(S, D, V, O0, O1, V0, V1, R, how, p, w, h, bw, bh, qx, qy);
 }
 // is there open picture right beside it (a clear pixel within 3 px, on no panel)
 IC_HD int ic_hud_open(const ic_hudreg* q, int x, int y) {
@@ -4823,12 +5036,19 @@ IC_HD int ic_hud_rim(const ic_hudreg* q, float bl, int x, int y, float* out, con
 // stands out most.
 IC_HD void ic_ovl_sharp_quad(float* accY, float* accUV, const ic_u8* F, const ic_u8* L, const ic_u8* H, const ic_u8* R, const short* f0, const short* f1, int p, int w, int h, int bw, int bh, int lin, int dbg, int qx, int qy) {
     const int x0 = 2 * qx, y0 = 2 * qy, cell = R ? R[(y0 >> 2) * ic_ovl_b4w(w) + (x0 >> 2)] : 0; bool any = cell != 0; for (int i = 0; i < 4 && !any; i++) any = H[(y0 + i / 2) * w + x0 + (i & 1)] != 0; if (!any) return;
-    float mq = 0.f, sq = 0.f, pq = 0.f; const float* pg = 0; const ic_u8* Fuv = F + p * h; ic_hudreg q; q.R = R; q.F = F; q.m0 = f0 ? ic_ovl_mask(f0, bw, bh) : 0; q.m1 = f1 ? ic_ovl_mask(f1, bw, bh) : 0; q.p = p; q.w = w; q.h = h;
+    if (cell == IC_HUD_BOX) {                                           // a piece of the HUD that has only just come, or is about to go: as recorded, all of it
+        for (int i = 0; i < 4; i++) { const int x = x0 + (i & 1), y = y0 + i / 2; if (x < w && y < h) accY[y * w + x] = lin ? ic_lin((float)F[y * p + x], lin) : (float)F[y * p + x]; }
+        for (int c = 0; c < 2; c++) accUV[qy * w + 2 * qx + c] = (float)F[(ic_sz)p * h + qy * p + 2 * qx + c]; return; }
+    float mq = 0.f, sq = 0.f, pq = 0.f, tq = 0.f, ts = 0.f; const float* pg = 0; const ic_u8* Fuv = F + p * h; ic_hudreg q; q.R = R; q.F = F; q.m0 = f0 ? ic_ovl_mask(f0, bw, bh) : 0; q.m1 = f1 ? ic_ovl_mask(f1, bw, bh) : 0; q.p = p; q.w = w; q.h = h;
     for (int i = 0; i < 4; i++) {
         const int x = x0 + (i & 1), y = y0 + i / 2, at = y * w + x; const int hv = H[at]; const float v = F[y * p + x];
+        if (hv >= 130 && hv <= 193) { float s = (float)(hv - 130) * (1.f / 63.f); const float b0 = lin ? ic_unlin(accY[at], lin) : accY[at], lf = (float)L[y * p + x];
+            s = ic_minf(s, v >= lf ? (263.f - v) / (263.f - lf) : (v + 8.f) / (lf + 8.f)); const float o = ic_clampf(v + s * (b0 - lf), 0.f, 255.f);   // (its own colour is one there is)
+            accY[at] = lin ? ic_lin(o, lin) : o; tq += .25f; ts += .25f * s; continue; }
         if (hv == 200 || hv == 128) { float o; const float* g = 0; float t = 0.f; if (ic_hud_rim(&q, lin ? ic_unlin(accY[at], lin) : accY[at], x, y, &o, &g, &t)) { accY[at] = lin ? ic_lin(o, lin) : o; if (g) { pg = g; pq += .25f * t; } continue; } }
         if (hv == 255) { accY[at] = lin ? ic_lin(v, lin) : v; mq += ic_ovl_xhair(w, h, x, y) ? 1.f : .25f; continue; }
         if (hv == 64) { const short* f = f1 && ic_ovl_al(f1, bw, bh, w, h)[ic_ovl_so(w, h, x, y)] ? f1 : f0; if (!f) continue; const ic_sz so = ic_ovl_so(w, h, x, y); const int al = ic_ovl_al(f, bw, bh, w, h)[so]; if (!al) continue;   // its function of the picture behind it
+            { const float lf = L[y * p + x], miss = ic_absf(ic_clampf((float)al * 0.01f * lf + (float)ic_ovl_be(f, bw, bh, w, h)[so] * 0.125f, 0.f, 255.f) - v); if (miss > 32.f && ic_absf(v - lf) + 16.f < miss) continue; }   // (this very frame looks like the picture without it, and nothing like it: not there)
             const float b0 = lin ? ic_unlin(accY[at], lin) : accY[at], m = (float)ic_ovl_mask(f, bw, bh)[(ic_sz)y * w + x] * (1.f / 255.f), o = b0 + m * (ic_clampf((float)al * 0.01f * b0 + (float)ic_ovl_be(f, bw, bh, w, h)[so] * 0.125f, 0.f, 255.f) - b0); accY[at] = lin ? ic_lin(o, lin) : o; mq += .25f * m; continue; }
         const int l = cell ? ic_hud_lab(&q, x, y) : 0; const float* g = R ? ic_hud_tab(&q, l) : 0; float bl = lin ? ic_unlin(accY[at], lin) : accY[at];
         if (g && !hv && (g[0] <= 0.f || !ic_hud_through(g, F[y * p + x]))) { accY[at] = lin ? ic_lin(v, lin) : v; mq += .25f; continue; }                                         // a solid panel: as recorded
@@ -4843,8 +5063,13 @@ IC_HD void ic_ovl_sharp_quad(float* accY, float* accUV, const ic_u8* F, const ic
         accY[at] = lin ? ic_lin(bl, lin) : bl;
     }
     mq = ic_minf(mq, 1.f); sq = ic_minf(sq, 1.f - mq);
-    for (int c = 0; c < 2; c++) { float& u = accUV[qy * w + 2 * qx + c]; const float v = Fuv[qy * p + 2 * qx + c]; if (pg) u += pq * (ic_clampf(pg[0] * u + pg[2 + c], 0.f, 255.f) - u); if (mq + sq > 0.f) u += (mq + sq) * (v - u); }
+    for (int c = 0; c < 2; c++) { float& u = accUV[qy * w + 2 * qx + c]; const float v = Fuv[qy * p + 2 * qx + c]; if (tq > 0.f) u += tq * (v - u) + ts * (u - (float)L[(ic_sz)p * h + qy * p + 2 * qx + c]); if (pg) u += pq * (ic_clampf(pg[0] * u + pg[2 + c], 0.f, 255.f) - u); if (mq + sq > 0.f) u += (mq + sq) * (v - u); }
     if (dbg && mq + sq + pq > 0.f) { float t[2] = {accUV[qy * w + 2 * qx], accUV[qy * w + 2 * qx + 1]}; const float d = ic_minf(1.f, mq + sq + pq); for (int c = 0; c < 2; c++) accUV[qy * w + 2 * qx + c] = t[c] + d * ((mq > 0.f ? 212.f : pq > 0.f ? 60.f : 180.f) - t[c]); }   // ("clipper debug overlay": what was taken for the HUD)
+}
+IC_HD void ic_ovl_sharp_oct(float* accY, float* accUV, const ic_u8* F, const ic_u8* L, const ic_u8* H, const ic_u8* R, const short* f0, const short* f1, int p, int w, int h, int bw, int bh, int lin, int dbg, int ox, int qy) {
+    const int x0 = 8 * ox, y0 = 2 * qy;
+    if (!(w & 7) && y0 + 1 < h && !ic_ld8(H + (ic_sz)y0 * w + x0) && !ic_ld8(H + (ic_sz)(y0 + 1) * w + x0) && !(R && (R[(ic_sz)(y0 >> 2) * ic_ovl_b4w(w) + (x0 >> 2)] | R[(ic_sz)(y0 >> 2) * ic_ovl_b4w(w) + (x0 >> 2) + 1]))) return;
+    for (int qx = 4 * ox; qx < 4 * ox + 4 && qx < w / 2; qx++) ic_ovl_sharp_quad(accY, accUV, F, L, H, R, f0, f1, p, w, h, bw, bh, lin, dbg, qx, qy);
 }
 // ---- clean-background memory: copy one 2x2 quad of a frame into bg unless the cursor covers any of it
 IC_HD void ic_bg_quad(const ic_u8* F, ic_u8* bg, int p, int w, int h, const ic_rect2* ex, int qx, int qy) {

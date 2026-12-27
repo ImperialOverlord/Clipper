@@ -147,22 +147,22 @@ func (u *UI) translateKey(e event) (event, bool) {
 	}
 	return e, !blocked
 }
-func (u *UI) recentConfig(n int) {
-	if n < 0 || n > 2 {
-		return
+
+// configNames: as every list of the three configs shows them
+func (a *appUI) configNames() []string {
+	names := append([]string(nil), a.ctl(IDC_CFGSEL).O...)
+	if len(names) != 3 {
+		names = []string{"Config 1", "Config 2", "Config 3"}
 	}
-	out := [3]int{n + 1}
-	i := 1
-	for _, v := range u.set.Recent {
-		if v != 0 && v != n+1 && i < 3 {
-			out[i] = v
-			i++
+	for i := range names {
+		if a.u.set.Favorites[i] {
+			names[i] = "★ " + names[i]
 		}
 	}
-	u.set.Recent = out
-	u.save()
-	u.changed = true
+	return names
 }
+
+// configs: config 1, 2 and 3, always in that order; a star marks the ones pinned
 func (a *appUI) configs(c *mCanvas, r rect) {
 	u := a.u
 	k := a.ctl(IDC_CFGSEL)
@@ -170,51 +170,15 @@ func (a *appUI) configs(c *mCanvas, r rect) {
 		a.cCombo(c, IDC_CFGSEL, r)
 		return
 	}
-	ids := []int{}
-	add := func(n int) {
-		if n < 0 || n > 2 {
-			return
-		}
-		for _, v := range ids {
-			if n == v {
-				return
-			}
-		}
-		ids = append(ids, n)
-	}
-	for i, b := range u.set.Favorites {
-		if b {
-			add(i)
-		}
-	}
-	for _, n := range u.set.Recent {
-		add(n - 1)
-	}
-	for i := 0; i < 3; i++ {
-		add(i)
-	}
-	var names []string
-	sel := 0
-	for j, i := range ids {
-		label := k.O[i]
-		if u.set.Favorites[i] {
-			label = "★ " + label
-		} else if u.set.Recent[0] == i+1 {
-			label += " · Recent"
-		}
-		if i == k.S {
-			sel = j
-		}
-		names = append(names, label)
-	}
+	names := a.configNames()
 	r.w -= 42 * u.s
-	u.dropdown(c, "c"+itoa(IDC_CFGSEL), r, names, sel, k.E != 0, u.blurTip("Favorites first, then recent configs."), func(i int) { a.u.eng.Set(IDC_CFGSEL, itoa(ids[i])); u.recentConfig(ids[i]) })
+	u.dropdown(c, "c"+itoa(IDC_CFGSEL), r, names, k.S, k.E != 0, u.blurTip("Your three Blur configs."), func(i int) { u.eng.Set(IDC_CFGSEL, itoa(i)) })
 	n := clampI(k.S, 0, 2)
 	star := "☆"
 	if u.set.Favorites[n] {
 		star = "★"
 	}
-	if u.btn(c, "cfg:favorite", rect{r.x + r.w + 8*u.s, r.y, 34 * u.s, r.h}, star, stGlass, k.E != 0, u.blurTip("Pin or unpin this config.")) {
+	if u.btn(c, "cfg:favorite", rect{r.x + r.w + 8*u.s, r.y, 34 * u.s, r.h}, star, stGlass, k.E != 0, u.blurTip("Star this config, or take its star away.")) {
 		u.set.Favorites[n] = !u.set.Favorites[n]
 		u.save()
 		u.changed = true

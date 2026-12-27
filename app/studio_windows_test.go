@@ -212,11 +212,5 @@ func TestRouting43(t *testing.T) {
 	if e, ok := u.translateKey(event{vk: 'B'}); !ok || e.vk != 32 {
 		t.Fatal("key")
 	}
-	u.recentConfig(2)
-	u.recentConfig(1)
-	u.recentConfig(2)
-	if u.set.Recent != [3]int{3, 2, 0} {
-		t.Fatal("recent")
-	}
 	u.saveForUpdate()
 }

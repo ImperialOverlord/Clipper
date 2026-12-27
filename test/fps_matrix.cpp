@@ -121,11 +121,25 @@ int main(int argc, char** argv) {
     c.smartQuality = (int)num("quality", 2);
 #endif
     InterpSettings s; double pre = 0; std::wstring er; const int bf = blurSetup(b, c, src, out, false, s, pre, er); if (!bf) { printf("setup failed\n"); return 1; }
+    // chain=360,60: configs before this one, in a row (the last one's frames are what's looked at)
+    std::vector<double> ch; if (o.count("chain")) { std::string t = o["chain"] + ","; for (size_t i = 0, j; (j = t.find(',', i)) != std::string::npos; i = j + 1) ch.push_back(atof(t.substr(i, j - i).c_str())); }
+    std::vector<double> kern; const int KN = 192; double KH = 0;            // (the shutter all of them make: a mean of means)
+#if defined(BLEND_HAS_CHAIN) && !defined(SEQ)
+    std::vector<BlurStep> st; if (!ch.empty()) { for (double f : ch) { BlurStep q; q.b = b; q.b.outFps = q.out = f; st.push_back(q); } BlurStep q; q.b = b; q.out = out; st.push_back(q); st[0].b.interpolatedFps = std::to_string((int)gaplessFps(src, st[0].out)); if (!blurSetup(st[0].b, c, src, st[0].out, false, s, pre, er)) return 1; st[0].is = s; st[0].src = src; if (!chainSetup(st, c, false, s, pre, er)) { printf("chain setup failed\n"); return 1; } }
+#endif
+    if (!ch.empty()) { std::vector<double> l = ch; l.push_back(out); for (double f : l) KH += .5 * b.amount / f; kern.assign(KN, 0.); const int M = 24; std::vector<int> i(l.size(), 0); for (;;) { double t = 0; for (size_t j = 0; j < l.size(); j++) t += ((i[j] + .5) / M - .5) * b.amount / l[j]; kern[(size_t)std::min(KN - 1, std::max(0, (int)((t + KH) / (2 * KH) * KN)))] += 1; size_t j = 0; while (j < l.size() && ++i[j] == M) i[j++] = 0; if (j == l.size()) break; } double a = 0; for (double x : kern) a += x; for (double& x : kern) x /= a; }
     if (o.count("step")) s.sampleStep = (float)num("step", .5);
     if (o.count("overlay")) s.overlay = num("overlay", 1) > 0;
     CpuBackend one; SplitBackend many; PathBackend path; CpuBackend& cpu = num("paths", 0) > 0 ? path : num("split", 0) > 0 ? many : one; InterpPipeline e; if (!e.init(&cpu, W, H, W, s, pre, nullptr, nullptr)) { printf("init: %s\n", e.err.c_str()); return 1; }
+#ifdef SEQ
+    std::vector<std::unique_ptr<InterpPipeline>> more; InterpChain lk;       // (one after the other, really)
+    if (!ch.empty()) { std::vector<double> l = ch; l.push_back(out); lk.s.push_back(&e); for (size_t i = 0; i < l.size(); i++) { InterpSettings q; BlurSettings z = b; const double f = i ? l[i - 1] : src; z.interpolatedFps = std::to_string((int)gaplessFps(f, l[i])); if (!blurSetup(z, c, f, l[i], false, q, pre, er)) return 1; q.handOn = i + 1 < l.size(); if (i) { q.overlay = false; more.emplace_back(new InterpPipeline()); if (!more.back()->init(&cpu, W, H, W, q, pre)) return 1; lk.s.push_back(more.back().get()); } else { e.~InterpPipeline(); new (&e) InterpPipeline(); if (!e.init(&cpu, W, H, W, q, pre)) return 1; } } lk.link(); }
+    InterpPipeline& le = more.empty() ? e : *more.back();
+#else
+    InterpPipeline& le = e;
+#endif
     std::vector<uint8_t> dst((size_t)W * H * 3 / 2); std::vector<std::vector<uint8_t>> got;
-    e.post->outBuf = [&](int64_t) { return (uint64_t)(uintptr_t)dst.data(); }; e.post->emit = [&](uint64_t, int64_t) { got.push_back(dst); return true; };
+    le.post->outBuf = [&](int64_t) { return (uint64_t)(uintptr_t)dst.data(); }; le.post->emit = [&](uint64_t, int64_t) { got.push_back(dst); return true; };
     const double jit = num("jit", 0);                                   // the pictures are this much of a frame early or late, and nothing says so
     const double game = num("game", 0);                                 // the game draws this many frames a second, each recorded frame shows its latest
     std::vector<double> ft; for (int i = 0; i / src <= SECS; i++) { if (vfr && i > 1 && hashf(i, 7) < .12f) continue; ft.push_back((i + (vfr ? .6 * hashf(i, 3) : jit * 2 * (hashf(i * 7919 + 13, i ^ 0x55) - .5))) / src);
@@ -141,17 +155,21 @@ int main(int argc, char** argv) {
     for (size_t j = 0; j < ft.size(); j++) { scene(ft[j], f); auto& v = in[j]; v.resize(dst.size()); for (int i = 0; i < W * H; i++) v[i] = (uint8_t)std::min(235.f, std::max(16.f, f.y[i] + NA * (hashf(i, (int)j * 7 + 3) - 0.5f) + 0.5f)); for (int i = 0; i < W * H / 2; i++) v[(size_t)W * H + i] = (uint8_t)(f.uv[i] + 0.5f); }
     for (size_t j = 0; j < ft.size(); j++) { const double p = (ft[j] - ft[0]) * src; int64_t pos = std::llround(p); if (pos <= last) pos = last + 1; last = pos; if (vfr) e.exactTau(pos, p);
         auto t0 = cpuNow(); uint64_t h = e.acquireFrame(); if (!h) { printf("no frame\n"); return 1; } memcpy((void*)(uintptr_t)h, in[j].data(), in[j].size()); if (!e.pushFrame(h, pos)) { printf("push: %s\n", e.err.c_str()); return 1; } el += cpuNow() - t0; }
-    { auto t0 = cpuNow(); if (!e.finish()) { printf("finish: %s\n", e.err.c_str()); return 1; } el += cpuNow() - t0; }
+    { auto t0 = cpuNow(); if (
+#ifdef SEQ
+            !more.empty() ? !lk.finish() :
+#endif
+            !e.finish()) { printf("finish: %s\n", e.err.c_str()); return 1; } el += cpuNow() - t0; }
     uint64_t hs = 1469598103934665603ull; for (auto& g : got) for (uint8_t q : g) { hs ^= q; hs *= 1099511628211ull; }
     // against the truth: the whole picture; the casing's way; the crosshair; the HUD; the outer and the inner part of the view
-    double se[6] = {}, n[6] = {}; double worst = 99; const int from = std::min<int>(2, (int)got.size() / 3), to = (int)got.size() - std::max(2, (int)std::ceil(2.5 * out / src));
+    double se[6] = {}, n[6] = {}; double worst = 99; const int from = std::min<int>(2 + (int)(KH * out + .5) * !ch.empty(), (int)got.size() / 3), to = (int)got.size() - std::max(2, (int)std::ceil((2.5 + 2 * KH * src) * out / src));
     if (num("psnr", 1) > 0) for (int k = from; k < to; k += std::max(1, (to - from) / 12)) {
-        const double tc = (jit > 0 || game > 0 ? 0 : ft[0]) + k / out, half = .5 * b.amount / out; const int N = 64; std::vector<float> acc((size_t)W * H, 0.f); std::vector<uint8_t> cs((size_t)W * H, 0);
+        const double tc = (jit > 0 || game > 0 ? 0 : ft[0]) + k / out, half = ch.empty() ? .5 * b.amount / out : KH; const int N = ch.empty() ? 64 : KN; std::vector<float> acc((size_t)W * H, 0.f); std::vector<uint8_t> cs((size_t)W * H, 0);
         // (the true picture is the same for every build: kept in the folder TRUTH names, if any)
         char tn[256] = ""; if (const char* td = getenv("TRUTH")) snprintf(tn, sizeof tn, "%s/%d_%g_%d_%d_%d_%.3f_%.6f_%.6f", td, W, SPD, TURN + 10 * LINES, CASING, MOUSE == 6, MOUSE == 6 ? SECS : 0, tc, half);
         bool have = false; if (tn[0]) if (FILE* q = fopen(tn, "rb")) { have = fread(acc.data(), 4, acc.size(), q) == acc.size() && fread(cs.data(), 1, cs.size(), q) == cs.size(); fclose(q); }
         if (!have) { std::fill(acc.begin(), acc.end(), 0.f); std::fill(cs.begin(), cs.end(), 0); }
-        for (int q = 0; q < N && !have; q++) { const double tq = tc - half + 2 * half * (q + .5) / N; scene(tq, f); for (int i = 0; i < W * H; i++) acc[i] += f.y[i] / N; double gx, gy; casingAt(tq, gx, gy); if (CASING) for (int y = std::max(0, (int)gy - 3); y <= std::min(H - 1, (int)gy + 3); y++) for (int x = std::max(0, (int)gx - 5); x <= std::min(W - 1, (int)gx + 5); x++) cs[(size_t)y * W + x] = 1; }
+        for (int q = 0; q < N && !have; q++) { const double tq = tc - half + 2 * half * (q + .5) / N; scene(tq, f); for (int i = 0; i < W * H; i++) acc[i] += f.y[i] * (ch.empty() ? 1.f / N : (float)kern[(size_t)q]); double gx, gy; casingAt(tq, gx, gy); if (CASING) for (int y = std::max(0, (int)gy - 3); y <= std::min(H - 1, (int)gy + 3); y++) for (int x = std::max(0, (int)gx - 5); x <= std::min(W - 1, (int)gx + 5); x++) cs[(size_t)y * W + x] = 1; }
         if (!have && tn[0]) if (FILE* q = fopen(tn, "wb")) { fwrite(acc.data(), 4, acc.size(), q); fwrite(cs.data(), 1, cs.size(), q); fclose(q); }
         if (o.count("show") && k == from + (int)num("frame", 4) * std::max(1, (to - from) / 12)) if (FILE* q = fopen(o["show"].c_str(), "wb")) { std::vector<uint8_t> t8(W * H); for (int i = 0; i < W * H; i++) t8[i] = (uint8_t)std::min(255.f, acc[i] + .5f); size_t nj = 0; for (size_t j = 0; j < ft.size(); j++) if (std::fabs(ft[j] - tc) < std::fabs(ft[nj] - tc)) nj = j;
             fwrite(got[k].data(), 1, W * H, q); fwrite(t8.data(), 1, W * H, q); fwrite(in[nj].data(), 1, W * H, q); fclose(q); }
