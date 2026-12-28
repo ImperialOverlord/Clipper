@@ -35,5 +35,5 @@ static void sessionLoad(QItem* again) {
     if (back || again) refreshQueue();
     if (open && back) { bool there = false; { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) there = there || q.id == open; } if (there) openEditor(open); }
     if (again) status(L"The last blur was interrupted. Starting it again...");
-    if (waiting && !noBlurGpu()) startWorker(all != 0);
+    if (waiting) startWorker(all != 0);
 }

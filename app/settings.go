@@ -35,54 +35,57 @@ type Settings struct {
 	Extend        int
 	Keys          [32]int
 	Favorites     [3]bool
-	SetupPending  bool                     `json:"setupPending,omitempty"`
-	Sounds        [3]int                   `json:"sounds"`
-	ShowSave      bool                     `json:"showSave"`
-	SavePosition  int                      `json:"savePosition"`
-	LegacyLinks   bool                     `json:"legacyLinks"`
-	PomfAll       bool                     `json:"pomfAll"`
-	InlineLive    string                   `json:"inlineLive"` // empty until the user chooses yes or no
-	AutoLink      bool                     `json:"autoLink"`
-	Theme         string                   `json:"theme"`
-	Glass         GlassSettings            `json:"glass"`
-	PreviewFPS    int                      `json:"previewFps"`            // Show screen: pictures a second (0: as the monitor)
-	PreviewWays   map[string]int           `json:"previewWays,omitempty"` // how it's drawn, measured, by the monitors' refresh rates (present488)
-	LiveMs        int                      `json:"liveMs"`                // live view: -1 off, 0 every newest frame, else every N ms
-	NumericProg   bool                     `json:"numericProgress"`       // percentages (as the classic window) instead of the smooth bar
-	ShowPreview   bool                     `json:"showPreview"`           // the blur preview's second view stays open
-	CloseExits    bool                     `json:"closeExits"`            // the close button quits instead of going to the tray
-	StartShown    bool                     `json:"startShown"`            // started with Windows: open the window (else just the tray)
-	LiveStatus    bool                     `json:"liveStatus"`            // the status line under the Live page (hidden unless turned on)
-	Noob          bool                     `json:"noob,omitempty"`        // migration only
-	MixClips      bool                     `json:"mixClips"`
-	ClipOnly      bool                     `json:"clipOnly"` // Clipping only: no blur anywhere - a simple Home page with the screen view
-	HomeFull      bool                     `json:"homeFull"` // 1.48: Home with its Recording and Audio panels (simple, without them, by default)
-	HideHome      bool                     `json:"hideHome"` // 1.48: no Home tab (it's shown beside Clips by default) // 1.48: Home without the beginner panels (recording, save folder, audio devices)
-	Yuv444        bool                     `json:"yuv444"`
-	TracksHidden  bool                     `json:"tracksHidden"`         // 1.48: Library's Tracks panel closed (open by default)
-	PlainCards    bool                     `json:"plainCards"`           // the Library's clips without their game's colour behind them
-	GameColors    map[string]string        `json:"gameColors,omitempty"` // colours picked by hand, by game
-	IconColors    map[string]string        `json:"iconColors,omitempty"` // and read from the games' icons (once each)
-	TrimFPSOff    bool                     `json:"trimFpsOff"`           // Library exports keep the video's own frame rate
-	TrimFPS       int                      `json:"trimFps"`              // else this rate (0: 60)    // 1.48: record full-colour 4:4:4 (NVIDIA)
-	MasterVol     int                      `json:"masterVol"`            // 1.48: Library's master volume (%), for every clip
-	WinX          int                      `json:"winX"`
-	WinY          int                      `json:"winY"`
-	WinW          int                      `json:"winW"`
-	WinH          int                      `json:"winH"`
-	Maximized     bool                     `json:"maximized"`
-	Page          int                      `json:"page"`
-	Custom        []CustomTheme            `json:"customThemes"`
-	BuiltinGlass  *GlassSettings           `json:"builtinGlass,omitempty"` // (older versions)
-	SharedGlass   *GlassSettings           `json:"sharedGlass,omitempty"`  // every theme's glass, while one with its own is showing
-	ThemeGlass    map[string]GlassSettings `json:"themeGlass,omitempty"`   // built-in themes given their own glass (Save to theme)
-	CfgW          float64                  `json:"cfgW,omitempty"`         // the config window's size (its settings alone)
-	CfgH          float64                  `json:"cfgH,omitempty"`
-	CfgPW         float64                  `json:"cfgPW,omitempty"` // and with the preview beside them
-	CfgPH         float64                  `json:"cfgPH,omitempty"`
-	CfgX          float64                  `json:"cfgX,omitempty"` // where it sits (from the middle of the app)
-	CfgY          float64                  `json:"cfgY,omitempty"`
-	CfgPvLen      float64                  `json:"cfgPvLen,omitempty"` // the preview's length (3 or 5 s)
+	SetupPending  bool                      `json:"setupPending,omitempty"`
+	Sounds        [3]int                    `json:"sounds"`
+	ShowSave      bool                      `json:"showSave"`
+	SavePosition  int                       `json:"savePosition"`
+	LegacyLinks   bool                      `json:"legacyLinks"`
+	PomfAll       bool                      `json:"pomfAll"`
+	InlineLive    string                    `json:"inlineLive"` // empty until the user chooses yes or no
+	AutoLink      bool                      `json:"autoLink"`
+	Theme         string                    `json:"theme"`
+	Glass         GlassSettings             `json:"glass"`
+	PreviewFPS    int                       `json:"previewFps"`            // Show screen: pictures a second (0: as the monitor)
+	PreviewWays   map[string]int            `json:"previewWays,omitempty"` // how it's drawn, measured, by the monitors' refresh rates (present488)
+	LiveMs        int                       `json:"liveMs"`                // live view: -1 off, 0 every newest frame, else every N ms
+	NumericProg   bool                      `json:"numericProgress"`       // percentages (as the classic window) instead of the smooth bar
+	ShowPreview   bool                      `json:"showPreview"`           // the blur preview's second view stays open
+	CloseExits    bool                      `json:"closeExits"`            // the close button quits instead of going to the tray
+	StartShown    bool                      `json:"startShown"`            // started with Windows: open the window (else just the tray)
+	LiveStatus    bool                      `json:"liveStatus"`            // the status line under the Live page (hidden unless turned on)
+	Noob          bool                      `json:"noob,omitempty"`        // migration only
+	MixClips      bool                      `json:"mixClips"`
+	ClipOnly      bool                      `json:"clipOnly"` // Clipping only: no blur anywhere - a simple Home page with the screen view
+	HomeFull      bool                      `json:"homeFull"` // 1.48: Home with its Recording and Audio panels (simple, without them, by default)
+	HideHome      bool                      `json:"hideHome"` // 1.48: no Home tab (it's shown beside Clips by default) // 1.48: Home without the beginner panels (recording, save folder, audio devices)
+	Yuv444        bool                      `json:"yuv444"`
+	TracksHidden  bool                      `json:"tracksHidden"`         // 1.48: Library's Tracks panel closed (open by default)
+	PlainCards    bool                      `json:"plainCards"`           // the Library's clips without their game's colour behind them
+	GameColors    map[string]string         `json:"gameColors,omitempty"` // colours picked by hand, by game
+	IconColors    map[string]string         `json:"iconColors,omitempty"` // and read from the games' icons (once each)
+	TrimFPSOff    bool                      `json:"trimFpsOff"`           // Library exports keep the video's own frame rate
+	TrimFPS       int                       `json:"trimFps"`              // else this rate (0: 60)    // 1.48: record full-colour 4:4:4 (NVIDIA)
+	MasterVol     int                       `json:"masterVol"`            // 1.48: Library's master volume (%), for every clip
+	WinX          int                       `json:"winX"`
+	WinY          int                       `json:"winY"`
+	WinW          int                       `json:"winW"`
+	WinH          int                       `json:"winH"`
+	Maximized     bool                      `json:"maximized"`
+	Page          int                       `json:"page"`
+	Custom        []CustomTheme             `json:"customThemes"`
+	BuiltinGlass  *GlassSettings            `json:"builtinGlass,omitempty"` // (older versions)
+	SharedGlass   *GlassSettings            `json:"sharedGlass,omitempty"`  // every theme's glass, while one with its own is showing
+	ThemeGlass    map[string]GlassSettings  `json:"themeGlass,omitempty"`   // built-in themes given their own glass (Save to theme)
+	PageSwitch    *SwitchSettings           `json:"pageSwitch,omitempty"`   // how pages change, now (switchfx.go)
+	SharedSwitch  *SwitchSettings           `json:"sharedSwitch,omitempty"` // every theme's, while one with its own is showing
+	ThemeSwitch   map[string]SwitchSettings `json:"themeSwitch,omitempty"`  // themes given their own
+	CfgW          float64                   `json:"cfgW,omitempty"`         // the config window's size (its settings alone)
+	CfgH          float64                   `json:"cfgH,omitempty"`
+	CfgPW         float64                   `json:"cfgPW,omitempty"` // and with the preview beside them
+	CfgPH         float64                   `json:"cfgPH,omitempty"`
+	CfgX          float64                   `json:"cfgX,omitempty"` // where it sits (from the middle of the app)
+	CfgY          float64                   `json:"cfgY,omitempty"`
+	CfgPvLen      float64                   `json:"cfgPvLen,omitempty"` // the preview's length (3 or 5 s)
 }
 
 func defaultSettings() Settings {

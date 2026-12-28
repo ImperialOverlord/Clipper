@@ -172,13 +172,13 @@ func (a *appUI) configs(c *mCanvas, r rect) {
 	}
 	names := a.configNames()
 	r.w -= 42 * u.s
-	u.dropdown(c, "c"+itoa(IDC_CFGSEL), r, names, k.S, k.E != 0, u.blurTip("Your three Blur configs."), func(i int) { u.eng.Set(IDC_CFGSEL, itoa(i)) })
+	u.dropdown(c, "c"+itoa(IDC_CFGSEL), r, names, k.S, k.E != 0, "Your three Blur configs.", func(i int) { u.eng.Set(IDC_CFGSEL, itoa(i)) })
 	n := clampI(k.S, 0, 2)
 	star := "☆"
 	if u.set.Favorites[n] {
 		star = "★"
 	}
-	if u.btn(c, "cfg:favorite", rect{r.x + r.w + 8*u.s, r.y, 34 * u.s, r.h}, star, stGlass, k.E != 0, u.blurTip("Star this config, or take its star away.")) {
+	if u.btn(c, "cfg:favorite", rect{r.x + r.w + 8*u.s, r.y, 34 * u.s, r.h}, star, stGlass, k.E != 0, "Star this config, or take its star away.") {
 		u.set.Favorites[n] = !u.set.Favorites[n]
 		u.save()
 		u.changed = true

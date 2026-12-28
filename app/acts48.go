@@ -24,7 +24,7 @@ func (a *appUI) clipActs(c *mCanvas, q QState) (rows []actRow, h float64) {
 	sel := len(q.Sel) > 0
 	bt := a.ctl(IDC_BLEND)
 	run := bt.T == "Cancel" // a blur running: Cancel (thrown away) | Keep progress (finished as far as it got)
-	blend := bt.E != 0 || a.noBlur(IDC_BLEND)
+	blend := bt.E != 0
 	sty := stPrimary
 	if run {
 		sty = stGlass

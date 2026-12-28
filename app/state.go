@@ -107,7 +107,7 @@ type Misc struct {
 	Page     int    `json:"page"`
 	Status   string `json:"status"`
 	Live     int    `json:"live"`
-	NoBlur   int    `json:"noblur"` // the GPU is AMD or Intel only: blurring is greyed out
+	NoBlur   int    `json:"noblur"` // the GPU is AMD or Intel only: blurring there gets a warning (gpuwarn.go)
 	GCap     int    `json:"gcap"`   // 1.48 Game Capture now: 0 the screen, 1 the game's window, 2 its hook, 3 the hook loading
 }
 type Wave struct {
@@ -218,9 +218,8 @@ func (st *EngineState) apply(line []byte) {
 			if json.Unmarshal(v, &l) == nil {
 				if l.Gen != st.libGen {
 					st.viewport = ""
-					st.thumbBytes = 0
 					st.viewIDs = nil
-					st.thumbs = map[int]*Thumb{}
+					st.keepThumbs(st.lib.Items, l.Items)
 					st.libGen = l.Gen
 				}
 				st.lib = l

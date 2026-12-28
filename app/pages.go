@@ -63,10 +63,12 @@ type appUI struct {
 	// the smooth progress bar
 	sbItem int
 	lbar   liveBarCtl
+	pv     switchPreview
 
 	lastLiveMs    int
 	libSel        map[int]bool
 	libMq, clipMq marquee
+	libMv         libMoves
 	clipGlow      listGlow // the highlight on the queue's row under the pointer
 	askLive       bool
 	drag          trackDrag
@@ -116,41 +118,9 @@ func stem(p string) string {
 // ---- mirrors of the engine's controls
 func (a *appUI) ctl(id int) Ctl {
 	c, _ := a.u.eng.st.Ctl(id)
-	if a.noBlur(id) {
-		c.E = 0
-	}
 	return c
 }
 
-const noBlurTip = "This feature is not supported with your GPU."
-
-// noBlur: a control that only blurs, on a PC whose GPU can't
-func (a *appUI) noBlur(id int) bool {
-	switch id {
-	case IDE_BLUR, IDE_QUEUE, IDE_PREVIEW, IDC_CFGSEL, IDC_AUTOCFG, IDC_AUTO, IDC_SBQUAL, IDC_CHAIN, IDC_CHAINLIST, IDC_TURBO, IDC_WATCH, IDC_WATCHDIR, IDC_WATCHBR:
-		return a.u.blurOff()
-	case IDC_BLEND: // (while something runs it's the Cancel button, for a plain export too)
-		c, _ := a.u.eng.st.Ctl(id)
-		return c.T != "Cancel" && a.u.blurOff()
-	}
-	return false
-}
-func (u *UI) blurOff() bool { return u.eng.st.Misc().NoBlur == 1 }
-
-func (u *UI) blurTip(tip string) string {
-	if u.blurOff() {
-		return noBlurTip
-	}
-	return tip
-}
-
-// tipOf: what hovering a control says
-func (a *appUI) tipOf(id int) string {
-	if a.noBlur(id) {
-		return noBlurTip
-	}
-	return a.u.eng.st.Tip(id)
-}
 func (a *appUI) cBtn(c *mCanvas, id int, r rect, style int, label string) {
 	k := a.ctl(id)
 	if label == "" {
@@ -160,15 +130,22 @@ func (a *appUI) cBtn(c *mCanvas, id int, r rect, style int, label string) {
 		a.cToggle(c, id, r, label)
 		return
 	}
-	if a.u.btn(c, "c"+itoa(id), r, label, style, k.E != 0, a.tipOf(id)) {
-		if (id == IDE_BLUR || id == IDE_TRIMONLY || id == IDC_BLEND && k.T != "Cancel") && a.u.set.InlineLive == "" {
-			a.askLive = true
-			a.u.changed = true
+	if a.u.btn(c, "c"+itoa(id), r, label, style, k.E != 0, a.u.eng.st.Tip(id)) {
+		press := func() {
+			if (id == IDE_BLUR || id == IDE_TRIMONLY || id == IDC_BLEND && k.T != "Cancel") && a.u.set.InlineLive == "" {
+				a.askLive = true
+				a.u.changed = true
+			}
+			if id == IDL_ADD {
+				a.addAt = a.u.t
+			}
+			a.u.eng.Click(id)
 		}
-		if id == IDL_ADD {
-			a.addAt = a.u.t
+		if a.blurs(id, k) {
+			a.blurAsk(press)
+		} else {
+			press()
 		}
-		a.u.eng.Click(id)
 	}
 }
 func (a *appUI) cToggle(c *mCanvas, id int, r rect, label string) {
@@ -176,8 +153,12 @@ func (a *appUI) cToggle(c *mCanvas, id int, r rect, label string) {
 	if label == "" {
 		label = amp(k.T)
 	}
-	if a.u.toggle(c, "c"+itoa(id), r, label, k.K == 1, k.E != 0, a.tipOf(id)) {
-		a.u.eng.SetCheck(id, k.K != 1)
+	if a.u.toggle(c, "c"+itoa(id), r, label, k.K == 1, k.E != 0, a.u.eng.st.Tip(id)) {
+		if a.blurs(id, k) {
+			a.blurAsk(func() { a.u.eng.SetCheck(id, k.K != 1) })
+		} else {
+			a.u.eng.SetCheck(id, k.K != 1)
+		}
 	}
 }
 func (a *appUI) cCombo(c *mCanvas, id int, r rect) {
@@ -196,7 +177,7 @@ func (a *appUI) cCombo(c *mCanvas, id int, r rect) {
 		}
 	}
 	n := len(k.O)
-	a.u.dropdown(c, "c"+itoa(id), r, opts, sel, k.E != 0 && len(opts) > 0, a.tipOf(id), func(i int) {
+	a.u.dropdown(c, "c"+itoa(id), r, opts, sel, k.E != 0 && len(opts) > 0, a.u.eng.st.Tip(id), func(i int) {
 		if i >= n {
 			a.u.eng.Set(id, "="+opts[i])
 		} else {
@@ -298,6 +279,7 @@ func (a *appUI) draw(c *mCanvas) {
 
 func (a *appUI) goPage(p int) {
 	u := a.u
+	a.endPreview() // (the tray's menu can come in between)
 	if p == u.page {
 		return
 	}
@@ -311,7 +293,7 @@ func (a *appUI) goPage(p int) {
 		u.wipe = nil
 		u.full = true
 	}
-	u.startPageFx() // every switch gets its entrance, however fast: a new one simply starts over the last
+	u.startSwitch(*u.sw(), a.pageDir(p)) // every switch is animated, however fast: a new one carries on from what the last one shows
 	a.lastSwitch = u.t
 	a.unloadPage488(p)
 	if a.watch.path != "" {
@@ -327,6 +309,7 @@ func (a *appUI) goPage(p int) {
 	} else {
 		u.eng.Send("page", "0")
 		u.eng.st.dropThumbs()
+		a.libMv.forget()
 	}
 	u.changed = true
 }
@@ -690,7 +673,7 @@ func (a *appUI) editor(c *mCanvas, r rect, ed EdState, q QState) {
 	} else if it, run := a.running(); run && it.Blur == 0 && u.set.InlineLive == "yes" {
 		a.view(c, "v0", rect{vr.x, vr.y, vr.w, vr.h - 34*s}, 0, "Exporting "+itoa(int(it.Prog*100))+"%", ed.H0, false)
 		a.scanBar(c, rect{vr.x, vr.y + vr.h - 26*s, vr.w, 22 * s}, it.ID, it.Prog, true)
-	} else if (a.preview || u.set.ShowPreview && ed.A == 1) && !u.blurOff() && !a.cfgPreview() { // (the config window's preview has the blurred picture then)
+	} else if (a.preview || u.set.ShowPreview && ed.A == 1) && !a.cfgPreview() { // (the config window's preview has the blurred picture then)
 		// side by side when wide, stacked when tall
 		if vr.w/vr.h > 1.9 {
 			w := (vr.w - 12*s) / 2
@@ -1272,7 +1255,7 @@ func (a *appUI) transport(c *mCanvas, r rect, ed EdState) {
 	if a.preview {
 		st = stOn
 	}
-	if u.btn(c, "tpv", at(wPrev), lbl, st, pv.E != 0 || a.preview, a.tipOf(IDE_PREVIEW)) {
+	if u.btn(c, "tpv", at(wPrev), lbl, st, pv.E != 0 || a.preview, a.u.eng.st.Tip(IDE_PREVIEW)) {
 		a.clipDo("preview", 0, ed)
 	}
 }
@@ -1326,15 +1309,13 @@ func (a *appUI) clipDo(what string, n float64, ed EdState) {
 			u.eng.Send("seek", fmtF(n, 4))
 		}
 	case "preview":
-		if u.blurOff() {
-			u.say(noBlurTip)
-			return
-		}
-		if solo {
-			a.clipsSync()
-		}
-		a.preview = true // the second view opens only when asked for
-		u.eng.Send("preview")
+		a.blurAsk(func() {
+			if solo {
+				a.clipsSync()
+			}
+			a.preview = true // the second view opens only when asked for
+			u.eng.Send("preview")
+		})
 	}
 }
 
@@ -1429,7 +1410,7 @@ func (a *appUI) inspector(c *mCanvas, r rect, ed EdState, q QState) {
 		y += a.section(c, "blur", x, y, w, "Blur")
 		a.configs(c, rect{x, y, w, 34 * s})
 		y += 42 * s
-		if u.btn(c, "editcfg", rect{x, y, w, 32 * s}, "Edit config", stGlass, !u.blurOff(), u.blurTip("Every setting of the selected Blur config, saved as you change it (with a blur preview when a clip is open)")) {
+		if u.btn(c, "editcfg", rect{x, y, w, 32 * s}, "Edit config", stGlass, true, "Every setting of the selected Blur config, saved as you change it (with a blur preview when a clip is open)") {
 			a.openConfig()
 		}
 		y += 42 * s
@@ -1550,7 +1531,7 @@ func (a *appUI) inspector(c *mCanvas, r rect, ed EdState, q QState) {
 func (a *appUI) moreExport(c *mCanvas, x, y, w float64) float64 {
 	u, s := a.u, a.u.s
 	ids := []int{IDC_AV1, IDC_NOWDATE, IDC_DELORIG}
-	on := int(b2f(u.set.SequenceQueue && !u.blurOff())) + int(b2f(a.chainOn()))
+	on := int(b2f(u.set.SequenceQueue)) + int(b2f(a.chainOn()))
 	for _, id := range ids {
 		on += int(b2f(a.ctl(id).K == 1))
 	}
@@ -1603,7 +1584,7 @@ func (a *appUI) moreExport(c *mCanvas, x, y, w float64) float64 {
 		a.cToggle(c, id, rect{x, ry, w, 30 * s}, "")
 		ry += 34 * s
 	}
-	if u.toggle(c, "export:sequence", rect{x, ry, w, 30 * s}, "Sequence queue", u.set.SequenceQueue, !u.blurOff(), u.blurTip("Join completed Blend queue exports in order beside the first export. Keep each individual file.")) {
+	if u.toggle(c, "export:sequence", rect{x, ry, w, 30 * s}, "Sequence queue", u.set.SequenceQueue, true, "Join completed Blend queue exports in order beside the first export. Keep each individual file.") {
 		u.set.SequenceQueue = !u.set.SequenceQueue
 		u.eng.Send("sequencequeue", itoa(int(b2f(u.set.SequenceQueue))))
 		u.save()
@@ -2100,6 +2081,10 @@ func (a *appUI) library(c *mCanvas, r rect) {
 			sel[it.X] = true
 		}
 	}
+	mv := &a.libMv
+	if u.rec && !u.warming {
+		mv.update(u, lib, cols, ch+14*s)
+	}
 	u.capturePanel(c, inner)
 	u.scrollArea(c, "lib", inner, func(c *mCanvas, oy float64) float64 {
 		card := func(i int) (int, rect) {
@@ -2120,26 +2105,51 @@ func (a *appUI) library(c *mCanvas, r rect) {
 			}
 			return 0
 		}
-		first := max(0, int(math.Floor((-oy-ch)/(ch+14*s)))*cols)
+		seen := func(row int) bool {
+			y := inner.y + edge + oy + float64(row)*(ch+14*s)
+			return y+ch >= inner.y-ch && y <= inner.y+inner.h+ch
+		}
+		first := max(0, int(math.Floor((-oy-ch)/(ch+14*s)))*cols-mv.spread())
 		last := min(len(lib.Items), first+256)
-		var wanted []int
+		var wanted []LibItem
+		if u.rec && !u.warming {
+			mv.faces = make(map[string]libFace, 40)
+		}
+		cell := func(row int, col float64) rect {
+			return rect{inner.x + edge + col*(cw+14*s), inner.y + edge + oy + float64(row)*(ch+14*s), cw, ch}
+		}
+		for i := range mv.ghosts { // (under the ones that move in over them)
+			g := &mv.ghosts[i]
+			mv.each(g.at, cols, func(row int, col, al float64) {
+				r := cell(row, col)
+				u.mark("libghost:"+g.face.it.P+itoa(row), rect{r.x - 6*s, r.y - 6*s, r.w + 12*s, r.h + 12*s}, newH().f(g.left, col).h)
+				if !c.NoDraw {
+					e := smooth5(g.left)
+					if p, pad := a.facePiece(g.face, r); p != nil {
+						mv.zoomCard(c, p, r.x-pad, int(math.Floor(r.y-pad)), .84+.16*e, al*e)
+					}
+				}
+			})
+		}
 		for i := first; i < last; i++ {
 			it := lib.Items[i]
 			_, rr := card(i)
-			if rr.y+rr.h < inner.y-ch || rr.y > inner.y+inner.h+ch {
+			sl := mv.slots[it.P]
+			if sl == nil && !seen(i/cols) || sl != nil && !seen(i/cols) && !seen(int(sl.p)/cols) {
 				continue
 			}
-			wanted = append(wanted, it.X)
+			wanted = append(wanted, it)
 			tint := ""
 			if !u.set.PlainCards {
 				tint, _ = u.gameColor488(games[i].color)
 			}
-			a.libCard(c, rr, it, sel[it.X], lib, games[i], tint)
+			a.libCard(c, rr, it, sel[it.X], lib, games[i], tint, sl, cols, cell)
 		}
+		mv.drawCards(c)
 		if u.rec && !u.warming {
 			u.requestThumbs(wanted, lib.Gen)
 		}
-		return float64((len(lib.Items)+cols-1)/cols)*(ch+14*s) + edge
+		return float64((len(lib.Items)+cols-1)/cols)*(ch+14*s) + edge + math.Max(0, mv.h)
 	})
 	a.libMq.draw(u, c, "lib", inner)
 	// actions
@@ -2181,21 +2191,42 @@ func (a *appUI) library(c *mCanvas, r rect) {
 	}
 }
 
-func (a *appUI) libCard(c *mCanvas, r rect, it LibItem, sel bool, lib LibState, game clipGame488, tint string) {
+func (a *appUI) libCard(c *mCanvas, r rect, it LibItem, sel bool, lib LibState, game clipGame488, tint string, sl *libSlot, cols int, cell func(row int, col float64) rect) {
 	u := a.u
 	s := u.s
 	id := "lib:" + itoa(it.X)
 	u.piece(c, r)
-	hv := u.ease(id+"#h", b2f(u.hovered(id)), 18)
-	sk := u.ease(id+"#s", b2f(sel), 16)
-	th := u.eng.st.Thumb(it.X)
-	name := stem(it.P)
-	sub := ""
-	if it.D > 0 {
-		sub = fmtTime(it.D) + "  ·  "
+	hv := u.ease("lib:"+it.P+"#h", b2f(u.hovered(id) && sl == nil), 18) // (its number changes when another clip goes)
+	sk := u.ease("lib:"+it.P+"#s", b2f(sel), 16)
+	face := libFace{it, u.eng.st.Thumb(it.X), tint, sk}
+	if u.rec && !u.warming {
+		a.libMv.faces[it.P] = face
 	}
-	sub += fmtSize(it.Z) + "  ·  " + time.Unix(it.M, 0).Format("Jan 2, 15:04")
-	u.mark(id, rect{r.x - 5*s, r.y - 5*s, r.w + 10*s, r.h + 10*s}, newH().s(name, sub, tint).f(hv, sk, b2f(th != nil), r.w).h)
+	if sl == nil {
+		u.mark(id, rect{r.x - 5*s, r.y - 5*s, r.w + 10*s, r.h + 10*s}, newH().s(it.P, tint).f(hv, sk, b2f(face.th != nil), r.w, it.D, float64(it.Z), float64(it.M)).h)
+	} else {
+		in := smooth5(sl.in)
+		stride := cell(0, 1).x - cell(0, 0).x
+		blur := math.Min(40*s, math.Abs(sl.v)*stride/120) // (a short shutter: the eye follows them)
+		a.libMv.each(sl.p, cols, func(row int, col, al float64) {
+			q := cell(row, col)
+			m := 6*s + blur/2
+			u.mark(id+"@"+itoa(row), rect{q.x - m, q.y - 6*s, q.w + 2*m, q.h + 12*s}, newH().s(it.P, tint).f(sl.p, sl.v, sl.in, sk, b2f(face.th != nil), r.w, it.D).h)
+			if c.NoDraw {
+				return
+			}
+			p, pad := a.facePiece(face, rect{r.x, q.y, r.w, r.h})
+			if p == nil {
+				return
+			}
+			fx := r.x - math.Floor(r.x)
+			if x, y := q.x-pad-fx, int(math.Floor(q.y-pad)); sl.in < 1 {
+				a.libMv.zoomCard(c, p, x, y, .84+.16*in, al*in)
+			} else {
+				a.libMv.draws = append(a.libMv.draws, libDraw{p, x, y, blur, al})
+			}
+		})
+	}
 	u.addHit(id, r, true, "") // (no path popping up over the clips)
 	if u.clicked == id {
 		ids := []string{itoa(it.X)}
@@ -2223,9 +2254,20 @@ func (a *appUI) libCard(c *mCanvas, r rect, it LibItem, sel bool, lib LibState, 
 		a.libContext(u.mx, u.my, it.P, game)
 		u.changed = true
 	}
-	if c.NoDraw {
-		return
+	if sl == nil && !c.NoDraw {
+		u.libFace(c, r, face, hv)
 	}
+}
+
+func (u *UI) libFace(c *mCanvas, r rect, f libFace, hv float64) {
+	s := u.s
+	it, th, tint, sk := f.it, f.th, f.tint, f.sel
+	name := stem(it.P)
+	sub := ""
+	if it.D > 0 {
+		sub = fmtTime(it.D) + "  ·  "
+	}
+	sub += fmtSize(it.Z) + "  ·  " + time.Unix(it.M, 0).Format("Jan 2, 15:04")
 	if tint != "" { // its game's colour, faintly
 		w, h := r.w+8*s, r.h+8*s
 		u.layer(c, "tint|"+tint, r.x-4*s, r.y-4*s, w, h, 2, func(c *mCanvas, x, y float64) {
@@ -2392,7 +2434,8 @@ func (a *appUI) themesPage(c *mCanvas, r rect) {
 		if ct := u.custom(u.set.Theme); ct != nil {
 			y += a.customEditor(c, rect{r.x, y, r.w, 0}, ct)
 		}
-		y += a.glassSettings(c, rect{r.x, y, r.w, 0})
+		y += a.glassSettings(c, rect{r.x, y, r.w, 0}) + 6*s
+		y += a.switchSettings(c, rect{r.x, y, r.w, 0})
 		return y - (r.y + oy) + 20*s
 	})
 }
@@ -2513,7 +2556,6 @@ func (a *appUI) glassSettings(c *mCanvas, r rect) float64 {
 		}
 		toggles := []tg{
 			{"specular", "Specular rim light", "Bright rim light and gloss on every glass surface.", &g.Specular},
-			{"zoom", "Page intros", "A page's cards rise into place as it opens.", &g.Zoom},
 			{"inlineBar", "Progress bar inside the live view", "The live view's progress bar sits in the picture instead of under it.", &g.InlineBar},
 			{"accentAuto", "Accent from the theme or wallpaper", "With a wallpaper: its dominant colour. Off: the custom accent below.", &g.AccentAuto},
 		}
@@ -2879,10 +2921,8 @@ func (a *appUI) key(e event) {
 		case 'P':
 			a.clipDo("preview", 0, ed)
 		case 'A':
-			if !ctrl && u.blurOff() {
-				u.say(noBlurTip)
-			} else if !ctrl {
-				u.eng.Send("queue")
+			if !ctrl {
+				a.blurAsk(func() { u.eng.Send("queue") })
 			}
 		case 0x2E:
 			u.eng.Click(IDC_QREMOVE)

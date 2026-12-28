@@ -796,7 +796,7 @@ func reflTest(u *UI, w, h int) {
 	}
 	// hover and click around: tabs, apply
 	if os.Getenv("NOZOOM") != "" {
-		u.set.Glass.Zoom = false
+		u.sw().Kind = "none"
 	}
 	sc := u.s
 	pts := [][2]float64{{float64(w) - 100*sc, float64(h) - 40*sc}, {700 * sc, 30 * sc}, {620 * sc, 30 * sc}, {780 * sc, 30 * sc}, {float64(w) - 100*sc, float64(h) - 40*sc}}

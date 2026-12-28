@@ -147,6 +147,7 @@ static inline bool makeDevice(IDXGIAdapter* ad, ID3D11Device** dev, ID3D11Device
 
 }  // namespace gmf
 #include "d3dva_hevc.h"                                               // HEVC on the GPU's own decoder (no Store extension needed)
+#include "ffav1.h"
 namespace gmf {
 
 // ---------------------------------------------------------------- async MFT events (hardware encoders are asynchronous)
@@ -424,6 +425,7 @@ private:
 struct MfVideoDecoder {
     std::wstring err; bool hw = false;                                // hw: DXVA hardware decoding is on
     int W = 0, H = 0;                                                 // the picture (display) size
+    std::unique_ptr<FfAv1> ff;                                        // AV1
     std::unique_ptr<DxvaHevc> dx;                                     // Windows has no HEVC decoder: the GPU's own, driven directly
     ~MfVideoDecoder() { close(); }
     bool useDx(int w, int h, const std::wstring& why) {               // the fallback for HEVC
@@ -432,12 +434,14 @@ struct MfVideoDecoder {
         err = why + L" " + dx->err; dx.reset(); return false;
     }
     void close() {
-        dx.reset();
+        dx.reset(); ff.reset();
         if (t) { t->Release(); t = nullptr; } if (mgr) { mgr->Release(); mgr = nullptr; }
         if (stage) { stage->Release(); stage = nullptr; } if (ctx) { ctx->Release(); ctx = nullptr; } if (dev) { dev->Release(); dev = nullptr; }
     }
-    // hevc: else H.264. tryHw: DXVA when it works (software decoding otherwise)
-    bool init(bool hevc, int w, int h, double fps, bool tryHw = true) {
+    // codec: 0 H.264, 1 HEVC, 2 AV1 (VidCodec in blend.h). tryHw: DXVA when it works (software decoding otherwise)
+    bool init(int codec, int w, int h, double fps, bool tryHw = true) {
+        if (codec == 2) { close(); hw = false; W = w; H = h; ff.reset(new FfAv1()); if (ff->init(w, h)) return true; err = ff->err; ff.reset(); return false; }
+        const bool hevc = codec == 1;
         comInit();
         Lib& L = Lib::get(); if (!L.ok) { if (hevc) return useDx(w, h, noMfText()); err = noMfText(); return false; }
         W = w; H = h;
@@ -481,6 +485,7 @@ struct MfVideoDecoder {
     // that comes out (display order). false: a decoder error (err)
     using FrameFn = std::function<bool(const uint8_t*, const uint8_t*, int, int64_t)>;
     bool push(const uint8_t* au, size_t n, int64_t tms, bool key, const FrameFn& onFrame) {
+        if (ff) { ff->stopped = stopped; bool ok = ff->push(au, n, tms, onFrame); stopped = ff->stopped; if (!ok) err = ff->err; return ok; }
         if (dx) { dx->stopped = stopped; bool ok = dx->push(au, n, tms, key, onFrame); stopped = dx->stopped; if (!ok) err = dx->err; return ok; }
         Lib& L = Lib::get();
         IMFSample* s = nullptr; IMFMediaBuffer* b = nullptr; BYTE* d = nullptr;
@@ -494,13 +499,14 @@ struct MfVideoDecoder {
         return pull(onFrame);
     }
     bool drain(const FrameFn& onFrame) {                              // the pictures still held back (end of a run of frames)
+        if (ff) { ff->stopped = stopped; bool ok = ff->drain(onFrame); stopped = ff->stopped; if (!ok) err = ff->err; return ok; }
         if (dx) { dx->stopped = stopped; bool ok = dx->drain(onFrame); stopped = dx->stopped; return ok; }
         t->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0); t->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
         bool ok = pull(onFrame);
         t->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);      // ready for more
         return ok;
     }
-    void discard() { if (dx) { dx->discard(); return; } if (t) { t->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0); t->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0); } }   // jump: drop what's queued
+    void discard() { if (ff) { ff->discard(); return; } if (dx) { dx->discard(); return; } if (t) { t->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0); t->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0); } }   // jump: drop what's queued
     bool stopped = false;                                             // onFrame returned false: no more frames wanted
 
 private:

@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 // Show screen: the engine's finished pictures (made on the GPU at the view's size, read back a frame late, so the capture never
@@ -366,4 +367,27 @@ func init() {
 func trimWorkingSet488() {
 	cur, _ := syscall.GetCurrentProcess()
 	pSetWorkingSet488.Call(uintptr(cur), ^uintptr(0), ^uintptr(0))
+}
+
+// fillSurfaces: a picture of the window as it's shown, with what the GPU shows on surfaces of its own (the screen view, a playing
+// video): the window's own pixels under those are old or empty
+func (a *appUI) fillSurfaces(px []uint32, W, H int) {
+	c := newCanvas(W, H, unsafe.Slice((*byte)(unsafe.Pointer(&px[0])), 4*len(px)))
+	if g := &a.scr; g.visible {
+		if f := a.u.eng.ringFrame488(a.u.eng.ringNewest488()); f != nil && f.W > 1 && f.H > 1 {
+			blitScaledFast(c, &glassPiece{w: f.W, h: f.H, px: f.Pix}, g.area.x, g.area.y, g.area.w, g.area.h, 1)
+		}
+	}
+	v := &a.watch
+	if v.display.visible && v.run != nil && v.view.w >= 2 && v.view.h >= 2 {
+		v.run.mu.Lock()
+		f := v.run.frame
+		v.run.mu.Unlock()
+		dw, dh := int(math.Round(v.view.w)), int(math.Round(v.view.h))
+		if f.W > 0 && len(f.Pix) == f.W*f.H*3/2 {
+			if rgb := partNV12(f.Pix, f.W, f.H, v.display.part, dw, dh); rgb != nil {
+				blitBGRA(c, rgb, dw, dh, int(math.Round(v.view.x)), int(math.Round(v.view.y)), nil)
+			}
+		}
+	}
 }

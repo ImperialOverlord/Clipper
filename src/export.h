@@ -477,7 +477,7 @@ struct Transcoder {
     bool quality = false;       // no size limit: every frame kept at the clip's own fps, about the clip's own bitrate
     int64_t curT = 0, prevT = INT64_MIN, firstTick = 0; FramePick pick;
     // state
-    MkvReader rd; const MkvTrackInfo* vt = nullptr; bool isAvc = false, isAv1 = false; int W = 0, H = 0, ow = 0, oh = 0; double srcFps = 0;
+    MkvReader rd; const MkvTrackInfo* vt = nullptr; int W = 0, H = 0, ow = 0, oh = 0; double srcFps = 0;
     CudaFunctions* cu = nullptr; CuvidFunctions* cv = nullptr; CUcontext ctx = nullptr; CUvideoparser parser = nullptr; CUvideodecoder dec = nullptr; int surfH = 0;
     HMODULE nvdll = nullptr; NV_ENCODE_API_FUNCTION_LIST nv{}; void* enc = nullptr; CUdeviceptr inBuf = 0; size_t inPitch = 0; NV_ENC_REGISTERED_PTR reg = nullptr; NV_ENC_OUTPUT_PTR bsb = nullptr;
     int64_t tA = 0, tB = INT64_MAX, t0 = 0; double outFps = 60; int64_t nOut = 0; bool failed = false; std::vector<uint8_t> tmp;
@@ -610,8 +610,8 @@ struct Transcoder {
         std::vector<const MkvBlockRef*> vids; for (auto& b : rd.blocks) if (b.track == vt->num) vids.push_back(&b);
         size_t s0 = 0; for (size_t i = 0; i < vids.size(); i++) { if (vids[i]->key && vids[i]->t <= tA) s0 = i; if (vids[i]->t > tA && vids[i]->key) break; }
         size_t s1 = s0; while (s1 < vids.size() && vids[s1]->t <= tB + 1000) s1++;
-        std::vector<uint8_t> ps; int lenSize = 4; blendParamSets(*vt, isAvc, ps, lenSize);
-        gmf::MfVideoDecoder dec2; if (!dec2.init(!isAvc, W, H, srcFps)) { err = dec2.err; return false; }
+        std::vector<uint8_t> ps; int lenSize = 4; blendParamSets(*vt, ps, lenSize);
+        gmf::MfVideoDecoder dec2; if (!dec2.init(vidCodec(*vt), W, H, srcFps)) { err = dec2.err; return false; }
         std::vector<uint8_t> small((size_t)ow * oh * 3 / 2); std::vector<gmf::EncPkt> pk; int64_t lastIdx = -1;
         nOut = 0; failed = false;
         auto put = [&]() -> bool {                                        // finished H.264 frames -> MP4
@@ -725,8 +725,8 @@ struct Transcoder {
         if (!mp4.open(tmpData)) { err = L"Couldn't create a temporary file next to the output."; return false; }
         std::vector<const MkvBlockRef*> vids; for (auto& b : rd.blocks) if (b.track == vt->num) vids.push_back(&b);
         size_t s0 = 0; for (size_t i = 0; i < vids.size(); i++) { if (vids[i]->key && vids[i]->t <= tA) s0 = i; if (vids[i]->t > tA && vids[i]->key) break; }
-        std::vector<uint8_t> ps; int lenSize = 4; if (!isAv1) blendParamSets(*vt, isAvc, ps, lenSize);
-        CUVIDPARSERPARAMS pp{}; pp.CodecType = isAv1 ? cudaVideoCodec_AV1 : isAvc ? cudaVideoCodec_H264 : cudaVideoCodec_HEVC; pp.ulMaxNumDecodeSurfaces = 1; pp.ulMaxDisplayDelay = 2;
+        std::vector<uint8_t> ps; int lenSize = 4; blendParamSets(*vt, ps, lenSize);
+        CUVIDPARSERPARAMS pp{}; pp.CodecType = cuvidCodec(*vt); pp.ulMaxNumDecodeSurfaces = 1; pp.ulMaxDisplayDelay = 2;
         pp.pUserData = this; pp.pfnSequenceCallback = onSeq; pp.pfnDecodePicture = onDecode; pp.pfnDisplayPicture = onDisplay;
         if (cv->cuvidCreateVideoParser(&parser, &pp) != CUDA_SUCCESS) { err = L"NVDEC parser failed."; return false; }
         std::vector<uint8_t> pk, ab; nOut = 0; failed = false;
@@ -734,10 +734,7 @@ struct Transcoder {
             if (cancel && *cancel) { err = L"cancelled"; return false; }
             if (vids[i]->t > tB + 1000) break;
             if (!rd.read(*vids[i], pk)) { err = L"Read error."; return false; }
-            ab.clear(); if (i == s0) ab = ps;
-            if (isAv1) { if (i == s0 && vt->priv.size() > 4) ab.assign(vt->priv.begin() + 4, vt->priv.end()); ab.insert(ab.end(), pk.begin(), pk.end()); }   // AV1: the OBUs as they are (sequence header first)
-            else for (size_t q = 0; q + lenSize <= pk.size();) { size_t l = 0; for (int bb = 0; bb < lenSize; bb++) l = (l << 8) | pk[q + bb]; q += lenSize; if (q + l > pk.size()) break;
-                ab.insert(ab.end(), {0, 0, 0, 1}); ab.insert(ab.end(), pk.begin() + q, pk.begin() + q + l); q += l; }
+            lenToAnnexB(pk, lenSize, i == s0 ? &ps : nullptr, ab);
             CUVIDSOURCEDATAPACKET sp2{}; sp2.flags = CUVID_PKT_TIMESTAMP; sp2.payload = ab.data(); sp2.payload_size = (unsigned long)ab.size(); sp2.timestamp = (CUvideotimestamp)vids[i]->t * 10000;
             if (cv->cuvidParseVideoData(parser, &sp2) != CUDA_SUCCESS || failed) { if (err.empty()) err = L"Decode error."; return false; }
             if (progress && (i & 31) == 0) progress(std::min(1.0, (double)(vids[i]->t - tA) / std::max<double>(1.0, (double)(std::min<int64_t>(tB, vids.back()->t) - tA))));
@@ -806,10 +803,9 @@ struct Transcoder {
     // in -> out (.mp4) under maxMB (0: no size limit - quality-capped bitrate)
     bool run(const std::wstring& in, const std::wstring& out) {
         if (!rd.open(in.c_str())) { err = L"Couldn't read the clip."; return false; }
-        for (auto& t : rd.tracks) if (t.type == 1 && (t.codec == "V_MPEGH/ISO/HEVC" || t.codec == "V_MPEG4/ISO/AVC" || t.codec == "V_AV1")) { vt = &t; break; }
+        for (auto& t : rd.tracks) if (t.type == 1 && vidCodec(t) >= 0) { vt = &t; break; }
         if (!vt) { err = L"Only H.264 / HEVC / AV1 video can be exported."; return false; }
-        isAvc = vt->codec == "V_MPEG4/ISO/AVC"; isAv1 = vt->codec == "V_AV1";
-        if (isAv1 && !cudaUsable()) { err = L"Re-encoding AV1 needs an NVIDIA GPU here."; return false; } W = (int)vt->w; H = (int)vt->h;
+        if (!vidSetup(*vt)) { err = L"Missing video codec setup in this file."; return false; } W = (int)vt->w; H = (int)vt->h;
         int64_t tEnd = INT64_MIN; t0 = INT64_MAX; size_t nv2 = 0;
         for (auto& b : rd.blocks) if (b.track == vt->num) { t0 = std::min(t0, b.t); tEnd = std::max(tEnd, b.t); nv2++; }
         if (nv2 < 2) { err = L"Clip has no frames."; return false; }
@@ -850,13 +846,13 @@ struct Transcoder {
         }
         if (!quality) vBits = std::min(vBits, (double)ow * oh * outFps * 0.25);   // more than ~0.25 bit per pixel looks no better
         vBits = std::max(vBits, 150000.0);
-        if (!cudaUsable()) { if (!runOnceMf(out, vBits, aKbps, mixRate, aacCopy)) return false; }   // AMD / Intel
+        if (!nvReads(*vt)) { if (!runOnceMf(out, vBits, aKbps, mixRate, aacCopy)) return false; }   // AMD / Intel
         else {
         if (cuda_load_functions(&cu, nullptr) < 0 || cuvid_load_functions(&cv, nullptr) < 0) { err = L"NVIDIA driver components not found."; return false; }
         CUdevice dev = 0;
         if (cu->cuInit(0) != CUDA_SUCCESS || cu->cuDeviceGet(&dev, 0) != CUDA_SUCCESS || cu->cuCtxCreate(&ctx, 0x04, dev) != CUDA_SUCCESS) { err = L"No CUDA device."; return false; }
         if (!runOnce(in, out, vBits, aKbps, mixRate, aacCopy)) {
-            if (err == L"cancelled" || codec == 2 || isAv1 || (ow <= W && oh <= H)) return false;
+            if (err == L"cancelled" || codec == 2 || (ow <= W && oh <= H)) return false;
             // the GPU decoder wouldn't scale up: Windows' decoder + CPU scaling instead
             std::wstring e1 = err; err.clear(); resetEncoder(); prevT = INT64_MIN; frameTimes.clear(); pick.at = 0;
             if (!runOnceMf(out, vBits, aKbps, mixRate, aacCopy)) { err = e1 + L" / " + err; return false; }
@@ -956,11 +952,11 @@ struct FrameGrabber {
     // also returns the clip's length (s) and frame rate
     bool grab(const std::wstring& path, double at, int maxW, SmallFrame& out, double& dur, double& fps) {
         if (!cudaUsable()) return grabMf(path, at, maxW, out, dur, fps);
-        if (!init()) return false;
         MkvReader rd; if (!rd.open(path.c_str())) return false;
-        const MkvTrackInfo* vt = nullptr; for (auto& t : rd.tracks) if (t.type == 1 && (t.codec == "V_MPEGH/ISO/HEVC" || t.codec == "V_MPEG4/ISO/AVC")) { vt = &t; break; }
-        if (!vt) return false;
-        bool isAvc = vt->codec == "V_MPEG4/ISO/AVC";
+        const MkvTrackInfo* vt = nullptr; for (auto& t : rd.tracks) if (t.type == 1 && vidCodec(t) >= 0) { vt = &t; break; }
+        if (!vt || !vidSetup(*vt)) return false;
+        if (!nvReads(*vt)) return grabMf(path, at, maxW, out, dur, fps);
+        if (!init()) return false;
         std::vector<const MkvBlockRef*> vids; int64_t t0 = INT64_MAX, t1 = INT64_MIN;
         for (auto& b : rd.blocks) if (b.track == vt->num) { vids.push_back(&b); t0 = std::min(t0, b.t); t1 = std::max(t1, b.t); }
         if (vids.empty()) return false;
@@ -970,14 +966,12 @@ struct FrameGrabber {
         for (size_t i = 0; i < vids.size(); i++) if (vids[i]->key && std::llabs(vids[i]->t - want) < bd) { bd = std::llabs(vids[i]->t - want); k = i; }
         cu->cuCtxPushCurrent(ctx);
         One o; o.g = this; o.tw = std::max(16, std::min((int)vt->w, maxW)) & ~1; o.out = &out;
-        std::vector<uint8_t> ps, pk, ab; int lenSize = 4; blendParamSets(*vt, isAvc, ps, lenSize);
-        CUVIDPARSERPARAMS pp{}; pp.CodecType = isAvc ? cudaVideoCodec_H264 : cudaVideoCodec_HEVC; pp.ulMaxNumDecodeSurfaces = 1; pp.ulMaxDisplayDelay = 0;
+        std::vector<uint8_t> ps, pk, ab; int lenSize = 4; blendParamSets(*vt, ps, lenSize);
+        CUVIDPARSERPARAMS pp{}; pp.CodecType = cuvidCodec(*vt); pp.ulMaxNumDecodeSurfaces = 1; pp.ulMaxDisplayDelay = 0;
         pp.pUserData = &o; pp.pfnSequenceCallback = onSeq; pp.pfnDecodePicture = onDecode; pp.pfnDisplayPicture = onDisplay;
         CUvideoparser pr = nullptr; bool ok = cv->cuvidCreateVideoParser(&pr, &pp) == CUDA_SUCCESS;
         if (ok && rd.read(*vids[k], pk)) {
-            ab = ps;
-            for (size_t q = 0; q + lenSize <= pk.size();) { size_t l = 0; for (int bb = 0; bb < lenSize; bb++) l = (l << 8) | pk[q + bb]; q += lenSize; if (q + l > pk.size()) break;
-                ab.insert(ab.end(), {0, 0, 0, 1}); ab.insert(ab.end(), pk.begin() + q, pk.begin() + q + l); q += l; }
+            lenToAnnexB(pk, lenSize, &ps, ab);
             CUVIDSOURCEDATAPACKET sp{}; sp.flags = CUVID_PKT_TIMESTAMP; sp.payload = ab.data(); sp.payload_size = (unsigned long)ab.size(); sp.timestamp = (CUvideotimestamp)vids[k]->t * 10000;
             cv->cuvidParseVideoData(pr, &sp);
             CUVIDSOURCEDATAPACKET eos{}; eos.flags = CUVID_PKT_ENDOFSTREAM; cv->cuvidParseVideoData(pr, &eos);
@@ -990,10 +984,9 @@ struct FrameGrabber {
     // no NVIDIA GPU: the keyframe nearest to `at` through Windows' decoder, scaled on the CPU
     bool grabMf(const std::wstring& path, double at, int maxW, SmallFrame& out, double& dur, double& fps) {
         MkvReader rd; if (!rd.open(path.c_str())) return false;
-        const MkvTrackInfo* vt = nullptr; for (auto& t : rd.tracks) if (t.type == 1 && (t.codec == "V_MPEGH/ISO/HEVC" || t.codec == "V_MPEG4/ISO/AVC")) { vt = &t; break; }
+        const MkvTrackInfo* vt = nullptr; for (auto& t : rd.tracks) if (t.type == 1 && vidCodec(t) >= 0) { vt = &t; break; }
         if (!vt || vt->w < 16 || vt->h < 16) return false;
-        const bool isAvc = vt->codec == "V_MPEG4/ISO/AVC";
-        if ((!isAvc && vt->priv.size() < 23) || (isAvc && vt->priv.size() < 7)) return false;
+        if (!vidSetup(*vt)) return false;
         std::vector<const MkvBlockRef*> vids; int64_t t0 = INT64_MAX, t1 = INT64_MIN;
         for (auto& b : rd.blocks) if (b.track == vt->num) { vids.push_back(&b); t0 = std::min(t0, b.t); t1 = std::max(t1, b.t); }
         if (vids.empty()) return false;
@@ -1002,8 +995,8 @@ struct FrameGrabber {
         int64_t want = t0 + (int64_t)((t1 - t0) * at); size_t k = 0; int64_t bd = INT64_MAX;
         for (size_t i = 0; i < vids.size(); i++) if (vids[i]->key && std::llabs(vids[i]->t - want) < bd) { bd = std::llabs(vids[i]->t - want); k = i; }
         const int W = (int)vt->w & ~1, H = (int)vt->h & ~1;
-        gmf::MfVideoDecoder d; if (!d.init(!isAvc, (int)vt->w, (int)vt->h, fps)) return false;
-        std::vector<uint8_t> ps; int lenSize = 4; blendParamSets(*vt, isAvc, ps, lenSize);
+        gmf::MfVideoDecoder d; if (!d.init(vidCodec(*vt), (int)vt->w, (int)vt->h, fps)) return false;
+        std::vector<uint8_t> ps; int lenSize = 4; blendParamSets(*vt, ps, lenSize);
         const int tw = std::max(16, std::min(W, maxW)) & ~1, th = std::max(16, (int)std::lround((double)H * tw / std::max(1, W))) & ~1;
         bool got = false; std::wstring e;
         auto onFrame = [&](const uint8_t* y, const uint8_t* uv, int pitch, int64_t) {

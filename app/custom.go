@@ -98,7 +98,9 @@ func (u *UI) switchTheme(key string) {
 		return
 	}
 	u.stashGlass()
+	u.stashSwitch()
 	u.set.Glass = u.glassFor(key)
+	u.takeSwitch(key)
 	u.startWipe(key)
 }
 
@@ -167,6 +169,10 @@ func (u *UI) newCustomTheme() {
 	// the theme it's built on: the one showing (a custom one's own base)
 	ct := CustomTheme{ID: id, Name: name, Base: u.baseKey(u.set.Theme), Glass: g}
 	u.stashGlass()
+	if u.ownSwitch(u.set.Theme) { // (made from what's showing: its page switch too)
+		u.stashSwitch()
+		u.set.ThemeSwitch["c:"+id] = *u.sw()
+	}
 	u.set.Custom = append(u.set.Custom, ct)
 	u.set.Glass = g
 	u.startWipe("c:" + id)
@@ -177,6 +183,7 @@ func (u *UI) deleteCustomTheme(key string) {
 	if ct == nil {
 		return
 	}
+	delete(u.set.ThemeSwitch, key)
 	if strings.HasPrefix(ct.Glass.Wallpaper, themesDir()) {
 		os.Remove(ct.Glass.Wallpaper)
 	}
@@ -191,6 +198,7 @@ func (u *UI) deleteCustomTheme(key string) {
 	}
 	if u.set.Theme == key { // back to the theme it was built on
 		u.set.Glass = u.glassFor(base)
+		u.takeSwitch(base)
 		u.set.Theme = ""
 		u.startWipe(base)
 	}

@@ -2,14 +2,12 @@ package main
 
 import "strings"
 
-func (u *UI) requestThumbs(ids []int, gen int) {
+// requestThumbs: the pictures of these clips are wanted, and no others. The engine is told which are here already ("+")
+func (u *UI) requestThumbs(items []LibItem, gen int) {
 	st := u.eng.st
 	var b strings.Builder
-	args := []string{"viewport"}
-	for _, id := range ids {
-		n := itoa(id)
-		args = append(args, n)
-		b.WriteString(n)
+	for i := range items {
+		b.WriteString(itoa(items[i].X))
 		b.WriteByte(',')
 	}
 	key := b.String()
@@ -19,18 +17,35 @@ func (u *UI) requestThumbs(ids []int, gen int) {
 		return
 	}
 	st.viewport = key
-	st.viewIDs = make(map[int]bool, len(ids))
-	for _, id := range ids {
+	st.viewIDs = make(map[int]bool, len(items))
+	args := []string{"viewport", itoa(gen)}
+	for i := range items {
+		id := items[i].X
 		st.viewIDs[id] = true
+		if st.thumbs[id] != nil && items[i].D > 0 {
+			args = append(args, "+"+itoa(id))
+		} else {
+			args = append(args, itoa(id))
+		}
 	}
+	var gone []string
 	for id, t := range st.thumbs {
 		if !st.viewIDs[id] {
 			delete(st.thumbs, id)
 			st.thumbBytes -= len(t.Pix)
+			gone = append(gone, itoa(int(uintptrOf(t.Pix)))+":")
 		}
 	}
 	st.mu.Unlock()
-	clear(scaleCache)
+	if len(gone) > 0 { // (the others' scaled copies stay)
+		for k := range scaleCache {
+			for _, g := range gone {
+				if strings.HasPrefix(k, g) {
+					delete(scaleCache, k)
+				}
+			}
+		}
+	}
 	u.eng.Send(args...)
 }
 func (st *EngineState) dropThumbs() {

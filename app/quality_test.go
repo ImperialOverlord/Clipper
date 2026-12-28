@@ -140,8 +140,8 @@ func TestSmartBlurQuality(t *testing.T) {
 	for i := 0; i < 40; i++ {
 		u.frame(c, 1./60)
 	}
-	if slider() != 0 {
-		t.Fatal("there on a GPU that can't blur")
+	if slider() != full {
+		t.Fatal("not there with an AMD or Intel GPU")
 	}
 }
 

@@ -1,4 +1,4 @@
-# Clipper 1.7
+# Clipper 1.71
 
 Clipper records your Windows desktop or a single game, keeps a replay buffer for instant clips, and lets you trim, blend
 (motion blur), export and share videos. It runs without an installer: one executable holds the Go interface and the C++
@@ -51,8 +51,8 @@ capture, encoding and rendering engine.
   - Full-colour 4:4:4 recording needs a GPU whose NVENC encodes 4:4:4.
 - **AMD / Intel:**
   - Recording uses the GPU's own HEVC or H.264 encoder through Windows Media Foundation.
-  - **Blurring is currently not supported on AMD and Intel GPUs.** Its controls on the Clips page are greyed out and say so
-    when you hover over them. Recording, replays, trimming, exporting, audio tracks and everything else work.
+  - **Blurring isn't supported on AMD and Intel GPUs yet.** It can still be used: it runs on the CPU, which is much slower, and the
+    result may be bad. Every button that blurs says so in a pop-up first. Everything else works.
   - This path follows Microsoft's and AMD's documentation but hasn't been tested on AMD or Intel hardware.
 - **Not supported:** hybrid-GPU laptops whose screen is wired to the integrated GPU.
 
@@ -129,6 +129,10 @@ of its file at once.
 
 **The list (left):**
 - Bar colours: grey not queued, amber waiting, accent working, green done, red failed.
+- Opens .mkv, .mp4, .mov and .m4v files with H.264, HEVC or AV1 video, from Clipper, OBS or anything else. OBS's **Hybrid MP4** and
+  fragmented MP4s work too, also one that was cut off by a crash or a power cut: everything up to there is used. Sound can be AAC, Opus,
+  FLAC, AC-3 or PCM. AV1 is decoded by the GPU from the RTX 30 series on; on any other GPU, and for 10-bit AV1, by the FFmpeg that
+  comes with Clipper, which takes longer.
 - A clip whose file is gone (deleted or recycled from the Library, or in Explorer) comes off the list within a second.
 - Drag a selection box or Ctrl+click to pick several clips. Right-click a clip for *Open file*, *Open export* (done clips only), *Show in folder*,
   *Copy file* and *Create link*.
@@ -417,7 +421,7 @@ FFmpeg and ffprobe are included in Clipper. They unpack on demand under `%LOCALA
 is required.
 
 ## Frame blending (motion blur)
-**Needs an NVIDIA GPU. Blurring is currently not supported on AMD and Intel GPUs.**
+**Made for NVIDIA GPUs. On AMD and Intel GPUs blurring isn't supported yet: it runs on the CPU, after a warning.**
 
 Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configured like Blur:
 - **Configs:** three Blur-format configs, `blur-config.cfg`, `blur-config-2.cfg` and `blur-config-3.cfg` in
@@ -522,7 +526,8 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
 - **The clip's comment** (Explorer: Properties → Details → Comments) starts with what matters: the mode, the frame rates and the
   time it took (`0.15x real time`). Under a line, *Details* lists every setting Clipper chose, the GPU, the path the blur took, what it fell back to and why, and the time of each step.
 - **Output:** next to the original, e.g. `Overwatch 2_... (blur).mkv` or `(blur, trimmed).mkv`, or in the folder chosen for blurred videos.
-- **On AMD and Intel GPUs** blurring is currently not supported: files from the watch folder or the Explorer menu aren't blended.
+- **On AMD and Intel GPUs** blurring isn't supported yet. Every button that blurs shows a pop-up first: *Continue* blurs, *Cancel*
+  doesn't.
 - **Delete original after export:** the original is moved to the Recycle Bin only after the output is checked: it opens,
   has video, every kept audio track, and the full length.
 - **Watch folder:** new clips in a folder are blurred as they arrive. Files already there, and blurred outputs, are left
@@ -602,6 +607,10 @@ The default host is SAVEDLY. Settings also offers Catbox for files up to 200 MB 
 Library lists videos from the save, watch, blur and configured game folders. The **All clips** menu shows one game's clips,
 found by their name or folder wherever they are saved, clips from outside games (**Desktop**), or one folder;
 or search by filename. Refresh or F5 rescans. Thumbnails load near the viewport.
+
+When a clip is deleted its card fades out and the ones after it slide along into the gap, one after the other: out at the end of a row
+and in at the start of the next. A clip saved while the Library is open comes in the same way. Every clip that was already there keeps
+its thumbnail and length; nothing is loaded again. The slide follows *Animation speed* under Liquid glass.
 
 ### Watch, trim and share
 
@@ -693,11 +702,10 @@ The title bar takes each theme's colours on Windows 11.
   readable. Click either colour swatch (tint or accent) for the colour picker: a square for saturation and
   brightness, a hue strip, the hex code and an eyedropper that picks any colour in the window (Escape cancels). The
   theme follows as you drag.
-- Page intros
 - Animation speed
 - Progress bar inside the live view 
 
-The defaults: Clear ↔ Tinted -90, a 2 px glass blur, highlights 0.00×, refraction 1.00×, 0% panels, wallpaper blur 0 px, normal animation speed, and backdrop dim, tint and grain at zero; specular rim light, page intros, the progress bar inside the live view and the accent from the theme or wallpaper are on.
+The defaults: Clear ↔ Tinted -90, a 2 px glass blur, highlights 0.00×, refraction 1.00×, 0% panels, wallpaper blur 0 px, normal animation speed, and backdrop dim, tint and grain at zero; specular rim light, the progress bar inside the live view and the accent from the theme or wallpaper are on.
 *Reset glass* restores them.
 
 **Your own themes:** the **+** after the last theme makes a new theme from what's showing: its look, every liquid
@@ -719,10 +727,32 @@ grain over it; with *Accent from the theme or wallpaper* on, the accent becomes 
 sigma / 3, a 13-tap gaussian there, read back with bilinear filtering (sigma = Glass blur x 1.36). Menus and the colour
 picker are floating glass: frosted all through, bent only at the rim.
 
+**Page switches** are how one page gives way to the next, in a folder of their own under Themes. One is on at a time: switching one on
+switches the other off, and with none on pages change at once.
+- **Rise** (the default): the new page's cards, and a list's rows one by one, rise 22 px into place and fade in (420 ms each, 32 ms
+  apart; 70 ms on Recording).
+- **Glide:** the new page glides in from its side as the old one drifts away.
+- **Whip pan:** a fast camera pan from one page to the next.
+- **Silk:** the page is pulled across like a sheet of silk, its top first.
+- **Stream:** every card flows in from the side on its own.
+- **Depth:** you fly through the old page to the new one behind it.
+- **Turn:** the two pages are sides of a cube that turns.
+- **Focus pull:** the old page goes out of focus and the new one comes into it.
+- **Ripple:** a drop of water where you click: its ring bends the old page and leaves the new one behind.
+- **Liquid:** a wave of glass sweeps across and leaves the new page behind.
+- **Blend:** the two pages melt into each other.
+
+**Preview**, beside each, walks through a few pages with it and comes back to the same spot, with the same folders open and the page
+scrolled where it was. Clicks, keys and the wheel do nothing until it's back. **Animation speed** goes from 0.25× to 3×. **Reset page
+switches** goes back to the default, **Save to theme** keeps the choice and its speed for the theme that's on, and **Use shared switch**
+gives that theme back the one all the others share.
+
+The pages move over a backdrop that stands still, by fractions of a pixel, and what moves fast is blurred along its way for as long as a
+film camera's shutter is open. They go the way the tabs lie. A slow frame holds an animation up for a moment instead of skipping part of
+it, and pressing another tab halfway carries on from what's on screen.
+
 **Animations:**
 - **Opening the window:** a soft ring of light runs out from the pointer over the page, with rings riding its edge (0.7 s). The page is there, and can be used, from the first picture.
-- **Opening a page:** its cards, and a list's rows one by one, rise 22 px into place and fade in (420 ms each, 32 ms
-  apart; 70 ms on Recording). Turn this off with *Page intros*.
 - **Changing theme:** the diagonal wipe, with its glow, sheen and sparks.
 - **Switches:** they flip the moment you press, not when you let go. The knob springs over and stretches while held, a
   ripple spreads across the track from where you pressed, and the knob glows.
@@ -841,7 +871,7 @@ On Windows, run `build-windows.ps1` with x64 UCRT LLVM-MinGW and Go 1.24 or newe
 - `python3 gen_ptx.py` regenerates `src/kernels_ptx.z` (and `kernels_ptx.h`, the same for compilers without `.incbin`). It needs clang with the NVPTX backend; no CUDA toolkit.
   With `PTXAS=<path to ptxas>` (pip package `nvidia-cuda-nvcc-cu12`) it also makes `src/kernels_sm*.z`, the ready-made
   code for each NVIDIA generation. They are packed; `src/unpack.h` opens the one a GPU needs when a blur starts.
-- `python3 gen_hip.py` regenerates `src/kernels.hipfb` (AMD kernels; not in the program: blurring is NVIDIA-only). It needs clang 18+ with the AMDGPU target.
+- `python3 gen_hip.py` regenerates `src/kernels.hipfb` (AMD kernels; not in the program: blurring on AMD runs on the CPU). It needs clang 18+ with the AMDGPU target.
 - Run both after changing `kernels.cu` or `interp_core.h`. Both outputs are checked in.
 
 **Game Capture hook:** `src/hook48_dll.h` is `hook48.dll`, built from `src/hook48/hook48.cpp` and embedded in the engine

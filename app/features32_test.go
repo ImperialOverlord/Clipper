@@ -16,7 +16,11 @@ func ui32(t *testing.T) (*UI, *mCanvas) {
 	c := newCanvas(1440, 960, make([]byte, 1440*960*4))
 	for i := 1; i <= 12; i++ {
 		e.st.q.Items = append(e.st.q.Items, QItem{ID: i, Path: "clip.mp4"})
-		e.st.lib.Items = append(e.st.lib.Items, LibItem{X: i, P: "clip.mp4"})
+		p := "clip.mp4" // (each a file of its own)
+		if i > 1 {
+			p = "clip" + itoa(i) + ".mp4"
+		}
+		e.st.lib.Items = append(e.st.lib.Items, LibItem{X: i, P: p})
 	}
 	return u, c
 }

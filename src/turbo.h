@@ -82,7 +82,7 @@ struct TurboRun {
         do {
             r.whole = &w; r.tp = t; r.live.on = &t->shown; r.cancel = &stop; r.steps = w.steps; r.outFps = w.outFps; r.is = w.is; r.preFps = w.preFps; if (r.is.chain) r.is.chain.reset(new ICChain(*w.is.chain));
             if (!r.openClip(in)) break;
-            blendParamSets(*r.vt, r.isAvc, r.ps, r.lenSize);
+            blendParamSets(*r.vt, r.ps, r.lenSize);
             r.rTrim = w.rTrim; r.rA = w.rA; r.rB = w.rB; r.accB = w.accB; r.tClip0 = w.tClip0; r.F0 = w.F0; r.k0 = w.k0; r.kEnd = w.kEnd; r.firstT = w.firstT; r.feedTo = w.feedTo;
             auto it = std::lower_bound(fr.begin(), fr.end(), t->from, [](const std::pair<int64_t, int64_t>& f, int64_t n) { return f.second < n; }); if (it == fr.end()) { r.err = L"internal: part"; break; }
             r.accA = it->first; r.lastIdx = it == fr.begin() ? -1 : std::prev(it)->second; r.feedFrom = w.feedFrom;

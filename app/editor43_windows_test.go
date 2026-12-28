@@ -48,7 +48,7 @@ func TestLiveFooter45(t *testing.T) {
 		u.set.ShowStatus, u.set.LiveStatus = tc.global, tc.live
 		u.pfx = &pageIntro{t0: -1}
 		u.pieces = []piece{{rect{16, 64, float64(c.W - 32), float64(c.H - 76)}, 0}}
-		u.composePage(c)
+		u.composePage(c, nil)
 		if c.Pix[probe] != tc.want {
 			t.Fatal(tc, c.Pix[probe])
 		}

@@ -16,3 +16,5 @@ func (a *appUI) unloadPage488(int) {
 	trimMemory488()
 }
 func (e *Engine) ringSkip488() {}
+
+func (a *appUI) fillSurfaces([]uint32, int, int) {}

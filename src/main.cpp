@@ -185,7 +185,7 @@ static std::wstring fmt(const wchar_t* f, ...) {
 }
 
 // ---------------------------------------------------------------- settings
-#define CLIPPER_VERSION "1.7"                                         // (the same as the app's: release488.go)
+#define CLIPPER_VERSION "1.71"                                        // (the same as the app's: release488.go)
 struct Settings {
     int monitor = 0, outW = 0, outH = 0, fps = 60, mbps = 50, preset = 1, clipSec = 30;
     WORD hotkey = MAKEWORD(VK_F10, HOTKEYF_ALT);
@@ -2982,20 +2982,19 @@ static void toggleClipping() {
 // ---- this PC's parts, checked once when Clipper opens (in the background): which GPU / CPU does what
 #define WM_HWINFO (WM_APP + 41)
 static gmf::Hardware g_hw; static std::atomic<bool> g_hwReady{false};
-// Blurring is for NVIDIA GPUs: with only an AMD or Intel one the app greys it out, and nothing here starts one
+// Blurring is made for NVIDIA GPUs: with only an AMD or Intel one it runs on the CPU, and the app warns that it isn't supported yet
 static bool noBlurGpu() {
     if (!g_hwReady || g_hw.cudaUsable) return false;
     for (auto& g : g_hw.gpus) if (g.vendor == gmf::V_AMD || g.vendor == gmf::V_INTEL) return true;
     return false;
 }
-static const wchar_t* const kNoBlur = L"Blurring isn't supported with your GPU. Trimming and exporting work as usual.";
 static void updateHwInfo() {
     if (!g_hwReady || !g_wnd) return;
     std::wstring gp; for (auto& g : g_hw.gpus) { if (!gp.empty()) gp += L" + "; gp += g.name; if (g.vram >= (512ull << 20)) gp += fmt(L" (%.0f GB)", g.vram / 1073741824.0); }
     if (gp.empty()) gp = L"no GPU found";
     std::wstring rec = !g_rec.encName.empty() ? g_rec.encName : g_set.clipping ? L"starting..." : L"off";
     std::wstring t = L"This PC: " + gp + L"; " + (g_hw.cpu.empty() ? std::wstring(L"CPU") : g_hw.cpu) + fmt(L" (%d threads).\n", g_hw.threads)
-                   + L"Recording on: " + rec + L".  Blur: " + (g_hw.cudaUsable ? std::wstring(L"NVIDIA GPU (CUDA)") : noBlurGpu() ? std::wstring(L"not supported with this GPU")
+                   + L"Recording on: " + rec + L".  Blur: " + (g_hw.cudaUsable ? std::wstring(L"NVIDIA GPU (CUDA)") : noBlurGpu() ? fmt(L"CPU engine on %d threads (this GPU isn't supported yet)", g_hw.threads)
                                                                      : fmt(L"CPU engine on %d threads, encoded on the GPU", g_hw.threads)) + L".";
     if (g_clipOnly) t = L"Capture engine: " + rec;
     SetWindowTextW(H(IDC_HWINFO), t.c_str());
@@ -5173,7 +5172,6 @@ static void startWorker(bool all = false) {                 // UI thread. all: t
 }
 #include "queue487.h"
 static void startBlend() {                                  // the Frame blend / Cancel button
-    if (!g_blendRunning && noBlurGpu()) { status(kNoBlur); return; }
     if (g_blendRunning && !g_runAll && workToDo(true)) { g_runAll = true; updateBlendButton(); status(L"The queue is blended after the clip in progress."); return; }
     if (g_blendRunning) { g_blendCancel = true; g_blendStopEarly = false; status(L"Cancelling frame blend (the clip being blended stops within a frame; waiting clips stay in the list)..."); return; }
     if (!workToDo(true)) { status(L"Nothing queued yet: open a clip, set its trim, and press \"Add to queue\" (or Q). Do that for each clip, then press Blend queue."); updateBlendButton(); return; }
@@ -5197,16 +5195,16 @@ static void probeFile(const std::wstring& path, ProbeResult& r) {
     try {
         MkvReader rd;
         if (!rd.open(path.c_str())) {
-            for (auto& t : rd.skippedTracks) if (t.type == 1) { skip(L"video codec not supported: " + std::wstring(t.codec.begin(), t.codec.end()) + L" (H.264 and HEVC can be blended)"); return; }
+            for (auto& t : rd.skippedTracks) if (t.type == 1) { skip(L"video codec not supported: " + std::wstring(t.codec.begin(), t.codec.end()) + L" (" + kCodecsText + L")"); return; }
             skip(L"couldn't read it"); return;
         }
         const MkvTrackInfo* vt = nullptr;
         for (auto& t : rd.tracks) if (t.type == 1) { vt = &t; break; }
         if (!vt) {
-            for (auto& t : rd.skippedTracks) if (t.type == 1) { skip(L"video codec not supported: " + std::wstring(t.codec.begin(), t.codec.end()) + L" (H.264 and HEVC can be blended)"); return; }
+            for (auto& t : rd.skippedTracks) if (t.type == 1) { skip(L"video codec not supported: " + std::wstring(t.codec.begin(), t.codec.end()) + L" (" + kCodecsText + L")"); return; }
             skip(L"no video"); return;
         }
-        if (vt->codec != "V_MPEGH/ISO/HEVC" && vt->codec != "V_MPEG4/ISO/AVC") { skip(L"video codec not supported: " + std::wstring(vt->codec.begin(), vt->codec.end()) + L" (H.264 and HEVC can be blended)"); return; }
+        if (vidCodec(*vt) < 0) { skip(L"video codec not supported: " + std::wstring(vt->codec.begin(), vt->codec.end()) + L" (" + kCodecsText + L")"); return; }
         double fpsD = vt->defDur ? 1e9 / (double)vt->defDur : 0;
         if (fpsD <= 0) {                                                   // variable frame rate: from the timestamps
             int64_t a = INT64_MAX, z = INT64_MIN; size_t n = 0;
@@ -5218,7 +5216,6 @@ static void probeFile(const std::wstring& path, ProbeResult& r) {
     } catch (...) { skip(L"couldn't read it"); }
 }
 static void addPaths(const std::vector<std::wstring>& in, bool autoStart, bool fromWatch, bool openAfter = false) {
-    if (autoStart && noBlurGpu()) { if (fromWatch) return; autoStart = false; }   // (added, not blurred)
     if (g_clipOnly) { if (!fromWatch) status(L"Clipping only is on. Turn it off in Settings to import videos."); return; }                              // Clipping only: nothing is blurred on its own
     std::vector<std::wstring> paths;
     for (auto& p : in) {
@@ -5784,7 +5781,6 @@ static void edOnThumbs(EdThumbs* r) {
 }
 static bool g_pvAlone = false; static double g_pvA = -1, g_pvB = -1;                          // the last preview's range (Export preview blurs exactly this)
 static void edPreview(double len = 2.5, bool solo = false) {
-    if (noBlurGpu()) { status(kNoBlur); return; }
     if (g_ed.thumbs.empty() || g_ed.rendering) return;
     if (g_ed.prevTh.joinable()) g_ed.prevTh.join();
     edStop();
@@ -5837,7 +5833,6 @@ static void edToggleTrack(int i, bool keep) {
 }
 // "Blur & export" / "Trim only": queue this clip with the trim, kept tracks and size, and start
 static void edExport(bool blur, bool solo = false) {
-    if (blur && noBlurGpu()) { status(kNoBlur); return; }
     if (g_ed.thumbs.empty()) return;
     const int preset = std::max(0, std::min(kNumSizePresets - 1, g_set.outPreset));
     const bool del = g_set.deleteOriginals, copy = g_set.copyDone;
@@ -5874,7 +5869,6 @@ static void edExportPreview() {
 // "Add to queue" (A): the open clip goes into the queue with its trim and tracks, and the next clip that isn't queued yet opens -
 // go through your clips one by one, then press Blend queue. On a queued clip: takes it back out.
 static void edQueue() {
-    if (noBlurGpu()) { status(kNoBlur); return; }
     if (!g_ed.active) return;
     int state = -1; std::wstring name = baseName(g_ed.path);
     {   std::lock_guard<std::mutex> l(g_qMtx);
@@ -6091,7 +6085,14 @@ static void libScan() {
 }
 static void libFound() {                                             // -> g_lib.all, and the thumbnails are started
     auto look = g_libLook; if (!look || !g_lib.active) return; { std::lock_guard<std::mutex> l(look->m); if (!look->done) return; }
-    g_libLook.reset(); g_requested.clear(); g_delivered.clear(); libStopThread(); g_lib.gen++; g_lib.all = std::move(look->all);
+    g_libLook.reset(); g_requested.clear(); g_delivered.clear(); libStopThread(); g_lib.gen++;
+    {   // a clip that was here before keeps its length and fps (its picture stays too: the window has it and says so)
+        auto key = [](const LibItem& i) { return std::make_tuple(i.size, i.mt.dwHighDateTime, i.mt.dwLowDateTime); };
+        std::map<std::tuple<uint64_t, DWORD, DWORD>, std::pair<double, double>> known;
+        for (auto& i : g_lib.all) if (i.dur >= 0) known[key(i)] = {i.dur, i.fps};
+        for (auto& i : look->all) { auto k = known.find(key(i)); if (k != known.end()) { i.dur = k->second.first; i.fps = k->second.second; } }
+    }
+    g_lib.all = std::move(look->all);
     if (g_lib.il) {
         ListView_SetImageList(H(IDL_LIST), nullptr, LVSIL_NORMAL);
         ImageList_Destroy(g_lib.il); g_lib.il = nullptr;
@@ -6749,7 +6750,7 @@ static void buildUI() {
     HWND q = ctl(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | WS_TABSTOP | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_EXTENDEDSEL, 12, 82, 268, 384, IDC_QUEUE);
     SendMessageW(q, LB_SETITEMHEIGHT, 0, S(40)); SetWindowSubclass(q, QueueListProc, 2, 0);
     tip(q, L"Clips you're working on: click one to open it in the editor on the right, set its trim, press Add to queue. Every saved clip, dropped files and clips from the library land here. The bar: light grey not queued, purple queued, blue working, green done, red failed.");
-    tip(ctl(L"BUTTON", L"Add clips...", B, 12, 472, 88, 28, IDC_ADDFILES), L"Pick video files (.mkv, .mp4, .mov, .m4v; H.264 or HEVC). You can also drop files or folders anywhere on this window.");
+    tip(ctl(L"BUTTON", L"Add clips...", B, 12, 472, 88, 28, IDC_ADDFILES), L"Pick video files (.mkv, .mp4, .mov, .m4v; H.264, HEVC or AV1). You can also drop files or folders anywhere on this window.");
     tip(ctl(L"BUTTON", L"Remove", B, 104, 472, 84, 28, IDC_QREMOVE), L"Takes the selected clip off the list (the file itself is untouched).");
     tip(ctl(L"BUTTON", L"Clear done", B, 192, 472, 88, 28, IDC_QCLEAR), L"Takes all done, failed and cancelled clips off the list (files untouched).");
     tip(boldCtl(ctl(L"BUTTON", L"", B, 12, 506, 268, 34, IDC_BLEND)), L"Blurs every queued clip (purple), one after another, each with its own trim and audio levels, using the Blur and Export settings on the right. Clips queued while it runs are done in the same run. While running: cancels (the clip in progress stops, the rest stay queued).");
@@ -7070,7 +7071,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int show) {
     applyAndStart(true); startMark("capture asked for");
     if (auto f = (HPOWERNOTIFY(WINAPI*)(HANDLE, DWORD))(void*)GetProcAddress(GetModuleHandleW(L"user32.dll"), "RegisterSuspendResumeNotification")) f(g_wnd, 0);   // (modern standby tells only those who ask)
     adoptBuffers(); recoverRecordings();
-    { QItem q; const bool again = blurRecover(q) && !g_clipOnly && !noBlurGpu(); sessionLoad(again ? &q : nullptr); }
+    { QItem q; const bool again = blurRecover(q) && !g_clipOnly; sessionLoad(again ? &q : nullptr); }
     watchStart(); explorerMenuFix();
     hwCheckAsync();                                                    // GPU / CPU: shown on the Recording page
     wavTempCleanup();                                                  // WAVs of clips no longer in the save folder: gone

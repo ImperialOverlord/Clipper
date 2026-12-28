@@ -744,7 +744,7 @@ static void engCommand(const std::string& line) {
         HeapCompact(GetProcessHeap(), 0);
         SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
     } else if(op==L"profilemax"){ g_profileMaxLen=std::clamp(I(1),0,1800); SetTimer(g_wnd,62,250,nullptr);
-    } else if(op==L"ffmpeg"){ g_ffmpeg48=a.size()>1?a[1]:L"";
+    } else if(op==L"ffmpeg"){ g_ffmpeg48=a.size()>1?a[1]:L""; SetEnvironmentVariableW(gmf::kFfmpegEnv,g_ffmpeg48.empty()?nullptr:g_ffmpeg48.c_str());
     } else if(op==L"yuv444"){ if(g_yuv444.exchange(I(1)!=0)!=(I(1)!=0)){ SetTimer(g_wnd,62,250,nullptr); }   // (the buffer restarts in 4:4:4 / 4:2:0)
     } else if(op==L"sequencequeue"){sequenceQueue487=I(1)!=0;
     } else if(op==L"profiledirs"){
@@ -762,10 +762,14 @@ static void engCommand(const std::string& line) {
             if(LOBYTE(I(k)) && I(k+1)>0) g_extraKeys.emplace_back((WORD)I(k),std::min(1800,I(k+1)));
         extraKeys(g_set.clipping);
         SetTimer(g_wnd,62,250,nullptr);
-    } else if(op==L"viewport" && g_lib.active){
+    } else if(op==L"viewport" && g_lib.active){                          // viewport, the list it's about, the clips in view ("+": its picture is there)
+        if(a.size()<2 || I(1)!=g_lib.gen) return;                         // (of a list that's gone: the new one's on its way)
         std::vector<int> wanted;
-        for(size_t k=1;k<a.size() && wanted.size()<256;k++)
-            if(I(k)>=0 && I(k)<(int)g_lib.all.size()) wanted.push_back(I(k));
+        for(size_t k=2;k<a.size() && wanted.size()<256;k++) {
+            const int i=I(k);
+            if(i<0 || i>=(int)g_lib.all.size()) continue;
+            wanted.push_back(i); if(a[k][0]==L'+') g_delivered[i]=true;
+        }
         libRequest(std::move(wanted));
     }
     else if (op == L"queue") { if (g_ed.active) edQueue(); }

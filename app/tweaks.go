@@ -380,8 +380,13 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 	sw := func(id int) func(c *mCanvas, r rect) {
 		return func(c *mCanvas, r rect) {
 			k := a.ctl(id)
-			if u.toggle(c, "c"+itoa(id), rect{r.x + r.w - 52*s, r.y, 52 * s, r.h}, "", k.K == 1, k.E != 0, a.tipOf(id)) {
-				u.eng.SetCheck(id, k.K != 1)
+			if u.toggle(c, "c"+itoa(id), rect{r.x + r.w - 52*s, r.y, 52 * s, r.h}, "", k.K == 1, k.E != 0, a.u.eng.st.Tip(id)) {
+				set := func() { u.eng.SetCheck(id, k.K != 1) }
+				if a.blurs(id, k) {
+					a.blurAsk(set)
+				} else {
+					set()
+				}
 			}
 		}
 	}
@@ -391,7 +396,7 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 			a.cBtn(c, browse, rect{r.x + r.w - 40*s, r.y, 40 * s, r.h}, stGlass, "…")
 		}
 	}
-	tip := func(id int) string { return a.tipOf(id) }
+	tip := func(id int) string { return a.u.eng.st.Tip(id) }
 	lbl := func(id int, def string) string {
 		if t := amp(a.ctl(id).T); t != "" {
 			return t

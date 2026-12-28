@@ -200,6 +200,7 @@ type UI struct {
 	settingsView                  rect
 	settingsStart, settingsEnd    int
 	settingsOffset, paintedOffset int
+	shifted                       bool // the last paint moved the rows instead of drawing them
 	items                         []item
 	prevItems                     map[string]item
 	full                          bool
@@ -249,6 +250,7 @@ type UI struct {
 	tweens                   map[string]*tween
 	ripples                  map[string][]ripple
 	pfx                      *pageIntro
+	swb                      swBuffers
 	intro                    *introFx
 	fxs                      map[string]*clickFx
 	strs                     map[string]string
@@ -359,6 +361,13 @@ func (u *UI) settingsSnapshot() Settings {
 	for k, v := range u.set.ThemeGlass {
 		s.ThemeGlass[k] = v
 	}
+	u.stashSwitch() // (and so with the page switch)
+	sw := *u.sw()
+	s.PageSwitch, s.SharedSwitch = &sw, u.set.SharedSwitch
+	s.ThemeSwitch = map[string]SwitchSettings{}
+	for k, v := range u.set.ThemeSwitch {
+		s.ThemeSwitch[k] = v
+	}
 	return s
 }
 
@@ -410,7 +419,7 @@ func (u *UI) frameBase(c *mCanvas, dt float64) []rect {
 	c = u.back
 	u.ensureBG()
 	// one pass per input event, so a fast burst of clicks never loses one
-	evs := u.events
+	evs := u.previewEvents(u.events)
 	u.events = nil
 	n := 0
 	for i := range evs {
@@ -421,6 +430,9 @@ func (u *UI) frameBase(c *mCanvas, dt float64) []rect {
 		u.handle(e)
 		u.layout(c)
 		n++
+		if u.ui.pv.on { // (that press began a preview: what came after it is dropped)
+			break
+		}
 	}
 	if n == 0 {
 		u.layout(c)
@@ -454,7 +466,7 @@ func (u *UI) frameBase(c *mCanvas, dt float64) []rect {
 		return all
 	}
 	if u.pfx != nil {
-		u.composePage(win)
+		u.composePage(win, dirty)
 		u.busy = true
 		if u.intro != nil {
 			u.intro = nil
@@ -576,6 +588,7 @@ func (u *UI) layout(c *mCanvas) {
 // Live backdrops, overlays and transitions always take the normal render path.
 func (u *UI) shiftSettings(c *mCanvas) (rect, rect) {
 	r := u.settingsView
+	u.shifted = false
 	dy := u.paintedOffset - u.settingsOffset
 	if !u.flatRows || dy == 0 || r.w <= 0 || u.full || u.resizing || len(u.redo) > 0 ||
 		u.pfx != nil || u.wipe != nil || u.intro != nil || u.setup != 0 || u.dialog != nil ||
@@ -583,9 +596,16 @@ func (u *UI) shiftSettings(c *mCanvas) (rect, rect) {
 		u.tipDue() || len(u.items) != len(u.prevItems) {
 		return rect{}, rect{}
 	}
-	half := math.Min(r.w/2, 386*u.s)
-	r.x, r.w = r.cx()-half, 2*half
-	x0, x1 := int(math.Floor(r.x)), int(math.Ceil(r.x+r.w))
+	l, e := r.x+r.w, r.x // from the leftmost to the rightmost thing on the page, with an edge's softness
+	for _, it := range u.items[u.settingsStart:u.settingsEnd] {
+		l, e = math.Min(l, it.r.x-2), math.Max(e, it.r.x+it.r.w+2)
+	}
+	l, e = math.Floor(math.Max(l, r.x)), math.Ceil(math.Min(e, r.x+r.w))
+	if e <= l {
+		return rect{}, rect{}
+	}
+	r.x, r.w = l, e-l
+	x0, x1 := int(l), int(e)
 	y0, y1 := int(math.Floor(r.y)), int(math.Ceil(r.y+r.h))
 	if x0 < 0 || x1 > c.W || y0 < 0 || y1 > c.H || max(dy, -dy) >= y1-y0 {
 		return rect{}, rect{}
@@ -618,6 +638,7 @@ func (u *UI) shiftSettings(c *mCanvas) (rect, rect) {
 		p.r.y = it.r.y
 		u.prevItems[it.id] = p
 	}
+	u.shifted = true
 	edge := rect{r.x, float64(hi), r.w, float64(y1 - hi)}
 	if dy > 0 {
 		edge.y, edge.h = float64(y0), float64(dy)
@@ -2821,6 +2842,7 @@ func (u *UI) idleTrim488() {
 		}
 	}
 	scrSharp, scrFrost, scrTmp, scrCols = nil, nil, nil, nil
+	u.swb = swBuffers{}
 	go debug.FreeOSMemory()
 }
 
@@ -2829,6 +2851,7 @@ func (u *UI) releaseDrawing() {
 	u.bg, u.win, u.back, u.scratch = nil, nil, nil, nil
 	u.feedbackGlass = [4]fieldGlass{}
 	u.pfx, u.wipe, u.intro = nil, nil, nil
+	u.swb = swBuffers{}
 	u.grabbed, u.reuseGlass = nil, nil
 	u.full = true
 	releaseGlassGPU()

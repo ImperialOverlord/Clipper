@@ -120,7 +120,7 @@ func (a *appUI) qualitySlider(c *mCanvas, x, y, w float64) float64 {
 	pr := u.ease(id+"#p", b2f(held), 24)
 	en := u.ease(id+"#e", b2f(on), 10)
 	u.mark(id, rect{r.x - 4*s, r.y, r.w + 8*s, r.h}, newH().f(st.x, hv, pr, en, r.w).b(st.focus).f(float64(q)).h)
-	tip := a.tipOf(IDC_SBQUAL)
+	tip := a.u.eng.st.Tip(IDC_SBQUAL)
 	u.addHit(id, rect{r.x, r.y + 16*s, r.w, r.h - 16*s}, on, tip)
 	if c.NoDraw {
 		return r.h
@@ -176,7 +176,7 @@ func (a *appUI) qualityFold(c *mCanvas, x, y, w float64) float64 {
 	if want := u.anim["c"+itoa(IDC_AUTO)+"#want"]; want != 0 { // (with the switch, which doesn't wait for the engine)
 		open = want == 2
 	}
-	k := u.tween("quality:open", b2f(open && !u.blurOff()), 240, curveCubic)
+	k := u.tween("quality:open", b2f(open), 240, curveCubic)
 	if k < .002 {
 		return 8 * s
 	}

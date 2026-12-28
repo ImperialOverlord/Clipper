@@ -401,6 +401,13 @@ func (u *UI) capturePanel(c *mCanvas, r rect) {
 }
 
 type pageIntro struct {
+	kind    *switchKind // switchfx.go; nil: the cards rising
+	speed   float64
+	dir     float64 // 1: the new page lies to the right
+	el      float64 // ms
+	first   bool
+	ox, oy  float64
+	maps    [3]softMap
 	panel   *glassPiece
 	t0      float64
 	stagger float64 // ms
@@ -427,17 +434,6 @@ func (u *UI) piece(c *mCanvas, r rect) {
 		return
 	}
 	u.pieces = append(u.pieces, piece{rect{x0, y0, x1 - x0, y1 - y0}, len(u.pieces)})
-}
-
-func (u *UI) startPageFx() {
-	if speedOf(u.set.Glass.Motion) <= .001 || !u.set.Glass.Zoom || u.win == nil {
-		u.pfx = nil
-		return
-	}
-	u.pfx = &pageIntro{t0: -1}
-	u.pieceRec = true
-	u.pieces = nil
-	u.full = true
 }
 
 // beginPageFx: called once the new page's first frame is painted (its pieces are known)
@@ -491,12 +487,16 @@ func (u *UI) beginPageFx() {
 	p.total = float64(last)*p.stagger + cascadeCardMs
 }
 
-func (u *UI) composePage(win *mCanvas) {
+func (u *UI) composePage(win *mCanvas, dirty []rect) {
 	p := u.pfx
 	if p.t0 < 0 {
 		u.beginPageFx()
 	}
-	k := speedOf(u.set.Glass.Motion)
+	if p.kind != nil {
+		u.composeSwitch(win, dirty)
+		return
+	}
+	k := speedOf(u.set.Glass.Motion) / math.Max(p.speed, .01)
 	el := (u.t - p.t0) * 1000 / math.Max(k, 1e-6)
 	if el >= p.total || len(u.bg) != len(u.back.Pix) {
 		u.pfx = nil

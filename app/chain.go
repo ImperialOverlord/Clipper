@@ -72,9 +72,9 @@ func (a *appUI) chainRows(c *mCanvas, x, y, w float64) (now, h float64) {
 	a.cToggle(c, IDC_CHAIN, rect{x, y, w, 30 * s}, "Config chain")
 	keys := a.chainKeys()
 	n := len(keys)
-	open := a.chainOn() && !u.blurOff()
+	open := a.chainOn()
 	if want := u.anim["c"+itoa(IDC_CHAIN)+"#want"]; want != 0 { // (with the switch, which doesn't wait for the engine)
-		open = want == 2 && !u.blurOff()
+		open = want == 2
 	}
 	k := u.tween("chain:open", b2f(open), 240, curveCubic)
 	full := u.tween("chain:h", chainHeight(n, s), 200, curveCubic)

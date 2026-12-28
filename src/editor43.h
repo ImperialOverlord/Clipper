@@ -162,15 +162,14 @@ struct Movie {
                     ++frames;++written; ats.push_back(b.t);
                 }
             }else{
-                bool avc=v->codec=="V_MPEG4/ISO/AVC";
-                if(!avc&&v->codec!="V_MPEGH/ISO/HEVC")return fail(L"Precise sequence trims need AVC or HEVC.");
+                if(vidCodec(*v)<0||!vidSetup(*v))return fail(L"Precise sequence trims need H.264, HEVC or AV1.");
                 std::vector<const MkvBlockRef*> vids;
                 size_t first=0;
                 for(auto& b:rd.blocks) if(b.track==v->num){if(b.key&&b.t<=p.first)first=vids.size();vids.push_back(&b);}
                 std::vector<uint8_t> ps;int lenSize=4;
-                blendParamSets(*v,avc,ps,lenSize);
+                blendParamSets(*v,ps,lenSize);
                 gmf::MfVideoDecoder dec;
-                if(!dec.init(!avc,(int)v->w,(int)v->h,p.fps))return fail(dec.err);
+                if(!dec.init(vidCodec(*v),(int)v->w,(int)v->h,p.fps))return fail(dec.err);
                 bool good=true;
                 auto onFrame=[&](const uint8_t* y,const uint8_t* uv,int pitch,int64_t t){
                     if(t>=p.last)return false;

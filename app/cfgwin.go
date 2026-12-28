@@ -1434,12 +1434,15 @@ func (a *appUI) cfgBody(c *mCanvas, box rect, live bool) {
 		lbl, tip = "Hide preview", "Back to the settings alone"
 	}
 	if a.cfgButton(c, "cfg:pv", pvR, lbl, 1, can || w.preview, tip) {
-		w.preview = !w.preview
-		if w.preview && ed.Rend == 0 {
-			a.cfgRender()
-		}
-		if !w.preview {
+		if w.preview {
+			w.preview = false
 			u.eng.Send("pvcancel")
+		} else {
+			a.blurAsk(func() {
+				if w.preview = true; ed.Rend == 0 {
+					a.cfgRender()
+				}
+			})
 		}
 		u.changed = true
 	}
@@ -1817,7 +1820,7 @@ func (a *appUI) cfgPreviewPane(c *mCanvas, r rect, pk float64, live bool, ed EdS
 		rl = itoa(ed.PP) + "%"
 	}
 	if a.cfgButton(c, "cfg:rend", rect{x, y, 96 * s, 36 * s}, rl, 1, ed.Rend == 0 && ed.A == 1, "Render the preview again") {
-		a.cfgRender()
+		a.blurAsk(a.cfgRender)
 	}
 	x += 96*s + 10*s
 	pl := "Play"
@@ -1832,8 +1835,10 @@ func (a *appUI) cfgPreviewPane(c *mCanvas, r rect, pk float64, live bool, ed EdS
 		ex = rect{in.x, y + 46*s, 140 * s, 36 * s}
 	}
 	if a.cfgButton(c, "cfg:exp", ex, "Export preview", 0, ed.A == 1 && ed.Rend == 0 && ed.PV1 > ed.PV0, "Blur and export just this part of the clip (it shows in the clip list)") {
-		u.eng.Send("pvexport")
-		u.say("Exporting the preview — it's in the clip list")
+		a.blurAsk(func() {
+			u.eng.Send("pvexport")
+			u.say("Exporting the preview — it's in the clip list")
+		})
 	}
 	if !c.NoDraw {
 		msg := ed.Msg
