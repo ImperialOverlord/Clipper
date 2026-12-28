@@ -729,10 +729,10 @@ picker are floating glass: frosted all through, bent only at the rim.
 
 **Page switches** are how one page gives way to the next, in a folder of their own under Themes. One is on at a time: switching one on
 switches the other off, and with none on pages change at once.
-- **Rise** (the default): the new page's cards, and a list's rows one by one, rise 22 px into place and fade in (420 ms each, 32 ms
+- **Rise:** the new page's cards, and a list's rows one by one, rise 22 px into place and fade in (420 ms each, 32 ms
   apart; 70 ms on Recording).
 - **Glide:** the new page glides in from its side as the old one drifts away.
-- **Whip pan:** a fast camera pan from one page to the next.
+- **Whip pan** (the default, at 3× speed): a fast camera pan from one page to the next.
 - **Silk:** the page is pulled across like a sheet of silk, its top first.
 - **Stream:** every card flows in from the side on its own.
 - **Depth:** you fly through the old page to the new one behind it.
@@ -743,7 +743,7 @@ switches the other off, and with none on pages change at once.
 - **Blend:** the two pages melt into each other.
 
 **Preview**, beside each, walks through a few pages with it and comes back to the same spot, with the same folders open and the page
-scrolled where it was. Clicks, keys and the wheel do nothing until it's back. **Animation speed** goes from 0.25× to 3×. **Reset page
+scrolled where it was. Clicks, keys and the wheel do nothing until it's back. **Animation speed** goes from 0.25× to 3× (the default is 3×). **Reset page
 switches** goes back to the default, **Save to theme** keeps the choice and its speed for the theme that's on, and **Use shared switch**
 gives that theme back the one all the others share.
 

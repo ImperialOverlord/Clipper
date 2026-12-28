@@ -46,18 +46,23 @@ func switchOf(id string) *switchKind {
 	return nil
 }
 
-func defaultSwitch() SwitchSettings { return SwitchSettings{"rise", 1} }
+func defaultSwitch() SwitchSettings { return SwitchSettings{"whip", 3} }
 
 const switchSlow, switchFast = .25, 3.0
 
-// sw: the settings in use (the first time: as "Page intros" was)
+// sw: the settings in use
 func (u *UI) sw() *SwitchSettings {
-	if u.set.PageSwitch == nil {
-		d := defaultSwitch()
-		if !u.set.Glass.Zoom {
-			d.Kind = "none"
+	if !u.set.SwitchSet || u.set.PageSwitch == nil { // coming from an older version: the default, unless another one was picked there
+		was := SwitchSettings{"rise", 1} // (the first default)
+		if p := u.set.PageSwitch; p == nil || *p == was {
+			d := defaultSwitch()
+			u.set.PageSwitch = &d
 		}
-		u.set.PageSwitch = &d
+		if p := u.set.SharedSwitch; p != nil && *p == was {
+			d := defaultSwitch()
+			u.set.SharedSwitch = &d
+		}
+		u.set.SwitchSet = true
 	}
 	p := u.set.PageSwitch
 	if p.Kind != "none" && switchOf(p.Kind) == nil { // (from a newer Clipper)

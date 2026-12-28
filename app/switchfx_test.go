@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/png"
@@ -60,7 +61,7 @@ func TestSwitchEnds(t *testing.T) {
 				u.set.Theme = theme
 				u.applyTheme()
 				step(20, 1./60)
-				u.sw().Kind = k.id
+				*u.sw() = SwitchSettings{k.id, 1}
 				old := append([]byte(nil), c.Pix...)
 				u.ui.goPage(way[1])
 				step(1, 1./60)
@@ -102,7 +103,7 @@ func TestSwitchSteady(t *testing.T) {
 		var pics [][]byte
 		for _, hz := range []float64{60, 360} {
 			u, c, step := switchFixture(t, 900, 700, pageThemes)
-			u.sw().Kind = k.id
+			*u.sw() = SwitchSettings{k.id, 1}
 			u.ui.goPage(pageRecording)
 			step(1, .2) // (a slow first frame costs nothing)
 			step(int(hz/5), 1/hz)
@@ -130,7 +131,7 @@ func TestSwitchPics(t *testing.T) {
 	}
 	for _, k := range switchKinds {
 		u, c, step := switchFixture(t, 1100, 788, pageThemes)
-		u.sw().Kind = k.id
+		*u.sw() = SwitchSettings{k.id, 1}
 		u.mx, u.my = 420, 420
 		u.ui.goPage(pageLibrary)
 		step(1, .0001)
@@ -163,7 +164,7 @@ func TestSwitchTime(t *testing.T) {
 	for _, size := range [][2]int{{900, 788}, {1920, 1080}} {
 		for _, k := range switchKinds {
 			u, _, step := switchFixture(t, size[0], size[1], pageThemes)
-			u.sw().Kind = k.id
+			*u.sw() = SwitchSettings{k.id, 1}
 			u.mx, u.my = 400, 400
 			u.ui.goPage(pageLibrary)
 			t0 := time.Now()
@@ -341,12 +342,33 @@ func TestSwitchChoice(t *testing.T) {
 	if *u.sw() != defaultSwitch() {
 		t.Fatal(*u.sw())
 	}
-	// "Page intros" off in an older Clipper: still off
-	old := defaultSettings()
-	old.Glass.Zoom = false
-	u.set = old
-	if u.sw().Kind != "none" {
-		t.Fatal("it came back on")
+	// Upgrading from any older version, "Page intros" on or off, lands on the new default
+	for _, zoom := range []bool{true, false} {
+		old := defaultSettings()
+		old.PageSwitch = nil
+		old.Glass.Zoom = zoom
+		u.set = old
+		if *u.sw() != defaultSwitch() || u.sw().Kind != "whip" {
+			t.Fatal("upgrade didn't put on the default: ", *u.sw())
+		}
+	}
+	// ...and from the first 1.71, whose default was Rise; one picked there stays, and so does Rise picked from now on
+	for was, want := range map[SwitchSettings]SwitchSettings{{"rise", 1}: defaultSwitch(), {"silk", 1}: {"silk", 1}, {"rise", 2}: {"rise", 2}, {"none", 1}: {"none", 1}} {
+		old := defaultSettings()
+		old.PageSwitch, old.SharedSwitch = &was, &SwitchSettings{"rise", 1}
+		u.set = old
+		if *u.sw() != want || *u.set.SharedSwitch != defaultSwitch() {
+			t.Fatal(was, " became ", *u.sw(), *u.set.SharedSwitch)
+		}
+		*u.sw() = SwitchSettings{"rise", 1}
+		b, _ := json.Marshal(u.set)
+		again := defaultSettings()
+		if err := json.Unmarshal(b, &again); err != nil {
+			t.Fatal(err)
+		}
+		if u.set = again; *u.sw() != (SwitchSettings{"rise", 1}) {
+			t.Fatal("Rise doesn't stay picked")
+		}
 	}
 }
 
@@ -354,7 +376,7 @@ func TestSwitchChoice(t *testing.T) {
 func TestSwitchInterrupted(t *testing.T) {
 	for _, k := range switchKinds[1:] {
 		u, c, step := switchFixture(t, 900, 700, pageThemes)
-		u.sw().Kind = k.id
+		*u.sw() = SwitchSettings{k.id, 1}
 		for i, p := range []int{pageLibrary, pageRecording, pageSettings, pageClips} {
 			u.ui.goPage(p)
 			step(1, 1./60)

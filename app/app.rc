@@ -6,15 +6,21 @@ FILEVERSION 1,71,0,0
 PRODUCTVERSION 1,71,0,0
 FILEOS 0x40004
 FILETYPE 1
+FILESUBTYPE 0
 BEGIN
  BLOCK "StringFileInfo"
  BEGIN
    BLOCK "040904b0"
    BEGIN
-     VALUE "FileDescription", "Clipper"
+     VALUE "CompanyName", "Clipper"
+     VALUE "FileDescription", "Clipper - game clip recorder and frame-blending editor"
      VALUE "FileVersion", "1.71"
+     VALUE "InternalName", "Clipper"
+     VALUE "LegalCopyright", "Clipper"
+     VALUE "OriginalFilename", "Clipper.exe"
      VALUE "ProductName", "Clipper"
      VALUE "ProductVersion", "1.71"
+     VALUE "Comments", "Records and edits gameplay clips. https://github.com/ImperialOverlord/Clipper"
    END
  END
  BLOCK "VarFileInfo"

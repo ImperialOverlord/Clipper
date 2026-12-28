@@ -76,6 +76,7 @@ type Settings struct {
 	BuiltinGlass  *GlassSettings            `json:"builtinGlass,omitempty"` // (older versions)
 	SharedGlass   *GlassSettings            `json:"sharedGlass,omitempty"`  // every theme's glass, while one with its own is showing
 	ThemeGlass    map[string]GlassSettings  `json:"themeGlass,omitempty"`   // built-in themes given their own glass (Save to theme)
+	SwitchSet     bool                      `json:"switchSet,omitempty"`    // the default page switch has been put on once (switchfx.go)
 	PageSwitch    *SwitchSettings           `json:"pageSwitch,omitempty"`   // how pages change, now (switchfx.go)
 	SharedSwitch  *SwitchSettings           `json:"sharedSwitch,omitempty"` // every theme's, while one with its own is showing
 	ThemeSwitch   map[string]SwitchSettings `json:"themeSwitch,omitempty"`  // themes given their own
