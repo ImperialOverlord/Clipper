@@ -14,10 +14,8 @@
 #include <algorithm>
 #include <string>
 #include "interp_core.h"
-#ifndef IC_ATOM_MAX
-#define IC_ATOM_MAX(p, v) do { unsigned o_ = __atomic_load_n((p), __ATOMIC_RELAXED); while (o_ < (v) && !__atomic_compare_exchange_n((p), &o_, (v), true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {} } while (0)
-#endif
 #include "interp_lite.h"
+#include "interp_sift.h"
 #include "hud_regions.h"
 
 // A change to a different dark or bright scene can have a low mean
@@ -39,6 +37,13 @@ static inline const char* icEnv(const char* n) {
 #else
     (void)n; return nullptr;
 #endif
+}
+// the turn of a pair's view (ic_cam_pt) for thirds of its way, each as one matrix: x' = (m0 x + m1 y + m2) / (m6 x + m7 y + m8), y' alike
+static inline void ic_cam_mats(ic_sublist* sl) {
+    for (int i = 0; i < 6; i++) { const double a = (i % 3 + 1) / 3. * (i < 3 ? 1 : -1), wx = sl->cw[0] * a, wy = sl->cw[1] * a, wz = sl->cw[2] * a, th = std::sqrt(wx * wx + wy * wy + wz * wz), f = sl->cf, k[3] = {th > 1e-9 ? wx / th : 0, th > 1e-9 ? wy / th : 0, th > 1e-9 ? wz / th : 0}, c = std::cos(th), n = std::sin(th);
+        double R[3][3]; for (int r = 0; r < 3; r++) for (int q = 0; q < 3; q++) R[r][q] = (r == q ? c : 0) + k[r] * k[q] * (1 - c) + (r == q ? 0 : (q == (r + 1) % 3 ? -1 : 1) * k[3 - r - q] * n);
+        const double z0 = R[2][0] / f, z1 = R[2][1] / f, z2 = R[2][2] - z0 * sl->ccx - z1 * sl->ccy; float* m = sl->ch[i]; m[6] = (float)z0; m[7] = (float)z1; m[8] = (float)z2;
+        for (int r = 0; r < 2; r++) { const double cc = r ? sl->ccy : sl->ccx; m[3 * r] = (float)(cc * z0 + R[r][0]); m[3 * r + 1] = (float)(cc * z1 + R[r][1]); m[3 * r + 2] = (float)(cc * z2 + R[r][2] * f - R[r][0] * sl->ccx - R[r][1] * sl->ccy); } }
 }
 struct ICBackend {
     bool sceneJump=false;
@@ -62,7 +67,9 @@ struct ICBackend {
     virtual bool ovlSharp(uint64_t accY, uint64_t accUV, uint64_t F, uint64_t L, uint64_t H, uint64_t R, uint64_t f0, uint64_t f1, int p, int w, int h, int bw, int bh, int lin, int dbg) = 0;   // ... painted from it (ic_ovl_sharp_quad)
     virtual bool box(uint64_t src, uint64_t prev, uint64_t dst, int p, int w, int h, int b, int vert) = 0;   // streak copy (prev: the copy at b/2, see ic_box2_px)
     virtual bool me(uint64_t A, uint64_t B, int p, int w, int h, uint64_t par, int pbw, int pbh, uint64_t out, int bw, int bh, int R, int lambda,
-                    uint64_t tf, int tbw, int tbh, int ls, float ts, int still, uint64_t ovl) = 0;
+                    uint64_t tf, int tbw, int tbh, int ls, float ts, int still, uint64_t ovl, uint64_t turn = 0, int back = 0) = 0;
+    virtual bool thing(const uint32_t* L, int n, uint64_t A, uint64_t B, int p, const uint8_t* smallB, const uint8_t* WB, int W, int H, bool side, float* S) { return false; }   // ... and what it leaves over, taken as one thing
+    virtual bool view(uint64_t A, uint64_t B, int p, int W, int H, bool side, float* S, uint8_t* small) { return false; }   // how the view as a whole went (interp_turn.h: S), and the two as small pictures
     virtual bool median(uint64_t in, uint64_t out, int bw, int bh) = 0;
     virtual bool edgeFix(uint64_t A, uint64_t B, int p, int w, int h, uint64_t in, uint64_t out, int bw, int bh, int mode, const int* vp, uint64_t other = 0) = 0;   // mode 2: repeating textures (ic_alias_fix_block)   // the picture's edges (ic_edge_fix_block)
     virtual bool tiles(uint64_t fab, uint64_t fba, int bw, int bh) = 0;
@@ -73,6 +80,7 @@ struct ICBackend {
     virtual bool dragSad(uint64_t A, uint64_t B, int p, int w, int h, const int* c, int n, uint64_t out, int bw, int bh) = 0;
     virtual bool dragMask(uint64_t A, uint64_t B, int p, int w, int h, uint64_t R, int bw, int dx, int dy, uint64_t M, int bx0, int by0, int bx1, int by1, uint64_t ext) = 0;
     virtual bool upload(uint64_t dst, const void* src, size_t bytes) = 0;
+    virtual bool midAt(uint64_t A, uint64_t M, int p, int w, int h, uint64_t F, int bw, int bh, float z0, uint64_t out) { return false; }   // how far a frame between A and B has come (ic_mid_block)
     virtual bool blkTex(uint64_t A, int p, int w, int h, int bw, int bh, uint64_t out) = 0;
     virtual bool conf(uint64_t A, uint64_t B, int p, int w, int h, uint64_t F, int bw, int bh, uint64_t out) = 0;
     virtual bool smooth(uint64_t F, uint64_t C, int bw, int bh, uint64_t out) = 0;
@@ -103,6 +111,19 @@ struct ICBackend {
 #define IC_RT_DB 0.2                                       // frame timing: step deviations below this (px) are vector rounding
 #endif
 #ifndef IC_LOWFPS
+#ifndef IC_KEYFPS
+#define IC_KEYFPS 110.0
+#endif
+#ifndef IC_CUT_LOOK
+#define IC_CUT_LOOK 18.0
+#define IC_CUT_SAME .62
+#endif
+#ifndef IC_THING_MIN
+#define IC_THING_MIN 10
+#endif
+#ifndef IC_TURN_MD
+#define IC_TURN_MD 3.0                                      // levels the picture has to change by, for a turn to be looked for
+#endif
 #define IC_LOWFPS 100.0                                    // source frame rates up to this count as low (big motion per frame)
 #endif                                          // cleanup rounds after the motion search
 #endif
@@ -220,8 +241,14 @@ struct InterpSettings {
 struct InterpEngine {
     ICBackend* be = nullptr; int W = 0, H = 0, P = 0; InterpSettings st; ICQual ql = ICQual::at(2); int r = 0;
     std::vector<uint64_t> freeGrad;
-    struct Fr { bool cutBefore=false, fin=false, stale=false, sbOld=false; int sbHas = 0; std::vector<uint8_t> map, lum; std::vector<HudRegions::Box> boxes; uint64_t buf = 0, pl = 0, reg = 0, grad = 0;   // pl: the frame without its HUD (0: has none), reg: the panels of the HUD in it, fin: both final, stale: pl still has to be made (Fast: fresh()), sbOld: the strips too
-        int64_t pos = 0; double tau = 0; bool tauOk = false; uint64_t pyr[4] = {0, 0, 0, 0}; uint64_t sb[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; ic_cursor cur{0, 0, 0, 0, 0}; uint64_t sprite = 0; };
+    struct Pd { uint64_t buf; int64_t pos; };
+    int plateTick = 0;
+    struct Fr { int made = 0, times = 0; bool cutBefore=false, fin=false, stale=false, sbOld=false; int sbHas = 0; std::vector<uint8_t> map, lum; std::vector<HudRegions::Box> boxes; uint64_t buf = 0, pl = 0, reg = 0, grad = 0;   // pl: the frame without its HUD (0: has none), reg: the panels of the HUD in it, fin: both final, stale: pl still has to be made (Fast: fresh()), sbOld: the strips too
+        int64_t pos = 0; double tau = 0; bool tauOk = false; uint64_t pyr[4] = {0, 0, 0, 0}; uint64_t sb[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; ic_cursor cur{0, 0, 0, 0, 0}; uint64_t sprite = 0; std::vector<Pd> mids; };   // mids: recorded frames between the one before and this (keyStep)
+    // the tiles' lists (candidate motions per 32x32): Fast draws without them - but round a painted pointer, and where something is dragged
+    // (Fast: once, for the HUD; none of what comes after reads them but round a painted pointer and where something is dragged)
+    bool lists() const { return !lite() || hasCursor || dragOn(); }
+    bool tilesOf(uint64_t a, uint64_t b) { return !lists() || be->tiles(a, b, bw[0], bh[0]); }
     bool hasCursor = false;                             // clip carries exact cursor data
     // 0: frames have the cursor painted in - lift it off and redraw it on its true path
     // 1: lift it off and leave it off (first stage of a two-stage pipeline)
@@ -229,12 +256,11 @@ struct InterpEngine {
     int curMode = 0;
     // cursor per source frame: 'drawn' = exactly where the recorder painted it (masking), 'path' = smooth sub-pixel path (redraw)
     std::vector<ic_cursor> curDrawn, curPath; std::vector<uint64_t> curSpr;
-    struct Pd { uint64_t buf; int64_t pos; };
     std::deque<Pd> pend; int64_t lastIn = -1;
     std::deque<int64_t> dupPos, stillPos;                  // dedup: dropped repeats / repeats kept (still stretches), by slot
     uint64_t bgBuf = 0; bool bgInit = false;            // last clean (cursor-free) view of every pixel   // dedup: duplicates waiting for a changed frame
     std::vector<uint64_t> freeOwn;
-    struct Pr { int64_t p0, p1; mutable uint64_t hv[2] = {0, 0}; uint64_t own = 0, fab = 0, fba = 0, cA = 0, cB = 0, sA = 0, sB = 0; bool cut = false, camDone = false, camFix = false, confDone = false, calm = false; int need = 1023; int slot = -1, texSlot = -1, imgSlot = -1; double m = -1, mx = 0, my = 0, mf = 0; float smk = 0.f, gx = 0.f, gy = 0.f;
+    struct Pr { int vk = 0; float vh[2][9]; int nth = 0; float th[IC_WAYS - 1][13]; int midSlot = -1, midN = 0; double midZ[IC_MIDS] = {}, midU[IC_MIDS] = {}, midK[IC_MIDS + 2] = {}, midD[IC_MIDS] = {}; bool midRd = false; int64_t p0, p1; mutable uint64_t hv[2] = {0, 0}; uint64_t own = 0, fab = 0, fba = 0, cA = 0, cB = 0, sA = 0, sB = 0; bool cut = false, camDone = false, camFix = false, confDone = false, calm = false; int need = 1023; int slot = -1, texSlot = -1, imgSlot = -1; double m = -1, mx = 0, my = 0, mf = 0; float smk = 0.f, gx = 0.f, gy = 0.f;
                 int tOk = 0, fOk = -1; double tx = 0, ty = 0, fx = 0, fy = 0;   // how far the view went (px at the picture's middle): by the turn found, by most of the picture's blocks (see easeOf)
                 bool camOn = false, camSure = false; float camW[3] = {0, 0, 0}, camF = 0, camH[9], camHi[9];   // the camera turn applied to the fields (camFinish): rotation vector, focal length
                 // dragged object: candidate shifts (dc, dn), their block SADs (dsad, read back via dslot), the decision (drag, d, box,
@@ -300,7 +326,7 @@ struct InterpEngine {
         const size_t nb = (size_t)bw[0] * bh[0]; if (vpF.size() < nb * 2) return 1023;
         size_t n[10] = {}, all = 0;
         for (size_t k = 0; k < nb; k += 3) { const int x = std::abs((int)vpF[2 * k]), y = std::abs((int)vpF[2 * k + 1]), m = std::max(x, y), a = y > x ? 5 : 0; all++; for (int i = 0; i < 5 && m >= (i ? (int)((7 << i) * .25f / ql.copyPart) : (int)ql.copyFrom); i++) n[a + i]++; }
-        int need = 0; for (int i = 0; i < 10; i++) if (n[i] * 200 >= all && n[i] && (i % 5 < 4 || !st.hq)) need |= 1 << i;   // (half a percent of the picture; the widest one is the plain path's only)
+        int need = 0; for (int i = 0; i < 10; i++) if (n[i] * (lite() ? IC_LT_STRIPPED : 200) >= all && n[i] && (i % 5 < 4 || !st.hq)) need |= 1 << i;   // (half a percent of the picture; the widest one is the plain path's only)
         return need;
     }
     // ---- the whole picture's motion, found directly. A fast flick moves everything further than the block search reaches; the
@@ -416,10 +442,10 @@ struct InterpEngine {
         if (hudOn() && !be->alloc(holdBuf, (size_t)W * H)) return fail("out of GPU memory");
         return true;
     }
-    ~InterpEngine() {
+    ~InterpEngine() { if (icEnv("PLDBG")) fprintf(stderr, "plates %ld again %ld plans %lld\n", platesAll, replates, (long long)planMade);
         if (!be) return;
         for (auto& f : frames) relFrame(f);
-        for (auto& d : pend) be->release(d.buf);
+        for (auto& d : pend) be->release(d.buf); for (auto& d : midPend) be->release(d.buf); for (auto& f : frames) for (auto& d : f.mids) be->release(d.buf);
         for (auto& p : pairs) { be->release(p.fab); be->release(p.fba); relDrag(p); relConf(p); }
         for (auto h : freeConf) be->release(h); for (auto h : freeSm) be->release(h);
         be->release(camTexBuf); for (auto& q : plans) be->release(q.buf);
@@ -431,6 +457,7 @@ struct InterpEngine {
         for (auto h : freeSb) be->release(h); for (auto h : freeGrad) be->release(h); for (auto h : freeOwn) be->release(h); for (auto h : freeHv) be->release(h);
         for (int d = 0; d < 2; d++) for (int i = 0; i <= L; i++) be->release(tmpF[d][i]);
         for (int d = 0; d < 2; d++) be->release(tmpW[d]);
+        be->release(turnBuf); be->release(midBuf);
         be->release(accY); be->release(accUV); be->release(bgBuf); be->release(ovlC); be->release(holdBuf); be->release(cell4); be->release(hudV[0]); be->release(hudV[1]); be->release(seeBuf); for (auto h : freePl) be->release(h); for (auto h : freeReg) be->release(h);
         for (uint64_t h : {edgeTmp, edgeTmp2, objTmp, srch, stillA, stillB}) be->release(h);
     }
@@ -449,7 +476,7 @@ struct InterpEngine {
     }
     void relFrame(Fr& f) {
         if (f.pl) freePl.push_back(f.pl); if (f.reg) freeReg.push_back(f.reg); f.pl = f.reg = 0;
-        if (f.buf) recycle(f.buf);
+        if (f.buf) recycle(f.buf); for (auto& d : f.mids) recycle(d.buf); f.mids.clear();
         for (int i = 0; i < 4; i++) if (f.pyr[i]) freePyr[i].push_back(f.pyr[i]);   // pooled: a GPU free waits for the whole GPU to go idle
         for (int i = 0; i < 10; i++) if (f.sb[i]) freeSb.push_back(f.sb[i]);
         for (auto& q : f.sb) q = 0;
@@ -462,9 +489,9 @@ struct InterpEngine {
     // the frame without its HUD, from what the pair before it and the one after found (either 0: none yet)
     // (what's asked for again, stage 1, is only done when the frame is drawn from - fresh() - so once and not each time something new is known. 0 both at once)
     bool plate(Fr& f, const Fr* before, const Pr* q0, const Fr* after, const Pr* q1, bool again = false, int stage = 0) {
-        if (stage != 2) { std::vector<uint8_t> was; if (lite() && f.pl && stage == 1) was = f.map; if (again) { if (hudAny) hud.blend(hudOut, f.map, W, H); } else if (hudAny) f.map = hudOut; else f.map.clear(); HudRegions::stamp(f.map, f.boxes, W, H); if (stage == 1) { if (lite() && f.pl && !f.stale && sameMap(was, f.map, f.lum)) f.map.swap(was); else f.stale = true; return true; } }   // (Fast: only where it makes a difference)
+        if (stage != 2) { std::vector<uint8_t> was; if (lite() && f.pl && stage == 1) was = f.map; if (again) { if (hudAny) hud.blend(hudOut, f.map, W, H); } else if (hudAny) f.map = hudOut; else f.map.clear(); HudRegions::stamp(f.map, f.boxes, W, H); if (stage == 1) { if (lite() && f.pl && !f.stale && (f.times >= 2 || sameMap(was, f.map, f.lum))) f.map.swap(was); else f.stale = true; return true; } }   // (Fast: only where it makes a difference)
         if (!f.pl) { if (!freePl.empty()) { f.pl = freePl.back(); freePl.pop_back(); } else if (!be->alloc(f.pl, frameBytes() + (size_t)ic_hud_tail(bw[0], bh[0]))) return fail("out of GPU memory"); }
-        f.stale = false;
+        f.stale = false; f.made = ++plateTick; f.times++; platesAll++; replates += again;
         if (!f.map.empty()) { if (!f.reg) { f.reg = poolGet(freeReg, (size_t)ic_hud_reg_bytes(W, H)); if (!f.reg) return fail("out of GPU memory"); } if (!be->upload(f.reg, f.map.data(), f.map.size())) return fail("upload failed"); }
         else if (f.reg) { freeReg.push_back(f.reg); f.reg = 0; }
         if (f.grad) { freeGrad.push_back(f.grad); f.grad = 0; }      // (its blocks' detail: of the new copy)
@@ -479,6 +506,7 @@ struct InterpEngine {
         if ((n0 && !be->hudVec(f.buf, before->buf, q0->fab, see, -1, P, W, H, bw[0], bh[0], v0)) || (n1 && !be->hudVec(f.buf, after->buf, q1->fab, see, 1, P, W, H, bw[0], bh[0], v1))) return fail("picture behind the HUD failed");
         return be->hudPlate(f.buf, f.pl, seeBuf, before ? img(*before) : 0, after ? img(*after) : 0, q0 && !lk ? v0 : 0, q1 && !lk ? v1 : 0, f.reg, mixed() ? (lk ? 10 : 2) : lite() ? 10 | (after && !after->pl ? 1 : 0) | (before && !before->pl ? 4 : 0) : 0, P, W, H, bw[0], bh[0]) || fail("picture behind the HUD failed");
     }
+    long replates = 0, platesAll = 0;
     // would map b take the HUD off a frame (v: how bright it is, by cells) as a did? Next to nothing new is known of; what a panel showed through it stays about what it was -
     // a shutter that mixes a frame whose panel was taken for see-through with one where it wasn't has a dark patch in it. (Where the edges are changes all the time and hardly matters)
     bool sameMap(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, const std::vector<uint8_t>& v) const {
@@ -505,14 +533,14 @@ struct InterpEngine {
     bool fresh(const Fr* g, bool look = false) {
         if (!g || !(g->stale || (g->sbOld && !look))) return true; size_t i = 0; while (i < frames.size() && &frames[i] != g) i++; if (i >= frames.size()) return true; Fr& f = frames[i]; const Pr *a = nullptr, *b = nullptr;
         for (auto& q : pairs) if (!q.cut) { if (q.p1 == f.pos && i && frames[i - 1].pos == q.p0) a = &q; if (q.p0 == f.pos && i + 1 < frames.size() && frames[i + 1].pos == q.p1) b = &q; }
-        if (!look) f.sbOld = false; return (!f.stale || plate(f, a ? &frames[i - 1] : nullptr, a, b ? &frames[i + 1] : nullptr, b, true, 2)) && (look || streaks(f, (a ? a->need : 0) | (b ? b->need : 0)));
+        if (!look) f.sbOld = false; return (!f.stale || plate(f, a ? &frames[i - 1] : nullptr, a, b ? &frames[i + 1] : nullptr, b, true, 2)) && (look || streaks(f, lite() && !camActive() && (!a || !f.mids.empty()) && (!b || !frames[i + 1].mids.empty()) ? 0 : (a ? a->need : 0) | (b ? b->need : 0)));   // (with recorded frames between, and no turn of its own to follow, nobody reads them: ic_lite_quad)
     }
     // the HUD's panels: their map is made by the GPU with each pair and worked out here one pair later (no waiting)
     HudRegions hud; std::vector<uint8_t> hudIn, hudOut, hudOut0; bool hudNew = false, hudRead = false, hudBoxes = false, hudAny = false, hudAny0 = false, hudPend = false, planTick0 = false; int hudPar = 0; uint64_t cell4 = 0; std::vector<uint64_t> freeReg;
     // what the last pair's cells say. Asked for once all of that pair's work is with the GPU (commit), so that the two are busy at the same time
     void hudLook() {
         if (!hudPend) return; const size_t n = (size_t)ic_ovl_b4w(W) * ic_ovl_b4h(H) * 5;
-        hudIn.resize(n); hudPend = false; const bool read = be->fieldRead(9200 + (hudPar ^ 1), hudIn.data(), n); hud.pace = (float)(st.srcFps / st.outFps); hudNew = read && hud.update(hudIn.data(), W, H, hudOut0); hudRead = true;
+        hudIn.resize(n); hudPend = false; const bool read = be->fieldRead(9200 + (hudPar ^ 1), hudIn.data(), n); hud.pace = (float)(keyFps() / st.outFps); hudNew = read && hud.update(hudIn.data(), W, H, hudOut0); hudRead = true;
         hudBoxes = read && !frames.empty(); }
     bool panels(uint64_t F, uint64_t fab, bool next) {
         const size_t n = (size_t)ic_ovl_b4w(W) * ic_ovl_b4h(H) * 5; hudLook();
@@ -530,9 +558,10 @@ struct InterpEngine {
     bool motion(const Fr& a, const Fr& b, uint64_t out, int d, uint64_t tf, float ts) {
         for (int i = L; i >= 0; i--) {
             int R = i == L ? IC_COARSE_R : (!st.accurate ? 2 : !st.hq ? 4 : i ? ql.search : ql.fine), lambda = i == L ? 4 : 8;
+            if (lite() && i < L && i < 2) R |= 1 << 9;
             if (i == L && L > 0 && st.srcFps <= IC_LOWFPS) R |= 1 << 8;   // wide search: only where motion can exceed the normal reach (low frame rates)
             if (!be->me(lvl(a, i), lvl(b, i), lp(i), lw[i], lh[i], i == L ? 0 : tmpF[d][i + 1], i == L ? 0 : bw[i + 1], i == L ? 0 : bh[i + 1],
-                        i == L && L > 0 && st.srcFps <= IC_LOWFPS ? tmpW[d] : tmpF[d][i], bw[i], bh[i], R, lambda, tf, bw[0], bh[0], i, ts, i == 0 ? st.stillSad : 0, i == 0 ? ovlC : 0)) return fail("motion search failed");
+                        i == L && L > 0 && st.srcFps <= IC_LOWFPS ? tmpW[d] : tmpF[d][i], bw[i], bh[i], R, lambda, tf, bw[0], bh[0], i, ts, i == 0 ? st.stillSad : 0, i == 0 ? ovlC : 0, turnOn ? turnBuf : 0, d)) return fail("motion search failed");
             if (i == L && L > 0 && st.srcFps <= IC_LOWFPS && !be->wideClean(tmpW[d], tmpF[d][i], bw[i], bh[i], tf, bw[0], bh[0], i, ts, R, lvl(a, i), lvl(b, i), lp(i), lw[i], lh[i])) return fail("motion search failed");
         }
         return be->median(tmpF[d][0], out, bw[0], bh[0]) || fail("median failed");
@@ -769,11 +798,16 @@ struct InterpEngine {
         if (pos <= lastIn) { recycle(buf); return true; }
         lastIn = pos; srcCount = pos + 1;
         if ((frames.empty() && pend.empty()) || (st.manualBlend && !st.dedup && st.interpFps==st.srcFps)) return commit(buf, pos, false);
-        Pd prev = pend.empty() ? Pd{frames.back().buf, frames.back().pos} : pend.back();
+        Pd prev = !pend.empty() ? pend.back() : !midPend.empty() ? midPend.back() : Pd{frames.back().buf, frames.back().pos};
         double md = 0;
         if (!be->meanDiff(prev.buf, buf, P, W, H, cursorRects(prev.pos, pos), md, sideDiff)) return fail("diff failed");
         if (icEnv("DEDUPDBG")) fprintf(stderr, "md %lld %.3f\n", (long long)pos, md);
-        bool cut = md>48. || (!st.manualBlend && be->sceneJump);
+        mdSum += md; bool cut = md>48. || (!st.manualBlend && be->sceneJump);
+        // another scene, or the same one far on? A flick of the mouse changes the picture as much as a cut does (and was taken for one: a sharp frame in the middle of the smear).
+        // What's still the same place can be laid over the last frame, however far it turned or however bright it got - and two shots alike in brightness can't
+        if (!st.manualBlend && (cut || md >= IC_CUT_LOOK) && lookView(prev.buf, prev.pos, buf, pos)) {
+            const double c = std::min(viewS[4], viewS[5]); const bool same = c < IC_CUT_SAME * (viewTex + 2) || viewFlat < IC_CUT_SAME; cut = !same && (cut || md >= IC_CUT_LOOK);
+            if (icEnv("CUTDBG")) fprintf(stderr, "view %lld md %.1f u %.3f v %.3f k %.2f r %.3f cost %.1f of %.1f tex %.1f flat %.2f -> %s\n", (long long)pos, md, viewS[0], viewS[1], viewS[2], viewS[3], viewS[4], viewS[5], viewTex, viewFlat, cut ? "CUT" : ""); }
         int range = st.dedupRange < 0 ? 32 : st.dedupRange;          // "unlimited": capped so held frames stay bounded
         if (!cut && st.dedup && range > 0 && md < st.dedupThreshold * 255.0) {
             pend.push_back({buf, pos});                                // wait: does a changed frame come within 'range'?
@@ -784,11 +818,20 @@ struct InterpEngine {
         if (cut && !pend.empty() && !flushPend()) return false;
         for (auto& d : pend) { recycle(d.buf); dupDropped++; dupPos.push_back(d.pos); }
         pend.clear();
+        // Fast: motion and HUD from every few frames only, the ones between just drawn from (IC_KEYFPS)
+        if (const int ks = keyStep(); ks > 1) {
+            if (!midPend.empty() && (cut || pos - midPend.back().pos > 2)) { Pd d = midPend.back(); midPend.pop_back(); if (!commit(d.buf, d.pos, false)) return false; }   // (a cut, frames missing: right up to there)
+            if (!cut && pos - frames.back().pos < ks) { midPend.push_back({buf, pos}); return true; } }
         return commit(buf, pos, cut);                            // big jump: scene cut, don't morph
     }
+    // How many recorded frames one step of the motion takes. The way things go within 1/110 s is as good as straight, so past that rate the search, the HUD's
+    // detection and all else that's done once a pair needn't be done more often; what the frames between show is not lost, each moment is drawn from the nearest one
+    std::vector<Pd> midPend; int keyStep() const { return lite() && st.interpFps > st.srcFps + 1e-6 ? std::max(1, (int)(st.srcFps / IC_KEYFPS)) : 1; }
+    double keyFps() const { return st.srcFps / keyStep(); }
     bool flushPend() {
         std::deque<Pd> q; q.swap(pend);
         for (auto& d : q) { stillPos.push_back(d.pos); if (!commit(d.buf, d.pos, false)) return false; }
+        if (!midPend.empty()) { Pd d = midPend.back(); midPend.pop_back(); return commit(d.buf, d.pos, false); }
         return true;
     }
     // streak copies of a frame (fast sampling of long smears, see ic_box_px): 2..32 px, along x then y. Of the frame without its HUD, so not
@@ -813,7 +856,9 @@ struct InterpEngine {
         return true;
     }
     bool commit(uint64_t buf, int64_t pos, bool cut) {
-        Fr f; f.cutBefore=cut; if(cut) {cuts++; bgInit=false;} f.buf = buf; f.pos = pos; cursorOf(pos, f.cur, f.sprite); if (f.cur.vis == 2 && hudOn() && (st.interpFps > st.srcFps + 1e-6 || st.dedup) && goneRows.count(f.sprite)) { f.cur.vis = 0; f.sprite = 0; }
+        Fr f; f.cutBefore=cut; if(cut) {cuts++; bgInit=false;} f.buf = buf; f.pos = pos;
+        if (!midPend.empty()) { std::vector<Pd> q; q.swap(midPend); const size_t n = q.size(), k = std::min<size_t>(n, IC_MIDS); size_t u = 0; for (size_t i = 0; i < n; i++) if (u < k && i == (2 * u + 1) * n / (2 * k)) { f.mids.push_back(q[i]); u++; } else recycle(q[i].buf); }
+        cursorOf(pos, f.cur, f.sprite); if (f.cur.vis == 2 && hudOn() && (st.interpFps > st.srcFps + 1e-6 || st.dedup) && goneRows.count(f.sprite)) { f.cur.vis = 0; f.sprite = 0; }
         if (hasCursor && curMode != 2) {
             if (!bgBuf && !be->alloc(bgBuf, frameBytes())) return fail("out of GPU memory");
             ic_rect2 ex; ex.n = 0; if (bgInit) ex = cursorRects(pos, pos); ex.n = std::min(ex.n, 1);
@@ -825,6 +870,12 @@ struct InterpEngine {
             else if (!be->alloc(f.pyr[i - 1], (size_t)lw[i] * lh[i])) return fail("out of GPU memory");
             if (!be->down(lvl(f, i - 1), lp(i - 1), lw[i - 1], lh[i - 1], f.pyr[i - 1], lw[i], lw[i], lh[i])) return fail("downsample failed");
         }
+        turnOn = false;                                                // the view's way as a whole, for the search (interp_turn.h)
+        if (st.hq && !st.manualBlend && !cut && !frames.empty() && mdSum >= IC_TURN_MD && !icEnv("NOTURN") && (viewA == frames.back().pos && viewB == pos || lookView(frames.back().buf, frames.back().pos, buf, pos))) {
+            if (!icEnv("NOTHING")) lookThing(frames.back().buf, buf); else memset(thingS, 0, sizeof thingS);
+            if (viewS[6] > 0 || thingS[6] > 0) { float both[IC_WAYS * IC_TURN_FL]; memcpy(both, viewS, sizeof viewS); memcpy(both + IC_TURN_FL, thingS, sizeof thingS);
+                if ((!turnBuf && !be->alloc(turnBuf, sizeof both)) || !be->upload(turnBuf, both, sizeof both)) return fail("out of GPU memory"); turnOn = true; } }
+        mdSum = 0;
         if (!hudOn() && !streaks(f)) return false;
         if (!frames.empty() && (st.interpFps > st.srcFps + 1e-6 || st.dedup)) {
             Pr pr; pr.p0 = frames.back().pos; pr.p1 = pos; pr.cut = cut; if (cut) { smkLast = vpFast = 0; vpPend = false; std::fill(vp, vp + 6, 0); }
@@ -873,7 +924,7 @@ struct InterpEngine {
                 // the jumps between those places. Before the candidates, so the quads get the thing's motion to try
                 // (with or without Auto blur: duplicates are never wanted. Fast: not in a turn, by the pair before - there everything smears, a casing with the rest)
                 if (!icEnv("NOOBJ") && !(lite() && std::max(std::abs(vp[4]), std::abs(vp[5])) > 12)) {
-                    const size_t fb = (size_t)bw[0] * bh[0] * 4; const bool quick = lite() || mixed(); const int vw[6] = {quick ? ql.window | (lite() ? IC_OBJ_QUARTER : IC_OBJ_HALF) : ql.window, 0, 0, 0, 0, 0}, vn[6] = {quick ? 0 : ql.window, 0, 0, 0, 0, 0};
+                    const size_t fb = (size_t)bw[0] * bh[0] * 4; const bool quick = lite() || mixed(); const int vw[6] = {quick ? ql.window | (lite() ? IC_OBJ_QUARTER : IC_OBJ_HALF) : ql.window, 0, 0, 0, 0, 0}, vn[6] = {lite() ? IC_OBJ_NEAR : quick ? 0 : ql.window, 0, 0, 0, 0, 0};
                     if ((!edgeTmp && !be->alloc(edgeTmp, fb)) || (!edgeTmp2 && !be->alloc(edgeTmp2, fb)) || (!objTmp && !be->alloc(objTmp, fb))) return fail("out of GPU memory");
                     if (!be->edgeFix(lvl(fa, 0), lvl(f, 0), P, W, H, pr.fab, edgeTmp, bw[0], bh[0], 8, vp) ||
                         !be->edgeFix(lvl(f, 0), lvl(fa, 0), P, W, H, pr.fba, edgeTmp2, bw[0], bh[0], 8, vp) ||
@@ -923,7 +974,7 @@ struct InterpEngine {
                 // "Never show blocks" (ic_box_smooth_block): how far, for this pair
                 pr.smk = smoothK();
                 if (pr.smk > 0.f) {
-                    const int kv[6] = {(int)(pr.smk * 1000.f), 0, 0, 0, 0, 0};
+                    const int kv[6] = {(int)(pr.smk * 1000.f), li ? 1 : 0, 0, 0, 0, 0};
                     const size_t nb = (size_t)bw[0] * bh[0];
                     if (!li && !icEnv("NOOWN")) { pr.own = poolGet(freeOwn, 5 * nb); if (!pr.own) return fail("out of GPU memory"); if (!be->own(lvl(fa, 0), lvl(f, 0), P, W, H, cur[0], cur[1], bw[0], bh[0], vp[4], vp[5], pr.own)) return fail("motion cleanup failed"); }
                     for (int pass = 0; pass < 2; pass++) if (!fix(5, kv, kv, pr.own ? pr.own + 2 * nb : 0, pr.own ? pr.own + 3 * nb : 0, false)) return false;   // twice: a 9x9 block bell, no jumps left
@@ -932,7 +983,7 @@ struct InterpEngine {
                 if (!li && !icEnv("NOKEEP2") && !fix(1, d0, d1, srch, srch)) return false;
                 if (!fix(0, vp, vp, 0, 0)) return false;                   // the picture's edges: the motion just inside carried on (ic_edge_fix_block)
                 if (cur[0] != pr.fab && (!be->copy(pr.fab, cur[0], sfb) || !be->copy(pr.fba, cur[1], sfb))) return fail("motion cleanup failed");
-                if (!be->tiles(pr.fab, pr.fba, bw[0], bh[0])) return fail("edge motion failed");
+                if (!tilesOf(pr.fab, pr.fba)) return fail("edge motion failed");
             }
             // small things, followed as things (ic_trk_*): their ways into the tiles' lists - read by the drawing, untouched by the
             // field's later fixes
@@ -940,6 +991,12 @@ struct InterpEngine {
                 const size_t tb = (size_t)bw[0] * bh[0] * 4;
                 if ((!edgeTmp && !be->alloc(edgeTmp, tb)) || (!edgeTmp2 && !be->alloc(edgeTmp2, tb)) || (!objTmp && !be->alloc(objTmp, tb))) return fail("out of GPU memory");
                 if (!be->track(lvl(frames.back(), 0), lvl(f, 0), P, W, H, pr.fab, bw[0], bh[0], edgeTmp, edgeTmp2, objTmp, st.hq && !icEnv("NOTRK"))) return fail("small object search failed");
+            }
+            // the frames between: how far along each really is (the view hardly ever turns at one speed). Read back when the pair is drawn, two pairs on
+            if (!cut && !f.mids.empty() && std::max(std::abs(vp[4]), std::abs(vp[5])) >= 5) {
+                const Fr& fa = frames.back(); const size_t mb = (size_t)(bw[0] / 2) * bh[0]; if (!midBuf && !be->alloc(midBuf, mb * IC_MIDS)) return fail("out of GPU memory"); bool ok = true;
+                for (size_t j = 0; j < f.mids.size() && ok; j++) ok = be->midAt(fa.buf, f.mids[j].buf, P, W, H, pr.fab, bw[0], bh[0], (float)((double)(f.mids[j].pos - fa.pos) / (double)(pos - fa.pos)), midBuf + j * mb);
+                const int s = 9400 + (int)(midTick++ % kSlots); if (ok && be->fieldCopy(s, midBuf, mb * f.mids.size())) { pr.midSlot = s; pr.midN = (int)f.mids.size(); }
             }
             if (icEnv("FIELDDUMP") && !cut) {                         // (debugging: both fields of each pair to /tmp/fd_<p0>.bin)
                 size_t nb = (size_t)bw[0] * bh[0]; std::vector<short> fa2(nb * 2), fb2(nb * 2);
@@ -952,7 +1009,7 @@ struct InterpEngine {
             if (!cut && tp && st.occFill && !lite()) {
                 if (!be->occFill(pr.fab, pr.fba, tp->fba, tp->fab, bw[0], bh[0], ts) ||
                     !be->occFill(tp->fba, tp->fab, pr.fab, pr.fba, bw[0], bh[0], ts > 0.f ? 1.f / ts : 1.f) ||
-                    !be->tiles(pr.fab, pr.fba, bw[0], bh[0]) || !be->tiles(tp->fab, tp->fba, bw[0], bh[0])) return fail("occlusion fill failed");
+                    !tilesOf(pr.fab, pr.fba) || !tilesOf(tp->fab, tp->fba)) return fail("occlusion fill failed");
             }
             if (!pairs.empty() && !confFinish(pairs.back())) return false;   // the previous pair's fields are final now
             if (dragOn()) { if (!pairs.empty()) dragFinish(pairs.back()); if (!cut && !dragStart(pr, frames.back().buf, f.buf)) return false; }
@@ -966,6 +1023,7 @@ struct InterpEngine {
                     pr.imgSlot = 4000 + pr.slot; if (!be->fieldCopy(pr.imgSlot, frames.back().pyr[0], ib) || !be->fieldCopy(pr.imgSlot + 2000, f.pyr[0], ib)) pr.imgSlot = -1;
                 }
             }
+            if (turnOn && !cut) { if (viewS[6] > 0) { pr.vk = 1; memcpy(pr.vh, viewS + 8, sizeof pr.vh); } pr.nth = thingN; memcpy(pr.th, thingT, sizeof pr.th); }
             pairs.push_back(pr);
         }
         if (frames.empty()) { f.tau = (double)pos; f.tauOk = true; }
@@ -975,6 +1033,52 @@ struct InterpEngine {
         if (!pump()) return false; hudLook(); return true;
     }
     bool liteOk = !icEnv("NOLITE");
+    uint64_t turnBuf = 0; bool turnOn = false; double mdSum = 0; float viewS[IC_TURN_FL] = {}; int64_t viewA = -1, viewB = -1; std::vector<uint8_t> viewP; double viewTex = 0, viewFlat = 0;
+    // what the view's way doesn't explain in the last two pictures looked at, nor standing still (thingS: a weapon drawn or put away; interp_turn.h)
+    std::vector<uint8_t> bgB; int64_t bgAt = -2; float thingWas[4] = {};
+    float thingS[(IC_WAYS - 1) * IC_TURN_FL] = {}, thingT[IC_WAYS - 1][13] = {}; int thingN = 0; bool viewAll = false;
+    void lookThing(uint64_t fa, uint64_t fb) {
+        if (viewAll) return; viewAll = true; thingN = 0; memset(thingS, 0, sizeof thingS); const int w = IC_PIC_W, h = ic_small_h(W, H); const uint8_t *A = viewP.data(), *B = A + w * h; float q[4] = {0, 0, .05f, 0}; if (viewS[6] > 0) for (int k = 0; k < 4; k++) q[k] = viewS[k];
+        std::vector<uint8_t> wa((size_t)w * h), wb(wa), wd(wa), bg(wa); const float in = 1.f / w, cx = .5f * (w - 1), cy = .5f * (h - 1);
+        for (int s = 0; s < 2; s++) { float m[9]; ic_turn_mat(q, s, m); const uint8_t *P = s ? B : A, *Q = s ? A : B; uint8_t* o = s ? wb.data() : wa.data();
+            for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) { const int v = P[y * w + x]; auto off = [&](int u, int z) { int d = 255; for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { const int U = u + i, Z = z + j; if (U >= 0 && Z >= 0 && U < w && Z < h) d = std::min(d, std::abs(v - Q[Z * w + U])); } return d; };
+                const float X = (x - cx) * in, Y = (y - cy) * in, z = m[6] * X + m[7] * Y + m[8]; if (z < .2f) continue; const int u = (int)std::lround((m[0] * X + m[1] * Y + m[2]) / z * w + cx), t = (int)std::lround((m[3] * X + m[4] * Y + m[5]) / z * w + cy); if (u < 0 || t < 0 || u >= w || t >= h) continue;
+                const int dv = off(u, t), ds = (std::abs(v - Q[y * w + x]) + off(x, y)) / 2, d = std::min(dv, ds); o[y * w + x] = (uint8_t)std::min(255, std::max(0, (d - 6) * 16)); if (s) bg[y * w + x] = dv < 6 && ds >= 10; } }
+        // (what went with the view up to A and is gone in B was only covered up: not the thing)
+        if (bgAt == viewA && bgB.size() == bg.size()) for (size_t i = 0; i < wa.size(); i++) if (bgB[i]) wa[i] = 0; bgB.swap(bg); bgAt = viewB;
+        std::vector<uint32_t> l; for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) if (wa[y * w + x]) l.push_back((uint32_t)x | (uint32_t)y << 8 | (uint32_t)A[y * w + x] << 16 | (uint32_t)wa[y * w + x] << 24);
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) for (int k = 0; k < 9 && !wd[y * w + x]; k++) { const int X = x + k % 3 - 1, Y = y + k / 3 - 1; if (X >= 0 && Y >= 0 && X < w && Y < h && wb[Y * w + X]) wd[y * w + x] = 1; }
+        for (int k = 0; k + 1 < IC_WAYS && l.size() >= IC_THING_MIN; k++) {
+            float* S = thingS + k * IC_TURN_FL; std::vector<uint32_t> some; const std::vector<uint32_t>* u = &l; if (l.size() > IC_THING_MAX) { for (size_t i = 0; i < IC_THING_MAX; i++) some.push_back(l[i * l.size() / IC_THING_MAX]); u = &some; }
+            memcpy(S, thingWas, sizeof thingWas); S[31] = (float)std::min(1., std::max(.2, 30. * (double)(viewB - viewA) / st.srcFps)); if (!be->thing(u->data(), (int)u->size(), fa, fb, P, B, wd.data(), W, H, sideDiff, S)) S[6] = 0;
+            if (icEnv("TURNDBG")) fprintf(stderr, "thing%d %zu places: u %.3f v %.3f r %.3f cost %.1f -> %.0f\n", k, l.size(), S[0], S[1], S[3], S[4], S[6]);
+            if (!(S[6] > 0)) return;
+            { // borne out there and back? Places that match (A's in B, B's in A), those among their like only
+              int c[2] = {0, 0}, all[2] = {0, 0}; for (int d = 0; d < 2; d++) { float m[9]; ic_turn_mat(S, d, m); const uint8_t *P = d ? B : A, *Q = d ? A : B; const std::vector<uint8_t>&pw = d ? wb : wa, &qw = d ? wa : wb; std::vector<uint8_t> hit((size_t)w * h);
+                for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) if (pw[y * w + x] > 64) { all[d]++; const float X = (x - cx) * in, Y = (y - cy) * in, z = m[6] * X + m[7] * Y + m[8]; if (z < .2f) continue; const float u = (m[0] * X + m[1] * Y + m[2]) / z * w + cx, v = (m[3] * X + m[4] * Y + m[5]) / z * w + cy; if (u < 0 || v < 0 || u > w - 1 || v > h - 1) continue; const int U = (int)(u + .5f), V = (int)(v + .5f);
+                    if (std::fabs(ic_bilin(Q, w, w, h, u, v) - P[y * w + x]) < 9 && qw[V * w + U] > 32) hit[y * w + x] = 1; }
+                for (int y = 1; y < h - 1; y++) for (int x = 1; x < w - 1; x++) if (hit[y * w + x]) { int n = 0; for (int k = 0; k < 9; k++) n += hit[(y + k / 3 - 1) * w + x + k % 3 - 1]; c[d] += n >= 5; } }
+              if (!(S[7] < .71f - 1.2f / std::sqrt((float)l.size()) || (S[7] < .7f && std::min(c[0], c[1]) >= 15))) S[6] = 0;   // (what matches by chance stays above .72 of the most there can be)
+              if (icEnv("TURNDBG")) fprintf(stderr, "   fine %.3f borne out %d of %d, %d of %d\n", S[7], c[0], all[0], c[1], all[1]); }
+            if (!(S[6] > 0)) return; if (!k) memcpy(thingWas, S, sizeof thingWas);
+            // the rest without it: something else may be moving there too
+            float* T = thingT[k]; const float a = std::atan(S[3]), tx = S[0] * W, ty = S[1] * W, px = (float)W / w; T[2] = std::fabs(a) < .004f ? 0.f : a; T[3] = tx; T[4] = ty; T[0] = T[1] = 0; if (T[2] != 0.f) { const float c = 1.f / std::tan(.5f * a); T[0] = .5f * (W - 1) + .5f * (tx - c * ty); T[1] = .5f * (H - 1) + .5f * (ty + c * tx); }
+            T[5] = T[6] = T[9] = T[10] = 1e9f; T[7] = T[8] = T[11] = T[12] = -1e9f; auto grow = [&](float* b, float x, float y) { b[0] = std::min(b[0], x * px); b[1] = std::min(b[1], y * px); b[2] = std::max(b[2], (x + 1) * px); b[3] = std::max(b[3], (y + 1) * px); };
+            float m[9]; ic_turn_mat(S, 0, m); std::vector<uint32_t> rest; for (uint32_t p : l) { const float X = ((p & 255) - cx) * in, Y = ((p >> 8 & 255) - cy) * in, z = m[6] * X + m[7] * Y + m[8]; bool is = false;
+                if (z > .2f) { const int x = (int)std::lround((m[0] * X + m[1] * Y + m[2]) / z * w + cx), y = (int)std::lround((m[3] * X + m[4] * Y + m[5]) / z * w + cy); for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) if (x + i >= 0 && y + j >= 0 && x + i < w && y + j < h && std::abs((int)B[(y + j) * w + x + i] - (int)(p >> 16 & 255)) < 8) is = true; }
+                if (!is) rest.push_back(p); else { grow(T + 5, (float)(p & 255), (float)(p >> 8 & 255)); const float X1 = (m[0] * X + m[1] * Y + m[2]) / z * w + cx, Y1 = (m[3] * X + m[4] * Y + m[5]) / z * w + cy; grow(T + 9, X1, Y1); } }
+            thingN = k + 1;
+            if (rest.size() * 4 < l.size()) return; l.swap(rest); }
+    }
+    bool lookView(uint64_t a, int64_t pa, uint64_t b, int64_t pb) {
+        viewA = viewB = -1; viewP.resize(2 * (size_t)IC_PIC_W * 128); if (!be->view(a, b, P, W, H, sideDiff, viewS, viewP.data())) return false; viewA = pa; viewB = pb;
+        // how much there is in the two (viewTex: levels off their means), and how different they are laid over each other the best way there is, whatever their brightness (viewFlat: of that)
+        const int w = IC_PIC_W, h = ic_small_h(W, H); const uint8_t *A = viewP.data(), *B = A + w * h; float m[9], q[4] = {0, 0, .2f, 0}; if (viewS[6] > 0) for (int k = 0; k < 4; k++) q[k] = viewS[k]; ic_turn_mat(q, 0, m); const float in = 1.f / w, cx = .5f * (w - 1), cy = .5f * (h - 1);
+        std::vector<float> x, y; for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) { const float X = (i - cx) * in, Y = (j - cy) * in, z = m[6] * X + m[7] * Y + m[8]; if (z < .2f) continue; const int u = (int)std::lround((m[0] * X + m[1] * Y + m[2]) / z * w + cx), v = (int)std::lround((m[3] * X + m[4] * Y + m[5]) / z * w + cy); if (u < 0 || v < 0 || u >= w || v >= h) continue; x.push_back(A[j * w + i]); y.push_back(B[v * w + u]); }
+        const size_t n = std::max<size_t>(1, x.size()); double ma = 0, mb = 0, ta = 0, tb = 0, d = 0; for (float v : x) ma += v / n; for (float v : y) mb += v / n; for (float v : x) ta += std::fabs(v - ma) / n; for (float v : y) tb += std::fabs(v - mb) / n;
+        viewAll = false; const double g = std::min(4., std::max(.25, (tb + .5) / (ta + .5))); for (size_t i = 0; i < x.size(); i++) d += std::fabs((x[i] - ma) * g - (y[i] - mb)) / n; viewTex = .5 * (ta + tb); viewFlat = d / (tb + 2.);
+        return true;
+    }
     bool lite() const { return st.hq && ql.lite == 1 && liteOk && be->hasLite() && !(st.linear && st.linearMode) && st.rgbGamma == 1.0 && !st.manualBlend; }
     bool mixed() const { return st.hq && ql.lite == 2 && liteOk && planOk && be->hasLite() && !(st.linear && st.linearMode) && st.rgbGamma == 1.0; }   // (Middle: that way for what the plan can't draw plainly)
     bool finish() { if (!flushPend()) return false; if (hudOn() && (!panels(0, 0, false) || !settle(frames.size()))) return false; if (camActive() && !pairs.empty()) camFinish(pairs.back()); if (!pairs.empty() && !confFinish(pairs.back())) return false; if (dragOn() && !pairs.empty()) dragFinish(pairs.back()); ended = true; return pump(); }
@@ -1361,7 +1465,7 @@ struct InterpEngine {
     void camFinish(Pr& q, bool more = false) {                       // more: its fields change once more right after (the occlusion fill), and the candidates are looked up then
         camSolve(q); if (!q.camFix) return; q.camFix = false; const uint64_t A = frameOf(q.p0), B = frameOf(q.p1); const int BW = bw[0], BH = bh[0], strict = camStrict;
         // (HUD pixels: the render mask, A's grid for the forward field; for the backward one the same mask - the HUD doesn't move)
-        if (A && B && be->camFix(q.fab, A, B, P, W, H, BW, BH, q.camH, 0, strict) && be->camFix(q.fba, B, A, P, W, H, BW, BH, q.camHi, 0, strict)) { if (!more) be->tiles(q.fab, q.fba, BW, BH); camPairs++; } else q.camOn = false;
+        if (A && B && be->camFix(q.fab, A, B, P, W, H, BW, BH, q.camH, 0, strict) && be->camFix(q.fba, B, A, P, W, H, BW, BH, q.camHi, 0, strict)) { if (!more && lists()) be->tiles(q.fab, q.fba, BW, BH); camPairs++; } else q.camOn = false;
     }
     // ... the CPU's part of it: done while the GPU is busy with the pair after it (commit), not after
     void camSolve(Pr& q) {
@@ -1491,7 +1595,7 @@ struct InterpEngine {
     // ---- motion confidence per block (ic_conf_block), once a pair's fields are final (after the next pair's occlusion fill and the
     // camera model)
     std::vector<uint64_t> freeSm;
-    struct PlanBuf { uint64_t buf = 0, fab = 0, used = 0; int64_t p0 = 0, p1 = 0; int mask = 0; }; PlanBuf plans[2]; uint64_t planTick = 0; bool planOk = !icEnv("NOPLAN"); int64_t planMade = 0, planReused = 0;
+    struct PlanBuf { uint64_t buf = 0, fab = 0, used = 0; int va = 0, vb = 0; int64_t p0 = 0, p1 = 0; int mask = 0; }; PlanBuf plans[2]; uint64_t planTick = 0; bool planOk = !icEnv("NOPLAN"); int64_t planMade = 0, planReused = 0;
     std::vector<uint64_t> freeHv;
     void relConf(Pr& q) { for (auto& h : q.hv) if (h) { freeHv.push_back(h); h = 0; } if (q.own) freeOwn.push_back(q.own); q.own = 0; if (q.cA) freeConf.push_back(q.cA); if (q.cB) freeConf.push_back(q.cB); if (q.sA) freeSm.push_back(q.sA); if (q.sB) freeSm.push_back(q.sB); q.cA = q.cB = q.sA = q.sB = 0; }
     bool confFinish(Pr& q) {
@@ -1836,7 +1940,20 @@ struct InterpEngine {
                 if (!ended && i + kDesk >= frames.size()) break;          // needs the frames after it
                 fitOk = deskFit(i, ft);
             }
-            if (st.retime && st.srcFps > IC_LOWFPS && pr && !pr->cut && pr->slot >= 0) {   // low fps: +-3 pairs is too long to tell timing from camera moves
+            // (Fast, with recorded frames between: the same by every recorded frame there is, those between too)
+            if (st.retime && keyStep() > 1 && pr && !pr->cut && pr->slot >= 0) {
+                if (!ended && pi + 2 >= pairs.size()) break; size_t lo = pi, hi = pi;
+                while (lo > 0 && lo + 2 > pi && !pairs[lo - 1].cut && pairs[lo - 1].slot >= 0 && pairs[lo - 1].p1 == pairs[lo].p0) lo--; while (hi + 1 < pairs.size() && hi < pi + 2 && !pairs[hi + 1].cut && pairs[hi + 1].slot >= 0 && pairs[hi + 1].p0 == pairs[hi].p1) hi++;
+                std::vector<double> t{(double)pairs[lo].p0}, X{0}, Y{0}; std::vector<int> own; int at = -1;
+                for (size_t q = lo; q <= hi; q++) { Pr& z = pairs[q]; pairMotion(z); const double x0 = X.back(), y0 = Y.back(); for (auto& f : frames) if (f.pos == z.p1) { midRead(z, f.mids); for (size_t j = 0; j < f.mids.size(); j++) { if (q == pi) own.push_back((int)t.size()); t.push_back((double)f.mids[j].pos); X.push_back(x0 + z.midU[j] * z.mx); Y.push_back(y0 + z.midU[j] * z.my); } }
+                    if (q == pi) at = (int)t.size(); t.push_back((double)z.p1); X.push_back(x0 + z.mx); Y.push_back(y0 + z.my); }
+                auto off = [&](int i) -> double { double px[7], x[7], y[7], w1[7], cx[4], cy[4]; int a = std::max(0, i - 3), b = std::min((int)t.size() - 1, i + 3), n = 0; for (int q = a; q <= b; q++, n++) { px[n] = t[q] - t[i]; x[n] = X[q]; y[n] = Y[q]; w1[n] = 1; }
+                    if (n < 6 || t[b] - t[a] > 12 || !cubicFit(px, w1, x, n, cx) || !cubicFit(px, w1, y, n, cy)) return 0; const double sp = std::hypot(cx[1], cy[1]), rel = sp < 3 ? 0. : std::min(1., (sp - 3) / 5); if (rel <= 0) return 0; double r[7], V = 0, C = 0;
+                    for (int q = 0; q < n; q++) { auto val = [&](const double* c) { return c[0] + px[q] * (c[1] + px[q] * (c[2] + px[q] * c[3])); }; r[q] = ((x[q] - val(cx)) * cx[1] + (y[q] - val(cy)) * cy[1]) / sp; V += r[q] * r[q] / n; if (q) C += r[q] * r[q - 1] / (n - 1); }
+                    const double k = std::min(1., std::max(0., -C / std::max(V - .25, 1e-6)) / .2), z = r[i - a]; return std::min(.9, rel * k * std::max(0., std::fabs(z) - IC_RT_DB) / sp) * (z > 0 ? 1 : -1); };
+                const double z = at > 0 ? off(at) : 0; if (z != 0) { retimeSum += std::fabs(z); retimeN++; retimeUsed++; } for (size_t j = 0; j < own.size() && j < IC_MIDS; j++) pr->midD[j] = off(own[j]);
+                if (!fitOk) { B.tau = std::max((double)B.pos + z, A.tau + .2 * e); B.tauOk = true; continue; }
+            } else if (st.retime && st.srcFps > IC_LOWFPS && pr && !pr->cut && pr->slot >= 0) {   // low fps: +-3 pairs is too long to tell timing from camera moves
                 if (!ended && pi + kWin >= pairs.size()) break;            // need the pairs after it too
                 // the picture's way through the frames around this one, and the smooth curve (a cubic) that comes nearest to it: a frame off that curve
                 // was taken early or late, by as long as the view takes to go that far. (It was the length of each step against a straight line
@@ -1885,6 +2002,30 @@ struct InterpEngine {
     bool deskOn = true;
 #endif
     bool isIn(const std::deque<int64_t>& q, int64_t a, int64_t b, int& n) const { n = 0; for (int64_t v : q) if (v > a && v < b) n++; return n > 0; }
+    // the frames between A and B of a pair, in the pair's time (midZ) and how far each has come (midU, by most of the blocks), and the curve through them (pathU)
+    uint64_t midBuf = 0; int64_t midTick = 0; std::vector<uint8_t> midIn;
+    void midRead(Pr& q, const std::vector<Pd>& m) {                   // midU: 0..1 of the pair's way, by the recorded frames' places if the picture says nothing
+        if (q.midRd) return; q.midRd = true; const int n = (int)m.size(); const size_t mb = (size_t)(bw[0] / 2) * bh[0]; bool have = false;
+        if (n && q.midSlot >= 0 && q.midN == n) { midIn.resize(mb * n); have = be->fieldRead(q.midSlot, midIn.data(), midIn.size()); }
+        for (int j = 0; j < n; j++) { const double lin = (double)(m[j].pos - q.p0) / (double)(q.p1 - q.p0); q.midU[j] = lin; if (!have) continue;
+            int H[256] = {}, all = 0, c = 0, m = 0; const uint8_t* v = midIn.data() + j * mb; for (size_t i = 0; i < mb; i++) H[v[i]]++; for (int i = 1; i < 256; i++) all += H[i]; if (all < 40) continue; for (m = 1; m < 255 && 2 * (c += H[m]) < all; m++) {}
+            double s = 0, w = 0; for (int i = std::max(1, m - 6); i <= std::min(255, m + 6); i++) { s += (double)H[i] * i; w += H[i]; } if (w * 2 >= all) q.midU[j] = std::min(.99, std::max(.01, lin + (s / w - 128.) / 256.)); }
+    }
+    void midPath(Pr& q, const Fr& A, const Fr& B) {
+        if (q.midN < 0) return; const int n = (int)B.mids.size(); const double g = B.tau - A.tau; midRead(q, B.mids);
+        for (int j = 0; j < n; j++) q.midZ[j] = g > 0 ? std::min(.99, std::max(.01, (midTau(B.mids[j].pos, A, B) + q.midD[j] - A.tau) / g)) : (double)(j + 1) / (n + 1);
+        for (int j = 1; j < n; j++) { q.midZ[j] = std::max(q.midZ[j], q.midZ[j - 1] + .001); q.midU[j] = std::max(q.midU[j], q.midU[j - 1] + .001); }
+        double x[IC_MIDS + 2], y[IC_MIDS + 2]; const int N = n + 2; x[0] = y[0] = 0; x[N - 1] = y[N - 1] = 1; for (int j = 0; j < n; j++) { x[j + 1] = q.midZ[j]; y[j + 1] = q.midU[j]; }
+        // (slopes: by the parabola through each three, never backwards)
+        auto d = [&](int i) { return (y[i + 1] - y[i]) / std::max(1e-4, x[i + 1] - x[i]); }; for (int i = 0; i < N; i++) { const int a = std::min(std::max(i - 1, 0), N - 3); if (N < 3) { q.midK[i] = 1; continue; } const double d0 = d(a), d1 = d(a + 1), h0 = x[a + 1] - x[a], h1 = x[a + 2] - x[a + 1], c = (d1 - d0) / (h0 + h1);
+            q.midK[i] = i == a ? d0 - c * h0 : i == a + 1 ? d0 + c * h0 : d1 + c * h1; const double l = std::min(i ? d(i - 1) : 1e9, i + 1 < N ? d(i) : 1e9); q.midK[i] = std::min(3 * l, std::max(0., q.midK[i])); }
+        if (icEnv("MIDDBG")) fprintf(stderr, "mid %lld..%lld have %d gx %.0f gy %.0f u %.4f z %.4f k %.3f %.3f tau %.3f %.3f\n", (long long)q.p0, (long long)q.p1, (int)q.midRd, q.gx, q.gy, q.midU[0], q.midZ[0], q.midK[0], q.midK[n + 1], A.tau, B.tau);
+        q.midN = -1 - n;
+    }
+    float pathU(const Pr& q, double t) const {
+        const int n = -1 - q.midN; if (n <= 0 || t <= 0 || t >= 1) return (float)t; int i = 0; while (i < n && t > q.midZ[i]) i++; const double x0 = i ? q.midZ[i - 1] : 0, y0 = i ? q.midU[i - 1] : 0, x1 = i < n ? q.midZ[i] : 1, y1 = i < n ? q.midU[i] : 1, h = x1 - x0, z = (t - x0) / h, z2 = z * z, z3 = z2 * z;
+        return (float)std::min(1., std::max(1e-5, (2 * z3 - 3 * z2 + 1) * y0 + (3 * z2 - 2 * z3) * y1 + h * ((z3 - 2 * z2 + z) * q.midK[i] + (z3 - z2) * q.midK[i + 1]))); }
+    double midTau(int64_t pos, const Fr& A, const Fr& B) { if (auto it = vfrTau.find(pos); it != vfrTau.end()) return std::min(B.tau - .01, std::max(A.tau + .01, it->second)); return A.tau + (double)(pos - A.pos) / (double)(B.pos - A.pos) * (B.tau - A.tau); }
     bool deskFit(size_t i, double& out) {
         auto brk = [&](size_t a, size_t b) {                        // no fitting across: a cut, a kept repeat, a long loss
             int n; const Pr* q = pairAt(frames[a].pos, frames[b].pos, nullptr);
@@ -2052,10 +2193,10 @@ struct InterpEngine {
             if (!sl.n) return true; if (nf && (!fresh(gA) || !fresh(gB))) return false;
             ic_curpair cp; cp.a = gA->cur; cp.b = gB->cur;
             sl.drag = 0; sl.confA = gP ? gP->cA : 0; sl.confB = gP ? gP->cB : 0; sl.calm = gP && gP->calm && gP->cA ? gP->cA + (uint64_t)bw[0] * bh[0] : 0; sl.smA = gP ? gP->sA : 0; sl.smB = gP ? gP->sB : 0;
-            sl.gvx = gP ? gP->gx : 0.f; sl.gvy = gP ? gP->gy : 0.f;
+            sl.gvx = gP ? gP->gx : 0.f; sl.gvy = gP ? gP->gy : 0.f; sl.wide = lite() ? std::fabs(sl.gvy) > std::fabs(sl.gvx) ? 2 : 1 : 0;
             sl.fP = sl.fN = 0;                                         // the neighbouring pairs, for the curved paths of things (ic_objl_curve)
             if (gP) for (const Pr& q : pairs) { if (q.cut) continue; if (q.p1 == gP->p0 && q.fba) sl.fP = q.fba; if (q.p0 == gP->p1 && q.fab) sl.fN = q.fab; }
-            sl.cam = gP && gP->camOn ? (st.hq && gP->camSure ? 2 : 1) : 0; if (sl.cam) { sl.cw[0] = gP->camW[0]; sl.cw[1] = gP->camW[1]; sl.cw[2] = gP->camW[2]; sl.cf = gP->camF; sl.ccx = W * 0.5f; sl.ccy = H * 0.5f; }
+            sl.cam = gP && gP->camOn ? (st.hq && gP->camSure ? 2 : 1) : 0; if (sl.cam) { sl.cw[0] = gP->camW[0]; sl.cw[1] = gP->camW[1]; sl.cw[2] = gP->camW[2]; sl.cf = gP->camF; sl.ccx = W * 0.5f; sl.ccy = H * 0.5f; ic_cam_mats(&sl); }
             if (gP && gP->drag && gP->dM) { sl.drag = 1; sl.dgx = (float)gP->ddx; sl.dgy = (float)gP->ddy; sl.dbx0 = gP->dbox[0]; sl.dby0 = gP->dbox[1]; sl.dbx1 = gP->dbox[2]; sl.dby1 = gP->dbox[3]; sl.dmask = gP->dM; dragFrames++; }
             sl.smk = gP ? gP->smk : 0.f; sl.own = gP && gP->own ? gP->own + 4 * (uint64_t)bw[0] * bh[0] : 0;
             sl.strips = 0; if (lite()) { sl.sbOk = 0; sl.strips = gA->sbHas & gB->sbHas; for (int v = 0; v < 2; v++) { sl.sA[v] = gA->sb[v]; sl.sB[v] = gB->sb[v]; } }
@@ -2073,13 +2214,21 @@ struct InterpEngine {
             // Smart Blur: the pair's plan, made the first time the pair is drawn and used again by the next output frame that shares it.
             // (final by then: pump() waits until the pairs after this one have finished its fields and masks)
             sl.plan = 0; sl.planNew = 0; sl.camB = 0; sl.sum = 0;
-            if (planTick0) { for (auto& q : plans) q.fab = 0; planTick0 = false; }
-            sl.lite = 0; sl.liteNew = 0;
+            if (planTick0 && !lite()) { for (auto& q : plans) q.fab = 0; } planTick0 = false;
+            sl.nb[0] = sl.nb[1] = 0; if ((lite() || mixed()) && gP && !gP->cut && !icEnv("NOPAST")) {
+                auto way = [&](const Pr& q, bool back, float* m) { if (q.camOn) memcpy(m, back ? q.camHi : q.camH, 36); else if (q.vk) memcpy(m, q.vh[back], 36); else { const float g = back ? -1.f : 1.f, t[9] = {1, 0, g * q.gx, 0, 1, g * q.gy, 0, 0, 1}; memcpy(m, t, 36); } };
+                for (const Pr& q : pairs) if (!q.cut) { const bool b4 = q.p1 == gP->p0, af = q.p0 == gP->p1; if (!b4 && !af) continue; const int64_t at = b4 ? q.p0 : q.p1; for (auto& f : frames) if (f.pos == at) {   // (with recorded frames between: the nearest of them)
+                    const Fr& e = b4 ? *gA : f; const bool md = !e.mids.empty(); if (md) { const auto& d = b4 ? e.mids.back() : e.mids.front(); sl.nb[af] = d.buf; sl.nz[af] = (float)((double)std::llabs(d.pos - (b4 ? q.p1 : q.p0)) / (double)(q.p1 - q.p0)); } else { sl.nb[af] = nf ? img(f) : f.buf; sl.nz[af] = 1.f; }
+                    way(q, b4, sl.nbm[af]); } } }
+            if (icEnv("CAMDBG") && gP && !gP->cut) { const float c[2] = {W * .5f, W * .98f}; for (float x : c) { auto at = [&](const float* m) { const float y = H * .5f, z = m[6] * x + m[7] * y + m[8]; return (m[0] * x + m[1] * y + m[2]) / z - x; }; fprintf(stderr, "pair %lld x %.0f: cam %d sure %d f %.0f -> %.1f  turn %d -> %.1f  gx %.0f\n", (long long)gP->p0, x, gP->camOn, gP->camSure, gP->camF, gP->camOn ? at(gP->camH) : 0.f, gP->vk, gP->vk ? at(gP->vh[0]) : 0.f, gP->gx); } }
+            sl.lite = 0; sl.liteNew = 0; sl.nm = 0; sl.vk = gP && !gP->cut ? gP->vk : 0; if (sl.vk) memcpy(sl.vh, gP->vh, sizeof sl.vh); sl.nth = gP && !gP->cut ? gP->nth : 0; if (sl.nth) memcpy(sl.th, gP->th, sizeof sl.th);
+            if (gP && !gP->cut && gB != gA && gP->midN < 0) for (auto& d : gB->mids) { if (sl.nm == IC_MIDS) break; const int j = sl.nm++; sl.mid[j] = d.buf; sl.mt[j] = (float)gP->midU[j];
+                ic_cursor cu{0, 0, 0, 0, 0}; uint64_t sp = 0; if (hasCursor && curMode != 2) cursorOf(d.pos, cu, sp); int* q = sl.mc[j]; if (cu.vis) { q[0] = (int)cu.x - 3; q[1] = (int)cu.y - 3; q[2] = (int)cu.x + cu.sw + 3; q[3] = (int)cu.y + cu.sh + 3; } else q[0] = q[1] = q[2] = q[3] = -9; }
             if (lite()) {                                              // Fast: the pair's two layers instead
                 sl.lite = ~0ull;
                 if (gP && !gP->cut) {
-                    PlanBuf* b = nullptr; for (auto& q : plans) if (q.buf && q.fab == gP->fab && q.p0 == gP->p0 && q.p1 == gP->p1) b = &q;
-                    if (!b) { b = &plans[0]; for (auto& q : plans) if (q.used < b->used) b = &q; if (!b->buf && !be->alloc(b->buf, (size_t)ic_lite_bytes(bw[0], bh[0]))) return fail("out of GPU memory"); b->fab = gP->fab; b->p0 = gP->p0; b->p1 = gP->p1; b->mask = 0; sl.liteNew = 1; planMade++; } else planReused++;
+                    PlanBuf* b = nullptr; for (auto& q : plans) if (q.buf && q.fab == gP->fab && q.p0 == gP->p0 && q.p1 == gP->p1) b = &q; if (b && (b->va != gA->made || b->vb != gB->made)) { b->fab = 0; b = nullptr; }
+                    if (!b) { b = &plans[0]; for (auto& q : plans) if (q.used < b->used) b = &q; if (!b->buf && !be->alloc(b->buf, (size_t)ic_lite_bytes(bw[0], bh[0]))) return fail("out of GPU memory"); b->fab = gP->fab; b->p0 = gP->p0; b->p1 = gP->p1; b->mask = 0; b->va = gA->made; b->vb = gB->made; sl.liteNew = 1; planMade++; } else planReused++;
                     b->used = ++planTick; sl.lite = b->buf; } }
             else if (st.hq && planOk && !sl.lin && !sl.rgbGamma) {
                 if (gP && !gP->cut) {
@@ -2161,8 +2310,9 @@ struct InterpEngine {
                     if (b <= a) continue;
                     double g = B->tau - A->tau;                    // content times (see updateTau): even motion, even if the capture wasn't
                     const Pr* pr = findPair(A, B);
-                    if (pr != eP) { eP = pr; ea = eb = 1; if (pr) easeOf(pr, *A, *B, ea, eb); }
-                    if (!add(A, B, pr, easeT((a - A->tau) / g, ea, eb), easeT((b - A->tau) / g, ea, eb), wj * (float)((b - a) / len), a, b)) return false;
+                    if (pr != eP) { eP = pr; ea = eb = 1; if (pr && B->mids.empty()) easeOf(pr, *A, *B, ea, eb); else if (pr) midPath(const_cast<Pr&>(*pr), *A, *B); }
+                    const bool pm = pr && pr->midN < 0;
+                    if (!add(A, B, pr, pm ? pathU(*pr, (a - A->tau) / g) : easeT((a - A->tau) / g, ea, eb), pm ? pathU(*pr, (b - A->tau) / g) : easeT((b - A->tau) / g, ea, eb), wj * (float)((b - a) / len), a, b)) return false;
                     lo = b;
                 }
                 if (lo < hi) {                                     // past the last frame: hold it
@@ -2367,27 +2517,60 @@ struct CpuBackend : ICBackend {
         par(vert ? (h >> k) + (h / 2 >> k) : h + h / 2, [&](int y) { for (int x = 0; 4 * x < (vert ? w : (w >> k) + 3); x++) ic_strip_word((const ic_u8*)(uintptr_t)S, (ic_u8*)(uintptr_t)D, p, w, h, vert, k, x, y); }); return true;
     }
     bool hudVec(uint64_t S, uint64_t O, uint64_t f, uint64_t V, int sg, int p, int w, int h, int bw, int bh, uint64_t out) override { CpuProfT pt_{6};
+#ifdef IC_SIFTED
+        { unsigned* SL = sift(w, h); par(bh, [&](int by) { for (int bx = 0; bx < bw; bx++) ic_hud_vec_sift((const short*)(uintptr_t)f, (const ic_u8*)(uintptr_t)V, w, h, bw, bh, (short*)(uintptr_t)out, SL, bx, by); });
+          par(128, [&](int gy) { for (int gx = 0; gx < 512; gx++) ic_hud_vec_item((const ic_u8*)(uintptr_t)S, (const ic_u8*)(uintptr_t)O, (const short*)(uintptr_t)f, (const ic_u8*)(uintptr_t)V, sg, p, w, h, bw, bh, (short*)(uintptr_t)out, SL, 512 * gy + gx); }); } return true;
+#else
         par(bh, [&](int by) { for (int bx = 0; bx < bw; bx++) ic_hud_vec_block((const ic_u8*)(uintptr_t)S, (const ic_u8*)(uintptr_t)O, (const short*)(uintptr_t)f, (const ic_u8*)(uintptr_t)V, sg, p, w, h, bw, bh, (short*)(uintptr_t)out, bx, by); }); return true;
+#endif
     }
     bool hudSee(uint64_t S, uint64_t V, uint64_t f0, uint64_t f1, uint64_t R, int p, int w, int h, int bw, int bh) override { CpuProfT pt_{6};
+#ifdef IC_SIFTED
+        { unsigned* SL = sift(w, h); par(h, [&](int y) { for (int x = 0; 4 * x < w; x++) ic_hud_see_sift((const short*)(uintptr_t)f0, (const short*)(uintptr_t)f1, (const ic_u8*)(uintptr_t)R, w, h, bw, bh, (ic_u8*)(uintptr_t)V, SL, x, y); });
+          par(128, [&](int gy) { for (int gx = 0; gx < 512; gx++) ic_hud_see_item((const ic_u8*)(uintptr_t)S, (const short*)(uintptr_t)f0, (const short*)(uintptr_t)f1, (const ic_u8*)(uintptr_t)R, p, w, h, bw, bh, (ic_u8*)(uintptr_t)V, SL, 512 * gy + gx); }); } return true;
+#else
         par(h, [&](int y) { for (int x = 0; 4 * x < w; x++) ic_hud_see_word((const ic_u8*)(uintptr_t)S, (const short*)(uintptr_t)f0, (const short*)(uintptr_t)f1, (const ic_u8*)(uintptr_t)R, p, w, h, bw, bh, (ic_u8*)(uintptr_t)V, x, y); }); return true;
+#endif
     }
+#ifdef IC_SIFTED
+    std::vector<unsigned> sieve; unsigned* sift(int w, int h) { sieve.resize((size_t)w * h + 1); sieve[0] = 0; return sieve.data(); }
+#endif
     bool hudPlate(uint64_t S, uint64_t D, uint64_t V, uint64_t O0, uint64_t O1, uint64_t V0, uint64_t V1, uint64_t R, int how, int p, int w, int h, int bw, int bh) override { CpuProfT pt_{6};
         if (how & 10) par(bh, [&](int y) { for (int x = 0; x < bw; x++) ic_hud_hid_block((const ic_u8*)(uintptr_t)S, (const ic_u8*)(uintptr_t)V, (ic_u8*)(uintptr_t)D, (const ic_u8*)(uintptr_t)R, p, w, h, bw, bh, x, y); });
         if (how & 2) par(bh, [&](int y) { for (int x = 0; x < bw; x++) ic_hud_fill_block((ic_u8*)(uintptr_t)D, p, h, bw, bh, x, y); });
+#ifdef IC_SIFTED
+        { unsigned* SL = sift(w, h); par(h / 2, [&](int qy) { for (int qx = 0; 8 * qx < w; qx++) ic_hud_plate_sift((const ic_u8*)(uintptr_t)S, (ic_u8*)(uintptr_t)D, (const ic_u8*)(uintptr_t)V, p, w, h, SL, qx, qy); });
+          par(128, [&](int gy) { for (int gx = 0; gx < 512; gx++) ic_hud_plate_item((const ic_u8*)(uintptr_t)S, (ic_u8*)(uintptr_t)D, (const ic_u8*)(uintptr_t)V, (const ic_u8*)(uintptr_t)O0, (const ic_u8*)(uintptr_t)O1, (const short*)(uintptr_t)V0, (const short*)(uintptr_t)V1, (const ic_u8*)(uintptr_t)R, how, p, w, h, bw, bh, SL, 512 * gy + gx); }); } return true;
+#else
         par(h / 2, [&](int qy) { for (int qx = 0; 8 * qx < w; qx++) ic_hud_plate_oct((const ic_u8*)(uintptr_t)S, (ic_u8*)(uintptr_t)D, (const ic_u8*)(uintptr_t)V, (const ic_u8*)(uintptr_t)O0, (const ic_u8*)(uintptr_t)O1, (const short*)(uintptr_t)V0, (const short*)(uintptr_t)V1, (const ic_u8*)(uintptr_t)R, how, p, w, h, bw, bh, qx, qy); }); return true;
+#endif
     }
     bool hudBack(uint64_t A, uint64_t B, uint64_t fq, uint64_t fn, int p, int w, int h, int bw, int bh) override { CpuProfT pt_{6};
+#ifdef IC_SIFTED
+        { unsigned* SL = sift(w, h); par(h, [&](int y) { for (int x = 0; 8 * x < w; x++) ic_hud_back_sift((short*)(uintptr_t)fq, (const short*)(uintptr_t)fn, w, h, bw, bh, SL, x, y); });
+          par(128, [&](int gy) { for (int gx = 0; gx < 512; gx++) ic_hud_back_item((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, (short*)(uintptr_t)fq, (const short*)(uintptr_t)fn, p, w, h, bw, bh, SL, 512 * gy + gx); }); } return true;
+#else
         par(h, [&](int y) { for (int x = 0; 8 * x < w; x++) ic_hud_back_oct((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, (short*)(uintptr_t)fq, (const short*)(uintptr_t)fn, p, w, h, bw, bh, x, y); }); return true;
+#endif
     }
     bool hudCells(uint64_t F, uint64_t fab, int p, int w, int h, int bw, int bh, uint64_t out) override { CpuProfT pt_{6};
         par(ic_ovl_b4h(h), [&](int y) { for (int x = 0; x < ic_ovl_b4w(w); x++) ic_hud_cell4((const ic_u8*)(uintptr_t)F, (const short*)(uintptr_t)fab, p, w, h, bw, bh, (ic_u8*)(uintptr_t)out, x, y); }); return true;
     }
     bool ovlHold(uint64_t N, const ic_hold& q, int p, int w, int h, int bw, int bh, uint64_t H) override { CpuProfT pt_{6};
+#ifdef IC_SIFTED
+        { unsigned* SL = sift(w, h); par(h, [&](int y) { for (int x = 0; 8 * x < w; x++) ic_ovl_hold_sift((const ic_u8*)(uintptr_t)N, &q, p, w, h, bw, bh, (ic_u8*)(uintptr_t)H, SL, x, y); });
+          par(128, [&](int gy) { for (int gx = 0; gx < 512; gx++) ic_ovl_hold_item((const ic_u8*)(uintptr_t)N, &q, p, w, h, bw, bh, (ic_u8*)(uintptr_t)H, SL, 512 * gy + gx); }); } return true;
+#else
         par(h, [&](int y) { for (int x = 0; 8 * x < w; x++) ic_ovl_hold_oct((const ic_u8*)(uintptr_t)N, &q, p, w, h, bw, bh, (ic_u8*)(uintptr_t)H, x, y); }); return true;
+#endif
     }
     bool ovlSharp(uint64_t accY, uint64_t accUV, uint64_t F, uint64_t L, uint64_t H, uint64_t R, uint64_t f0, uint64_t f1, int p, int w, int h, int bw, int bh, int lin, int dbg) override { CpuProfT pt_{6};
+#ifdef IC_SIFTED
+        { unsigned* SL = sift(w, h); par(h / 2, [&](int qy) { for (int qx = 0; 8 * qx < w; qx++) ic_ovl_sharp_sift((const ic_u8*)(uintptr_t)H, (const ic_u8*)(uintptr_t)R, w, h, SL, qx, qy); });
+          par(128, [&](int gy) { for (int gx = 0; gx < 512; gx++) ic_ovl_sharp_item((float*)(uintptr_t)accY, (float*)(uintptr_t)accUV, (const ic_u8*)(uintptr_t)F, (const ic_u8*)(uintptr_t)L, (const ic_u8*)(uintptr_t)H, (const ic_u8*)(uintptr_t)R, (const short*)(uintptr_t)f0, (const short*)(uintptr_t)f1, p, w, h, bw, bh, lin, dbg, SL, 512 * gy + gx); }); } return true;
+#else
         par(h / 2, [&](int qy) { for (int qx = 0; 8 * qx < w; qx++) ic_ovl_sharp_oct((float*)(uintptr_t)accY, (float*)(uintptr_t)accUV, (const ic_u8*)(uintptr_t)F, (const ic_u8*)(uintptr_t)L, (const ic_u8*)(uintptr_t)H, (const ic_u8*)(uintptr_t)R, (const short*)(uintptr_t)f0, (const short*)(uintptr_t)f1, p, w, h, bw, bh, lin, dbg, qx, qy); }); return true;
+#endif
     }
     bool box(uint64_t src, uint64_t prev, uint64_t dst, int p, int w, int h, int b, int vert) override { CpuProfT pt_{0};
         const ic_u8* s = (const ic_u8*)(uintptr_t)src; const ic_u8* pv = (const ic_u8*)(uintptr_t)prev; ic_u8* d = (ic_u8*)(uintptr_t)dst;
@@ -2399,12 +2582,29 @@ struct CpuBackend : ICBackend {
         par(dh, [&](int y) { for (int x = 0; x < dw; x++) ic_down(s, sp, sw, sh, d, dp, x, y); }); return true;
     }
     bool me(uint64_t A, uint64_t B, int p, int w, int h, uint64_t par_, int pbw, int pbh, uint64_t out, int bw, int bh, int R, int lambda,
-            uint64_t tf, int tbw, int tbh, int ls, float ts, int still, uint64_t ovl) override { CpuProfT pt_{1};
+            uint64_t tf, int tbw, int tbh, int ls, float ts, int still, uint64_t ovl, uint64_t turn, int back) override { CpuProfT pt_{1};
+#ifdef IC_SIFTED
+        if (!par_ && !ovl && (R & 255) == 8) { std::vector<unsigned> rows((size_t)bw * bh * IC_MEC); const int n = bw * bh, wd = 2 * IC_WIDE_R / IC_WIDE_STEP + 1;
+            auto go = [&](auto f, int ny) { par(n, [&](int i) { for (int y = ny; y-- > 0;) f(i, y); }); };
+#define IC_MEC_ON(F, ...) F((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h, (short*)(uintptr_t)out, bw, R, lambda, (const short*)(uintptr_t)tf, tbw, tbh, ls, ts, (const float*)(uintptr_t)turn, back, rows.data(), __VA_ARGS__)
+            go([&](int i, int y) { IC_MEC_ON(ic_me_near, i, y); }, 17); go([&](int i, int) { IC_MEC_ON(ic_me_mid, i); }, 1);
+            if (R >> 8 & 1) { go([&](int i, int y) { IC_MEC_ON(ic_me_far, i, y); }, wd); go([&](int i, int) { IC_MEC_ON(ic_me_last, i); }, 1); } return true; }
+        if (R >> 9 & 1) { unsigned* SL = sift(w, h); par(bh, [&](int by) { for (int bx = 0; bx < bw; bx++) ic_me_sift((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h, (const short*)(uintptr_t)par_, pbw, pbh, (short*)(uintptr_t)out, bw, R, lambda, (const short*)(uintptr_t)tf, tbw, tbh, ls, ts, still, (const ic_u8*)(uintptr_t)ovl, (const float*)(uintptr_t)turn, back, SL, bx, by); });
+            par(128, [&](int gy) { for (int gx = 0; gx < 512; gx++) ic_me_item((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h, (const short*)(uintptr_t)par_, pbw, pbh, (short*)(uintptr_t)out, bw, R, lambda, (const short*)(uintptr_t)tf, tbw, tbh, ls, ts, still, (const ic_u8*)(uintptr_t)ovl, (const float*)(uintptr_t)turn, back, SL, 512 * gy + gx); }); return true; }
+#endif
         par(bh, [&](int by) { for (int bx = 0; bx < bw; bx++) ic_me_block((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h,
                                                                         (const short*)(uintptr_t)par_, pbw, pbh, (short*)(uintptr_t)out, bw, bx, by, R, lambda,
-                                                                        (const short*)(uintptr_t)tf, tbw, tbh, ls, ts, still, (const ic_u8*)(uintptr_t)ovl); });
+                                                                        (const short*)(uintptr_t)tf, tbw, tbh, ls, ts, still, (const ic_u8*)(uintptr_t)ovl, (const float*)(uintptr_t)turn, back); });
         return true;
     }
+    bool view(uint64_t A, uint64_t B, int p, int W, int H, bool, float* S, uint8_t* small) override { CpuProfT pt_{1}; const int w = IC_PIC_W, h = ic_small_h(W, H); float s[IC_TURN_BYTES / 4] = {}; uint8_t *a = small, *b = small + w * h;
+        par(h, [&](int y) { for (int x = 0; x < w; x++) { ic_small_px((const ic_u8*)(uintptr_t)A, p, W, H, a, w, h, x, y); ic_small_px((const ic_u8*)(uintptr_t)B, p, W, H, b, w, h, x, y); } });
+        for (int r = 0; r <= IC_TURN_ROUNDS; r++) { const int n = r ? IC_TURN_NR : IC_TURN_N; par((n + 63) / 64, [&](int k) { for (int i = 64 * k; i < std::min(n, 64 * k + 64); i++) ic_turn_scan(a, b, w, h, s, r, i); }); ic_turn_pick(s, r, W, H, 0); }
+        memcpy(S, s, 4 * IC_TURN_FL); return true; }
+    bool thing(const uint32_t* L, int nl, uint64_t FA, uint64_t FB, int p, const uint8_t* B, const uint8_t* WB, int W, int H, bool, float* S) override { CpuProfT pt_{1}; const int w = IC_PIC_W, h = ic_small_h(W, H); float s[IC_TURN_BYTES / 4] = {}; memcpy(s, S, 16); s[31] = S[31];
+        for (int r = 0; r <= IC_TURN_ROUNDS; r++) { const int n = r ? IC_THING_NR : IC_THING_N; par((n + 63) / 64, [&](int k) { for (int i = 64 * k; i < std::min(n, 64 * k + 64); i++) ic_thing_scan(L, nl, B, WB, w, h, s, r, i); }); ic_turn_pick(s, r, W, H, 1); }
+        for (int r = IC_TURN_ROUNDS + 1; r <= IC_TURN_ROUNDS + IC_THING_FINE; r++) { for (int i = 0; i < IC_THING_NR; i++) ic_thing_fine(L, nl, (const ic_u8*)(uintptr_t)FA, (const ic_u8*)(uintptr_t)FB, p, W, H, w, h, s, r, i); ic_turn_pick(s, r, W, H, 1); }
+        memcpy(S, s, 4 * IC_TURN_FL); return true; }
     bool own(uint64_t A, uint64_t B, int p, int w, int h, uint64_t fab, uint64_t fba, int bw, int bh, int gx, int gy, uint64_t map) override { CpuProfT pt_{5};
         const ic_u8* P[2] = {(const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B}; const short* F[2] = {(const short*)(uintptr_t)fab, (const short*)(uintptr_t)fba}; ic_u8* m = (ic_u8*)(uintptr_t)map; const size_t nb = (size_t)bw * bh;
         for (int k = 0; k < 2; k++) par(bh, [&](int by) { for (int bx = 0; bx < bw; bx++) m[k * nb + by * bw + bx] = (ic_u8)ic_own_find(P[k], P[!k], p, w, h, F[k], F[!k], bw, bh, bx, by, k ? -gx : gx, k ? -gy : gy); });
@@ -2424,12 +2624,42 @@ struct CpuBackend : ICBackend {
         ic_u8* M = ic_ovl_mask(f, bw, bh); const int tw = ic_ovl_tw(w), th = ic_ovl_th(h); short* cell = ic_ovl_cells(f, bw, bh, w, h); ic_u8 *F = ic_ovl_flags(f, bw, bh, w, h), *PF = ic_ovl_pflags(c, w, h);
         par(th, [&](int ty) { for (int tx = 0; tx < tw; tx++) ic_hud_cell(f, bw, bh, cell + 3 * (ty * tw + tx), tx, ty); });
         par(bh, [&](int by) { for (int bx = 0; bx < bw; bx++) ic_ovl_ctx_block(f, bw, bh, c, w, h, a, b, p, bx, by); });
+#ifdef IC_SIFTED
+        { unsigned* SL = sift(w, h); par(h, [&](int y) { for (int x = 0; 8 * x < w; x++) ic_ovl_count_sift(a, b, p, w, h, bw, c, SL, x, y); });
+          par(128, [&](int gy) { for (int gx = 0; gx < 512; gx++) ic_ovl_count_item(a, b, p, w, h, f, bw, bh, c, SL, 512 * gy + gx); }); }
+#else
         par(h, [&](int y) { for (int x = 0; 8 * x < w; x++) ic_ovl_count_oct(a, b, p, w, h, f, bw, bh, c, x, y); });
+#endif
+#ifdef IC_SIFTED
+        { unsigned* SL = sift(w, h); par(h, [&](int y) { for (int x = 0; 8 * x < w; x++) ic_hud_edge_sift(a, b, p, w, h, c, SL, x, y); });
+          par(128, [&](int gy) { for (int gx = 0; gx < 512; gx++) ic_hud_edge_item(a, b, p, w, h, f, bw, bh, c, SL, 512 * gy + gx); }); }
+#else
         par(h, [&](int y) { for (int x = 0; 8 * x < w; x++) ic_hud_edge_oct(a, b, p, w, h, f, bw, bh, c, x, y); });
+#endif
+#ifdef IC_SIFTED
+        { unsigned* SL = sift(w, h); par(h, [&](int y) { for (int x = 0; 8 * x < w; x++) ic_hud_line_sift(w, h, c, SL, x, y); });
+          par(128, [&](int gy) { for (int gx = 0; gx < 512; gx++) ic_hud_line_item(b, p, w, h, c, SL, 512 * gy + gx); }); }
+#else
         par(h, [&](int y) { for (int x = 0; 8 * x < w; x++) ic_hud_line_oct(b, p, w, h, c, x, y); });
+#endif
+#ifdef IC_SIFTED
+        { unsigned* SL = sift(w, h); par(h, [&](int y) { for (int x = 0; 8 * x < w; x++) ic_ovl_mask_sift(c, f, bw, bh, w, h, SL, x, y); });
+          par(128, [&](int gy) { for (int gx = 0; gx < 512; gx++) ic_ovl_mask_item(c, f, bw, bh, w, h, SL, 512 * gy + gx); }); }
+#else
         par(h, [&](int y) { for (int x = 0; 8 * x < w; x++) ic_ovl_mask_oct(c, f, bw, bh, w, h, x, y); });
+#endif
+#ifdef IC_SIFTED
+        { unsigned* SL = sift(w, h); par(h, [&](int y) { for (int x = 0; 8 * x < w; x++) ic_ovl_fill_sift(c, w, h, SL, x, y); });
+          par(128, [&](int gy) { for (int gx = 0; gx < 512; gx++) ic_ovl_fill_item(c, M, a, b, p, w, h, SL, 512 * gy + gx); }); }
+#else
         par(h, [&](int y) { for (int x = 0; 8 * x < w; x++) ic_ovl_fill_oct(c, M, a, b, p, w, h, x, y); });
+#endif
+#ifdef IC_SIFTED
+        { unsigned* SL = sift(w, h); par(h, [&](int y) { for (int x = 0; 8 * x < w; x++) ic_ovl_commit_sift(c, f, bw, bh, w, h, SL, x, y); });
+          par(128, [&](int gy) { for (int gx = 0; gx < 512; gx++) ic_ovl_commit_item(c, f, bw, bh, w, h, SL, 512 * gy + gx); }); }
+#else
         par(h, [&](int y) { for (int x = 0; 8 * x < w; x++) ic_ovl_commit_oct(c, f, bw, bh, w, h, x, y); });
+#endif
         memcpy(M, c + (size_t)w * h, (size_t)w * h); memset(F, 0, (size_t)tw * th); memset(PF, 0, (size_t)tw * th);
         par(h, [&](int y) { for (int x = 0; 8 * x < w; x++) ic_ovl_scatter_oct(M, F, PF, w, h, x, y); });
         return true;
@@ -2460,7 +2690,7 @@ struct CpuBackend : ICBackend {
     bool edgeFix(uint64_t A, uint64_t B, int p, int w, int h, uint64_t in, uint64_t out, int bw, int bh, int mode, const int* vp, uint64_t other) override { CpuProfT pt_{5};
         par(bh, [&](int by) { for (int bx = 0; bx < bw; bx++) {
             if (mode == 6) ic_temporal_block((const short*)(uintptr_t)in, (const short*)(uintptr_t)other, (short*)(uintptr_t)out, bw, bh, bx, by, (const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h);
-            else if (mode == 5) ic_box_smooth_block((const short*)(uintptr_t)in, (short*)(uintptr_t)out, bw, bh, bx, by, (float)vp[0] * 0.001f, (const ic_u8*)(uintptr_t)other);
+            else if (mode == 5) ic_box_smooth_block((const short*)(uintptr_t)in, (short*)(uintptr_t)out, bw, bh, bx, by, (float)vp[0] * 0.001f, (const ic_u8*)(uintptr_t)other, vp[1]);
             else if (mode == 4) ic_edge_cam_block((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h, (const short*)(uintptr_t)in, (short*)(uintptr_t)out, bw, bh, bx, by, vp[0], vp[1], vp[2], vp[3], (const short*)(uintptr_t)other);
             else if (mode == 3) ic_fb_fill_block((const short*)(uintptr_t)in, (const short*)(uintptr_t)other, (short*)(uintptr_t)out, bw, bh, bx, by, vp[4], vp[5]);
             else if (mode == 8) ic_resid_block((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h, (const short*)(uintptr_t)in, (short*)(uintptr_t)out, bw, bx, by);
@@ -2474,6 +2704,9 @@ struct CpuBackend : ICBackend {
     }
     bool conf(uint64_t A, uint64_t B, int p, int w, int h, uint64_t F, int bw, int bh, uint64_t out) override { CpuProfT pt_{5};
         par(bh, [&](int by) { for (int bx = 0; bx < bw; bx++) ic_conf_block((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)B, p, w, h, (const short*)(uintptr_t)F, bw, bx, by, (ic_u8*)(uintptr_t)out); }); return true;
+    }
+    bool midAt(uint64_t A, uint64_t M, int p, int w, int h, uint64_t F, int bw, int bh, float z0, uint64_t out) override { CpuProfT pt_{5};
+        par(bh, [&](int by) { for (int x = 0; x < bw / 2; x++) ic_mid_block((const ic_u8*)(uintptr_t)A, (const ic_u8*)(uintptr_t)M, p, w, h, (const short*)(uintptr_t)F, bw, z0, x, by, (ic_u8*)(uintptr_t)out); }); return true;
     }
     bool blkTex(uint64_t A, int p, int w, int h, int bw, int bh, uint64_t out) override { CpuProfT pt_{5};
         par(bh, [&](int by) { for (int bx = 0; bx < bw; bx++) ic_blk_tex((const ic_u8*)(uintptr_t)A, p, w, h, bw, bx, by, (ic_u8*)(uintptr_t)out); }); return true;
@@ -2514,7 +2747,40 @@ struct CpuBackend : ICBackend {
         const ic_u8* a_ = (const ic_u8*)(uintptr_t)A; const ic_u8* b_ = (const ic_u8*)(uintptr_t)B; const short* f_ = (const short*)(uintptr_t)fab; const short* g_ = (const short*)(uintptr_t)fba;
         float* ay_ = (float*)(uintptr_t)accY; float* ac_ = (float*)(uintptr_t)accUV; const ic_curpair* c_ = hasCur ? &cp : nullptr; float* pl_ = (float*)(uintptr_t)sl.plan;
         short* L = sl.lite == ~0ull ? nullptr : (short*)(uintptr_t)sl.lite;   // Fast (interp_lite.h), and Middle where the plan has no plain answer
-        if (sl.liteNew) { for (int k = 0; k < IC_LT_PASS; k++) par(bh, [&](int y) { for (int x = 0; x < bw; x++) ic_lite_own(a_, b_, p, w, h, f_, g_, bw, bh, &sl, L, k, x, y); }); par(bh, [&](int y) { for (int x = 0; x < bw; x++) ic_lite_vote(bw, bh, &sl, L, x, y); }); par(bh, [&](int y) { for (int x = 0; x < bw; x++) ic_lite_spread(w, h, bw, bh, L, x, y); }); par(bh, [&](int y) { for (int x = 0; x < bw; x++) ic_lite_done(bw, bh, L, x, y); }); par(h / 2, [&](int qy) { for (int qx = 0; qx < w / 2; qx++) ic_lite_mask_quad(a_, b_, p, w, h, L, bw, bh, &sl, qx, qy); }); }
+#ifdef IC_SIFTED
+#ifndef WM_S
+#define WM_S ((void)0)
+#define WM_T(n, x, y) ((void)0)
+#define WM_L(n) ((void)0)
+#endif
+        if (sl.liteNew) { par(bh, [&](int y) { for (int x = 0; x < bw; x++) ic_lite_own(a_, b_, p, w, h, f_, g_, bw, bh, &sl, L, 0, x, y); });
+            for (int k = 1; k < IC_LT_PASS; k++) { unsigned* SL = sift(w, h); par(bh, [&](int y) { for (int x = 0; x < bw; x++) ic_lite_own_sift(bw, bh, L, k, SL, x, y); });
+                par(128, [&](int gy) { for (int gx = 0; gx < 512; gx++) ic_lite_own_item(a_, b_, p, w, h, f_, g_, bw, bh, &sl, L, k, SL, 512 * gy + gx); }); }
+            par(bh, [&](int y) { for (int x = 0; x < bw; x++) ic_lite_vote(bw, bh, &sl, L, x, y); }); par(bh, [&](int y) { for (int x = 0; x < bw; x++) ic_lite_spread(w, h, bw, bh, &sl, L, x, y); }); par(bh, [&](int y) { for (int x = 0; x < bw; x++) ic_lite_done(bw, bh, &sl, L, x, y); });
+            unsigned* SL = sift(w, h); par(h / 2, [&](int qy) { for (int qx = 0; qx < w / 2; qx++) ic_lite_mask_sift(w, h, L, bw, bh, SL, qx, qy); });
+            par(128, [&](int gy) { for (int gx = 0; gx < 512; gx++) ic_lite_mask_item(a_, b_, p, w, h, L, bw, bh, &sl, SL, 512 * gy + gx); });
+            for (int k = 0; k < IC_LT_CLEAN; k++) par(128, [&](int gy) { for (int gx = 0; gx < 512; gx++) ic_lite_clean_item(a_, b_, p, w, h, L, bw, bh, &sl, k, SL, 512 * gy + gx); }); }
+        if (sl.lite && !sl.plan) {
+            unsigned* SL = sift(w, h); static std::vector<unsigned> sf_; sf_.resize((size_t)w * h + 1); unsigned* SF = sf_.data(); SF[0] = 0; auto full = [&](int qx, int qy) { ic_synth_quad(a_, b_, p, w, h, f_, g_, bw, bh, cut, &sl, ay_, ac_, qx, qy, c_, (const ic_u8*)(uintptr_t)spA, (const ic_u8*)(uintptr_t)spB, (const ic_u8*)(uintptr_t)bg); };
+            auto one = [&](int qx, int qy) { float sf[3]; const int r = ic_lite_quad(a_, b_, p, w, h, L, bw, bh, cut, &sl, ay_, ac_, qx, qy, c_, false, 1, sf); const unsigned q = (unsigned)(qy * (w / 2) + qx); if (r == 6) ic_put(SL, q); else if (r == 7) ic_put4(SF, q, sf); else if (r != 1) full(qx, qy); };
+            if (sl.wide) { static std::vector<unsigned> wl_; wl_.resize((size_t)(w / 2) * (h / 2) + 1); unsigned* W = wl_.data(); W[0] = 0; const int dir = sl.wide - 1, nx = dir ? w / 2 : (w / 2 + 3) / 4, ny = dir ? (h / 2 + 3) / 4 : h / 2;
+                par(ny, [&](int y) { for (int x = 0; x < nx; x++) { WM_S; const int qx = dir ? x : 4 * x, qy = dir ? 4 * y : y; const bool all = ic_lite_few(a_, b_, p, w, h, L, bw, bh, cut, &sl, ay_, ac_, qx, qy, c_, dir); for (int i = 0; i < 4 && !all; i++) { const int X = qx + (dir ? 0 : i), Y = qy + (dir ? i : 0); if (X < w / 2 && Y < h / 2) ic_put(W, (unsigned)(Y * (w / 2) + X)); } WM_T("ic_lite_wide", x, y); } });
+                par(1, [&](int) { for (unsigned i = 0; i < W[0]; i++) { const int o = (int)W[1 + i]; WM_S; one(o % (w / 2), o / (w / 2)); WM_L("ic_lite_view"); } });
+            } else par(h / 2, [&](int qy) { for (int qx = 0; qx < w / 2; qx++) { WM_S; one(qx, qy); WM_T("ic_lite_view", qx, qy); } });
+            par(1, [&](int) { for (unsigned i = 0; i < SL[0]; i++) { const int o = (int)SL[1 + i], qx = o % (w / 2), qy = o / (w / 2); WM_S; float sf[3]; const int r = ic_lite_quad(a_, b_, p, w, h, L, bw, bh, cut, &sl, ay_, ac_, qx, qy, c_, false, 2, sf); WM_L("ic_lite_rest"); if (r == 7) ic_put4(SF, (unsigned)o, sf); else if (r != 1) full(qx, qy); } });
+            par(128, [&](int gy) { for (int gx = 0; gx < 512; gx++) ic_lite_soft_item(a_, b_, p, w, h, bw, bh, &sl, ay_, ac_, SF, 512 * gy + gx); });
+            return true;
+        }
+#else
+        if (sl.liteNew) { for (int k = 0; k < IC_LT_PASS; k++) par(bh, [&](int y) { for (int x = 0; x < bw; x++) ic_lite_own(a_, b_, p, w, h, f_, g_, bw, bh, &sl, L, k, x, y); }); par(bh, [&](int y) { for (int x = 0; x < bw; x++) ic_lite_vote(bw, bh, &sl, L, x, y); }); par(bh, [&](int y) { for (int x = 0; x < bw; x++) ic_lite_spread(w, h, bw, bh, &sl, L, x, y); }); par(bh, [&](int y) { for (int x = 0; x < bw; x++) ic_lite_done(bw, bh, &sl, L, x, y); }); par(h / 2, [&](int qy) { for (int qx = 0; qx < w / 2; qx++) ic_lite_mask_quad(a_, b_, p, w, h, L, bw, bh, &sl, qx, qy); });
+            for (int k = 0; k < IC_LT_CLEAN; k++) par(h / 2, [&](int qy) { for (int qx = 0; qx < w / 2; qx++) ic_lite_clean_quad(a_, b_, p, w, h, L, bw, bh, &sl, k, qx, qy); }); }
+#endif
+        if (sl.lite && !sl.plan && sl.wide) { const int dir = sl.wide - 1;   // (a few quads at once where that's enough)
+            auto one = [&](int qx, int qy) { const int r = leanCount(ic_lite_quad(a_, b_, p, w, h, L, bw, bh, cut, &sl, ay_, ac_, qx, qy, c_)); if (r != 1)
+                ic_synth_quad(a_, b_, p, w, h, f_, g_, bw, bh, cut, &sl, ay_, ac_, qx, qy, c_, (const ic_u8*)(uintptr_t)spA, (const ic_u8*)(uintptr_t)spB, (const ic_u8*)(uintptr_t)bg); };
+            par(dir ? (h / 2 + 3) / 4 : h / 2, [&](int y) { for (int x = 0; x < (dir ? w / 2 : (w / 2 + 3) / 4); x++) { const int qx = dir ? x : 4 * x, qy = dir ? 4 * y : y; const bool all = ic_lite_few(a_, b_, p, w, h, L, bw, bh, cut, &sl, ay_, ac_, qx, qy, c_, dir); for (int i = 0; i < 4; i++) { const int X = qx + (dir ? 0 : i), Y = qy + (dir ? i : 0); if (X >= w / 2 || Y >= h / 2) continue; if (!all) one(X, Y); else leanCount(1); } } });
+            return true;
+        }
         if (sl.lite && !sl.plan) {
             par(h / 2, [&](int qy) { for (int qx = 0; qx < w / 2; qx++) if (leanCount(ic_lite_quad(a_, b_, p, w, h, L, bw, bh, cut, &sl, ay_, ac_, qx, qy, c_)) != 1)
                 ic_synth_quad(a_, b_, p, w, h, f_, g_, bw, bh, cut, &sl, ay_, ac_, qx, qy, c_, (const ic_u8*)(uintptr_t)spA, (const ic_u8*)(uintptr_t)spB, (const ic_u8*)(uintptr_t)bg); });

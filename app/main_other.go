@@ -728,8 +728,12 @@ func sample(e *Engine) {
 		st.thumbs[i] = synthThumb(160, 90, float64(i))
 	}
 	st.lib = LibState{A: 1, Items: items}
+	st.shots = map[int]*Thumb{}
+	for _, it := range st.q.Items {
+		st.shots[it.ID] = synthThumb(240, 136, float64(it.ID)*1.7)
+	}
 	// pictures
-	src := [3]*Frame{synthFrame(1280, 720, 0), synthFrame(1280, 720, 1), synthFrame(1920, 1080, 2)}
+	src := [slots18]*Frame{synthFrame(1280, 720, 0), synthFrame(1280, 720, 1), synthFrame(1920, 1080, 2)}
 	cache := map[[3]int]*Frame{}
 	e.frameHook = func(slot, w, h int) *Frame {
 		f := src[slot]
@@ -755,7 +759,7 @@ func b2i(b bool) int {
 
 func synthThumb(w, h int, seed float64) *Thumb {
 	f := synthFrame(w, h, seed)
-	return &Thumb{w, h, f.Pix}
+	return &Thumb{W: w, H: h, Pix: f.Pix}
 }
 
 func synthFrame(w, h int, seed float64) *Frame {

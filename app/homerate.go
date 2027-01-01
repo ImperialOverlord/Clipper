@@ -121,6 +121,11 @@ func (a *appUI) homeRate(c *mCanvas, r rect) {
 // homeApply: the button beside it, always at the same place and size: it only fades in and out
 func (a *appUI) homeApply(c *mCanvas, r rect) {
 	u, st, k := a.u, &a.rate, a.rateDirty()
+	u.mark("home:apply:off", r, newH().f(k).h)
+	if !c.NoDraw && k < .98 { // (nothing to apply: its place, dim)
+		c.outline(roundRect(r.x+.5, r.y+.5, r.w-1, r.h-1, (r.h-1)/2), true, 1, false, solid(ink(22*(1-k))))
+		u.textC(c, r, "Apply", 13, withA(muted(), muted().A*.5*(1-k)), true)
+	}
 	if k < .02 {
 		return
 	}

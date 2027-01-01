@@ -257,6 +257,14 @@ func spread64(p uint32) uint64 {
 	return v&0xFF | v&0xFF00<<8 | v&0xFF0000<<16 | v&0xFF000000<<24
 }
 
+// boxState18: what box1 (blit488_amd64.s) goes on from
+type boxState18 struct {
+	sum, ends, part [4]uint32
+	inv             [4]float32
+}
+
+var lane18 = [4]uint{0, 16, 32, 48} // where spread64 has blue, green, red and alpha
+
 // boxRow: dst[i] = the mean of src from i+at-(w-1)/2 on, w wide (fractions counted; nothing outside src). Four channels at once
 func boxRow(dst, src []uint32, at, w float64) {
 	const even = 0x0000FFFF0000FFFF
@@ -290,6 +298,23 @@ func boxRow(dst, src []uint32, at, w float64) {
 		if i >= -1 && j+1 < n { // all of it inside: no looking where it ends
 			m := min(len(dst)-x, n-1-j)
 			d, a, b := dst[x:x+m], src[i+1:i+1+m], src[j+1:j+1+m]
+			if wide488 > 0 {
+				st := boxState18{}
+				for c := range st.sum { // (channel by channel, as the pixels have them)
+					st.sum[c] = uint32(sum >> lane18[c] & 0xFFFF)
+					st.ends[c] = uint32(l>>lane18[c]&0xFF | r>>lane18[c]&0xFF<<16)
+					st.part[c], st.inv[c] = uint32(fl|fr<<16), float32(1/(256*w))
+				}
+				box1(&d[0], &a[0], &b[0], m, &st)
+				sum, l, r = 0, 0, 0
+				for c := range st.sum {
+					sum |= uint64(st.sum[c]) << lane18[c]
+					l |= uint64(st.ends[c]&0xFF) << lane18[c]
+					r |= uint64(st.ends[c]>>16) << lane18[c]
+				}
+				x, i, j = x+m, i+m, j+m
+				continue
+			}
 			for k := range d {
 				if sum|l|r != 0 {
 					d[k] = put(l, r)
@@ -417,6 +442,7 @@ func swBlur(e func(float64) float64, t, px, ms float64) float64 {
 // startSwitch: the next frame's page takes over from what's shown now. dir: 1 the new page lies to the right, -1 to the left
 func (u *UI) startSwitch(sw SwitchSettings, dir float64) {
 	k := switchOf(sw.Kind)
+	was, on := u.head.two, u.pfx != nil && u.pfx.headOn
 	if speedOf(u.set.Glass.Motion) <= .001 || k == nil || u.win == nil || u.back == nil {
 		u.pfx = nil
 		return
@@ -434,6 +460,7 @@ func (u *UI) startSwitch(sw SwitchSettings, dir float64) {
 		}
 		u.pfx = &pageIntro{t0: -1, speed: sw.Speed, kind: k, dir: dir, ox: clampF(u.mx, 0, float64(u.W)), oy: clampF(u.my, 0, float64(u.H))}
 	}
+	u.pfx.headWas, u.pfx.headOn = was, on
 	u.pieceRec = true
 	u.pieces = nil
 	u.full = true
@@ -471,6 +498,8 @@ func (u *UI) beginSwitch() {
 		b.to.fit(W, u.H)
 		b.from.lift(b.old, bg, W, 0, p.top, W, p.bt, true)
 		b.to.lift(page, bg, W, 0, p.top, W, p.bt, true)
+		u.headOnly(&b.from)
+		u.headOnly(&b.to)
 	}
 }
 
@@ -499,12 +528,15 @@ func (u *UI) composeSwitch(win *mCanvas, dirty []rect) {
 		live := false
 		for _, d := range dirty {
 			y0, y1 := max(p.top, int(d.y)), min(p.bt, int(math.Ceil(d.y+d.h)))
-			if y1 <= y0 {
+			if y1 <= y0 || p.headOn && y1 <= p.pageTop && (d.x+d.w < p.head.x0 || d.x > p.head.x1) {
 				continue
 			}
 			live = true
 			if p.kind.lifted {
 				b.to.lift(page, bg, W, max(0, int(d.x)), y0, min(W, int(math.Ceil(d.x+d.w))), y1, false)
+				if y0 < p.pageTop {
+					u.headOnly(&b.to)
+				}
 			}
 		}
 		if live && p.kind.id == "focus" {
@@ -513,6 +545,7 @@ func (u *UI) composeSwitch(win *mCanvas, dirty []rect) {
 	}
 	copy(out[:p.top*W], page[:p.top*W]) // the header and footer are live
 	copy(out[p.bt*W:], page[p.bt*W:])
+	defer u.keepHead(out, page)
 	t := clampF(p.el/p.total, 0, 1)
 	ms := p.total / p.speed * speedOf(u.set.Glass.Motion)
 	s, w := u.s, float64(W)

@@ -92,7 +92,12 @@ func TestInputFeed48(t *testing.T) {
 func TestLayerSwitchTold48(t *testing.T) {
 	u, _ := fixture36(t)
 	old := ovSnap48.Load()
-	defer func() { ovSnap48.Store(old); history48.Lock(); history48.live, history48.past = nil, nil; history48.Unlock() }()
+	defer func() {
+		ovSnap48.Store(old)
+		history48.Lock()
+		history48.live, history48.past = nil, nil
+		history48.Unlock()
+	}()
 	s := &sceneEditor{loaded: true, editWeb: -1}
 	s.Layers = []layer48{{Path: `C:\a.png`, W: .3, Off: true}}
 	s.commit(u)

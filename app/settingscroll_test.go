@@ -24,6 +24,14 @@ func TestSettingsScroll(t *testing.T) {
 		if u.flatRows == (n == 6) || sc.max < 40 && size[1] <= 600 {
 			t.Fatal("nothing to scroll: ", size, u.flatRows, sc.max)
 		}
+		settle := func() { // glass over a frame's time is drawn in the next ones, and it has to come to an end however slow the PC
+			for i := 0; len(u.redo) > 0; i++ {
+				if i == 60 {
+					t.Fatal("never finished drawing: ", size)
+				}
+				u.frame(c, 0)
+			}
+		}
 		moved := 0
 		for i, to := range []float64{30, 90, 400, 60, 0, 250, 13} {
 			sc.target = clampF(to, 0, sc.max)
@@ -33,9 +41,11 @@ func TestSettingsScroll(t *testing.T) {
 					moved++
 				}
 			}
+			settle()
 			part := append([]byte(nil), c.Pix...)
 			u.full = true
 			u.frame(c, 0)
+			settle()
 			bad, x0, x1 := 0, c.W, 0
 			for i := 0; i < len(part); i += 4 {
 				for k := range 3 {

@@ -470,7 +470,7 @@ func (a *appUI) customEditor(c *mCanvas, r rect, ct *CustomTheme) float64 {
 	u.dropdown(c, "ce:base", rect{bx + 70*s, y, dw, h}, names, sel, true, "The theme whose colours, cards and text this one uses", func(i int) {
 		if c := u.custom(key); c != nil {
 			c.Base = themeOrder[i]
-			u.applyTheme()
+			u.startWipe(key) // (as a pick of another theme)
 			u.save()
 			u.changed = true
 		}

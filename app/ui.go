@@ -213,6 +213,7 @@ type UI struct {
 	animF                    map[string]uint64 // the frame each eased value last moved in (several layout passes per frame move it once)
 	frameNo                  uint64
 	overlayGrab              bool // the floating config is being dragged or resized: nothing under it presses
+	calm                     bool // ... and only a progress bar's: 30 frames a second. The work it shows wants the graphics card for itself
 	ambient                  bool // only slow ambient motion (the recording light): a lower frame rate is plenty
 	resizing                 bool // the window is being resized: glass in its quick form until it stops
 	frameStart               time.Time
@@ -225,7 +226,7 @@ type UI struct {
 	edit                     *textEdit
 	capture                  string // a hotkey box waiting for keys
 	captureFn                func(code int)
-	tipID                    string
+	tipID, tipOff            string // tipOff: what was pressed: nothing more to say about it until the pointer has left it
 	tipStart                 time.Time
 	tipText                  string
 	tipX, tipY               float64     // where the pointer rested: it stays there
@@ -242,15 +243,25 @@ type UI struct {
 	bgW, bgH                 int
 	bgKey                    string
 	lastInput                time.Time
-	ui                       *appUI // the pages
+	lastPress                float64 // when the mouse was last pressed (u.t)
+	ui                       *appUI  // the pages
 	onTheme                  func()
 	placeholder              string   // the next text box's hint when empty
 	back                     *mCanvas // the UI paints here; the window gets what changed (or a transition's mix)
 	win                      *mCanvas
 	tweens                   map[string]*tween
+	names                    map[string]*name18 // (wheeltext18.go)
+	slides                   map[string]*slide18
 	ripples                  map[string][]ripple
 	pfx                      *pageIntro
+	head                     headParts
 	swb                      swBuffers
+	movers                   []mover18 // (motion18.go)
+	smeared                  []rect
+	smearMs                  float64
+	smearSlow                bool
+	mlay                     swLayer
+	mlay2                    []uint32
 	intro                    *introFx
 	fxs                      map[string]*clickFx
 	strs                     map[string]string
@@ -263,7 +274,12 @@ type UI struct {
 	cardRefH                 float64 // > 0: the next card is drawn stretched from one this tall
 	flatGlass                int     // glass in its plain look (long lists of it)
 	frozen                   frozen488
+	hero                     *hero18 // (hero18.go)
+	onPanel                  rect    // the glass panel that's being drawn on (drawGlassSource)
 	clipIdx                  clipIndex488
+	book                     gameBook18
+	bookSig                  uint64
+	bookAsk                  bookAsk18
 	iconCh                   chan colorFound488
 	iconTried                map[string]bool
 	noBudget                 int    // glass is always drawn in full (pictures taken once)
@@ -296,7 +312,7 @@ type UI struct {
 
 func newUI(e *Engine, set Settings) *UI {
 	u := &UI{questions: make(chan *question, 1), s: 1, eng: e, set: set, anim: map[string]float64{}, animF: map[string]uint64{}, scroll: map[string]*scroller{}, prevItems: map[string]item{}, full: true,
-		twCache: map[twKey]float64{}, fitCache: map[fitKey]string{}, tweens: map[string]*tween{}, ripples: map[string][]ripple{}, fxs: map[string]*clickFx{}, strs: map[string]string{}}
+		twCache: map[twKey]float64{}, fitCache: map[fitKey]string{}, tweens: map[string]*tween{}, slides: map[string]*slide18{}, ripples: map[string][]ripple{}, fxs: map[string]*clickFx{}, strs: map[string]string{}}
 	e.links.auto.Store(set.AutoLink)
 	e.links.pomfAll.Store(set.PomfAll)
 	e.links.legacy.Store(set.LegacyLinks)
@@ -386,6 +402,7 @@ func (u *UI) frame(c *mCanvas, dt float64) []rect {
 
 func (u *UI) frameBase(c *mCanvas, dt float64) []rect {
 	u.ui.watchTick()
+	u.ui.libTick()
 	u.eng.links.mu.Lock()
 	if msg := u.eng.links.notice; msg != "" {
 		u.say(msg)
@@ -395,12 +412,14 @@ func (u *UI) frameBase(c *mCanvas, dt float64) []rect {
 	u.dt = dt
 	u.t += dt
 	u.busy = false
-	u.ambient = false
+	u.ambient, u.calm = false, false
 	u.frameNo++
 	u.frameStart = time.Now()
 	u.glassSpent = 0
 	win := c
 	u.win = win
+	was := append([]rect(nil), u.smeared...) // (motion18.go: what was blurred in the frame shown now)
+	u.smeared = u.smeared[:0]
 	if u.W != c.W || u.H != c.H || u.back == nil {
 		u.W, u.H = c.W, c.H
 		u.full = true
@@ -414,7 +433,7 @@ func (u *UI) frameBase(c *mCanvas, dt float64) []rect {
 		u.back = newCanvas(c.W, c.H, buf)
 		u.modal = modalTransition{}
 		u.guideBar.ready = false
-		u.pfx, u.wipe = nil, nil // a resize ends a transition at once
+		u.pfx, u.wipe, u.hero = nil, nil, nil // a resize ends a transition at once
 	}
 	c = u.back
 	u.ensureBG()
@@ -443,7 +462,7 @@ func (u *UI) frameBase(c *mCanvas, dt float64) []rect {
 	}
 	u.prepareModal()
 	dirty := u.paint(c)
-	if !u.busy && len(dirty) == 0 && u.pfx == nil && u.wipe == nil && u.intro == nil && time.Since(u.lastInput) > 700*time.Millisecond {
+	if !u.busy && len(dirty) == 0 && u.pfx == nil && u.hero == nil && u.wipe == nil && u.intro == nil && time.Since(u.lastInput) > 700*time.Millisecond {
 		u.warmUp()
 	}
 	all := []rect{{0, 0, float64(u.W), float64(u.H)}}
@@ -460,6 +479,13 @@ func (u *UI) frameBase(c *mCanvas, dt float64) []rect {
 	if u.cfgComp && (u.wipe != nil || u.pfx != nil || u.intro != nil || u.fxEnd) && u.ui.cfg != nil {
 		u.ui.cfg.lastComposeOK = false
 	}
+	if u.hero != nil && (u.pfx != nil || u.wipe != nil || u.modal.animating) { // (a page change on top of it: that one shows)
+		u.hero = nil
+	}
+	if u.hero != nil {
+		u.busy = u.composeHero(win) || u.busy
+		return all
+	}
 	if u.wipe != nil {
 		u.composeWipe(win)
 		u.busy = true
@@ -467,6 +493,7 @@ func (u *UI) frameBase(c *mCanvas, dt float64) []rect {
 	}
 	if u.pfx != nil {
 		u.composePage(win, dirty)
+		u.smearHead(win, c) // (the top bar is live meanwhile)
 		u.busy = true
 		if u.intro != nil {
 			u.intro = nil
@@ -485,6 +512,9 @@ func (u *UI) frameBase(c *mCanvas, dt float64) []rect {
 		u.fxEnd = false
 		copy(win.Pix, c.Pix)
 		return all
+	}
+	if len(was) > 0 && u.ui.cfg != nil {
+		u.ui.cfg.lastComposeOK = false
 	}
 	if u.ui.cfgComposing() { // the config window opening, closing or moving: composed over the page
 		region := u.ui.cfgCompose(win)
@@ -507,6 +537,9 @@ func (u *UI) frameBase(c *mCanvas, dt float64) []rect {
 		return all
 	}
 	u.copyRegions(win, c, dirty)
+	if len(was)+len(u.movers) > 0 {
+		return u.smearOut(win, c, dirty, was)
+	}
 	return dirty
 }
 func (u *UI) copyRegions(win, c *mCanvas, dirty []rect) {
@@ -525,11 +558,12 @@ func (u *UI) layout(c *mCanvas) {
 	u.rec = true
 	c.NoDraw = true
 	c.resetClip()
-	u.hclip, u.glassDY, u.bleed, u.glowIn = nil, 0, 0, nil // (a draw that stopped part way - a recovered panic - can't leave hits clipped)
+	u.hclip, u.glassDY, u.bleed, u.glowIn, u.onPanel = nil, 0, 0, nil, rect{} // (a draw that stopped part way - a recovered panic - can't leave hits clipped)
 	u.settingsView = rect{}
 	u.items = u.items[:0]
 	u.opaque = u.opaque[:0]
 	u.hits = u.hits[:0]
+	u.movers = u.movers[:0]
 	u.cursorHand = false
 	if !u.frozen.on(u) {
 		if !u.warming {
@@ -547,7 +581,13 @@ func (u *UI) layout(c *mCanvas) {
 	u.clicked, u.rclicked, u.dbl = "", "", ""
 	u.ev = nil
 	// tooltips: after a still moment over something that has one
-	if h := u.hitAt(u.mx, u.my); h != nil && h.tip != "" && !u.down && (u.pop == nil || u.pop.closing) {
+	h := u.hitAt(u.mx, u.my)
+	if u.down && h != nil {
+		u.tipOff = h.id
+	} else if h == nil || h.id != u.tipOff {
+		u.tipOff = ""
+	}
+	if h != nil && h.tip != "" && h.id != u.tipOff && !u.down && (u.pop == nil || u.pop.closing) {
 		if u.tipID != h.id || !u.tipDue() && math.Hypot(u.mx-u.tipX, u.my-u.tipY) > 3*u.s {
 			u.tipID, u.tipStart, u.tipText, u.tipX, u.tipY = h.id, time.Now(), h.tip, u.mx, u.my
 			if u.eng.wake != nil { // (nothing runs meanwhile: the window used to draw every refresh until a tip was due)
@@ -591,7 +631,7 @@ func (u *UI) shiftSettings(c *mCanvas) (rect, rect) {
 	u.shifted = false
 	dy := u.paintedOffset - u.settingsOffset
 	if !u.flatRows || dy == 0 || r.w <= 0 || u.full || u.resizing || len(u.redo) > 0 ||
-		u.pfx != nil || u.wipe != nil || u.intro != nil || u.setup != 0 || u.dialog != nil ||
+		u.pfx != nil || u.hero != nil || u.wipe != nil || u.intro != nil || u.setup != 0 || u.dialog != nil ||
 		u.pop != nil || u.picker != nil || u.ui.cfgOpen() || u.ui.askLive || u.toastT > 0 ||
 		u.tipDue() || len(u.items) != len(u.prevItems) {
 		return rect{}, rect{}
@@ -667,9 +707,16 @@ func (u *UI) paint(c *mCanvas) []rect {
 	}
 	u.redo = nil
 	seen := make(map[string]bool, len(u.items))
+	var own []rect // (what changed in the config window alone)
 	if !u.full {
 		for _, it := range u.items {
 			seen[it.id] = true
+			if p, ok := u.prevItems[it.id]; ok && strings.HasPrefix(it.id, "cfg") && it.id != "cfg:scrim" {
+				if p.h != it.h || p.r != it.r {
+					own = append(own, it.r, p.r)
+				}
+				continue
+			}
 			if p, ok := u.prevItems[it.id]; !ok {
 				dirty = append(dirty, it.r)
 			} else if p.h != it.h || p.r != it.r {
@@ -694,8 +741,31 @@ func (u *UI) paint(c *mCanvas) []rect {
 		dirty = []rect{win}
 		u.full = false
 	}
+	var shown []rect
+	if len(own) > 0 && !u.full {
+		r := rect{}
+		for _, o := range own {
+			r = r.union(o)
+		}
+		r = clipRect(rect{math.Floor(r.x - 2), math.Floor(r.y - 2), math.Ceil(r.w + 4), math.Ceil(r.h + 4)}, rect{0, 0, float64(u.W), float64(u.H)})
+		alone := r.w > 0 && r.h > 0
+		for _, d := range dirty {
+			alone = alone && !d.inter(rect{r.x - 60*u.s, r.y - 60*u.s, r.w + 120*u.s, r.h + 120*u.s}) // (near enough for its glass)
+		}
+		if alone && u.ui.cfgOnBase(c, r) {
+			c.setClip(r.x, r.y, r.x+r.w, r.y+r.h)
+			u.paintClip = c.clip
+			u.ui.cfg.onBase = true
+			u.drawOverlays(c)
+			u.ui.cfg.onBase = false
+			c.resetClip()
+			shown = append(shown, r)
+		} else {
+			dirty = append(dirty, own...)
+		}
+	}
 	if len(dirty) == 0 {
-		return nil
+		return shown
 	}
 	// glass reads what's behind it: any glass a change touches is repainted whole, with room for its frost
 	for i := range dirty {
@@ -736,7 +806,6 @@ func (u *UI) paint(c *mCanvas) []rect {
 	if len(rects) > 6 || area > box.w*box.h*.6 {
 		rects = []rect{box}
 	}
-	var shown []rect
 	for _, r := range rects {
 		r = clipRect(rect{math.Floor(r.x - 2), math.Floor(r.y - 2), math.Ceil(r.w + 4), math.Ceil(r.h + 4)}, win)
 		if r.w <= 0 || r.h <= 0 {
@@ -752,6 +821,10 @@ func (u *UI) paint(c *mCanvas) []rect {
 		u.paintClip = c.clip
 		if !frozen {
 			u.ui.draw(c)
+			if u.frozen.want && r == win {
+				u.frozen.take(u, c, guideShade/255.)
+				u.frozen.restore(c, r)
+			}
 		}
 		u.drawOverlays(c)
 		c.resetClip()
@@ -918,6 +991,7 @@ func (u *UI) handle(e event) {
 		u.mx, u.my = -1e4, -1e4
 	case evDown, evDbl:
 		u.mx, u.my = e.x, e.y
+		u.lastPress = u.t
 		h := u.hitAt(e.x, e.y)
 		id := ""
 		if h != nil {
@@ -984,7 +1058,7 @@ func (u *UI) handle(e event) {
 		}
 		for i := len(u.prevHits) - 1; i >= 0; i-- {
 			hh := u.prevHits[i]
-			if hh.r.has(e.x, e.y) && u.ui.cfgWheelInput(hh.id, e.d) {
+			if hh.r.has(e.x, e.y) && (u.ui.configWheel18(hh.id, e.d) || u.ui.cfgWheelInput(hh.id, e.d)) {
 				break
 			}
 			if hh.r.has(e.x, e.y) && strings.HasPrefix(hh.id, "scroll:") {
@@ -1261,7 +1335,7 @@ func (u *UI) btn(c *mCanvas, id string, r rect, label string, style int, enabled
 			}
 			tint = withA(accentOne(), ta) // the filled glass: the accent itself (white: frosted white, dark text)
 			if style == stPrimary {
-				tint = plain // its accent (the theme's gradient) is laid over the glass below
+				tint, ta = plain, 1 // its accent (the theme's gradient) is laid over the glass below, solid: the one button a place is for
 			}
 			tcol = onAcc(ta)
 			if !T.dark && style == stOn && !accCustom {
@@ -1463,7 +1537,8 @@ func (u *UI) dropdownField(c *mCanvas, live *fieldGlass, id string, r rect, opts
 		}
 	}
 	oldLabel := u.strs[id+"#old"]
-	u.markGlass(id, r, newH().s(label, oldLabel).f(hv, r.w, b2f(enabled), b2f(open), tx).h)
+	turn := u.ease(id+"#turn", b2f(open), 16)
+	u.markGlass(id, r, newH().s(label, oldLabel).f(hv, r.w, b2f(enabled), b2f(open), tx, turn).h)
 	if u.rec && live != nil {
 		u.items[len(u.items)-1].liveField = true
 	}
@@ -1492,9 +1567,7 @@ func (u *UI) dropdownField(c *mCanvas, live *fieldGlass, id string, r rect, opts
 			u.textFit(c, r.x+12*u.s, r.cy(), r.w-36*u.s, oldLabel, 13, withA(textC(), textC().A*(1-tx)), false)
 		}
 		u.textFit(c, r.x+12*u.s, r.cy(), r.w-36*u.s, label, 13, withA(textC(), textC().A*tx), false)
-		ax, ay := r.x+r.w-18*u.s, r.cy()
-		a := 4 * u.s
-		c.stroke([]mPt{{ax - a, ay - a/2}, {ax, ay + a/2}, {ax + a, ay - a/2}}, false, 1.6*u.s, solid(muted()))
+		chevron18(c, r.x+r.w-18*u.s, r.cy(), 4*u.s, turn, 1.6*u.s, solid(muted()))
 		c.Alpha = old
 	}
 }
@@ -1733,9 +1806,9 @@ func (u *UI) drawPopup(c *mCanvas) {
 			u.busy = true
 		}
 	}
-	m := 10 * s
+	m := 16 * s                                                       // (room for its shadow, which falls 14 px below it: cut off, it had a straight edge)
 	hh := newH().f(p.scrollPos*rowH, float64(n), w, barHeat, x, y, h) // (not op, scale or lift: those are composed)
-	hh.f(p.glow.y*rowH, p.glow.a*100)
+	hh.f(p.glow.y*rowH, p.glow.a*100, math.Round(p.glow.v*rowH*shutter18))
 	p.intro.hash(u, hh)
 	p.click.hash(u, hh)
 	samplePad := glassReadPad(14*s*1.15*u.gv.lensK, u.gv.blur*s)
@@ -1837,7 +1910,7 @@ func (u *UI) drawPopup(c *mCanvas) {
 	}
 	lc.setClip(viewport.x, viewport.y, viewport.x+viewport.w, viewport.y+viewport.h)
 	if a := p.glow.a; a > .004 {
-		lc.fill([][]mPt{roundRect(viewport.x+4*s, viewport.y+(p.glow.y-p.scrollPos)*rowH, viewport.w-8*s, rowH, 10*s)}, solid(ink(34*a)))
+		u.smearFill(lc, rect{viewport.x + 4*s, viewport.y + (p.glow.y-p.scrollPos)*rowH, viewport.w - 8*s, rowH}, 10*s, ink(34*a), p.glow.v*rowH)
 	}
 	lc.resetClip()
 	if len(p.intro.rs) > 0 {
@@ -1941,7 +2014,7 @@ func (u *UI) slider(c *mCanvas, id string, r rect, v, lo, hi float64, enabled bo
 			onChange(nv)
 		}
 	}
-	k := clampF((v-lo)/(hi-lo), 0, 1)
+	k := u.slideTo(id, "", clampF((v-lo)/(hi-lo), 0, 1), u.dragged(id))
 	hv := u.ease(id+"#h", b2f(enabled && (u.hovered(id) || u.pressed(id))), 18)
 	u.mark(id, r, newH().f(k, hv, r.w, b2f(enabled)).h)
 	u.addHit(id, r, enabled, tip)
@@ -2233,13 +2306,8 @@ func vkName(vk int) string {
 	return "Key " + itoa(vk)
 }
 
-// scrollArea: a clipped region that scrolls smoothly; draw gets the canvas and the scroll offset and returns the content height
-func (u *UI) scrollArea(c *mCanvas, id string, r rect, draw func(c *mCanvas, oy float64) float64) {
-	sc := u.scroll[id]
-	if sc == nil {
-		sc = &scroller{}
-		u.scroll[id] = sc
-	}
+// stepScroll: one frame of a list's way to where it's been turned to
+func (u *UI) stepScroll(id string, sc *scroller) {
 	if u.rec && u.animF["sc:"+id] != u.frameNo { // critically damped: follows the wheel at the display's rate, never overshoots
 		u.animF["sc:"+id] = u.frameNo
 		k := speedOf(u.set.Glass.Motion)
@@ -2258,8 +2326,8 @@ func (u *UI) scrollArea(c *mCanvas, id string, r rect, draw func(c *mCanvas, oy 
 			decay := math.Exp(-w * dt)
 			sc.pos = sc.target + (delta+step)*decay
 			sc.v = (sc.v - w*step) * decay
-			if sc.pos < 0 || sc.pos > sc.max {
-				sc.pos, sc.v = clampF(sc.pos, 0, sc.max), 0
+			if sc.pos < 0 { // (past the end, though: what's in it got shorter - a folder shut, clips gone - and it glides back)
+				sc.pos, sc.v = 0, 0
 			}
 			if (sc.pos-sc.target)*delta <= 0 {
 				sc.pos, sc.v = sc.target, 0
@@ -2271,6 +2339,66 @@ func (u *UI) scrollArea(c *mCanvas, id string, r rect, draw func(c *mCanvas, oy 
 			}
 		}
 	}
+}
+
+// scrollRow: a list that goes to the right, turned by the same wheel. draw gets how far its start is moved and says how long it is
+func (u *UI) scrollRow(c *mCanvas, id string, r rect, draw func(c *mCanvas, ox float64) float64) {
+	s, sc := u.s, u.scroll[id]
+	if sc == nil {
+		sc = &scroller{}
+		u.scroll[id] = sc
+	}
+	u.stepScroll(id, sc)
+	u.addHit("scroll:"+id, r, false, "")
+	oc, oh := c.clip, u.hclip
+	c.setClip(math.Max(r.x, float64(oc[0])), math.Max(r.y-4*s, float64(oc[1])), math.Min(r.x+r.w, float64(oc[2])), math.Min(r.y+r.h+4*s, float64(oc[3])))
+	if c.clip[2] > c.clip[0] && c.clip[3] > c.clip[1] || c.NoDraw {
+		hc := r
+		if oh != nil {
+			hc = clipRect(hc, *oh)
+		}
+		u.hclip = &hc
+		n := draw(c, -math.Round(sc.pos))
+		u.hclip = oh
+		if u.rec {
+			sc.max = math.Max(0, n-r.w)
+			sc.target = clampF(sc.target, 0, sc.max)
+		}
+	}
+	c.clip = oc
+	if sc.max <= 0 {
+		return
+	}
+	// its bar, in the margin under it
+	bw := math.Max(40*s, r.w*r.w/(r.w+sc.max))
+	bx := r.x + (r.w-bw)*math.Min(1, sc.pos/sc.max)
+	bid := id + "#bar"
+	hv := u.ease(bid+"#h", b2f(u.hovered(bid) || sc.drag), 16)
+	all := rect{r.x, r.y + r.h, r.w, 8 * s}
+	u.mark(bid, all, newH().f(bx, bw, hv).h)
+	u.addHit(bid, all, true, "")
+	if u.rec && u.ev != nil {
+		if u.ev.k == evDown && u.act == bid {
+			sc.drag, sc.grabY, sc.grabPos = true, u.mx, sc.pos
+		}
+		if sc.drag && u.ev.k == evMove {
+			sc.target = clampF(sc.grabPos+(u.mx-sc.grabY)*sc.max/math.Max(1, r.w-bw), 0, sc.max)
+		}
+	}
+	if !c.NoDraw {
+		h := (3 + 1.5*hv) * s
+		c.fill([][]mPt{roundRect(bx, all.cy()-h/2, bw, h, h/2)}, solid(ink(40+40*hv)))
+	}
+}
+
+// scrollArea: a clipped region that scrolls smoothly; draw gets the canvas and the scroll offset and returns the content height
+func (u *UI) scrollArea(c *mCanvas, id string, r rect, draw func(c *mCanvas, oy float64) float64) {
+	sc := u.scroll[id]
+	if sc == nil {
+		sc = &scroller{}
+		u.scroll[id] = sc
+	}
+	u.stepScroll(id, sc)
 	u.addHit("scroll:"+id, r, false, "")
 	oc, side := c.clip, u.bleed
 	u.bleed = 0
@@ -2299,7 +2427,7 @@ func (u *UI) scrollArea(c *mCanvas, id string, r rect, draw func(c *mCanvas, oy 
 	// the bar
 	if sc.max > 0 {
 		bh := math.Max(30*u.s, r.h*r.h/(r.h+sc.max))
-		by := r.y + (r.h-bh)*sc.pos/sc.max
+		by := r.y + (r.h-bh)*math.Min(1, sc.pos/sc.max)
 		br := rect{r.x + r.w + 5*u.s, by, 4 * u.s, bh} // in the margin beside the content, never over it
 		bid := id + "#bar"
 		hv := u.ease(bid+"#h", b2f(u.hovered(bid) || sc.drag), 16)
@@ -2347,6 +2475,7 @@ func (u *UI) drawOverlays(c *mCanvas) {
 	if u.tools.libraryEditor && !u.warming {
 		u.drawLibraryEditor(c)
 	}
+	u.onPanel = rect{}
 	u.drawPopup(c)
 	u.drawPicker(c)
 	if u.rec && !u.warming && !u.tools.libraryEditor && u.setup == 0 && !u.ui.askLive && !u.down && u.picker == nil && u.pop == nil && !u.ui.cfgOpen() {
@@ -2357,6 +2486,7 @@ func (u *UI) drawOverlays(c *mCanvas) {
 			case q := <-u.eng.confirmations:
 				u.commitEdit()
 				u.dialog = q
+				u.dialogHere(q)
 				u.changed = true
 				u.full = true
 				// Never use a release from the preceding dialog as consent.
@@ -2377,6 +2507,7 @@ func (u *UI) drawOverlays(c *mCanvas) {
 	}
 	if u.ui.askLive || u.dialog != nil {
 		u.liveQuestion(c)
+		u.onPanel = rect{}
 		return
 	}
 	// tooltip after 600 ms still
@@ -2627,203 +2758,16 @@ func parallelRows(y0, y1 int, f func(a, b int)) {
 	}
 }
 
-// ---- theme switch: a clean diagonal edge sweeps from the old theme to the new one, lit in the new theme's
-// accent - a soft glow and a faint sheen trail it, a fine bright line rides on it, a light shadow falls just ahead of
-// it, and sparks peel off it and fade (760 ms; TILT 0.30, GLOW 190, SHEEN 540, SHADE 120, 30 sparks)
-type wipeFx struct {
-	old             []byte
-	t0              float64
-	nx, ny, s0, s1  float64
-	dlo, dhi        float64
-	acc, acc2, core mCol
-	dark            bool
-	sparks          [][6]float64
-}
-
-func (u *UI) startWipe(newKey string) {
-	oldIdx, newIdx := 0, 0
-	keys := append([]string(nil), themeOrder...)
-	for _, c := range u.set.Custom {
-		keys = append(keys, "c:"+c.ID)
-	}
-	for i, k := range keys {
-		if k == u.set.Theme {
-			oldIdx = i
-		}
-		if k == newKey {
-			newIdx = i
-		}
-	}
-	if speedOf(u.set.Glass.Motion) > .001 && u.win != nil && len(u.win.Pix) == u.W*u.H*4 {
-		t := themes[u.baseKey(newKey)]
-		w := &wipeFx{old: append([]byte(nil), u.win.Pix...), t0: u.t, acc: t.brand, acc2: t.lavender, dark: t.dark}
-		w.core = c8(255, 255, 255, 255)
-		if !t.dark {
-			w.core = mixC(t.brand, c8(0, 0, 0, 255), .13)
-		}
-		tilt := 0.30
-		w.nx, w.ny = math.Cos(tilt), math.Sin(tilt)
-		if newIdx < oldIdx {
-			w.nx, w.ny = -w.nx, -w.ny
-		}
-		dx, dy := -w.ny, w.nx
-		lo, hi, dlo, dhi := math.Inf(1), math.Inf(-1), math.Inf(1), math.Inf(-1)
-		for _, p := range [][2]float64{{0, 0}, {float64(u.W), 0}, {0, float64(u.H)}, {float64(u.W), float64(u.H)}} {
-			sp := p[0]*w.nx + p[1]*w.ny
-			v := p[0]*dx + p[1]*dy
-			lo, hi, dlo, dhi = math.Min(lo, sp), math.Max(hi, sp), math.Min(dlo, v), math.Max(dhi, v)
-		}
-		sc := u.s
-		w.s0, w.s1, w.dlo, w.dhi = lo-24*sc, hi+(540+40)*sc, dlo, dhi
-		seed := uint32(u.frameNo*2654435761 + 12345)
-		rnd := func(a, b float64) float64 {
-			seed ^= seed << 13
-			seed ^= seed >> 17
-			seed ^= seed << 5
-			return a + (b-a)*float64(seed%10000)/10000
-		}
-		for i := 0; i < 30; i++ {
-			w.sparks = append(w.sparks, [6]float64{rnd(.06, .78), rnd(dlo, dhi), rnd(.26, .52), rnd(16, 70) * sc, rnd(.9, 2) * sc, rnd(0, 1)})
-		}
-		u.wipe = w
-	}
-	u.set.Theme = newKey
-	u.save()
-	u.applyTheme()
-	u.changed = true
-}
-
 func smoothStep(a, b, x float64) float64 {
 	t := clampF((x-a)/math.Max(b-a, 1e-9), 0, 1)
 	return t * t * (3 - 2*t)
-}
-
-func (u *UI) composeWipe(win *mCanvas) {
-	w := u.wipe
-	dur := .76 * speedOf(u.set.Glass.Motion)
-	t := (u.t - w.t0) / dur
-	if t >= 1 {
-		u.wipe = nil
-		copy(win.Pix, u.back.Pix)
-		return
-	}
-	sc := u.s
-	s := w.s0 + (w.s1-w.s0)*easeCurve(curveIO, t)
-	env := smoothStep(0, .06, t) * (1 - smoothStep(.88, 1, t))
-	kk := 1.0
-	if !w.dark {
-		kk = .6
-	}
-	W, H := u.W, u.H
-	const shade, glow, sheenW = 120.0, 190.0, 540.0
-	if !gpuWipe(win.Pix, w.old, u.back.Pix, W, H, s, w.nx, w.ny, sc, env, kk, w.dark, w.acc, w.core) {
-		// per pixel: which picture, then the light (screen-blended on dark themes)
-		parallelRows(0, H, func(ya, yb int) {
-			for y := ya; y < yb; y++ {
-				o := y * W * 4
-				row, oldR, newR := win.Pix[o:o+W*4], w.old[o:o+W*4], u.back.Pix[o:o+W*4]
-				xe := (s - float64(y)*w.ny) / w.nx // where the edge crosses this row
-				xi := clampI(int(math.Floor(xe)), 0, W)
-				if w.nx > 0 {
-					copy(row[:xi*4], newR[:xi*4])
-					copy(row[xi*4:], oldR[xi*4:])
-				} else {
-					copy(row[:xi*4], oldR[:xi*4])
-					copy(row[xi*4:], newR[xi*4:])
-				}
-				if env <= .002 {
-					continue
-				}
-				// the band of light around the edge on this row
-				xa := (s - sheenW*sc - float64(y)*w.ny) / w.nx
-				xb := (s + shade*sc - float64(y)*w.ny) / w.nx
-				if xa > xb {
-					xa, xb = xb, xa
-				}
-				for x := max(0, int(xa)); x < min(W, int(xb)+2); x++ {
-					d := (float64(x)+.5)*w.nx + (float64(y)+.5)*w.ny - s // + ahead (old), - behind (new)
-					i := x * 4
-					b, g, r := float64(row[i]), float64(row[i+1]), float64(row[i+2])
-					over := func(col mCol, a float64) {
-						if a <= 0 {
-							return
-						}
-						b, g, r = b+(col.B-b)*a, g+(col.G-g)*a, r+(col.R-r)*a
-					}
-					light := func(col mCol, a float64) {
-						if a <= 0 {
-							return
-						}
-						if w.dark { // screen
-							b, g, r = b+a*col.B*(1-b/255), g+a*col.G*(1-g/255), r+a*col.R*(1-r/255)
-						} else {
-							over(col, a)
-						}
-					}
-					if d >= 0 && d < shade*sc {
-						over(c8(0, 0, 0, 255), 64./255*env*(1-d/(shade*sc)))
-					}
-					if d < -glow*.3*sc && d > -sheenW*sc { // sheen: 0 ... 20 at .78 ... 0
-						q := (d + sheenW*sc) / ((sheenW - glow*.3) * sc)
-						a := 0.0
-						if q < .78 {
-							a = q / .78
-						} else {
-							a = 1 - (q-.78)/.22
-						}
-						light(c8(255, 255, 255, 255), 20./255*env*kk*a)
-					}
-					if d < 0 && d > -glow*sc { // accent glow: 0 ... 52 at .62 ... 128 at the edge
-						q := (d + glow*sc) / (glow * sc)
-						a := 0.0
-						if q < .62 {
-							a = 52 * q / .62
-						} else {
-							a = 52 + (128-52)*(q-.62)/.38
-						}
-						light(w.acc, a/255*env*kk)
-					}
-					ad := math.Abs(d)
-					if ad < 3*sc+1 { // the edge: a soft accent line with a fine bright core
-						over(w.acc, 120./255*env*clampF(3*sc+.5-ad, 0, 1))
-						over(w.core, 235./255*env*clampF(.75*sc+.5-ad, 0, 1))
-					}
-					row[i], row[i+1], row[i+2] = byte(clampF(b, 0, 255)+.5), byte(clampF(g, 0, 255)+.5), byte(clampF(r, 0, 255)+.5) // (as the shader rounds)
-				}
-			}
-		})
-	}
-	// sparks: born on the edge, drifting back into the new theme as they fade
-	if env > .002 {
-		dx, dy := -w.ny, w.nx
-		for _, sp := range w.sparks {
-			tb, v, life, drift, size, hue := sp[0], sp[1], sp[2], sp[3], sp[4], sp[5]
-			age := (t - tb) * dur / life
-			if age <= 0 || age >= 1 {
-				continue
-			}
-			sb := w.s0 + (w.s1-w.s0)*easeCurve(curveIO, tb) - drift*age
-			x, y := w.nx*sb+dx*v, w.ny*sb+dy*v
-			if x < -24 || y < -24 || x > float64(W)+24 || y > float64(H)+24 {
-				continue
-			}
-			al := math.Sin(math.Pi*age) * env
-			r := size * (1.35 - .45*age)
-			col := w.acc
-			if hue >= .62 {
-				col = w.acc2
-			}
-			win.fill([][]mPt{circlePoly(x, y, r*4.5)}, radial(mPt{x, y}, r*4.5, withA(col, 120./255*al), withA(col, 0)))
-			win.fill([][]mPt{circlePoly(x, y, r)}, solid(withA(w.core, 235./255*al)))
-		}
-	}
 }
 
 // Drop only derived surfaces. The next frame rebuilds from app and engine state.
 // idleTrim488: 5 s with nothing moving and no input - the scratch buffers only drawing new glass or warming pages use
 // are let go and the memory goes back to Windows (once per still spell; nothing on screen changes)
 func (u *UI) idleTrim488() {
-	if u.busy || u.pop != nil || u.pfx != nil || u.wipe != nil || u.intro != nil || time.Since(u.lastInput) < 5*time.Second {
+	if u.busy || u.pop != nil || u.hero != nil || u.pfx != nil || u.wipe != nil || u.intro != nil || time.Since(u.lastInput) < 5*time.Second {
 		u.trimmed = false
 		return
 	}
@@ -2842,7 +2786,7 @@ func (u *UI) idleTrim488() {
 		}
 	}
 	scrSharp, scrFrost, scrTmp, scrCols = nil, nil, nil, nil
-	u.swb = swBuffers{}
+	u.swb, u.mlay, u.mlay2 = swBuffers{}, swLayer{}, nil
 	go debug.FreeOSMemory()
 }
 
@@ -2850,12 +2794,14 @@ func (u *UI) releaseDrawing() {
 	u.modal = modalTransition{}
 	u.bg, u.win, u.back, u.scratch = nil, nil, nil, nil
 	u.feedbackGlass = [4]fieldGlass{}
-	u.pfx, u.wipe, u.intro = nil, nil, nil
-	u.swb = swBuffers{}
+	u.pfx, u.wipe, u.intro, u.hero = nil, nil, nil, nil
+	u.swb, u.mlay, u.mlay2 = swBuffers{}, swLayer{}, nil
 	u.grabbed, u.reuseGlass = nil, nil
 	u.full = true
 	releaseGlassGPU()
 	clear(glassCache)
+	clear(glassLook)
+	clear(glassEdge)
 	clear(glassProgs)
 	clear(layerCache)
 	clear(scaleCache)

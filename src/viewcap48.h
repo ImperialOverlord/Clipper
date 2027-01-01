@@ -3,6 +3,7 @@
 // Runs only while the view is shown and the recorder isn't. The screen is never read with GDI (that makes the desktop's
 // composition, and a pointer it draws, wait for every read).
 #pragma once
+static bool likelyGame(HWND w);
 struct ViewCap48 {
     std::thread th; std::atomic<bool> run{false}, failed{false}; int mon = -1; ULONGLONG failedAt = 0;
     void stop() { run = false; if (th.joinable()) th.join(); }
@@ -25,8 +26,17 @@ struct ViewCap48 {
         { CP<IDXGIDevice> xd; if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&xd))) xd->SetGPUThreadPriority(-7); }   // (the desktop's own drawing first)
         // two and a half times as many updates as are shown, to pick evenly spaced ones from (a 360 Hz screen's others aren't copied)
         auto every = [] { return std::clamp<int64_t>(4000000000ll / std::max(1000, g_pvMhz.load(std::memory_order_relaxed)), 11000, 400000); };
+        // (no Graphics Capture while a fullscreen program is in front: it would take the pointer from the player's screen, see capsrc.h)
+        ScreenOwner own; CapPolicy pol; pol.f = g_freq; HWND seenW = nullptr; bool seenGame = false;
+        auto see = [&](int64_t t) {
+            HWND w = GetForegroundWindow(); HMONITOR m = w ? MonitorFromWindow(w, MONITOR_DEFAULTTONULL) : nullptr; MONITORINFO mi{}; mi.cbSize = sizeof mi; RECT r{};
+            const bool c = m && GetWindowRect(w, &r) && GetMonitorInfoW(m, &mi) && r.left <= mi.rcMonitor.left && r.top <= mi.rcMonitor.top && r.right >= mi.rcMonitor.right && r.bottom >= mi.rcMonitor.bottom;
+            if (c && w != seenW) { seenW = w; seenGame = likelyGame(w); }
+            pol.see(t, (c && seenGame) || g_gameFront.load(std::memory_order_relaxed), own.owned(m, t, g_freq));
+            return pol.dup(t);
+        };
         wgc::MonitorCapture wg; wg.every = every();
-        CP<IDXGIOutputDuplication> dup; bool useWgc = wg.start(dev, hm, 4);
+        CP<IDXGIOutputDuplication> dup; bool useWgc = !see(qpc()) && wg.start(dev, hm, 4);
         auto openDup = [&] {
             CP<IDXGIOutput1> o1; dup.reset();
             return out && SUCCEEDED(out->QueryInterface(__uuidof(IDXGIOutput1), (void**)&o1)) && SUCCEEDED(o1->DuplicateOutput(dev, &dup));
@@ -79,6 +89,8 @@ struct ViewCap48 {
                 wg.stop(); wg.every = every(); if (!wg.start(dev, hm, 4)) { useWgc = false; openDup(); }
             }
             if (++tick % 60 == 0 && dev->GetDeviceRemovedReason() != S_OK) break;
+            if (const bool d = see(now0); d && useWgc && (openDup() || pol.owned)) { wg.stop(); useWgc = false; }
+            else if (!d && !useWgc) { if (wg.start(dev, hm, 4)) { useWgc = true; dup.reset(); } else pol.dupUntil = now0 + 5 * g_freq; }   // (not to be had: asked again later)
             // the last copies, read now (finished long ago: no waiting)
             while (out0 > 0) {
                 D3D11_MAPPED_SUBRESOURCE m{};
@@ -109,8 +121,8 @@ struct ViewCap48 {
                         take(t); if (have && gate.take(fi.LastPresentTime.QuadPart, period)) { fresh = true; sent = (int)lvl; send(fi.LastPresentTime.QuadPart); } else late = now;
                     }
                     dup->ReleaseFrame();
-                } else if (hr != DXGI_ERROR_WAIT_TIMEOUT) dup.reset();
-            } else if (now > reopen) { reopen = now + g_freq / 2; openDup(); }
+                } else if (hr != DXGI_ERROR_WAIT_TIMEOUT) { dup.reset(); reopen = now; }
+            } else if (now > reopen) { reopen = now + g_freq / 10; openDup(); }
             if (!have) continue;
             if (fresh) late = 0;
             const UINT want = levelNow();

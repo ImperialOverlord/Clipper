@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -77,11 +78,40 @@ func masterArgs488(args []string, tracks, master int) []string {
 
 // exportTrim482: fps > 0 sets the frame rate, mb > 0 fits the file to about that many MB (1.48: the Tracks panel's choices)
 func exportTrim482(ctx context.Context, path string, from, to float64, progress func(int), fps, mb int, gains ...int) (string, error) {
-	return exportTrim488(ctx, path, from, to, progress, fps, mb, 100, "", gains...)
+	return exportTrim488(ctx, path, from, to, progress, fps, mb, 100, "", trim18{}, gains...)
+}
+
+// trim18: what else a trim is given: the tracks lined up or made mono (levels483.how18; nil: as they are), and whose clip it is (its comment)
+type trim18 struct {
+	how  []int
+	game string
+}
+
+// mixer: the trim's sound as it's played: the same mixer, fed by a decoder of its own
+func (h trim18) mixer(ctx context.Context, path string, from, to float64, tracks, master int, gains []int) (io.Reader, *exec.Cmd, error) {
+	l := newLevels483(make([]string, tracks))
+	for i := range l.gain {
+		if i < len(gains) {
+			l.gain[i].Store(int32(gains[i]))
+		}
+		if 2*i+1 < len(h.how) {
+			l.late[i].Store(int32(h.how[2*i]))
+			l.mono[i].Store(h.how[2*i+1] != 0)
+		}
+	}
+	if master == 0 {
+		l.muted.Store(true)
+	}
+	cmd := tool48(ctx, "ffmpeg", append(append(inputWatch482(path, from), splitAudio483(tracks)...), "-vn", "-ar", "48000", "-f", "s16le", "pipe:1")...)
+	rd, err := cmd.StdoutPipe()
+	if err == nil {
+		err = cmd.Start()
+	}
+	return io.LimitReader(&mixer483{src: rd, l: l, master: master}, int64(math.Round((to-from)*48000))*4), cmd, err
 }
 
 // exportTrim488: at a master volume (%), and through a filter first (teal bars painted black)
-func exportTrim488(ctx context.Context, path string, from, to float64, progress func(int), fps, mb, master int, clean string, gains ...int) (string, error) {
+func exportTrim488(ctx context.Context, path string, from, to float64, progress func(int), fps, mb, master int, clean string, more trim18, gains ...int) (string, error) {
 	_, _, d, tracks, err := probeWatch482(ctx, path)
 	if err != nil || from < 0 || to <= from || to > d+.05 {
 		return "", errors.New("Invalid trim range")
@@ -94,8 +124,21 @@ func exportTrim488(ctx context.Context, path string, from, to float64, progress 
 	tmp := file.Name()
 	file.Close()
 	defer os.Remove(tmp)
-	args := append(inputWatch482(path, from), "-y", "-xerror", "-t", dec48(to-from), "-map", "0:v:0")
-	args = append(args, masterArgs488(mixArgs482(tracks, fullGains488(tracks, master, gains)...), tracks, master)...)
+	args := inputWatch482(path, from)
+	var sound io.Reader
+	if more.how != nil && tracks > 0 {
+		child, stop := context.WithCancel(ctx)
+		var dec *exec.Cmd
+		if sound, dec, err = more.mixer(child, path, from, to, tracks, master, gains); err != nil {
+			stop()
+			return "", errors.New("Cannot start trim export")
+		}
+		defer func() { stop(); dec.Wait() }()
+		args = append(args, "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0", "-y", "-xerror", "-t", dec48(to-from), "-map", "0:v:0", "-map", "1:a:0")
+	} else {
+		args = append(args, "-y", "-xerror", "-t", dec48(to-from), "-map", "0:v:0")
+		args = append(args, masterArgs488(mixArgs482(tracks, fullGains488(tracks, master, gains)...), tracks, master)...)
+	}
 	pix := "yuv420p" // (a 4:4:4 recording stays 4:4:4: libx264's High 4:4:4)
 	if mi, e := probe48(ctx, path); e == nil {
 		pix = outPix48(mi.Pix)
@@ -113,10 +156,11 @@ func exportTrim488(ctx context.Context, path string, from, to float64, progress 
 		}
 		quality = []string{"-b:v", itoa(rate) + "k", "-maxrate", itoa(rate) + "k", "-bufsize", itoa(2*rate) + "k"}
 	}
-	args = append(args, "-map_metadata", "-1", "-map_chapters", "-1", "-c:v", "libx264", "-threads", "4", "-preset", "veryfast")
+	args = append(args, "-map_metadata", "-1", "-map_chapters", "-1", "-metadata", "comment="+more.game, "-c:v", "libx264", "-threads", "4", "-preset", "veryfast")
 	args = append(args, quality...)
 	args = append(args, "-vf", vf, "-pix_fmt", pix, "-c:a", "aac", "-ac", "2", "-b:a", itoa(audio)+"k", "-movflags", "+faststart", "-progress", "pipe:1", tmp)
 	cmd := tool48(ctx, "ffmpeg", args...)
+	cmd.Stdin = sound
 	rd, err := cmd.StdoutPipe()
 	if err != nil || cmd.Start() != nil {
 		return "", errors.New("Cannot start trim export")
@@ -276,7 +320,14 @@ func (s *strip482) load(ctx context.Context, path string, d float64, wake func()
 			got++
 			wake()
 		}
-		cmd.Wait()
+		if cmd.Wait() == nil && got > 0 { // (no keyframe near the end: the last one is what's there)
+			last := s.pix[got-1].Load()
+			for ; got < n; got++ {
+				s.pix[got].Store(last)
+				all = append(all, last.Pix...)
+			}
+			wake()
+		}
 		if got == n {
 			if cache != "" && os.MkdirAll(filepath.Dir(cache), 0o755) == nil {
 				os.WriteFile(cache, all, 0o644)

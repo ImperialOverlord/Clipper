@@ -38,7 +38,7 @@ static void jEsc(std::string& o, const std::wstring& w) {
 static std::string jS(const std::wstring& w) { std::string o; jEsc(o, w); return o; }
 static std::string jD(double v) { char b[40]; if (!std::isfinite(v)) return "0"; snprintf(b, sizeof b, "%.4f", v); std::string s = b; while (s.size() > 1 && s.back() == '0') s.pop_back(); if (!s.empty() && s.back() == '.') s.pop_back(); return s; }
 
-// ---- shared memory frames: slot 0 the clip, 1 the blur preview, 2 the live blend output
+// ---- shared memory frames: slot 0 the clip, 1 the blur preview, 2 the live blend output, 3 the second place Turbo is at
 #pragma pack(push, 1)
 struct EngSlot { volatile LONG seq; volatile LONG taken; int32_t w, h, pitch, fmt; int64_t t; uint32_t cap; int32_t item; uint8_t pad[24]; };   // 64 bytes, then NV12 pixels. item: the clip it's of (its id in the list; 0: none's, -1: not one to show)
 static_assert(sizeof(EngSlot) == 64, "shared with the app");
@@ -117,10 +117,11 @@ static void engPublishView(const uint8_t* src, int pitch, int w, int h, int64_t 
     InterlockedIncrement(&b.seq);
     InterlockedExchange(&g_viewShm->n, n);
 }
-static void engPublishSmall(int i, const SmallFrame* f, int item = 0) {
+// at: the moment of the clip it shows, in seconds (-1: not known). The app keeps whichever picture is nearer to where the playhead is
+static void engPublishSmall(int i, const SmallFrame* f, int item = 0, double at = -1) {
     EngSlot* s = engSlot(i); if (!s) return;
     if (!f || f->w <= 0) { InterlockedIncrement(&s->seq); s->w = s->h = 0; MemoryBarrier(); InterlockedIncrement(&s->seq); return; }
-    engPublish(i, f->y.data(), f->uv.data(), f->w, f->w, f->h, 0, item);
+    engPublish(i, f->y.data(), f->uv.data(), f->w, f->w, f->h, at < 0 ? 0 : (int64_t)std::llround(at * 1e6) + 1, item);
 }
 
 static void engLiveClear() { if (g_engine && !g_capView) engPublishSmall(2, nullptr); }   // a blur begins: nothing of the last one
@@ -191,7 +192,7 @@ static std::string engQueue() {
 }
 static std::wstring engPaneHint(int i) {                             // the same words the classic panes show
     const int k = g_ed.play == 2 ? g_ed.pvFrame : edPvIndexAt(edPosT());
-    if (!g_ed.active) return i == 0 ? L"Drop a video anywhere on this window, or pick a clip in the list." : L"";
+    if (!g_ed.active) return i == 0 ? L"Drop a video anywhere on this window, or pick a clip above." : L"";
     if (i == 0) return g_ed.dur > 0 ? L"" : g_ed.loading ? L"Loading..." : L"This clip can't be opened.";
     if (k >= 0) return L"";
     if (g_ed.rendering) return fmt(L"Rendering the preview... %d%%", g_ed.prevPct);
@@ -221,7 +222,7 @@ static std::string engEditor() {
         o += ",\"tr\":[";
         for (size_t i = 0; i < g_ed.tracks.size(); i++) {
             const EdTrack& t = g_ed.tracks[i]; if (i) o += ',';
-            o += "{\"n\":" + std::to_string(t.num) + ",\"nm\":" + jS(t.name) + ",\"gain\":" + std::to_string(trackLevel(g_ed.levels,t.num)) + ",\"m\":" + std::to_string(edMuted(t.num) ? 1 : 0) + ",\"mo\":" + std::to_string(edMono(t.num) ? 1 : 0) + ",\"dc\":" + std::to_string(t.decodable ? 1 : 0) + "}";
+            o += "{\"n\":" + std::to_string(t.num) + ",\"nm\":" + jS(t.name) + ",\"gain\":" + std::to_string(trackLevel(g_ed.levels,t.num)) + ",\"m\":" + std::to_string(edMuted(t.num) ? 1 : 0) + ",\"mo\":" + std::to_string(edMono(t.num) ? 1 : 0) + ",\"la\":" + std::to_string(g_ed.levels.late.count(t.num) ? g_ed.levels.late[t.num] : 0) + ",\"dc\":" + std::to_string(t.decodable ? 1 : 0) + "}";
         }
         o += "]";
     }
@@ -442,10 +443,13 @@ static void engTick() {                                              // on the e
 // the screen). The clip's file is let go as soon as it's closed.
 #define WM_ED_SHARP (WM_APP + 62)
 static void engEdPublish();
-struct EdSharp { int gen = 0, pos = 0; SmallFrame f; bool prov = false; };
+struct EdSharp { int gen = 0, pos = 0; std::shared_ptr<SmallFrame> f; bool prov = false; double at = -1; };   // at: the moment it shows (the keyframe on the way: its own)
+// a look at any clip, for the app's own viewer while its timeline is dragged (op peek): the same worker, its pictures marked kPeekItem
+static const int kPeekGen = -7, kPeekItem = -7;
+static struct { bool on = false; int serial = 0, from = 0; double t = 0, shown = -1; std::wstring path; } g_peek;
 static struct {
     std::mutex m; std::condition_variable cv; bool started = false, job = false;
-    int gen = -1, pos = -1, mode = 0, item = 0; double t = 0, jobT = -1, speed = 1; std::wstring path; std::atomic<bool> cancel{false};
+    int gen = -1, pos = -1, mode = 0, item = 0; double t = 0, speed = 1; std::wstring path; std::atomic<bool> cancel{false};
 } g_sharp;
 static bool g_edExt = false;                                          // the app plays the open clip itself (op edext): nothing is decoded for it here
 // Set while a clip plays and until the exact frame it was paused on is in: the pictures from before (the last one shown standing
@@ -462,7 +466,7 @@ static void engSharpWorker() {
         { std::unique_lock<std::mutex> l(g_sharp.m);
           if (!g_sharp.cv.wait_for(l, std::chrono::seconds(4), [] { return g_sharp.job; })) { l.unlock(); sc.reset(); open.clear(); continue; }   // idle: let the file go
           g_sharp.job = false; g_sharp.cancel = false;
-          gen = g_sharp.gen; pos = g_sharp.pos; t = g_sharp.t; path = g_sharp.path; mode = g_sharp.mode; item = g_sharp.item; speed = g_sharp.speed; g_sharp.jobT = t; }
+          gen = g_sharp.gen; pos = g_sharp.pos; t = g_sharp.t; path = g_sharp.path; mode = g_sharp.mode; item = g_sharp.item; speed = g_sharp.speed; }
         if (path.empty()) { sc.reset(); open.clear(); continue; }       // the clip was closed: its file is free
         if (!sc || open != path) { sc.reset(new ClipScanner()); open = path; if (!sc->open(path)) { sc.reset(); open.clear(); continue; } sc->cancel = &g_sharp.cancel; }
         if (mode == 1) {                                                // play
@@ -472,25 +476,33 @@ static void engSharpWorker() {
             if (!ok && !g_sharp.cancel) { sc.reset(); open.clear(); }
             continue;
         }
-        sc->sharpProv = [gen, pos](SmallFrame&& f) {                    // a jump: its keyframe, at once
-            EdSharp* r = new EdSharp(); r->gen = gen; r->pos = pos; r->f = std::move(f); r->prov = true;
+        bool some = false;                                              // one's been shown for this spot already
+        const auto early = [&](SmallFrame&& f, double at) {
+            EdSharp* r = new EdSharp(); r->gen = gen; r->pos = pos; r->f = std::make_shared<SmallFrame>(std::move(f)); r->prov = some = true; r->at = at;
             if (!PostMessageW(g_wnd, WM_ED_SHARP, 0, (LPARAM)r)) delete r;
         };
-        EdSharp* r = new EdSharp(); r->gen = gen; r->pos = pos;
+        // dragged back over what has been decoded: that picture at once, the exact one when the pointer rests
+        { SmallFrame f; const double at = sc->passedAt(t, f);
+          if (at >= 0) { early(std::move(f), at); std::unique_lock<std::mutex> l(g_sharp.m); if (g_sharp.cv.wait_for(l, std::chrono::milliseconds(40), [] { return g_sharp.job; })) continue; } }
+        sc->sharpProv = [&](SmallFrame&& f) { early(std::move(f), sc->sharpProvAt); };   // a jump: its keyframe, at once
+        // dragged on meanwhile: this one's only finished if it's on the way there (a spot that has shown nothing yet always is, so a fast drag never shows nothing at all)
+        const double to = sc->keyAfter(t); const bool on = sc->goesOn(t);
+        sc->moved = [&some, t, to, on] { std::lock_guard<std::mutex> l(g_sharp.m); return (some || on) && g_sharp.job && !(g_sharp.t >= t && g_sharp.t < to); };
+        EdSharp* r = new EdSharp(); r->gen = gen; r->pos = pos; r->at = t; r->f = std::make_shared<SmallFrame>();
         bool ok = false;
-        try { ok = sc->sharpAt(t, 1920, r->f); } catch (...) { ok = false; }
-        sc->sharpProv = nullptr;
-        if (!ok || r->f.w <= 0 || !PostMessageW(g_wnd, WM_ED_SHARP, 0, (LPARAM)r)) delete r;
-        if (!ok && !g_sharp.cancel) { sc.reset(); open.clear(); }      // a fresh decoder next time
+        try { ok = sc->sharpAt(t, 1920, *r->f); } catch (...) { ok = false; }
+        sc->sharpProv = nullptr; sc->moved = nullptr;
+        if (!ok || r->f->w <= 0 || !PostMessageW(g_wnd, WM_ED_SHARP, 0, (LPARAM)r)) delete r;
+        if (!ok && !sc->left && !g_sharp.cancel) { sc.reset(); open.clear(); }      // a fresh decoder next time
     }
 }
-static const SmallFrame* engSharpFor(int pos) {                       // a kept sharp frame for pos
-    for (auto it = g_sharpCache.rbegin(); it != g_sharpCache.rend(); ++it) if (it->gen == g_ed.gen && it->pos == pos) return &it->f;
+static const EdSharp* engSharpFor(int pos) {                          // a kept sharp frame for pos
+    for (auto it = g_sharpCache.rbegin(); it != g_sharpCache.rend(); ++it) if (it->gen == g_ed.gen && it->pos == pos) return &*it;
     return nullptr;
 }
 static void engSharpAsk(const std::wstring& path, int gen, int pos, double t, int mode = 0, double speed = 1) {
     { std::lock_guard<std::mutex> l(g_sharp.m);
-      if (mode == 1 || g_sharp.mode == 1 || (g_sharp.jobT >= 0 && (t < g_sharp.jobT || t > g_sharp.jobT + 1.0))) g_sharp.cancel = true;   // a jump (or play / stop): drop what's under way
+      if (mode == 1 || g_sharp.mode == 1 || path != g_sharp.path) g_sharp.cancel = true;   // play, stop or another clip: drop what's under way (dragged along: see moved)
       g_sharp.gen = gen; g_sharp.pos = pos; g_sharp.t = t; g_sharp.path = path; g_sharp.mode = mode; g_sharp.item = g_ed.itemId; g_sharp.speed = speed; g_sharp.job = true;
       if (!g_sharp.started) { g_sharp.started = true; std::thread(engSharpWorker).detach(); } }
     g_sharp.cv.notify_one();
@@ -504,7 +516,7 @@ static void engSharpTick() {
     if (g_ed.play == 2) { g_sharpHold = true; g_sharpHoldPos = -1; g_sharpAskGen = -1; }   // (the preview plays its own pictures)
     if (g_ed.dur <= 0 || g_ed.play == 2) return;
     if (!g_sharpCache.empty() && g_sharpCache.back().gen != g_ed.gen) { g_sharpCache.clear(); }
-    if (g_sharpLast.gen != g_ed.gen && g_sharpLast.f.w > 0) { g_sharpLast = EdSharp(); engPublishSmall(0, nullptr); }   // another clip: nothing of the last one
+    if (g_sharpLast.gen != g_ed.gen && g_sharpLast.f) { g_sharpLast = EdSharp(); engPublishSmall(0, nullptr); }   // another clip: nothing of the last one
     if (g_edExt && !g_ed.play) {                                        // the app has it: the file and the kept frames go
         if (g_sharpOpen) { g_sharpOpen = false; g_sharpCache.clear(); g_sharpLast = EdSharp(); g_sharpAskGen = g_sharpAskPos = -1; g_sharpPlaying = false; g_sharpHold = false; engSharpAsk(L"", -1, -1, 0); }
         return;
@@ -518,22 +530,59 @@ static void engSharpTick() {
     if (g_sharpAskGen == g_ed.gen && g_sharpAskPos == g_ed.pos) return;
     if (g_sharpHold) { if (g_sharpHoldPos < 0) g_sharpHoldPos = g_ed.pos; else if (g_sharpHoldPos != g_ed.pos) g_sharpHold = false; }   // (moved since: jumps show at once again)
     g_sharpAskGen = g_ed.gen; g_sharpAskPos = g_ed.pos;
-    if (const SmallFrame* f = engSharpFor(g_ed.pos)) { (void)f; engEdPublish(); return; }   // already kept
+    if (engSharpFor(g_ed.pos)) { engEdPublish(); return; }   // already kept
     engSharpAsk(g_ed.path, g_ed.gen, g_ed.pos, edPosT());
 }
+static void engPeek(const std::wstring& path, double t) {
+    if (path.empty()) {                                                // done: the file is let go, the open clip's own picture again
+        if (!g_peek.on) return; g_peek = {false, g_peek.serial, g_peek.serial + 1, 0, -1, L""}; g_sharpAskGen = g_sharpAskPos = -1; engSharpAsk(L"", -1, -1, 0); if (g_ed.active) engEdPublish(); return; }
+    if (!g_peek.on || g_peek.path != path) { g_peek.on = true; g_peek.path = path; g_peek.from = g_peek.serial + 1; g_peek.shown = -1; }
+    g_peek.t = t; engSharpAsk(path, kPeekGen, ++g_peek.serial, t);
+}
+// micsync <clip>: which of its mics hear the same voice as another one, only later (micLags in export.h), for the Sync buttons. On a thread of
+// its own that gives way to everything; another clip asked about meanwhile ends it
+static std::atomic<int> g_micGen{0};
+static void engMicSync(const std::wstring& path) {
+    if (g_devs.empty()) g_devs = listAudioDevices();
+    std::set<std::string> in, outs; for (auto& d : g_devs) { if (d.label.rfind(L"[Input] ", 0) == 0) in.insert(utf8(d.label.substr(8))); else if (d.label.rfind(L"[Output] ", 0) == 0) outs.insert(utf8(d.label.substr(9))); }
+    const int gen = ++g_micGen;
+    std::thread([path, gen, in = std::move(in), outs = std::move(outs)] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        std::string body = "[";
+        try {
+            MkvReader rd; if (!rd.open(path.c_str())) return;
+            std::vector<uint64_t> mics; size_t sure = 0, n = 0;
+            for (auto& t : rd.tracks) if (t.type == 2) { n++; std::string l = t.name; for (auto& c : l) if (c >= 'A' && c <= 'Z') c += 32;
+                const auto has = [&](const char* w) { return l.find(w) != std::string::npos; };
+                const bool mic = in.count(t.name) || (!outs.count(t.name) && (has("mic") || has("headset") || has("voice")) && !has("microsoft"));
+                if (!mic && (outs.count(t.name) || has("speaker") || has("headphone") || has("desktop") || has("game") || has("music") || has("system") || has("output"))) continue;   // (the PC's own sound)
+                mics.push_back(t.num); sure += mic; }
+            std::map<uint64_t, int> late; if (n > 1 && mics.size() > 1 && sure) late = micLags(rd, mics, [gen] { return g_micGen != gen; });
+            if (g_micGen != gen) return;
+            for (auto& t : rd.tracks) if (t.type == 2) body += (body.size() > 1 ? "," : "") + std::to_string(late.count(t.num) ? late[t.num] : 0);
+        } catch (...) { return; }
+        engWrite("{\"mics\":{\"p\":" + jS(path) + ",\"l\":" + body + "]}}");
+    }).detach();
+}
 static void engOnSharp(EdSharp* r) {
+    if (r->gen == kPeekGen) {                                          // (never a step back to one further off than what's showing: that flickered)
+        if (g_peek.on && r->pos >= g_peek.from && (g_peek.shown < 0 || std::fabs(r->at - g_peek.t) <= std::fabs(g_peek.shown - g_peek.t) + 1e-4)) { g_peek.shown = r->at; engPublishSmall(0, r->f.get(), kPeekItem, r->at); }
+        delete r; return; }
     if (r->prov && g_sharpHold) { delete r; return; }
     if (r->gen == g_ed.gen && g_ed.active && !g_sharpPlaying && !g_edExt) {
         if (!r->prov && r->pos == g_ed.pos) g_sharpHold = false;
-        if (!r->prov) { size_t bytes=r->f.y.size()+r->f.uv.size();
-            for(auto& e:g_sharpCache) bytes+=e.f.y.capacity()+e.f.uv.capacity();
+        if (!r->prov) { size_t bytes=r->f->y.size()+r->f->uv.size();
+            for(auto& e:g_sharpCache) bytes+=e.f->y.capacity()+e.f->uv.capacity();
             while(!g_sharpCache.empty() && (bytes>(16u<<20)||g_sharpCache.size()>=16)){
-                auto& old=g_sharpCache.front().f;
+                auto& old=*g_sharpCache.front().f;
                 bytes-=old.y.capacity()+old.uv.capacity();
                 g_sharpCache.pop_front();
             }
             if(bytes<=(16u<<20)) g_sharpCache.push_back(*r); }
-        if (!r->prov || r->pos == g_ed.pos) { g_sharpLast = std::move(*r); engEdPublish(); }
+        // what's showing gives way only to a picture nearer to the playhead: a late one of where it was, or the keyframe on the way to where it
+        // is, put the picture back for a moment - dragging along, it flickered between here and there
+        const double now = edPosT(); const bool nearer = !g_sharpLast.f || g_sharpLast.gen != g_ed.gen || std::fabs(r->at - now) <= std::fabs(g_sharpLast.at - now) + 1e-4;
+        if (nearer) { g_sharpLast = std::move(*r); engEdPublish(); }
     }
     delete r;
 }
@@ -546,25 +595,25 @@ static void engEdPublish() {
         return;
     }
     const int k = g_ed.play == 2 ? g_ed.pvFrame : edPvIndexAt(edPosT());
-    const SmallFrame* f0 = nullptr; const SmallFrame* f1 = nullptr; bool keep = g_edExt;   // keep: what's showing stays
+    const SmallFrame* f0 = nullptr; const SmallFrame* f1 = nullptr; double at = -1; bool keep = g_edExt || g_peek.on;   // keep: what's showing stays
     if (g_ed.active) {
         if (g_ed.play == 2 && k >= 0) f0 = &g_ed.pv->orig[(size_t)k];
         else if (g_sharpPlaying) f0 = nullptr;                           // the player puts its own frames up
-        else if (const SmallFrame* sf = engSharpFor(g_ed.pos)) f0 = sf;
+        else if (const EdSharp* sf = engSharpFor(g_ed.pos)) { g_sharpLast = *sf; f0 = g_sharpLast.f.get(); at = sf->at; }   // (kept as what's showing)
         else if (g_sharpHold) keep = true;
-        else if (g_sharpLast.gen == g_ed.gen && g_sharpLast.f.w > 0) f0 = &g_sharpLast.f;   // the nearest sharp one until the exact one is in
+        else if (g_sharpLast.gen == g_ed.gen && g_sharpLast.f) { f0 = g_sharpLast.f.get(); at = g_sharpLast.at; }   // the nearest sharp one until the exact one is in
         else f0 = nullptr;
         if (k >= 0) f1 = &g_ed.pv->blurred[(size_t)k];
     }
-    if (!(g_sharpPlaying && g_ed.play != 2) && !(keep && !f0)) engPublishSmall(0, f0, g_ed.itemId);
+    if (!(g_sharpPlaying && g_ed.play != 2) && !(keep && !f0)) engPublishSmall(0, f0, g_ed.itemId, at);
     engPublishSmall(1, f1, g_ed.itemId);
 }
 // a library thumbnail, as NV12 in a line of its own (base64)
-static void engLibThumb(int index, const SmallFrame& f) {
+static void engLibThumb(int index, const SmallFrame& f, double dur) {
     if (!g_engine || f.w <= 0) return;
     static const char* b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::vector<uint8_t> raw(f.y); raw.insert(raw.end(), f.uv.begin(), f.uv.end());
-    std::string o = "{\"thumb\":{\"x\":" + std::to_string(index) + ",\"w\":" + std::to_string(f.w) + ",\"h\":" + std::to_string(f.h) + ",\"d\":\"";
+    std::string o = "{\"thumb\":{\"x\":" + std::to_string(index) + ",\"w\":" + std::to_string(f.w) + ",\"h\":" + std::to_string(f.h) + ",\"len\":" + jD(dur) + ",\"d\":\"";
     o.reserve(o.size() + raw.size() * 4 / 3 + 8);
     size_t i = 0;
     for (; i + 2 < raw.size(); i += 3) { uint32_t v = (raw[i] << 16) | (raw[i + 1] << 8) | raw[i + 2]; o += b64[v >> 18]; o += b64[(v >> 12) & 63]; o += b64[(v >> 6) & 63]; o += b64[v & 63]; }
@@ -723,7 +772,7 @@ static void engCommand(const std::string& line) {
         g_blurDir=a.size()>1?a[1]:L"";
     }
     else if (op == L"hold") { g_applyHold = I(1) != 0; if (!g_applyHold) applySoon(); }   // Simple setup is open: its choices are used when it closes
-    else if (op == L"letgo") { if (a.size() > 1 && g_ed.active && underDir(g_ed.path, a[1])) { g_letGo = g_ed.itemId; closeEditor(); } if (g_lib.active) libStopThread(); }
+    else if (op == L"letgo") { g_shotRun++; if (a.size() > 1 && g_ed.active && underDir(g_ed.path, a[1])) { g_letGo = g_ed.itemId; closeEditor(); } if (g_lib.active) libStopThread(); }
     else if (op == L"moved") engMoved(a);
     else if (op == L"movedone") { if (g_letGo && !g_ed.active && g_page == 0) openEditor(g_letGo); g_letGo = 0; if (g_lib.active) libScan(); }
     else if (op==L"meters"){g_meters=(I(1)&1)!=0;g_ramShown=(I(1)&2)!=0;g_engLast[5].clear();g_engLast[6].clear();}
@@ -732,6 +781,7 @@ static void engCommand(const std::string& line) {
         recSeen();                                                     // (a full recording belongs to the game in front the longest)
         g_profileDir=a.size()>1?a[1]:L"";
         g_profileGame=a.size()>6?a[6]:L"";
+        if(!g_profileGame.empty()){ std::lock_guard<std::mutex> l(g_gameM); if(a.size()>7 && !a[7].empty()) g_gameIds[g_profileGame]=a[7]; else g_gameIds.erase(g_profileGame); }
         g_gameFront = !g_profileGame.empty();                          // 1.48: high GPU priority only while a game is in front
         if (g_rec.run) setGpuPriority(!g_blendRunning);
         const int pf=std::clamp(I(2),0,1000),   /* 1.48: a game's own fps up to 1000 (it was cut to 360 here) */pm=std::clamp(I(3),0,1000),pq=std::clamp(I(4),0,51);
@@ -739,6 +789,9 @@ static void engCommand(const std::string& line) {
         g_profileLength=std::clamp(I(5),0,1800);
         SetTimer(g_wnd,62,100,nullptr);  // 1.48: at once (100 ms: this and profilemax of one change together) - capture only
                                          // changes when a game opens or closes: the app locks it to the game while it runs
+    } else if(op==L"peek"){ engPeek(a.size()>1?a[1]:L"", a.size()>2?_wtof(a[2].c_str()):0);
+    } else if(op==L"micsync"){ if(a.size()>1 && !a[1].empty()) engMicSync(a[1]);
+    } else if(op==L"gameof"){ for(size_t k=1;k+2<a.size();k+=3) setGameOf(a[k],{a[k+1],a[k+2]});   // (clip, number, name)...
     } else if(op==L"trim"){   // 1.48: the app is minimized - spare frames go, and memory not in use goes back to Windows
         g_sharpCache.clear(); g_sharpCache.shrink_to_fit();
         HeapCompact(GetProcessHeap(), 0);
@@ -771,6 +824,12 @@ static void engCommand(const std::string& line) {
             wanted.push_back(i); if(a[k][0]==L'+') g_delivered[i]=true;
         }
         libRequest(std::move(wanted));
+    }
+    else if (op == L"shots") {                                         // shots, the clips of the list whose pictures are wanted
+        std::vector<std::pair<int, std::wstring>> want;
+        {   std::lock_guard<std::mutex> l(g_qMtx);
+            for (size_t k = 1; k < a.size() && want.size() < 64; k++) for (auto& q : g_queue) if (q.id == I(k)) want.emplace_back(q.id, q.path); }
+        clipShots(std::move(want));
     }
     else if (op == L"queue") { if (g_ed.active) edQueue(); }
     else if (op == L"trk") edToggleTrack(I(1), I(2) != 0);
@@ -854,7 +913,7 @@ static void engAbort() {
 static void engStart() {
     SetWindowsHookExW(WH_CALLWNDPROCRET, engSaw, nullptr, GetCurrentThreadId());
     engShmOpen(); engViewOpen();
-    g_liveTap.wanted = []() { EngSlot* s = engSlot(2); return s && s->taken == s->seq; };   // the app took the last one
+    g_liveTap.wanted = [] { EngSlot* s = engSlot(2); return s && s->taken == s->seq; };   // the app took the last one
     g_liveTap.publish = [](const uint8_t* y, int pitch, int w, int h, int64_t k) { if(!g_capView) engPublish(2, y, y + (size_t)pitch * h, pitch, w, h, k, g_liveItem.load()); };
     SetTimer(g_wnd, 61, 33, nullptr);
     std::thread(engReader).detach();

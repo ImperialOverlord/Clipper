@@ -85,7 +85,7 @@ func TestRedraw48(t *testing.T) {
 	u.eng.st.mu.Unlock()
 	u.changed = true
 	same("nothing picked")
-	u.ui.exportMore = true
+	u.set.Folds = map[string]bool{"more": true, "file": true}
 	u.changed = true
 	same("the lesser export options")
 	u.ui.openConfig()

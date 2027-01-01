@@ -26,7 +26,10 @@ const (
 	iniMark    = "saved_by" // (main.cpp's saveSettings writes it too)
 )
 
-var keptFiles = []string{"app.json", "library-settings.json", "clipper.ini", "blur-config.cfg", "blur-config-2.cfg", "blur-config-3.cfg"}
+var keptFiles = []string{"app.json", "library-settings.json", "clipper.ini", "blur-config.cfg", "blur-config-2.cfg", "blur-config-3.cfg", bookFile18}
+
+// (which of them are the blur configs)
+var keptConfigs = keptFiles[3:6]
 
 type fileSet map[string][]byte
 
@@ -289,7 +292,10 @@ func mergeSettings(live, kept fileSet) fileSet {
 			out["clipper.ini"] = iniWith(live["clipper.ini"], inih, add)
 		}
 	}
-	for _, n := range keptFiles[3:] {
+	if live[bookFile18] == nil && kept[bookFile18] != nil { // (no older version writes it)
+		out[bookFile18] = kept[bookFile18]
+	}
+	for _, n := range keptConfigs {
 		if kept[n] == nil {
 			continue
 		}

@@ -302,3 +302,137 @@ solidloop:
 	JNZ  solidloop
 paintdone:
 	RET
+
+// func box1(dst, a, b *uint32, n int, s *boxState18)
+// a box filter's run over a row, a pixel at a time, its four channels at once: s holds the sum of the whole pixels, the two at its ends (left
+// and right in one 32-bit lane each), their weights and 1/(256 w), and is left as it is after the last pixel
+TEXT ·box1(SB), NOSPLIT, $0-40
+	MOVQ dst+0(FP), DI
+	MOVQ a+8(FP), SI
+	MOVQ b+16(FP), DX
+	MOVQ n+24(FP), CX
+	MOVQ s+32(FP), BX
+	MOVOU 0(BX), X0  // sum
+	MOVOU 16(BX), X1 // left | right<<16
+	MOVOU 32(BX), X2 // their weights
+	MOVOU 48(BX), X3 // 1/(256 w)
+	PXOR X7, X7
+	TESTQ CX, CX
+	JZ boxdone
+boxloop:
+	MOVO X0, X4
+	POR X1, X4
+	PCMPEQL X7, X4
+	PMOVMSKB X4, AX
+	CMPL AX, $0xFFFF
+	JEQ boxempty
+	MOVO X1, X4
+	PMADDWL X2, X4
+	MOVO X0, X5
+	PSLLL $8, X5
+	PADDL X5, X4
+	CVTPL2PS X4, X4
+	MULPS X3, X4
+	CVTPS2PL X4, X4
+	PACKSSLW X4, X4
+	PACKUSWB X4, X4
+	MOVL X4, (DI)
+boxnext:
+	MOVL (SI), X5
+	PUNPCKLBW X7, X5
+	PUNPCKLWL X7, X5
+	PSRLL $16, X1
+	PADDL X1, X0
+	PSUBL X5, X0
+	MOVL (DX), X6
+	PUNPCKLBW X7, X6
+	PUNPCKLWL X7, X6
+	PSLLL $16, X6
+	POR X5, X6
+	MOVO X6, X1
+	ADDQ $4, SI
+	ADDQ $4, DX
+	ADDQ $4, DI
+	DECQ CX
+	JNZ boxloop
+boxdone:
+	MOVOU X0, 0(BX)
+	MOVOU X1, 16(BX)
+	RET
+boxempty:
+	MOVL $0, (DI)
+	JMP boxnext
+
+// func cols4(dst *uint32, sum *uint64, l, r, next *uint32, n int, k *colState18)
+// a row of a box filter that runs down the columns, four pixels at once: the sums of the whole rows, the rows at the two ends in part, and the
+// sums as the next row needs them
+TEXT ·cols4(SB), NOSPLIT, $0-56
+	MOVQ dst+0(FP), DI
+	MOVQ sum+8(FP), SI
+	MOVQ l+16(FP), R8
+	MOVQ r+24(FP), R9
+	MOVQ next+32(FP), R10
+	MOVQ n+40(FP), CX
+	MOVQ k+48(FP), BX
+	MOVOU 0(BX), X8   // the weight of the left row
+	MOVOU 16(BX), X9  // ... the right one
+	MOVOU 32(BX), X10 // 65536 / w
+	MOVOU 48(BX), X11 // w / 2
+	MOVOU half488<>(SB), X12
+	PXOR X15, X15
+	SHRQ $2, CX
+	JZ colsdone
+colsloop:
+	MOVOU (R8), X0
+	MOVO X0, X1
+	PUNPCKLBW X15, X0
+	PUNPCKHBW X15, X1
+	PMULLW X8, X0
+	PMULLW X8, X1
+	PADDW X12, X0
+	PADDW X12, X1
+	PSRLW $8, X0
+	PSRLW $8, X1
+	MOVOU (R9), X2
+	MOVO X2, X3
+	PUNPCKLBW X15, X2
+	PUNPCKHBW X15, X3
+	MOVO X2, X4
+	MOVO X3, X5
+	PMULLW X9, X4
+	PMULLW X9, X5
+	PADDW X12, X4
+	PADDW X12, X5
+	PSRLW $8, X4
+	PSRLW $8, X5
+	PADDW X4, X0
+	PADDW X5, X1
+	MOVOU 0(SI), X6
+	MOVOU 16(SI), X7
+	PADDW X6, X0
+	PADDW X7, X1
+	PADDUSW X11, X0
+	PADDUSW X11, X1
+	PMULHUW X10, X0
+	PMULHUW X10, X1
+	PACKUSWB X1, X0
+	MOVOU X0, (DI)
+	MOVOU (R10), X4
+	MOVO X4, X5
+	PUNPCKLBW X15, X4
+	PUNPCKHBW X15, X5
+	PADDW X2, X6
+	PADDW X3, X7
+	PSUBW X4, X6
+	PSUBW X5, X7
+	MOVOU X6, 0(SI)
+	MOVOU X7, 16(SI)
+	ADDQ $16, DI
+	ADDQ $32, SI
+	ADDQ $16, R8
+	ADDQ $16, R9
+	ADDQ $16, R10
+	DECQ CX
+	JNZ colsloop
+colsdone:
+	RET

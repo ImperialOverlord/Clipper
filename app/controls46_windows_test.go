@@ -88,7 +88,7 @@ func TestProfileName46(t *testing.T) {
 		for len(u.eng.out) > 0 {
 			got += <-u.eng.out
 		}
-		if !strings.Contains(got, cmdLine("profile", "", "0", "0", "0", "0", title)) {
+		if !strings.Contains(got, strings.TrimSuffix(cmdLine("profile", "", "0", "0", "0", "0", title), "\n")+"\t") {
 			t.Fatal(exe, got)
 		}
 	}

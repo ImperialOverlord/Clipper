@@ -8,19 +8,24 @@ import (
 // Keep the anchor in content space, so scrolling doesn't shift the first row.
 type marquee struct {
 	on, moved, blank, add bool
+	sideways              bool // the list goes to the right (strip18.go): off is how far along it is
 	x, y                  float64
 	base, selected        map[int]bool
 	key                   string
 	box                   rect
 }
 
-func (m *marquee) selectItems(u *UI, list, prefix, cmd string, area rect, oy float64, sel map[int]bool, count int, item func(int) (int, rect)) {
+func (m *marquee) selectItems(u *UI, list, prefix, cmd string, area rect, off float64, sel map[int]bool, count int, item func(int) (int, rect)) {
+	ox, oy := 0., off
+	if m.sideways {
+		ox, oy = off, 0
+	}
 	if u.rec {
 		if u.ev != nil && u.ev.k == evDown && u.ev.btn == 0 {
 			blank := u.act == "scroll:"+list
-			*m = marquee{}
+			*m = marquee{sideways: m.sideways}
 			if count > 0 && area.has(u.mx, u.my) && (blank || strings.HasPrefix(u.act, prefix)) {
-				*m = marquee{on: true, x: u.mx, y: u.my - oy, blank: blank, key: "-", add: u.ctrlHeld != nil && u.ctrlHeld()}
+				*m = marquee{on: true, sideways: m.sideways, x: u.mx - ox, y: u.my - oy, blank: blank, key: "-", add: u.ctrlHeld != nil && u.ctrlHeld()}
 				if m.add {
 					m.base = map[int]bool{}
 					for k, v := range sel {
@@ -37,7 +42,7 @@ func (m *marquee) selectItems(u *UI, list, prefix, cmd string, area rect, oy flo
 			m.on = false
 			u.changed = true
 		}
-		dx, dy := u.mx-m.x, u.my-oy-m.y
+		dx, dy := u.mx-ox-m.x, u.my-oy-m.y
 		if math.Max(math.Abs(dx), math.Abs(dy)) > 4*u.s {
 			m.moved = true
 		}
@@ -50,12 +55,16 @@ func (m *marquee) selectItems(u *UI, list, prefix, cmd string, area rect, oy flo
 		if release {
 			u.clicked = ""
 		}
-		x0, y0 := math.Min(m.x, u.mx), math.Min(m.y+oy, u.my)
+		x0, y0 := math.Min(m.x+ox, u.mx), math.Min(m.y+oy, u.my)
 		b := rect{x0, y0, math.Max(1, math.Abs(dx)), math.Max(1, math.Abs(dy))}
 		m.box = b
 		if sc := u.scroll[list]; sc != nil && !release {
-			edge := math.Min(24*u.s, area.h/4)
-			speed := math.Max(0, u.my-area.y-area.h+edge) - math.Max(0, area.y+edge-u.my)
+			at, lo, hi := u.my, area.y, area.y+area.h
+			if m.sideways {
+				at, lo, hi = u.mx, area.x, area.x+area.w
+			}
+			edge := math.Min(24*u.s, (hi-lo)/4)
+			speed := math.Max(0, at-hi+edge) - math.Max(0, lo+edge-at)
 			next := clampF(sc.target+clampF(speed, -edge, edge)*22*u.dt, 0, sc.max)
 			if next != sc.target {
 				sc.target = next

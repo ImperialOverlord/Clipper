@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -37,10 +38,10 @@ func TestLibraryRetry41(t *testing.T) {
 			u.events = []event{e}
 			u.frame(c, .016)
 			u.frame(c, .32)
-			row := 3
+			row := slices.Index(u.pop.opts, "Move to Recycle Bin...")
 			if i%4 == 3 {
 				id = IDL_DELNOW
-				row = 4
+				row = slices.Index(u.pop.opts, "Delete permanently...")
 			}
 			press36(t, u, c, "pop:"+itoa(row))
 			u.frame(c, .55)

@@ -21,6 +21,7 @@ type question struct {
 	id, title, body, no, yes string
 	answer                   chan bool
 	onAnswer                 func(bool)
+	x, y                     float64   // where it came up: at the pointer, when a click asked for it (0: the middle)
 	holdUntil                time.Time // 1.48: the yes button can't be pressed before this (a countdown on it)
 }
 
@@ -68,6 +69,13 @@ func (u *UI) finishQuestion(yes bool) {
 		q.answer <- yes
 	}
 }
+
+// dialogHere: a question a click has just asked comes up at the pointer; the ones nobody asked for stay in the middle
+func (u *UI) dialogHere(q *question) {
+	if q.x+q.y == 0 && u.t-u.lastPress < 1.5 && u.mx > 0 && u.my > 0 {
+		q.x, q.y = u.mx, u.my
+	}
+}
 func (u *UI) liveQuestion(c *mCanvas) {
 	q := question{id: "live", title: "Show live renders in Clips?", body: "Watch the blur in the player while it renders.\nYou can change this with the list beside Layers.", no: "No, keep the editor", yes: "Yes, show preview"}
 	if u.dialog != nil {
@@ -78,11 +86,15 @@ func (u *UI) liveQuestion(c *mCanvas) {
 	lines := u.wrap(q.body, 13, w-48*s, false)
 	h := (132 + 21*float64(len(lines))) * s
 	x, y := (float64(u.W)-w)/2, (float64(u.H)-h)/2
+	if q.x+q.y > 0 { // (the pointer is on its title: nothing to press lies under the next click)
+		x = clampF(q.x-w/2, 16*s, float64(u.W)-w-16*s)
+		y = clampF(q.y-34*s, 16*s, float64(u.H)-h-16*s)
+	}
 	screen := rect{0, 0, float64(u.W), float64(u.H)}
 	if u.rec {
 		u.hits = u.hits[:0]
 	}
-	u.trackModal(q.id+q.token, rect{x, y, w, h}, 128)
+	u.trackModal(q.id+q.token, rect{x, y, w, h}, 128, 18*s)
 	u.addHit(q.id+":shade", screen, false, "")
 	u.mark(q.id+":question", screen, newH().s(q.title, q.body).f(x, y, w, h).h)
 	if !c.NoDraw {

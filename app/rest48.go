@@ -120,7 +120,7 @@ func housekeeping48(line string) bool {
 	op, _, _ := strings.Cut(strings.TrimSuffix(line, "\n"), "\t")
 	switch op {
 	case "ping", "trim", "away", "focus", "meters", "live", "capview", "page", "ovmap", "layerson", "profile", "profilemax", "profiledirs", "gains",
-		"gamesrc", "ffmpeg", "yuv444", "libfolder", "blurdir", "replaykeys", restLine48:
+		"gamesrc", "gameof", "ffmpeg", "yuv444", "libfolder", "blurdir", "replaykeys", "shots", restLine48:
 		return true
 	}
 	return false
@@ -129,7 +129,7 @@ func housekeeping48(line string) bool {
 // restBusy: the app itself is still working on something
 func (u *UI) restBusy() bool {
 	t := &u.tools
-	return t.scan != nil || t.disk != nil || t.renamed != nil || len(u.eng.out) > 0 || jobs48.Load() > 0 || u.eng.links.busy()
+	return t.scan != nil || t.disk != nil || len(u.eng.out) > 0 || jobs48.Load() > 0 || u.eng.links.busy()
 }
 
 // restRuntime48: the collector's clock, the memory and the foreground hook, for resting and for waking up (win_windows.go)

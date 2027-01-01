@@ -46,7 +46,7 @@ func drawTrayMenu(u *UI, shot, bits []byte, W, H int, bd float64, items []trayIt
 	}
 	if glow.a > .004 && len(items) > 0 {
 		rr := rowRect(0)
-		lc.fill([][]mPt{roundRect(rr.x+4*s, glow.y, rr.w-8*s, rr.h, 10*s)}, solid(ink(34*glow.a)))
+		u.smearFill(lc, rect{rr.x + 4*s, glow.y, rr.w - 8*s, rr.h}, 10*s, ink(34*glow.a), glow.v)
 	}
 	if len(intro.rs) > 0 {
 		intro.paint(u, lc, [][]mPt{body}, rect{x, y, w, hh}, accFx())

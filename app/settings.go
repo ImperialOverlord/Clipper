@@ -80,6 +80,8 @@ type Settings struct {
 	PageSwitch    *SwitchSettings           `json:"pageSwitch,omitempty"`   // how pages change, now (switchfx.go)
 	SharedSwitch  *SwitchSettings           `json:"sharedSwitch,omitempty"` // every theme's, while one with its own is showing
 	ThemeSwitch   map[string]SwitchSettings `json:"themeSwitch,omitempty"`  // themes given their own
+	Folds         map[string]bool           `json:"folds,omitempty"`        // the Clips panel's folds kept open or shut (panel18.go)
+	HideGameBox   bool                      `json:"hideGameBox,omitempty"`  // Home without the settings of the game being played
 	CfgW          float64                   `json:"cfgW,omitempty"`         // the config window's size (its settings alone)
 	CfgH          float64                   `json:"cfgH,omitempty"`
 	CfgPW         float64                   `json:"cfgPW,omitempty"` // and with the preview beside them
@@ -129,6 +131,7 @@ func loadSettings() Settings {
 		s.Profiles, s.PastFolders, s.SortGames, s.BlurDir, s.BlurEnabled = lib.Profiles, lib.PastFolders, lib.SortGames, lib.BlurDir, lib.BlurEnabled
 		s.NamesMoved = s.NamesMoved || lib.NamesMoved
 	}
+	keepApart18(readApart18())
 	s.Profiles = dedupeProfiles48(s.Profiles) // 1.48: one profile (and folder) per game
 	if s.Noob {
 		if s.Page == pageRecording {
@@ -265,6 +268,7 @@ func publishSettings(p string, b []byte) (err error) {
 	}
 }
 func (u *UI) saveForUpdate() error {
+	u.saveBook18(true) // (the games' list waits a moment otherwise)
 	done := make(chan error, 1)
 	saveCh <- saveRequest{settingsPath(), u.settingsSnapshot(), done}
 	return <-done

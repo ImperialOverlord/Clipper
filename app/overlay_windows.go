@@ -95,13 +95,6 @@ func sceneFile48(path string) string {
 	}
 	return f
 }
-func init() {
-	moveScene488 = func(from, to string) {
-		if f := sceneFile48(from); exists488(f) {
-			os.Rename(f, sceneFile48(to))
-		}
-	}
-}
 func write48(path string, s scene48) error {
 	f := sceneFile48(path)
 	if len(s.Layers) == 0 {

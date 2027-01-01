@@ -1,4 +1,4 @@
-Clipper - Copyright (c) 2026 imperialoverlord. All rights reserved.
+Clipper - Copyright (c) 2026-2027 imperialoverlord. All rights reserved.
 
 This is proprietary software. It is not open source. The source code is published for viewing only.
 
@@ -16,14 +16,16 @@ What you may NOT do without prior written permission from the copyright holder:
   3. Remove or change this notice or the credits.
 
 The parts made by others keep their own licences, listed in README.md under "Licenses and credits"
-(NVIDIA's MIT-licensed NVENC headers; the Blur config format by f0e).
+(NVIDIA's MIT-licensed NVENC headers; the Blur config format and frame weighting functions by f0e; the Go, MinGW-w64
+and GCC runtimes).
 
 The restrictions above apply only to Clipper's own materials. Third-party
 components retain their respective licenses. The bundled FFmpeg and ffprobe
 executables are independent programs licensed under GNU GPL version 3.
 See third_party/ffmpeg/LICENSE and third_party/ffmpeg/README.txt.
 Gorilla WebSocket is distributed under its BSD license in
-app/vendor/github.com/gorilla/websocket/LICENSE.
+app/vendor/github.com/gorilla/websocket/LICENSE. Go's runtime and standard library
+are distributed under the BSD license in third_party/go/LICENSE.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED. IN NO EVENT SHALL THE COPYRIGHT
 HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING FROM THE SOFTWARE OR ITS USE.

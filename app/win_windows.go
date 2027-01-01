@@ -135,7 +135,10 @@ type win struct {
 	bw, bh             int
 	cv                 *mCanvas
 	last               time.Time
+	even               evenClock18
+	paced              float64 // the refresh the last wait was for, in seconds (0: it wasn't for one)
 	tracking           bool
+	rim, rimFrom       uint32 // the window's outline, and the last theme's (outline)
 	arrow, hand, cross uintptr
 	sizes              [5]uintptr // the resize cursors (UI.cursorKind)
 }
@@ -217,10 +220,23 @@ func (w *win) applyDWM() {
 		dark = 1
 	}
 	pDwmSetAttr.Call(w.hwnd, 20, uintptr(unsafe.Pointer(&dark)), 4)
-	cap, bor, txt := T.dwmCaption, T.dwmBorder, T.dwmText
+	cap, txt := T.dwmCaption, T.dwmText
 	pDwmSetAttr.Call(w.hwnd, 35, uintptr(unsafe.Pointer(&cap)), 4)
-	pDwmSetAttr.Call(w.hwnd, 34, uintptr(unsafe.Pointer(&bor)), 4)
 	pDwmSetAttr.Call(w.hwnd, 36, uintptr(unsafe.Pointer(&txt)), 4)
+	w.rimFrom = w.rim
+	w.outline()
+}
+
+// outline: the line Windows draws round the window, in the theme's colour: with the new theme as it spreads (composeWipe)
+func (w *win) outline() {
+	rim := uint32(T.dwmBorder)
+	if x := w.ui.wipe; x != nil && w.rimFrom|rim < 1<<24 { // (0x00BBGGRR; anything above is one of Windows' own choices)
+		rim = mix32(w.rimFrom, rim, ga256(x.k))
+	}
+	if rim != w.rim {
+		w.rim = rim
+		pDwmSetAttr.Call(w.hwnd, 34, uintptr(unsafe.Pointer(&rim)), 4)
+	}
 }
 
 func runWindow(u *UI, e *Engine, fonts chan [2]*ttFont) {
@@ -251,7 +267,7 @@ func runWindow(u *UI, e *Engine, fonts chan [2]*ttFont) {
 		log.Println("window:", err)
 		return
 	}
-	w := &win{hwnd: h, ui: u, last: time.Now(), arrow: arrow, hand: hand, cross: cross}
+	w := &win{rim: 1<<32 - 1, hwnd: h, ui: u, last: time.Now(), arrow: arrow, hand: hand, cross: cross}
 	for i, id := range []uintptr{0, 32644, 32645, 32642, 32643} { // IDC_SIZEWE, SIZENS, SIZENWSE, SIZENESW
 		if id != 0 {
 			w.sizes[i], _, _ = pLoadCursorW.Call(0, id)
@@ -335,7 +351,7 @@ func runWindow(u *UI, e *Engine, fonts chan [2]*ttFont) {
 	// what the first picture doesn't need: Explorer, the registry and the overlays' links can each take their time after a restart
 	pDragAcceptFiles.Call(h, 1)
 	allowMsg := user32.NewProc("ChangeWindowMessageFilterEx")
-	for _, m := range []uintptr{0x0233, 0x0049, 0x004A} { // (files dropped or handed over while Clipper runs as administrator)
+	for _, m := range []uintptr{0x0233, 0x0049, 0x004A, wmTray} { // (files dropped or handed over, or a second start, while Clipper runs as administrator)
 		allowMsg.Call(h, m, 1, 0)
 	}
 	trayAdd(h, icon)
@@ -421,6 +437,7 @@ func runWindow(u *UI, e *Engine, fonts chan [2]*ttFont) {
 				w.releaseBitmap()
 				u.eng.st.dropThumbs()
 				u.releaseDrawing()
+				u.ui.clipPlay.last, u.ui.clipPlay.lastPath = Frame{}, ""
 				u.ui.releaseScreen488() // (made afresh when the window is back: Show screen works again at once)
 				u.eng.Send("trim")      // the engine lets go of its caches and spare memory too
 				go func() {
@@ -433,6 +450,7 @@ func runWindow(u *UI, e *Engine, fonts chan [2]*ttFont) {
 			}
 		}
 		if ic != 0 || vis == 0 { // minimized or in the tray: nothing to draw but the tray's menu
+			sweep483(u.ui.wake482())
 			// 1.48: memory stays at the minimum while hidden - what the few timers still running touch (the tray, the
 			// foreground check) goes back to Windows every 30 s, and the engine's too while nothing is being captured
 			// (never while the buffer runs: its pages are in use 60+ times a second)
@@ -490,6 +508,8 @@ func runWindow(u *UI, e *Engine, fonts chan [2]*ttFont) {
 			rest := uintptr(12)
 			if u.ui.scr.visible {
 				rest = 66
+			} else if u.calm {
+				rest = 30
 			}
 			pMsgWaitForMultiple.Call(0, 0, rest, 0x04FF, 0x0004)
 			w.nextRefresh()
@@ -502,10 +522,14 @@ func runWindow(u *UI, e *Engine, fonts chan [2]*ttFont) {
 // nextRefresh: until the window's own monitor refreshes. Windows' composition runs at the fastest monitor's rate: a window on a
 // slower one that drew at that pace gave it several frames for each it can show, and everything on both waited for it.
 func (w *win) nextRefresh() {
-	if mon, _, _ := pMonitorFromWindow.Call(w.hwnd, 2); monitorHz488(mon) < monitorHz488(primaryMonitor488())*.9 {
+	mon, _, _ := pMonitorFromWindow.Call(w.hwnd, 2)
+	if own, main := monitorHz488(mon), monitorHz488(primaryMonitor488()); own < main*.9 {
 		w.pace.wait(w.hwnd)
+		w.paced = 1 / own
 	} else if r, _, _ := pDwmFlush.Call(); r != 0 {
 		pMsgWaitForMultiple.Call(0, 0, 1, 0x04FF, 0x0004)
+	} else {
+		w.paced = 1 / math.Max(own, main)
 	}
 }
 
@@ -561,8 +585,10 @@ func (w *win) frame() {
 		w.ui.staticGen++
 	}
 	now := time.Now()
-	dt := math.Min(.05, now.Sub(w.last).Seconds())
+	raw := now.Sub(w.last).Seconds()
 	w.last = now
+	dt := math.Min(.05, w.even.step(raw, w.paced))
+	w.paced = 0
 	dirty := w.ui.frame(w.cv, dt)
 	if len(dirty) > 0 {
 		dc, _, _ := pGetDC.Call(w.hwnd)
@@ -575,6 +601,8 @@ func (w *win) frame() {
 	}
 	w.ui.ui.watch.display.leaveNow()
 	w.ui.ui.scr.leaveNow()
+	w.outline()
+	sweep483(w.ui.ui.wake482())
 	if w.shown && startPending() {
 		if !w.drew {
 			w.drew = true
@@ -653,6 +681,7 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 			break
 		}
 		trayRemove(hwnd)
+		u.saveBook18(true)
 		if msg == 0x0016 && wp != 0 { // (the engine finishes a recording first: it ends with this window)
 			for i := 0; i < 42; i++ {
 				if m := u.eng.st.Misc(); m.Rec == 0 && i > 3 && !strings.HasPrefix(m.Status, "Finishing the recording") {

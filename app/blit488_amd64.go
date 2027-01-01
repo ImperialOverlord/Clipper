@@ -20,4 +20,10 @@ func paint4(dst *uint32, n int, col uint32, ai int)
 //go:noescape
 func zeros4(v *float32, n int) int
 
+//go:noescape
+func box1(dst, a, b *uint32, n int, s *boxState18)
+
+//go:noescape
+func cols4(dst *uint32, sum *uint64, l, r, next *uint32, n int, k *colState18)
+
 const wide488 = 4

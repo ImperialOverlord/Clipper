@@ -276,8 +276,9 @@ func (f *clickFx) paint(u *UI, c *mCanvas, shape [][]mPt, b rect, col mCol) {
 	}))
 }
 
-// ---- IntroRipple: the window's entrance (700 ms). The page is there from its first picture and can be used at once: over it a soft
-// lit edge with four rings runs out from the pointer, and a flash marks where it began.
+// ---- the window's entrance (back from the tray, started): the page comes out of the pointer. A soft front runs from there over the backdrop;
+// behind it the page stands, and where it passes what's on the page is still being carried outwards and settles as it goes by, with a breath
+// of the accent's light on it. Over in half a second, and the page can be used from its first picture on.
 type introFx struct{ t0, ox, oy float64 }
 
 func (u *UI) startIntro(x, y float64) {
@@ -288,88 +289,86 @@ func (u *UI) startIntro(x, y float64) {
 	u.busy = true
 }
 
+const introMs = 520.0
+
 func (u *UI) composeIntro(win *mCanvas) bool {
 	p := u.intro
-	t := (u.t - p.t0) / (.7 * speedOf(u.set.Glass.Motion))
-	if t >= 1 {
+	t := (u.t - p.t0) * 1000 / (introMs * speedOf(u.set.Glass.Motion))
+	if t >= 1 || len(win.Pix) != len(u.back.Pix) || len(u.bg) != len(u.back.Pix) {
 		u.intro = nil
 		return false
 	}
-	W, H := u.W, u.H
-	if len(win.Pix) != len(u.back.Pix) {
-		return false
-	}
-	copy(win.Pix, u.back.Pix)
-	s := u.s
-	o := mPt{clampF(p.ox, 0, float64(W)), clampF(p.oy, 0, float64(H))}
+	W, H, s := u.W, u.H, u.s
+	ox, oy := clampF(p.ox, 0, float64(W)), clampF(p.oy, 0, float64(H))
 	reach := 0.0
 	for _, c := range [][2]float64{{0, 0}, {float64(W), 0}, {0, float64(H)}, {float64(W), float64(H)}} {
-		reach = math.Max(reach, math.Hypot(o.X-c[0], o.Y-c[1]))
+		reach = math.Max(reach, math.Hypot(ox-c[0], oy-c[1]))
 	}
-	e := 1 - math.Pow(1-t, 2.6)
-	R := 8*s + e*reach*1.25
-	env := math.Pow(1-t, 1.1)
-	sh0, sh1 := tc(150, 185, 255, 0), tc(190, 212, 255, 90*env)
-	// the soft edge depends on the distance alone: worked out once, in eighths of a pixel
-	inner, outer := math.Max(0, R-70*s), R+50*s
-	type tint struct{ px, k uint32 }
-	edge := make([]tint, int((outer-inner)*8)+2)
-	for i := range edge {
-		d := inner + (float64(i)+.5)/8
-		var acc pm
-		acc.over(grad3(d/outer, inner/outer, sh0, R/outer, sh1, 1, withA(sh0, 0)))
-		col := acc.col()
-		edge[i] = tint{uint32(clampF(col.B, 0, 255)) | uint32(clampF(col.G, 0, 255))<<8 | uint32(clampF(col.R, 0, 255))<<16 | 0xFF000000, uint32(clampF(col.A, 0, 1)*256 + .5)}
+	e := 1 - math.Pow(1-clampF(t+.02, 0, 1), 2.2)
+	soft := (110 + 230*e) * s // the front's width: it softens as it opens out
+	outer := e * (reach + soft)
+	inner := math.Max(0, outer-soft)
+	push := 46 * s * (1 - .55*t)
+	light := .12 * (1 - t)
+	// by the distance alone: worked out once, in quarters of a pixel
+	type ring struct {
+		k, glow uint32
+		off     float64 // how much nearer the pointer what's seen here belongs
 	}
+	band := make([]ring, int((outer-inner)*4)+2)
+	for i := range band {
+		q := 1 - smooth5(clampF((float64(i)+.5)/4/(outer-inner), 0, 1)) // 1 at the inside, 0 at the outside
+		band[i] = ring{ga256(q), ga256(light * 4 * q * (1 - q)), push * (1 - q) * (1 - q)}
+	}
+	col := accentOne()
+	glow := uint32(clampF(col.B, 0, 255)) | uint32(clampF(col.G, 0, 255))<<8 | uint32(clampF(col.R, 0, 255))<<16 | 0xFF000000
+	back, bg := px488(u.back.Pix, 0, W*H), px488(u.bg, 0, W*H)
 	in2, out2 := inner*inner, outer*outer
 	parallelRows(0, H, func(y0, y1 int) {
 		for y := y0; y < y1; y++ {
-			dy := float64(y) + .5 - o.Y
-			q := out2 - dy*dy
-			if q <= 0 {
-				continue
-			}
-			row := px488(win.Pix, y*W*4, W)
-			h := math.Sqrt(q)
-			l, r := clampI(int(o.X-h), 0, W), clampI(int(o.X+h)+1, 0, W)
-			i0, i1 := W, W // nothing at all between the two sides of the edge
-			if q := in2 - dy*dy; q > 16 {
+			row, bk := px488(win.Pix, y*W*4, W), bg[y*W:y*W+W]
+			dy := float64(y) + .5 - oy
+			l, r, i0, i1 := W, W, W, W
+			if q := out2 - dy*dy; q > 0 {
 				h := math.Sqrt(q)
-				i0, i1 = clampI(int(o.X-h)+3, 0, W), clampI(int(o.X+h)-3, 0, W)
-			}
-			for x := l; x < r; x++ {
-				if x == i0 && i1 > i0 {
-					x = i1 - 1
-					continue
-				}
-				dx := float64(x) + .5 - o.X
-				if d2 := dx*dx + dy*dy; d2 > in2 && d2 < out2 {
-					q := &edge[min(int((math.Sqrt(d2)-inner)*8), len(edge)-1)]
-					row[x] = mix32(row[x], q.px, q.k)
+				l, r = clampI(int(ox-h), 0, W), clampI(int(ox+h)+1, 0, W)
+				if q := in2 - dy*dy; q > 16 {
+					h := math.Sqrt(q)
+					i0, i1 = clampI(int(ox-h)+2, l, r), clampI(int(ox+h)-2, l, r)
 				}
 			}
+			copy(row[:l], bk[:l])
+			copy(row[r:], bk[r:])
+			if i1 > i0 {
+				copy(row[i0:i1], back[y*W+i0:y*W+i1])
+			} else {
+				i0, i1 = r, r
+			}
+			side := func(a, b int) {
+				for x := a; x < b; x++ {
+					dx := float64(x) + .5 - ox
+					d := math.Sqrt(dx*dx + dy*dy)
+					q := band[clampI(int((d-inner)*4), 0, len(band)-1)]
+					if q.k == 0 {
+						row[x] = bk[x]
+						continue
+					}
+					v := back[y*W+x]
+					if q.off > .05 && d > 1 {
+						m := math.Max(0, d-q.off) / d
+						sx, sy := clampF(ox+dx*m-.5, 0, float64(W-1)-1e-3), clampF(oy+dy*m-.5, 0, float64(H-1)-1e-3)
+						ix, iy := int(sx), int(sy)
+						fx, fy := uint32((sx-float64(ix))*256), uint32((sy-float64(iy))*256)
+						o := iy*W + ix
+						v = mix32(mix32(back[o], back[o+1], fx), mix32(back[o+W], back[o+W+1], fx), fy)
+					}
+					row[x] = mix32(mix32(bk[x], v, q.k), glow, q.glow)
+				}
+			}
+			side(l, i0)
+			side(i1, r)
 		}
 	})
-	win.resetClip()
-	// the rings on the edge, and the flash where it started
-	for _, rg := range [][3]float64{{1.0, 235, 3.2*(1-e) + 1.2}, {0.80, 150, 2.0}, {0.60, 90, 1.4}, {0.42, 55, 1.0}} {
-		rr := R * rg[0]
-		if rr < 2*s {
-			continue
-		}
-		ca := rg[1]
-		x0, y0 := o.X-rr, o.Y-rr
-		c0, c1, c2 := flashC(ca*env), tc(160, 192, 255, ca*.3*env), tc(205, 188, 255, ca*.5*env)
-		win.outline(circlePoly(o.X, o.Y, rr), true, rg[2]*s, false, fnPaint(func(x, y float64) mCol {
-			return grad3(((x-x0)+(y-y0))/(4*rr), 0, c0, .5, c1, 1, c2)
-		}))
-	}
-	if t < .25 {
-		tf := t / .25
-		fr := (10 + tf*46) * s
-		k := (1 - tf) * (1 - tf)
-		win.fill([][]mPt{circlePoly(o.X, o.Y, fr)}, radial(o, fr, flashC(230*k), flashC(0)))
-	}
 	return true
 }
 
@@ -414,6 +413,10 @@ type pageIntro struct {
 	pieces  []piece
 	cover   [][]int32 // for every row, the stretches [a, b) with pieces, left to right
 	top, bt int       // the page's rows (the header and footer stay live)
+	headWas bool      // switchhead.go
+	headOn  bool
+	head    headParts
+	pageTop int
 	total   float64
 }
 
@@ -452,6 +455,13 @@ func (u *UI) beginPageFx() {
 		p.bt -= int(30 * u.s)
 	}
 	p.t0 = u.t
+	for i := range p.pieces { // (none of it in the header)
+		r := &p.pieces[i].r
+		if y := float64(p.top); r.y < y {
+			r.y, r.h = y, math.Max(0, r.y+r.h-y)
+		}
+	}
+	u.withHead()
 	last := 0
 	var bs [][4]int // the pieces, in whole pixels, within the page
 	ys := []int{p.top, p.bt}
@@ -562,6 +572,7 @@ func (u *UI) composePage(win *mCanvas, dirty []rect) {
 			mixRow(d, d, src, ka)
 		}
 	}
+	u.keepHead(px488(out, 0, W*u.H), px488(back, 0, W*u.H))
 }
 
 // mix32: a -> b by k/256, two channels at a time

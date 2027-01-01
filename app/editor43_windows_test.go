@@ -62,9 +62,16 @@ func TestTrackLevels45(t *testing.T) {
 	u.frame(c, .016)
 	u.frame(c, .5)
 	exportPanel(t, c, "clips45")
-	if point32(t, u, "cut:show", evDown).x > float64(c.W)/3 {
-		t.Fatal("sequence outside queue")
+	sc := u.scroll["insp"]
+	sc.target = sc.max
+	u.frame(c, .5)
+	u.frame(c, .5)
+	if point32(t, u, "cut:show", evDown).x < float64(c.W)*.7 {
+		t.Fatal("sequence outside the panel")
 	}
+	sc.target = 0
+	u.frame(c, .5)
+	u.frame(c, .5)
 	press36(t, u, c, "level:1:2")
 	u.ui.restoreEdit(false)
 	var got string
@@ -74,8 +81,13 @@ func TestTrackLevels45(t *testing.T) {
 	if !strings.Contains(got, cmdLine("ed43", "gain", "1", "2", "100")) || !strings.Contains(got, cmdLine("ed43", "state", "1", "0", "0", "2:50", "4:140")) {
 		t.Fatal(got)
 	}
+	sc.target = sc.max
+	u.frame(c, .5)
+	u.frame(c, .5)
 	press36(t, u, c, "cut:show")
-	u.frame(c, .3)
+	for range 30 {
+		u.frame(c, .05)
+	}
 	point32(t, u, "cut:add", evDown)
 }
 func TestRate43(t *testing.T) {

@@ -31,9 +31,9 @@ type Engine struct {
 	out            chan string
 	wake           func() // nudges the UI loop (a new state or picture)
 	fmu            sync.Mutex
-	frames         [3]*Frame
-	want           [3]atomic.Uint64 // target view size per slot (w<<32 | h)
-	bgBuf          [3][]byte        // the screen view's pictures for the window's own drawing (three in turn)
+	frames         [slots18]*Frame
+	want           [slots18]atomic.Uint64 // target view size per slot (w<<32 | h)
+	bgBuf          [3][]byte              // the screen view's pictures for the window's own drawing (three in turn)
 	bgN            int
 	bgMu           sync.Mutex
 	ringFloor      atomic.Uint32 // pictures up to this one are from before the view was opened
@@ -116,6 +116,9 @@ func (e *Engine) Frame(slot, w, h int) *Frame {
 	return e.frames[slot]
 }
 
+// slots18: the pictures the engine hands over: 0 the clip, 1 its blur preview, 2 the live view
+const slots18 = 3
+
 // FrameOf: the slot's picture if it's of this clip. The last one of the clip before can still be in there (a blur that just
 // ended, a clip just removed): it's never shown as another's
 func (e *Engine) FrameOf(slot, item, w, h int) *Frame {
@@ -132,7 +135,7 @@ func (e *Engine) releaseFrames() {
 		e.want[i].Store(0)
 	}
 	e.fmu.Lock()
-	e.frames = [3]*Frame{}
+	e.frames = [slots18]*Frame{}
 	e.fmu.Unlock()
 	e.reconvert.Store(true)
 }

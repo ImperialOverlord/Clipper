@@ -266,14 +266,6 @@ func gpuDraw(p gpuParams, a, b, out unsafe.Pointer, size int) bool {
 	st.unavailable = true
 	return false
 }
-func gpuWipe(out, a, b []byte, w, h int, s, nx, ny, sc, env, kk float64, dark bool, acc, core mCol) bool {
-	size := w * h * 4
-	if size < 2<<20 || size > min(len(a), len(b), len(out)) || sc <= 0 || nx == 0 {
-		return false
-	}
-	p := gpuParams{width: uint32(w), height: uint32(h), values: [16]float32{float32(s), float32(nx), float32(ny), float32(sc), float32(acc.B), float32(acc.G), float32(acc.R), float32(env), float32(core.B), float32(core.G), float32(core.R), float32(kk), float32(b2f(dark))}}
-	return gpuDraw(p, unsafe.Pointer(&a[0]), unsafe.Pointer(&b[0]), unsafe.Pointer(&out[0]), size)
-}
 func gpuFrost(v []float32, w, h, n int, wt [13]float32) bool {
 	if w*h < 65536 || len(v) < w*h*3 || n < 5 {
 		return false

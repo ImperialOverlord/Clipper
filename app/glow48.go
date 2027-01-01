@@ -6,6 +6,7 @@ import "math"
 // there and covers the way by the same curve at every refresh rate
 type rowGlow struct {
 	y, a  float64
+	v     float64 // how fast it goes (y a second), for its blur
 	moved bool
 }
 
@@ -20,6 +21,12 @@ func (g *rowGlow) step(y float64, on bool, dt, k float64) bool {
 	if on && g.a < .02 { // it comes up where the pointer is
 		g.y = y
 	}
+	was := g.y
+	defer func() {
+		if dt > 0 { // (the same moment drawn again: as fast as it was)
+			g.v = (g.y - was) / dt
+		}
+	}()
 	if k <= .001 {
 		if g.a = to; on {
 			g.y = y

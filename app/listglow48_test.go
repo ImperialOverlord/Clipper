@@ -29,6 +29,8 @@ func TestConfigListGlides(t *testing.T) {
 		}
 	}
 	run(200)
+	u.full = true // (all of it once more: on a busy machine the first pictures are made the quick way, a shade off)
+	run(1)
 	u.ui.openConfig()
 	run(400)
 	w := u.ui.cfg
@@ -142,6 +144,8 @@ func TestQueueGlides(t *testing.T) {
 		}
 	}
 	run(400)
+	u.full = true // (all of it once more: on a busy machine the first pictures are made the quick way, a shade off)
+	run(1)
 	row := func(id string) rect {
 		for _, h := range u.prevHits {
 			if h.id == id {
@@ -151,8 +155,8 @@ func TestQueueGlides(t *testing.T) {
 		t.Fatal("no", id)
 		return rect{}
 	}
-	g := &u.ui.clipGlow
-	a, b := row("q:1"), row("q:4")
+	g := &u.ui.strip.glow
+	a, b := row("q:12"), row("q:9") // (newest first, along the top)
 	u.events = []event{{k: evMove, x: a.cx(), y: a.cy()}}
 	run(80)
 	if g.y != 0 || g.alpha != 1 {
@@ -160,7 +164,7 @@ func TestQueueGlides(t *testing.T) {
 	}
 	u.events = []event{{k: evMove, x: b.cx(), y: b.cy()}}
 	run(8)
-	if g.y < 20 || g.y > b.y-a.y-20 || g.alpha != 1 {
+	if g.y < 20 || g.y > b.x-a.x-20 || g.alpha != 1 {
 		t.Fatal("jumped:", *g)
 	}
 	glidePic48(c, "queue")
@@ -173,8 +177,8 @@ func TestQueueGlides(t *testing.T) {
 		}
 	}
 	run(150)
-	if math.Abs(g.y-(b.y-a.y)) > .01 {
-		t.Fatal(*g, b.y-a.y)
+	if math.Abs(g.y-(b.x-a.x)) > .01 {
+		t.Fatal(*g, b.x-a.x)
 	}
 	u.eng.st.q.Items = u.eng.st.q.Items[:2] // the row it was on is gone
 	run(60)

@@ -2,6 +2,7 @@
 //   $CC -Isrc -municode test/av1_check.cpp -o av1_check.exe ... (as build.sh links the engine); CLIPPER_FFMPEG=C:\...\ffmpeg.exe
 //   av1_check.exe list <file>            every track, then every block: track time size key hash
 //   av1_check.exe pics <file>            time and hash of every picture (NV12)
+//   av1_check.exe drag <file>            a playhead dragged at random: every picture it rests on is the right one, those on the way too
 //   av1_check.exe scan <file> <out.nv12> the editor's ways in: the whole clip, single pictures here and there, a library thumbnail
 #include <windows.h>
 #include <shlobj.h>
@@ -23,6 +24,26 @@ int wmain(int c, wchar_t** v) {
         const bool good = mfDecodeRun(rd, d, vids, 0, vids.size(), ps, ls, [&](const uint8_t* y, const uint8_t* uv, int p, int64_t tm) { const int W = (int)t->w & ~1, H = (int)t->h & ~1; uint64_t h = 1469598103934665603ull;
             for (int r = 0; r < H; r++) h = fnv(y + (size_t)r * p, W, h); for (int r = 0; r < H / 2; r++) h = fnv(uv + (size_t)r * p, W, h); printf("%lld %016llx\n", (long long)tm, (unsigned long long)h); return true; }, nullptr, err);
         if (!good) printf("error: %ls\n", err.c_str()); return good ? 0 : 1; }
+    if (what == L"drag") {
+        ClipScanner a; if (!a.open(v[2])) return 1; const int n = (int)(a.dur * a.fps); std::vector<uint64_t> full(n); std::vector<SmallFrame> ref(n);
+        { gmf::MfVideoDecoder d; if (!d.init(vidCodec(*a.vt), a.W, a.H, a.fps)) return 1; std::vector<uint8_t> ps; int ls = 4; blendParamSets(*a.vt, ps, ls); std::wstring err; int m = 0;
+          mfDecodeRun(a.rd, d, a.vids, 0, a.vids.size(), ps, ls, [&](const uint8_t* y, const uint8_t* uv, int p, int64_t tm) { const int i = (int)std::lround((tm - a.t0) / 1000. * a.fps); if (i < 0 || i >= n) return true;
+            SmallFrame& f = ref[i]; f.w = a.W & ~1; f.h = a.H & ~1; f.y.resize((size_t)f.w * f.h); f.uv.resize((size_t)f.w * f.h / 2); gmf::nv12Scale(y, uv, p, a.W, a.H, f.y.data(), f.uv.data(), f.w, f.w, f.h); full[i] = fnv(f.y.data(), f.y.size()); m++; return true; },
+            nullptr, err); printf("%d of %d frames\n", m, n); if (m != n) return 1; }
+        ClipScanner s; s.open(v[2]); srand(5); int at = 0, bad = 0, left = 0, early = 0, kept = 0, rest = 0, budget = 0; double worst = 0;
+        auto near_ = [&](const SmallFrame& f, double t) {               // the picture is that moment's (the same, or its half)
+            const SmallFrame& r = ref[std::clamp((int)std::lround(t * a.fps), 0, n - 1)]; const int k = r.w / f.w; double e = 0; for (int y = 0; y < f.h; y += 3) for (int x = 0; x < f.w; x += 3) e += std::abs((int)f.y[(size_t)y * f.w + x] - r.y[(size_t)y * k * r.w + x * k]);
+            return e / (f.w * f.h / 9.); };
+        s.moved = [&] { return budget >= 0 && --budget < 0; };
+        for (int i = 0; i < 250; i++) {
+            at = rand() % 12 ? std::clamp(at + rand() % 41 - 20, 0, n - 1) : rand() % n; const double t = at / a.fps;
+            SmallFrame f; if (const double k = s.passedAt(t, f); k >= 0) { kept++; worst = std::max(worst, near_(f, k)); if (std::fabs(k - t) > .0501 + 1 / a.fps) bad++; }
+            s.sharpProv = [&](SmallFrame&& p) { early++; worst = std::max(worst, near_(p, s.sharpProvAt)); };
+            budget = rand() % 3 ? rand() % 40 : 1 << 30; SmallFrame o; const bool got = s.sharpAt(t, 1920, o);
+            if (got) { rest++; if (fnv(o.y.data(), o.y.size()) != full[at]) { bad++; printf("wrong at %d\n", at); } } else if (s.left) left++; else { bad++; printf("nothing at %d: %ls\n", at, s.err.c_str()); }
+            if (s.passed.size() > 80) bad++;
+        }
+        printf("%d frames: %d rested on, %d left on the way, %d keyframes first, %d kept ones (off by %.1f at most), %d wrong\n", n, rest, left, early, kept, worst, bad); return bad != 0; }
     if (what == L"scan") {
         auto save = [&](FILE* f, const SmallFrame& s) { fwrite(s.y.data(), 1, s.y.size(), f); fwrite(s.uv.data(), 1, s.uv.size(), f); };
         { ClipScanner s; if (!s.open(v[2])) { printf("open: %ls\n", s.err.c_str()); return 1; } printf("%.2f fps, %.2f s\n", s.fps, s.dur); int n = 0;

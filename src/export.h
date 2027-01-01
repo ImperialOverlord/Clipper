@@ -5,6 +5,7 @@
 #include "audiodec.h"
 #include "audioconv.h"
 #include <map>
+#include <functional>
 
 // ------------------------------------------------------------------ size presets (Discord's upload limits)
 struct SizePreset { const wchar_t* name; const wchar_t* tag; double mb; };
@@ -44,13 +45,13 @@ static inline bool trackEnvelope(MkvReader& rd, const MkvTrackInfo& t, int64_t t
 // peaks, not clipped; quieter: untouched.
 struct MixFeed {
     struct Trk {
-        AudioBlockDec d; std::vector<const MkvBlockRef*> b; size_t i = 0; int64_t at = 0, next = 0, end = 0; bool have = false, fold = false, over = false; float gain = 1; MonoMixer mono; SincResampler rs;
+        AudioBlockDec d; std::vector<const MkvBlockRef*> b; size_t i = 0; int64_t at = 0, next = 0, end = 0; double fine = 0; bool have = false, fold = false, over = false; float gain = 1; MonoMixer mono; SincResampler rs;
         std::vector<float> got, out;                                   // got: decoded, from frame `at` on; out: brought to the mix's rate
     };
     MkvReader* rd = nullptr; std::vector<Trk> tr; int64_t t0 = 0, t1 = 0, done = 0, total = 0; size_t skip = 0; int rate = 48000, sec = 2; bool strict = false; AcLimiter lim; std::vector<uint8_t> buf; std::vector<int16_t> pcm; std::vector<float> mix;
     void begin(MkvReader& r, int64_t from, int64_t to) { rd = &r; t0 = from; t1 = to; tr.clear(); done = total = 0; }   // (ms; strict: a block that can't be read ends it)
     bool add(const MkvTrackInfo& t, bool fold, float gain) {
-        Trk k; if (!k.d.init(t)) return false; k.fold = fold; k.gain = gain; for (auto& b : rd->blocks) if (b.track == t.num && b.t >= t0 - 2000 && b.t < t1) k.b.push_back(&b);
+        Trk k; if (!k.d.init(t)) return false; k.fine = t.fineUs / 1000.0; k.fold = fold; k.gain = gain; for (auto& b : rd->blocks) if (b.track == t.num && b.t >= t0 - 2000 && b.t < t1) k.b.push_back(&b);
         std::stable_sort(k.b.begin(), k.b.end(), [](const MkvBlockRef* x, const MkvBlockRef* y) { return x->t < y->t; }); tr.push_back(std::move(k)); return true;
     }
     void start(int r) {                                                // from the beginning (again), at this rate
@@ -60,7 +61,7 @@ struct MixFeed {
     bool take(Trk& k, int64_t n) {                                     // the next n frames of a track at the front of got (nothing there: silence)
         const int64_t R = k.d.rate;
         while (k.i < k.b.size()) {
-            const MkvBlockRef& q = *k.b[k.i]; int64_t a = std::llround((double)(q.t - t0) * R / 1000.0); if (k.have && std::llabs(a - k.next) <= R / 500 + 2) a = k.next;   // contiguous
+            const MkvBlockRef& q = *k.b[k.i]; int64_t a = std::llround(((double)(q.t - t0) - k.fine) * R / 1000.0); if (k.have && std::llabs(a - k.next) <= R / 500 + 2) a = k.next;   // contiguous
             if (a >= k.at + n) break;
             k.i++; int nch = 0; if (!rd->read(q, buf) || !k.d.decode(buf, pcm, nch) || nch < 1) { if (strict) return false; continue; }
             const int64_t fr = (int64_t)pcm.size() / nch, lo = std::max<int64_t>(0, k.at - a), hi = std::min(fr, k.end - a); k.have = true; k.next = a + fr; if (hi <= lo) continue;
@@ -98,6 +99,7 @@ struct Mp4Trk {
     char fcc[5] = "";           // sample entry: video "avc1" (default) / "hvc1" / "av01", audio "mp4a" (default) / "pcm " (16-bit PCM: .mkv / .webm only)
     std::vector<int32_t> ctts;  // composition offsets (B-frames), empty: none
     int64_t delay = 0;          // the first frame's composition offset (edit list), track timescale
+    VidColor color;             // (a copy: as in the file it came from)
 };
 // ---- which of a clip's frames each frame of an export shows. Files keep frame times rounded: to whole milliseconds in here, up as well as
 // down. "On screen at that moment" taken literally put a 60 fps clip's frames 0, 17, 33, 50 ms under the moments 0, 16.7, 33.3, 50: the second
@@ -166,6 +168,9 @@ struct Mp4Writer {
             entry.zero(6); entry.u16(1); entry.u16(0); entry.u16(0); entry.zero(12); entry.u16((uint32_t)t.w); entry.u16((uint32_t)t.h);
             entry.u32(0x00480000); entry.u32(0x00480000); entry.u32(0); entry.u16(1); entry.zero(32); entry.u16(0x0018); entry.u16(0xFFFF);
             BB cc; cc.raw(t.cfg); entry.box(!strcmp(t.fcc, "hvc1") ? "hvcC" : !strcmp(t.fcc, "av01") ? "av1C" : "avcC", cc);
+            if (t.color.prim || t.color.trc || t.color.mat) { BB co; co.fcc("nclx"); co.u16((uint32_t)t.color.prim); co.u16((uint32_t)t.color.trc); co.u16((uint32_t)t.color.mat); co.u8(t.color.range == 2 ? 0x80 : 0); entry.box("colr", co); }
+            if (t.color.screen) { BB md; static const int at[8] = {2, 3, 4, 5, 0, 1, 6, 7}; for (int i : at) md.u16((uint32_t)std::lround(t.color.m[i] * 50000)); md.u32((uint32_t)std::llround(t.color.m[8] * 10000)); md.u32((uint32_t)std::llround(t.color.m[9] * 10000)); entry.box("mdcv", md); }
+            if (t.color.cll) { BB cl; cl.u16((uint32_t)t.color.cll); cl.u16((uint32_t)t.color.fall); entry.box("clli", cl); }
         } else {
             entry.zero(6); entry.u16(1); entry.zero(8); entry.u16((uint32_t)t.ch); entry.u16(16); entry.u16(0); entry.u16(0); entry.u32((uint32_t)t.rate << 16);
             BB esds; const uint32_t asc = (uint32_t)t.cfg.size();
@@ -210,7 +215,7 @@ struct Mp4Writer {
         EB tracks;
         { EB te, vi; te.u(0xD7, 1); te.u(0x73C5, 0xB1A0ull); te.u(0x83, 1);
           te.s(0x86, !strcmp(v.fcc, "hvc1") ? "V_MPEGH/ISO/HEVC" : !strcmp(v.fcc, "av01") ? "V_AV1" : "V_MPEG4/ISO/AVC"); te.bin(0x63A2, v.cfg);
-          te.u(0x9C, 0); te.u(0x88, 1); te.s(0x22B59C, "und"); vi.u(0xB0, (uint64_t)v.w); vi.u(0xBA, (uint64_t)v.h); te.el(0xE0, vi); tracks.el(0xAE, te); }
+          te.u(0x9C, 0); te.u(0x88, 1); te.s(0x22B59C, "und"); vi.u(0xB0, (uint64_t)v.w); vi.u(0xBA, (uint64_t)v.h); v.color.toMkv(vi); te.el(0xE0, vi); tracks.el(0xAE, te); }
         const bool pcm = !strcmp(a.fcc, "pcm ");
         if (hasAudio) { EB te, au; te.u(0xD7, 2); te.u(0x73C5, 0xA0D12ull); te.u(0x83, 2); te.s(0x86, pcm ? "A_PCM/INT/LIT" : "A_AAC"); if (!pcm) te.bin(0x63A2, a.cfg);
           te.u(0x9C, 0); te.u(0x88, 1); te.s(0x22B59C, "und"); au.f(0xB5, (double)a.rate); au.u(0x9F, (uint64_t)a.ch); if (pcm) au.u(0x6264, 16); te.el(0xE1, au); tracks.el(0xAE, te); }
@@ -328,6 +333,7 @@ static inline bool mp4_add_comment(const wchar_t* path, const std::wstring& text
 static inline bool losslessTrim(const std::wstring& in, const std::wstring& out, double tIn, double tOut, const std::vector<uint64_t>& mute, const std::vector<uint64_t>& mono, const TrackLevels& levels,
                                 std::wstring& err, std::string& info, std::atomic<bool>* cancel = nullptr, std::function<void(double)> progress = nullptr, double* actualStart=nullptr) {
     MkvReader rd; if (!rd.open(in.c_str())) { err = L"Couldn't read the clip."; return false; }
+    rd.moveEarlier(levels.late);
     const MkvTrackInfo* vt = nullptr; for (auto& t : rd.tracks) if (t.type == 1) { vt = &t; break; }
     if (!vt) { err = L"No video in this file."; return false; }
     std::vector<const MkvBlockRef*> vids; for (auto& b : rd.blocks) if (b.track == vt->num) vids.push_back(&b);
@@ -346,7 +352,7 @@ static inline bool losslessTrim(const std::wstring& in, const std::wstring& out,
     EB tracks;
     { EB te, vi; te.u(0xD7, 1); te.u(0x73C5, 0xB1A0ull); te.u(0x83, 1); te.s(0x86, vt->codec); if (!vt->priv.empty()) te.bin(0x63A2, vt->priv);
       te.u(0x9C, 0); te.u(0x88, 1); te.s(0x22B59C, "und"); if (vt->defDur) te.u(0x23E383, vt->defDur);
-      vi.u(0xB0, vt->w); vi.u(0xBA, vt->h); te.el(0xE0, vi); tracks.el(0xAE, te); }
+      vi.u(0xB0, vt->w); vi.u(0xBA, vt->h); vt->color.toMkv(vi); te.el(0xE0, vi); tracks.el(0xAE, te); }
     uint32_t tn = 2; bool first = true; int kept = 0, dropped = 0; std::map<uint64_t, std::unique_ptr<MonoBlock>> monos;
     for (auto& t : rd.tracks) {
         if (t.type != 2) continue;
@@ -773,7 +779,7 @@ struct Transcoder {
         }
         const int mixRate = !tr.empty() && tr[0].d.rate == 44100 ? 44100 : 48000; if (!tr.empty()) aacCopy = nullptr;
         prepAudio(192, mixRate, aacCopy);
-        mp4.v = Mp4Trk(); mp4.v.video = true; mp4.v.w = (int)vt->w; mp4.v.h = (int)vt->h; mp4.v.timescale = pick.scale(); strcpy(mp4.v.fcc, fc); mp4.v.cfg = vt->priv; mp4.v.delay = delay;
+        mp4.v = Mp4Trk(); mp4.v.video = true; mp4.v.w = (int)vt->w; mp4.v.h = (int)vt->h; mp4.v.timescale = pick.scale(); strcpy(mp4.v.fcc, fc); mp4.v.cfg = vt->priv; mp4.v.delay = delay; mp4.v.color = vt->color;
         if (!mp4.open(out + L".mdat.part")) { err = L"Couldn't create a temporary file next to the output."; return false; }
         std::vector<uint8_t> pk;
         for (size_t i = 0; i < vids.size(); i++) {
@@ -803,6 +809,7 @@ struct Transcoder {
     // in -> out (.mp4) under maxMB (0: no size limit - quality-capped bitrate)
     bool run(const std::wstring& in, const std::wstring& out) {
         if (!rd.open(in.c_str())) { err = L"Couldn't read the clip."; return false; }
+        rd.moveEarlier(levels.late);
         for (auto& t : rd.tracks) if (t.type == 1 && vidCodec(t) >= 0) { vt = &t; break; }
         if (!vt) { err = L"Only H.264 / HEVC / AV1 video can be exported."; return false; }
         if (!vidSetup(*vt)) { err = L"Missing video codec setup in this file."; return false; } W = (int)vt->w; H = (int)vt->h;
@@ -1010,18 +1017,6 @@ struct FrameGrabber {
 };
 #endif
 
-#ifdef _WIN32
-// ------------------------------------------------------------------ device-named WAVs next to a clip (for Resolve & co.)
-// Editors show audio tracks inside a video file under the video's name. Resolve shows a WAV's own name, and its iXML track
-// names, on the timeline - so each audio track is also saved as "<clip> (N <device>).wav": same start and length as the
-// video (drop them in together and they line up), the track's own rate and channels, 16-bit PCM, with the device name in
-// iXML too. Dates copied from the clip. Returns how many were written; skips tracks it can't read (and existing files).
-static inline std::wstring wavSafeName(const std::wstring& n) {
-    std::wstring o; for (wchar_t c : n) o.push_back(wcschr(L"\\/:*?\"<>|", c) || c < 32 ? L'_' : c);
-    while (!o.empty() && (o.back() == L' ' || o.back() == L'.')) o.pop_back();
-    return o.size() > 80 ? o.substr(0, 80) : o;
-}
-// list (optional): every track's WAV (made now or before) with its device name, in track order
 // one audio track as 16-bit PCM laid out on the video's timeline: emit(samples or nullptr for silence, frames), exactly `total`
 // frames in all, from sample `shift` of the track on (shift > 0: the track is moved earlier by that many samples).
 // Matroska stores block times rounded to whole ms: placing each block at its rounded time made sub-ms overlaps and gaps at every
@@ -1030,8 +1025,9 @@ template <class F> static inline bool trackPcmStream(MkvReader& rd, const MkvTra
     AudioBlockDec d; if (!d.init(t)) return false;
     std::vector<uint8_t> buf; std::vector<int16_t> pcm; int64_t pos = 0;
     auto pad = [&](int64_t upto) { upto = std::min(upto, total); while (pos < upto) { int64_t k = std::min<int64_t>(upto - pos, 4096); if (!emit((const int16_t*)nullptr, k)) return false; pos += k; } return true; };
+    const int64_t late = t0 + (int64_t)std::ceil((double)(total + shift) * 1000.0 / rate) + 1000;
     for (auto& b : rd.blocks) {
-        if (b.track != t.num) continue;
+        if (b.track != t.num || b.t < t0 - 3000 || b.t > late) continue;   // (no block is that long)
         int nch = 0; if (!rd.read(b, buf) || !d.decode(buf, pcm, nch) || nch != ch) continue;
         int64_t at = std::llround((double)(b.t - t0) * rate / 1000.0) - shift, fr = (int64_t)pcm.size() / ch, off = 0;
         const int64_t tol = rate / 500 + 2;                            // 2 ms
@@ -1048,9 +1044,9 @@ template <class F> static inline bool trackPcmStream(MkvReader& rd, const MkvTra
 // 1) 1 kHz loudness envelopes (smoothed over 15 ms), normalised cross-correlation over +-500 ms on the 20 s where both are loudest together;
 // 2) refined to the sample on the waveforms (+-5 ms around it, the loudest 2 s), if they correlate clearly - processing can
 //    change the waveform (then the 1 ms envelope result stays).
-struct SyncTrack { const MkvTrackInfo* t; int ch, rate; std::vector<float> env; double lag = 0; bool ok = false; double score = 0; };
+struct SyncTrack { const MkvTrackInfo* t; int ch, rate; std::vector<float> env; double lag = 0; bool ok = false; double score = 0; double other = 0; bool exact = false; };   // other: the best score somewhere else entirely; exact: found on the waveforms
 static inline void findInputLags(MkvReader& rd, std::vector<SyncTrack>& v, int64_t t0, double lenMs) {
-    for (auto& s : v) {                                                 // envelopes: mean |x| per ms
+    for (auto& s : v) if (s.env.empty()) {                              // envelopes: mean |x| per ms
         const int64_t tot = (int64_t)std::llround(lenMs * s.rate / 1000.0), per = std::max(1, s.rate / 1000);
         s.env.assign((size_t)(tot / per + 1), 0.f); int64_t p = 0;
         trackPcmStream(rd, *s.t, s.ch, s.rate, t0, tot, 0, [&](const int16_t* x, int64_t n) {
@@ -1080,14 +1076,14 @@ static inline void findInputLags(MkvReader& rd, std::vector<SyncTrack>& v, int64
         if (best <= 0) continue;
         double mr = 0, ms = 0; for (int i = w0; i < w0 + W; i++) { mr += r.env[(size_t)i]; ms += s.env[(size_t)i]; } mr /= W; ms /= W;
         double er = 0; for (int i = w0; i < w0 + W; i++) er += (r.env[(size_t)i] - mr) * (r.env[(size_t)i] - mr);
-        double bc = -2; int bl = 0;
+        double bc = -2; int bl = 0; std::vector<float> all((size_t)(2 * L + 1), 0.f);
         for (int lag = -L; lag <= L; lag++) {
             double c = 0, es = 0;
             for (int i = w0; i < w0 + W; i++) { const double a = r.env[(size_t)i] - mr, b = s.env[(size_t)(i + lag)] - ms; c += a * b; es += b * b; }
             c = er > 0 && es > 0 ? c / std::sqrt(er * es) : 0;
-            if (c > bc) { bc = c; bl = lag; }
+            all[(size_t)(lag + L)] = (float)c; if (c > bc) { bc = c; bl = lag; }
         }
-        s.score = bc;
+        s.score = bc; for (int lag = -L; lag <= L; lag++) if (std::abs(lag - bl) > 80) s.other = std::max(s.other, (double)all[(size_t)(lag + L)]);
         if (bc < 0.25 || bl == -L || bl == L) continue;                // no clear match (or past +-500 ms): left as it is
         s.ok = true; s.lag = bl / 1000.0;
         if (s.rate != r.rate) continue;
@@ -1112,9 +1108,61 @@ static inline void findInputLags(MkvReader& rd, std::vector<SyncTrack>& v, int64
             double c = 0, e2 = 0; for (int i = 0; i < F; i++) { c += (double)rx[(size_t)i] * sx[(size_t)(i + d)]; e2 += (double)sx[(size_t)(i + d)] * sx[(size_t)(i + d)]; }
             c = e1 > 0 && e2 > 0 ? c / std::sqrt(e1 * e2) : 0; if (c > fb) { fb = c; fl = d; }
         }
-        if (fb >= 0.3 && fl > 0 && fl < 2 * R) s.lag = (double)(sc - R + fl) / rate;
+        if (fb >= 0.3 && fl > 0 && fl < 2 * R) { s.lag = (double)(sc - R + fl) / rate; s.exact = true; }
     }
 }
+// The Sync button: which mic tracks hear the same voice as another, later (us; 0: nothing to offer). Told only when it's certain: up to six
+// stretches of 21 s spread over the whole clip, start and end included, each compared on its own (findInputLags). They have to look alike clearly
+// (two people talking don't), at one place and nowhere else (a beat does), and agree with each other: a delay that grows from the start to the
+// end is two clocks drifting apart, which no fixed amount puts right - drift: that was it
+static inline std::map<uint64_t, int> micLags(MkvReader& rd, const std::vector<uint64_t>& mics, const std::function<bool()>& stop = nullptr, bool* drift = nullptr) {
+    std::map<uint64_t, int> out; if (drift) *drift = false;
+    int64_t t0 = INT64_MAX, t1 = INT64_MIN; uint64_t vn = 0; for (auto& t : rd.tracks) if (t.type == 1) { vn = t.num; break; }
+    for (auto& b : rd.blocks) if (b.track == vn) { t0 = std::min(t0, b.t); t1 = std::max(t1, b.t); }
+    std::vector<SyncTrack> all;
+    for (auto& t : rd.tracks) if (t.type == 2 && std::find(mics.begin(), mics.end(), t.num) != mics.end()) { AudioBlockDec d; if (!audioDecodable(t) || !d.init(t)) continue; const int ch = d.flac ? d.fd.ch : d.chs; if (ch >= 1 && ch <= 8 && d.rate > 0) all.push_back({&t, ch, d.rate, {}, 0, false}); }
+    if (all.size() < 2 || all.size() > 6 || t1 - t0 < 3000) return out;
+    const double len = (double)(t1 - t0), piece = std::min(len, 21000.0); const int n = std::max(1, std::min(6, (int)std::ceil(len / 30000)));
+    struct Seen { double at, lag, score; bool exact; }; std::map<std::pair<size_t, size_t>, std::vector<Seen>> seen; std::map<std::pair<size_t, size_t>, int> unlike;
+    for (int k = 0; k < n; k++) {
+        const int64_t from = t0 + (int64_t)(n > 1 ? (len - piece) * k / (n - 1) : 0); std::vector<SyncTrack> env = all;
+        for (size_t r = 0; r + 1 < all.size(); r++) {
+            if (stop && stop()) return {};
+            std::vector<SyncTrack> v(env.begin() + (ptrdiff_t)r, env.end()); findInputLags(rd, v, from, piece);
+            for (size_t j = 1; j < v.size(); j++) {
+                const SyncTrack& s = v[j]; float loud = 0; for (float e : s.env) loud = std::max(loud, e); float loudR = 0; for (float e : v[0].env) loudR = std::max(loudR, e);
+                if (loud < 8 || loudR < 8) continue;          // (under about -54 dB all along: one of them has nothing to say here, which tells nothing)
+                if (s.ok && s.score >= .6 && s.other < .8 * s.score) seen[{r, r + j}].push_back({(double)(from - t0), s.lag, s.score, s.exact}); else unlike[{r, r + j}]++;
+            }
+            for (size_t j = 0; j < v.size(); j++) env[r + j].env = std::move(v[j].env);
+        }
+    }
+    for (auto& q : seen) {
+        auto& s = q.second; if (s.size() <= (size_t)unlike[q.first] || (n > 1 && s.size() < 2)) continue;
+        std::vector<double> l; for (auto& x : s) l.push_back(x.lag); std::sort(l.begin(), l.end()); const double med = l[l.size() / 2]; size_t near_ = 0, exact = 0; double sum = 0;
+        for (auto& x : s) if (std::fabs(x.lag - med) <= .0025) { near_++; if (x.exact) { exact++; sum += x.lag; } }
+        if (near_ < s.size()) {                                        // not all the same: growing steadily is drift, a stray one among many is a stray
+            double mx = 0, ml = 0, xx = 0, xy = 0, yy = 0; for (auto& x : s) { mx += x.at; ml += x.lag; } mx /= s.size(); ml /= s.size(); for (auto& x : s) { xx += (x.at - mx) * (x.at - mx); xy += (x.at - mx) * (x.lag - ml); yy += (x.lag - ml) * (x.lag - ml); }
+            if (s.size() >= 3 && xx > 0 && yy > 0 && xy * xy > .8 * xx * yy) { if (drift) *drift = true; continue; }
+            if (near_ * 4 < s.size() * 3) continue;
+        } else if (s.size() >= 3 && l.back() - l.front() > .0012) { double a = s.front().lag, b = s.back().lag; bool up = true, dn = true; for (size_t i = 1; i < s.size(); i++) { up = up && s[i].lag >= s[i - 1].lag; dn = dn && s[i].lag <= s[i - 1].lag; } if ((up || dn) && a != b && s.back().at > s.front().at) { if (drift) *drift = true; continue; } }
+        const double lag = exact * 2 > near_ ? sum / exact : med; if (std::fabs(lag) < (exact * 2 > near_ ? .0008 : .004)) continue;   // (together already, as far as can be told)
+        const uint64_t who = all[lag > 0 ? q.first.second : q.first.first].t->num; int& o = out[who]; o = std::max(o, (int)std::llround(std::fabs(lag) * 1e6));
+    }
+    return out;
+}
+#ifdef _WIN32
+// ------------------------------------------------------------------ device-named WAVs next to a clip (for Resolve & co.)
+// Editors show audio tracks inside a video file under the video's name. Resolve shows a WAV's own name, and its iXML track
+// names, on the timeline - so each audio track is also saved as "<clip> (N <device>).wav": same start and length as the
+// video (drop them in together and they line up), the track's own rate and channels, 16-bit PCM, with the device name in
+// iXML too. Dates copied from the clip. Returns how many were written; skips tracks it can't read (and existing files).
+static inline std::wstring wavSafeName(const std::wstring& n) {
+    std::wstring o; for (wchar_t c : n) o.push_back(wcschr(L"\\/:*?\"<>|", c) || c < 32 ? L'_' : c);
+    while (!o.empty() && (o.back() == L' ' || o.back() == L'.')) o.pop_back();
+    return o.size() > 80 ? o.substr(0, 80) : o;
+}
+// list (optional): every track's WAV (made now or before) with its device name, in track order
 // a clip's video frame rate and length in seconds (0 when it isn't a readable .mkv)
 static inline void clipFpsLen(const std::wstring& clip, double& fps, double& sec) {
     fps = sec = 0; MkvReader rd; if (!rd.open(clip.c_str())) return;

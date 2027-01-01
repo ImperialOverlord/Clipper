@@ -6,7 +6,10 @@ package main
 // lifts a label 1 px and tints it, pressing shrinks it; a page opens when the press is let go on it. Holding Ctrl
 // shows each page's number. Settings is an icon of its own after a divider, its gear turning when selected.
 
-import "math"
+import (
+	"math"
+	"slices"
+)
 
 type navDock struct {
 	page               int
@@ -16,6 +19,8 @@ type navDock struct {
 	right, anim, ready bool
 	ctrlT0             float64
 	compact            bool
+	shown              []string        // the pages it had last
+	born               map[int]float64 // ... and when one of them came
 }
 
 var navGlyphs = []string{"film", "live", "grid", "record", "palette", "gear", "monitor"}
@@ -96,13 +101,42 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 			x += div
 		}
 	}
-	// the pill's travel
 	now := u.t
-	l, rr := d.travel(u, curPos, slots[curPos])
+	// a page that's turned on or off in Settings: the others make room
+	of := ftoa(r.w) + ftoa(s) + ftoa(b2f(compact))
+	to := func(key string, v float64) float64 { return u.slideTo("nav:"+key, of, v, false) }
+	dock.x, dock.w = to("x", dock.x), to("w", dock.w)
+	for i, name := range names {
+		was := slots[i].x
+		slots[i].x = to(name, was)
+		if i == n-1 {
+			for j := range divs {
+				divs[j] += slots[i].x - was
+			}
+		}
+		if u.rec && !u.warming && d.shown != nil && !slices.Contains(d.shown, name) {
+			if d.born == nil {
+				d.born = map[int]float64{}
+			}
+			d.born[ids[i]] = now
+		}
+	}
+	if u.rec && !u.warming {
+		d.shown = append(d.shown[:0], names...)
+	}
+	fresh := func(i int) float64 { // (1: it's been there)
+		t, ok := d.born[ids[i]]
+		if !ok || now-t >= .2 {
+			delete(d.born, ids[i])
+			return 1
+		}
+		u.busy = true
+		return (now - t) / .2
+	}
+	// the pill's travel
+	l, rr := d.travel(u, ids[curPos], slots[curPos])
 	base := slots[curPos]
-	stretch := math.Max(0, (rr-l)/math.Max(1, base.w)-1)
-	squash := math.Min(3*s, 1.6*stretch*s)
-	pill := rect{l, base.y + squash, math.Max(1, rr-l), base.h - 2*squash}
+	pill := pillAt(l, rr, base, 3*s, s)
 	// Ctrl held a moment: the page numbers
 	hint := 0.0
 	if u.ctrlHeld != nil && u.ctrlHeld() {
@@ -131,7 +165,7 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 		u.addHit(id, hit, true, tips[i])
 		sts[i].hov = u.ease(id+"#h", b2f(u.hovered(id)), 16)
 		sts[i].press = u.ease(id+"#p", b2f(u.pressed(id) && u.hovered(id)), 32)
-		u.mark(id, slots[i], newH().f(sts[i].hov, sts[i].press).b(i == curPos).h)
+		u.mark(id, slots[i], newH().f(sts[i].hov, sts[i].press, fresh(i)).b(i == curPos).h)
 		if u.pressedNow(id) || u.clicked == id { // 1.48: on the press, not the release (goPage ignores the page you're on)
 			a.goPage(ids[i])
 		}
@@ -151,20 +185,7 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 		c.fill([][]mPt{roundRect(dx-.5, base.cy()-8*s, 1, 16*s, 0)}, solid(ink(34)))
 	}
 	// the open page's pill: the accent's glass
-	pr := pill.h / 2
-	if accK < .999 {
-		c.fill([][]mPt{roundRect(pill.x, pill.y, pill.w, pill.h, pr)}, solid(ink(34*(1-accK))))
-	}
-	for _, g := range [][2]float64{{3, .05}, {1.4, .08}} {
-		gr := g[0] * s
-		c.fill([][]mPt{roundRect(pill.x-gr*.5, pill.y+gr*.6, pill.w+gr, pill.h+gr, pr+gr*.5)}, solid(withA(T.shadow, clampF(g[1]*T.shadowK*accK, 0, 1))))
-	}
-	c.fill([][]mPt{roundRect(pill.x, pill.y, pill.w, pill.h, pr)}, linear(mPt{pill.x, 0}, mPt{pill.x + pill.w, 0}, accA(0, .92), accA(1, .92)))
-	c.fill([][]mPt{roundRect(pill.x, pill.y, pill.w, pill.h, pr)}, linear(mPt{0, pill.y}, mPt{0, pill.y + pill.h*.62}, sheen(.36*.3*255), withA(c8(255, 255, 255, 255), 0)))
-	c.outline(roundRect(pill.x+.5, pill.y+.5, pill.w-1, pill.h-1, pr), true, 1, false, linear(mPt{pill.x, pill.y}, mPt{pill.x + pill.w, pill.y + pill.h}, withA(c8(255, 255, 255, 255), .36*1.8*T.sheenK+.1), withA(c8(255, 255, 255, 255), .2)))
-	if h := sts[curPos].hov; h > .01 {
-		c.fill([][]mPt{roundRect(pill.x, pill.y, pill.w, pill.h, pr)}, solid(withA(c8(255, 255, 255, 255), 26./255*h)))
-	}
+	pillFill(c, pill, pill.h/2, s, sts[curPos].hov)
 	// the labels; then again in white, only where the pill is
 	items := func(white bool) {
 		for i := range names {
@@ -180,6 +201,7 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 				}
 				col = mixC(base, withA(u.accent, base.A), .85*hv)
 			}
+			col.A *= fresh(i)
 			sc := 1 - .06*prs
 			lift := -1 * hv * s
 			if i == n-1 { // Settings: its gear, turning a little when selected
@@ -205,12 +227,7 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 		}
 	}
 	items(false)
-	oc := c.clip
-	c.setClip(math.Max(pill.x, float64(oc[0])), math.Max(pill.y, float64(oc[1])), math.Min(pill.x+pill.w, float64(oc[2])), math.Min(pill.y+pill.h, float64(oc[3])))
-	if c.clip[2] > c.clip[0] && c.clip[3] > c.clip[1] {
-		items(true)
-	}
-	c.clip = oc
+	c.within(pill, func() { items(true) })
 	if hk > .01 { // Ctrl: each page's number
 		old := c.Alpha
 		c.Alpha = old * hk
@@ -228,6 +245,39 @@ func (a *appUI) navDock(c *mCanvas, r rect) rect {
 		c.Alpha = old
 	}
 	return dock
+}
+
+// pillAt: the pill between l and rr, a little thinner while it's stretched on its way
+func pillAt(l, rr float64, base rect, most, s float64) rect {
+	squash := math.Min(most, 1.6*math.Max(0, (rr-l)/math.Max(1, base.w)-1)*s)
+	return rect{l, base.y + squash, math.Max(1, rr-l), base.h - 2*squash}
+}
+
+// pillFill: what's picked: the accent, its glass's sheen and rim
+func pillFill(c *mCanvas, pill rect, pr, s, hover float64) {
+	if accK < .999 {
+		c.fill([][]mPt{roundRect(pill.x, pill.y, pill.w, pill.h, pr)}, solid(ink(34*(1-accK))))
+	}
+	for _, g := range [][2]float64{{3, .05}, {1.4, .08}} {
+		gr := g[0] * s
+		c.fill([][]mPt{roundRect(pill.x-gr*.5, pill.y+gr*.6, pill.w+gr, pill.h+gr, pr+gr*.5)}, solid(withA(T.shadow, clampF(g[1]*T.shadowK*accK, 0, 1))))
+	}
+	c.fill([][]mPt{roundRect(pill.x, pill.y, pill.w, pill.h, pr)}, linear(mPt{pill.x, 0}, mPt{pill.x + pill.w, 0}, accA(0, .92), accA(1, .92)))
+	c.fill([][]mPt{roundRect(pill.x, pill.y, pill.w, pill.h, pr)}, linear(mPt{0, pill.y}, mPt{0, pill.y + pill.h*.62}, sheen(.36*.3*255), withA(c8(255, 255, 255, 255), 0)))
+	c.outline(roundRect(pill.x+.5, pill.y+.5, pill.w-1, pill.h-1, pr), true, 1, false, linear(mPt{pill.x, pill.y}, mPt{pill.x + pill.w, pill.y + pill.h}, withA(c8(255, 255, 255, 255), .36*1.8*T.sheenK+.1), withA(c8(255, 255, 255, 255), .2)))
+	if h := hover; h > .01 {
+		c.fill([][]mPt{roundRect(pill.x, pill.y, pill.w, pill.h, pr)}, solid(withA(c8(255, 255, 255, 255), 26./255*h)))
+	}
+}
+
+// within draws only what falls inside r
+func (c *mCanvas) within(r rect, draw func()) {
+	oc := c.clip
+	c.setClip(math.Max(r.x, float64(oc[0])), math.Max(r.y, float64(oc[1])), math.Min(r.x+r.w, float64(oc[2])), math.Min(r.y+r.h, float64(oc[3])))
+	if c.clip[2] > c.clip[0] && c.clip[3] > c.clip[1] {
+		draw()
+	}
+	c.clip = oc
 }
 
 var navRot float64 // the gear's turn (Settings, selected)
@@ -254,9 +304,7 @@ func (a *appUI) slideSeg(c *mCanvas, id string, r rect, opts []string, sel int, 
 	slot := func(i int) rect { return rect{r.x + pad + float64(i)*cw, r.y + pad, cw, r.h - 2*pad} }
 	l, rr := d.travel(u, sel, slot(sel))
 	base := slot(sel)
-	stretch := math.Max(0, (rr-l)/math.Max(1, base.w)-1)
-	squash := math.Min(2.5*s, 1.6*stretch*s)
-	pill := rect{l, base.y + squash, math.Max(1, rr-l), base.h - 2*squash}
+	pill := pillAt(l, rr, base, 2.5*s, s)
 	picked := -1
 	hov := make([]float64, n)
 	prs := make([]float64, n)
@@ -287,20 +335,7 @@ func (a *appUI) slideSeg(c *mCanvas, id string, r rect, opts []string, sel int, 
 			c.fill([][]mPt{roundRect(sl.x, sl.y, sl.w, sl.h, sl.h/2)}, solid(ink(16*h)))
 		}
 	}
-	pr := pill.h / 2
-	if accK < .999 {
-		c.fill([][]mPt{roundRect(pill.x, pill.y, pill.w, pill.h, pr)}, solid(ink(34*(1-accK))))
-	}
-	for _, g := range [][2]float64{{3, .05}, {1.4, .08}} {
-		gr := g[0] * s
-		c.fill([][]mPt{roundRect(pill.x-gr*.5, pill.y+gr*.6, pill.w+gr, pill.h+gr, pr+gr*.5)}, solid(withA(T.shadow, clampF(g[1]*T.shadowK*accK, 0, 1))))
-	}
-	c.fill([][]mPt{roundRect(pill.x, pill.y, pill.w, pill.h, pr)}, linear(mPt{pill.x, 0}, mPt{pill.x + pill.w, 0}, accA(0, .92), accA(1, .92)))
-	c.fill([][]mPt{roundRect(pill.x, pill.y, pill.w, pill.h, pr)}, linear(mPt{0, pill.y}, mPt{0, pill.y + pill.h*.62}, sheen(.36*.3*255), withA(c8(255, 255, 255, 255), 0)))
-	c.outline(roundRect(pill.x+.5, pill.y+.5, pill.w-1, pill.h-1, pr), true, 1, false, linear(mPt{pill.x, pill.y}, mPt{pill.x + pill.w, pill.y + pill.h}, withA(c8(255, 255, 255, 255), .36*1.8*T.sheenK+.1), withA(c8(255, 255, 255, 255), .2)))
-	if h := hov[sel]; h > .01 {
-		c.fill([][]mPt{roundRect(pill.x, pill.y, pill.w, pill.h, pr)}, solid(withA(c8(255, 255, 255, 255), 26./255*h)))
-	}
+	pillFill(c, pill, pill.h/2, s, hov[sel])
 	items := func(white bool) {
 		for i, o := range opts {
 			sl := slot(i)
@@ -317,12 +352,7 @@ func (a *appUI) slideSeg(c *mCanvas, id string, r rect, opts []string, sel int, 
 		}
 	}
 	items(false)
-	oc := c.clip
-	c.setClip(math.Max(pill.x, float64(oc[0])), math.Max(pill.y, float64(oc[1])), math.Min(pill.x+pill.w, float64(oc[2])), math.Min(pill.y+pill.h, float64(oc[3])))
-	if c.clip[2] > c.clip[0] && c.clip[3] > c.clip[1] {
-		items(true)
-	}
-	c.clip = oc
+	c.within(pill, func() { items(true) })
 	return picked
 }
 

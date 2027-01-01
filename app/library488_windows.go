@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-	"math"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -102,62 +100,4 @@ func probeWatchCached488(ctx context.Context, path string, meta *details483) (in
 		probeCache488.Store(path, probed488{fi.ModTime(), fi.Size(), w, h, n, dur, *meta})
 	}
 	return w, h, dur, n, err
-}
-
-// ---- keyframes: a seek that starts on one shows its picture at once (one between would be decoded to first)
-var keys488 sync.Map // path -> []float64 (sorted), looked up once per file in the background
-
-func keyframes488(path string) {
-	if _, ok := keys488.LoadOrStore(path, []float64(nil)); ok {
-		return
-	}
-	job48("keyframes", func() {
-		if f, err := os.Open(path); err == nil {
-			st, err := f.Stat()
-			var ks []float64
-			ok := false
-			if err == nil {
-				ks, ok = mkvKeys48(f, st.Size())
-			}
-			f.Close()
-			if ok || err == nil && st.Size() > 1<<30 { // (without a list, a file this large isn't read through for it)
-				keys488.Store(path, ks)
-				return
-			}
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		out, err := tool48(ctx, "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0", "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", path).Output()
-		if err != nil {
-			keys488.Delete(path)
-			return
-		}
-		var ks []float64
-		for _, line := range strings.Split(string(out), "\n") {
-			t, flags, ok := strings.Cut(strings.TrimSpace(line), ",")
-			if ok && strings.HasPrefix(flags, "K") {
-				if v, e := strconv.ParseFloat(t, 64); e == nil {
-					ks = append(ks, v)
-				}
-			}
-		}
-		sort.Float64s(ks)
-		keys488.Store(path, ks)
-	})
-}
-
-// snapKey488: the nearest keyframe to t within a second (and inside the trim), else t itself
-func snapKey488(path string, t, lo, hi float64) float64 {
-	v, ok := keys488.Load(path)
-	if !ok {
-		return t
-	}
-	best := t
-	d := 1.0
-	for _, k := range v.([]float64) {
-		if k >= lo && k < hi-.05 && math.Abs(k-t) < d {
-			best, d = k+.0005, math.Abs(k-t)
-		}
-	}
-	return best
 }

@@ -7,8 +7,16 @@ import (
 	"unsafe"
 )
 
+// mapped18: as large as the engine's pictures take together
+func mapped18() (n uint32) {
+	for _, b := range slotBytes {
+		n += uint32(b)
+	}
+	return
+}
+
 func TestReservedView35(t *testing.T) {
-	h, err := syscall.CreateFileMapping(syscall.InvalidHandle, nil, syscall.PAGE_READWRITE|0x4000000, 0, 32<<20, nil)
+	h, err := syscall.CreateFileMapping(syscall.InvalidHandle, nil, syscall.PAGE_READWRITE|0x4000000, 0, mapped18(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +82,7 @@ func TestShareSelection35(t *testing.T) {
 	v.current = "original.mp4"
 	u.eng.st.q.Items[0].Path = "changed.mp4"
 	u.eng.st.q.Sel = []int{1}
-	for _, origin := range []string{"share:clip", "share:export"} {
+	for _, origin := range []string{"share:clip"} {
 		v.origin = origin
 		for _, pct := range []int{71, 100} {
 			v.percent = pct

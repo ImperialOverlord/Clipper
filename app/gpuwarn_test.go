@@ -22,7 +22,7 @@ func TestOtherGPU(t *testing.T) {
 	st.misc.NoBlur = 1
 	u.set.InlineLive = "no"
 	u.page = pageClips
-	a.exportMore = true
+	u.set.Folds = map[string]bool{"more": true, "file": true}
 	frames := func() {
 		u.full = true
 		for range 20 {
@@ -59,7 +59,16 @@ func TestOtherGPU(t *testing.T) {
 	}
 	ct := func(id int) string { return "c" + itoa(id) }
 	frames()
-	for _, id := range []string{ct(IDE_BLUR), ct(IDE_QUEUE), ct(IDC_BLEND), ct(IDC_AUTO), ct(IDC_AUTOCFG), ct(IDC_CFGSEL), "cfg:favorite", "editcfg", "export:sequence", "tpv"} {
+	u.scroll["insp"].target = u.scroll["insp"].max
+	frames()
+	for _, id := range []string{ct(IDE_BLUR), ct(IDE_QUEUE), ct(IDC_BLEND), "export:sequence", "tpv"} {
+		if h, ok := at(id); !ok || !h.hand {
+			t.Error(id, " greyed out or missing")
+		}
+	}
+	u.scroll["insp"].target = 0
+	frames()
+	for _, id := range []string{ct(IDC_AUTO), ct(IDC_AUTOCFG), ct(IDC_CFGSEL), "cfg:favorite", "editcfg"} {
 		if h, ok := at(id); !ok || !h.hand {
 			t.Error(id, " greyed out or missing")
 		}

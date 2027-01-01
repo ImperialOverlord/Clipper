@@ -13,7 +13,7 @@ struct TurboPkt { int64_t t; bool key; std::vector<uint8_t> d; };
 struct TurboPart {                                                    // one stretch of the clip
     enum { STARTING, MAKING, DONE, FAILED };
     int64_t a = 0, from = 0; std::atomic<int64_t> b{INT64_MAX}, at{0};   // output frames [a, b), the next to come; the first recorded frame it looks at
-    std::atomic<bool> hold{false}, front{false}, shown{false}; std::atomic<int> state{STARTING}; bool given = false;   // given: its stretch went back to the part before
+    std::atomic<bool> hold{false}, front{false}; std::atomic<bool> shown{false}; std::atomic<int> state{STARTING};   // shown: the live view is of this one
     std::mutex m; std::deque<TurboPkt> pk; std::atomic<size_t> bytes{0}; std::condition_variable* more = nullptr; std::condition_variable go;   // what it has encoded, until its turn to be written; go: held or not, first in line now
     std::wstring err; std::thread th;
     void wait(bool h, bool first = false) { if (h == hold && first == front) return; { std::lock_guard<std::mutex> l(m); hold = h; front = first; } go.notify_all(); }
@@ -40,8 +40,12 @@ static inline int turboCores() {
 static inline bool turboRoom(const TurboMem& m, uint64_t cost, uint64_t host, int parts, int cores, bool recording) {
     const int most = recording ? 2 : 6; if (parts >= most) return false;
     if (cores - 2 * (parts + 1) < (recording ? 4 : 2)) return false;    // (a part keeps a thread and a bit busy)
-    return m.ramFree >= turboRamKeep(m.ramAll) + host && m.commit >= (2ull << 30) + host && m.vramFree >= turboVramKeep(m.vramAll) + cost + cost / 6;
+    return m.ramFree >= turboRamKeep(m.ramAll) + host && m.commit >= (1ull << 30) + host && m.vramFree >= turboVramKeep(m.vramAll) + cost + cost / 6;
 }
+// how much may be made ahead of what's written: that's all that grows while the parts run. What they work in is theirs from the start, and a part that
+// waits gives none of it back - with little memory left in Windows they waited for nothing, and the clip was made one part after the other
+static inline uint64_t turboAhead(const TurboMem& m, bool low) {
+    uint64_t most = std::min<uint64_t>(1ull << 30, m.ramAll / 16); if (m.ramFree < turboRamKeep(m.ramAll) / 2) most = std::min<uint64_t>(most, std::max<uint64_t>(64ull << 20, m.ramFree / 4)); return low ? most / 2 : most; }
 // was the last part worth it? before, after: how fast the parts that were there already went, without it and with it; n: how many there are now
 static inline bool turboWorth(double before, double after, int n) { return before > 0 && after / before * n / (n - 1) > 1.05; }
 
@@ -55,7 +59,8 @@ struct TurboRun {
     std::vector<std::pair<int64_t, int64_t>> fr;                      // the recorded frames: when, and their numbers
     std::vector<std::unique_ptr<TurboPart>> parts; size_t wr = 0;     // in the clip's order; the one being written
     std::atomic<bool> stop{false}; std::mutex mm; std::condition_variable more; std::mutex tm;
-    int64_t K0 = 0, K1 = 0; double sf = 1; int64_t lead = 60, warm = 12, least = 1; int most = 99, best = 0; uint64_t cost = 0, vramAt = 0;
+    int64_t K0 = 0, K1 = 0; double sf = 1; int64_t lead = 60, warm = 12, least = 1; int most = 99, best = 0; uint64_t cost = 0, vramAt = 0; double lastTick = -1, alone = 0, together = 0, piled = 0;   // alone, together, piled: seconds with one part at work, with more, and with the others waiting because of what they had made ahead
+   
     double now() const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count(); }
     TurboRun(BlendRun& w_, const BlendCfg& c_, const std::wstring& i, const std::function<void(double, double)>& p, std::chrono::steady_clock::time_point b) : w(w_), c(c_), in(i), progress(p), began(b) {}
     ~TurboRun() { stop = true; for (auto& p : parts) if (p->th.joinable()) p->th.join(); }
@@ -122,26 +127,26 @@ struct TurboRun {
         TURBO_SAY("part %lld given back: %ls", (long long)t.a, t.err.c_str()); p.b = t.b.load(); t.th.join(); parts.erase(parts.begin() + (ptrdiff_t)i); return true;
     }
 
-    // the live view: the part that's nearest to where the progress bar is, every frame it makes (it was the first one still at work, far behind the
-    // bar). Another one has to be clearly nearer to take over, one further back much nearer: the picture hardly ever jumps back
-    void show(int64_t pos) {
-        TurboPart *was = nullptr, *best_ = nullptr; auto off = [&](const TurboPart& p) { return std::llabs(p.at.load() - pos); };
-        for (size_t i = wr; i < parts.size(); i++) { TurboPart& p = *parts[i]; if (p.state != TurboPart::MAKING || (p.hold && !p.front) || p.at <= p.a) continue; if (p.shown) was = &p; if (!best_ || off(p) < off(*best_)) best_ = &p; }
-        if (!best_ || best_ == was || (was && off(*best_) + (K1 - K0) / (best_->at < was->at ? 8 : 50) >= off(*was))) return;
-        for (auto& p : parts) p->shown = p.get() == best_;
+    // the live view: the first part still at work, which goes on through the clip in order - never another one further on while it lasts, that was a
+    // leap far ahead and made the picture before it look like an old one
+    void show() {
+        auto going = [](const TurboPart& p) { return p.state == TurboPart::MAKING && !(p.hold && !p.front) && p.at > p.a; };
+        TurboPart* one = nullptr; for (size_t i = wr; i < parts.size(); i++) { TurboPart& p = *parts[i]; if (p.shown && (i == wr || p.state == TurboPart::MAKING)) one = &p; }
+        for (size_t i = wr; i < parts.size() && !one; i++) if (going(*parts[i])) one = parts[i].get();
+        for (auto& p : parts) p->shown = p.get() == one;
     }
 
     std::string ranges() const {                                       // (LiveMade; finished ones side by side are one)
-        const double n = 1000. / (double)std::max<int64_t>(1, K1 - K0); std::string o; int64_t a = K0; bool pic = false;
-        for (size_t i = 0; i < parts.size() && o.size() < 200; i++) { const TurboPart& p = *parts[i]; const int64_t b = std::min(p.b.load(), K1), at = std::min(std::max(p.at.load(), p.a), b); pic = pic || p.shown;
-            if (at >= b && i + 1 < parts.size()) { pic = false; continue; }
-            if (at > a) o += (o.empty() ? "" : ",") + std::to_string(std::llround((double)(a - K0) * n)) + "-" + std::to_string(std::llround((double)(at - K0) * n)) + (pic ? "*" : ""); a = b; pic = false; }
+        const double n = 1000. / (double)std::max<int64_t>(1, K1 - K0); std::string o; int64_t a = K0; const char* pic = "";
+        for (size_t i = 0; i < parts.size() && o.size() < 200; i++) { const TurboPart& p = *parts[i]; const int64_t b = std::min(p.b.load(), K1), at = std::min(std::max(p.at.load(), p.a), b); if (p.shown) pic = "*";
+            if (at >= b && i + 1 < parts.size()) { pic = ""; continue; }
+            if (at > a) o += (o.empty() ? "" : ",") + std::to_string(std::llround((double)(a - K0) * n)) + "-" + std::to_string(std::llround((double)(at - K0) * n)) + pic; a = b; pic = ""; }
         return o; }
 
     bool run() {
         w.nOut = 0; best = std::max(1, g_turboBest[std::max(0, std::min(2, c.smartQuality))]); const int cores = turboCores();
         const uint64_t frame = (uint64_t)w.P * w.H * 3 / 2; cost = 64 * frame;   // (until the first one shows what it takes)
-        vramAt = mem().vramFree; { std::unique_ptr<TurboPart> p(new TurboPart()); p->a = K0; p->front = p->shown = true; parts.push_back(std::move(p)); begin(parts[0].get()); }
+        vramAt = mem().vramFree; { std::unique_ptr<TurboPart> p(new TurboPart()); p->a = K0; p->front = true; p->shown = true; parts.push_back(std::move(p)); begin(parts[0].get()); }
         double lastSay = -1, tick = -1; std::deque<std::pair<double, int64_t>> hist; bool low = false; int washeld = 0;
         // finding out: how fast the parts there are go; then one more; then how fast those same parts go with it at work
         int mode = 0; double t0 = 0, before = 0, wait = .35, look = 1.1; std::vector<std::pair<TurboPart*, int64_t>> seen; TurboPart* added = nullptr;
@@ -167,13 +172,14 @@ struct TurboRun {
             // --- progress
             hist.emplace_back(t, made()); while (hist.size() > 2 && t - hist[1].first >= 3.0) hist.pop_front();
             if (progress && t - lastSay > .1) { lastSay = t; const double dt = t - hist.front().first; g_liveMade.set(ranges()); progress(std::min(1., (double)made() / (double)std::max<int64_t>(1, K1 - K0)), dt > .5 ? (double)(hist.back().second - hist.front().second) / w.outFps / dt : 0.); }
-            show(K0 + made());
+            show();
             if (t - tick < .1) continue; tick = t;
             // --- memory: parts wait their turn when it runs low (never the one being written), or when what they've made ahead piles up
             const TurboMem m = mem(); const int ease = g_turboEase; size_t ahead = 0; int going = 0, held = 0; for (size_t i = wr + 1; i < parts.size(); i++) ahead += parts[i]->bytes;
             for (size_t i = wr; i < parts.size(); i++) if (parts[i]->state <= TurboPart::MAKING) { going++; held += parts[i]->hold; }
-            const bool waslow = low; low = m.ramFree < turboRamKeep(m.ramAll) / (low ? 1 : 2) || m.commit < (low ? 2ull : 1ull) << 30 || ahead > std::min<uint64_t>(1ull << 30, m.ramAll / 16);
+            const bool waslow = low; low = ahead > turboAhead(m, low);
             if (low != waslow) TURBO_SAY("memory %s: %.1f GB free of %.1f, %.0f MB ahead", low ? "low" : "fine", m.ramFree / 1e9, m.ramAll / 1e9, ahead / 1e6);
+            { const double d = lastTick < 0 ? 0 : t - lastTick; lastTick = t; int at = 0; for (size_t i = wr; i < parts.size(); i++) at += parts[i]->state == TurboPart::MAKING && parts[i]->at > parts[i]->a && !(parts[i]->hold && !parts[i]->front); if (at > 1) together += d; else if (at == 1) alone += d; if (low) piled += d; }
             if (low) { for (size_t i = wr + 1; i < parts.size(); i++) parts[i]->wait(true); mode = 3; continue; }
             const int want = ease ? std::min(2, best) : best;         // (a recording started meanwhile: the others wait until it's over)
             if (ease && going - held > want) { mode = 3; added = nullptr; }
@@ -220,4 +226,4 @@ static std::shared_ptr<TurboRun> turboPlan(BlendRun& w, const BlendCfg& c, const
     if (t.K1 - t.K0 < 2 * t.least) return nullptr;
     w.firstT = tv[0]; return r;
 }
-static bool turboWork(TurboRun& t) { const bool ok = t.run(); t.stop = true; for (auto& p : t.parts) if (p->th.joinable()) p->th.join(); t.w.turboParts = t.best; return ok; }
+static bool turboWork(TurboRun& t) { const bool ok = t.run(); t.stop = true; for (auto& p : t.parts) if (p->th.joinable()) p->th.join(); t.w.turboParts = t.best; t.w.turboAlone = t.alone; t.w.turboTogether = t.together; t.w.turboPiled = t.piled; return ok; }

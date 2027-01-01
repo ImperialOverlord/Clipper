@@ -114,6 +114,7 @@ struct Movie {
                 if(!audio) {
                     audio=std::make_unique<MkvReader>();
                     if(!audio->open(part.src.path.c_str()))return fail(L"Cannot read audio.");
+                    audio->moveEarlier(part.src.levels.late);
                     if(!open(feed,*audio,part))return false;
                 }
                 if(g_blendCancel||!mix(feed,audioPart+1==parts.size()))return false;
@@ -256,6 +257,12 @@ static void editor43(const std::vector<std::wstring>& args){
         if(changed){edTrackBoxes();edRepaint();refreshQueue();}
         return;
     }
+    if(args[1]==L"late" && args.size()==5 && g_ed.active && g_ed.itemId==id){   // Sync: this track that much earlier (us; 0: as recorded)
+        const uint64_t n=_wcstoui64(args[3].c_str(),nullptr,10); const int us=std::clamp(_wtoi(args[4].c_str()),0,1000000); const auto before=g_ed.levels;
+        if(us)g_ed.levels.late[n]=us;else g_ed.levels.late.erase(n);
+        if(!edApply(false))g_ed.levels=before;
+        edRepaint();return;
+    }
     if(args[1]==L"state"&&args.size()>=5&&g_ed.active&&g_ed.itemId==id){
         {std::lock_guard<std::mutex> l(g_qMtx);for(auto& q:g_queue)if(q.id==id&&q.state==Q_RUN)return;}
         g_ed.tIn=_wtoi64(args[3].c_str())/1000000.;
@@ -264,7 +271,10 @@ static void editor43(const std::vector<std::wstring>& args){
         for(size_t k=5;k<args.size();k++){
             auto n=_wtoi64(args[k].c_str());
             auto pos=args[k].find(L':');
-            if(n>0&&pos!=std::wstring::npos) {
+            const auto at=args[k].find(L'@');
+            if(n>0&&at!=std::wstring::npos) {
+                int us=_wtoi(args[k].c_str()+at+1); if(us>0&&us<=1000000)g_ed.levels.late[n]=us;
+            } else if(n>0&&pos!=std::wstring::npos) {
                 int level=_wtoi(args[k].c_str()+pos+1);
                 if(level>0&&level<=200&&level!=100)g_ed.levels[n]=level;
             } else if(n>0)g_ed.mute.push_back(n);

@@ -21,7 +21,7 @@
 #include <shellapi.h>
 #include <commdlg.h>
 #include <d3d11.h>
-#include <d3d11_1.h>
+#include <d3d11_4.h>
 #include <dxgi1_2.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
@@ -52,7 +52,7 @@ template <class T> struct CP {
     CP() {}
     ~CP() { reset(); }
     CP(const CP&) = delete;
-    CP& operator=(const CP&) = delete;
+    CP& operator=(const CP& o) { if (o.p) o.p->AddRef(); reset(); p = o.p; return *this; }   // (both hold it from here on)
     void reset() { if (p) { p->Release(); p = nullptr; } }
     T** operator&() { reset(); return &p; }
     T* operator->() const { return p; }
@@ -159,6 +159,12 @@ static void ptrPath(const std::vector<PtrAnchor>& fr, int64_t tFrom, std::vector
         tLast = r.t;
     }
 }
+// where the pointer was at a moment a little while ago (frames that are taken later than they were shown)
+static void ptrThen(int64_t t, POINT& p) {
+    std::lock_guard<std::mutex> lk(g_ptrM); if (g_ptrLog.empty() || g_ptrLog.back().t <= t) return;   // (it hasn't moved since)
+    auto it = std::upper_bound(g_ptrLog.begin(), g_ptrLog.end(), t, [](int64_t v, const PtrRep& r) { return v < r.t; });
+    if (it != g_ptrLog.begin()) --it; p = {it->x, it->y};
+}
 static HWND g_wnd;
 #define WM_STATUS (WM_APP + 2)
 #define WM_RESTART (WM_APP + 3)
@@ -185,7 +191,7 @@ static std::wstring fmt(const wchar_t* f, ...) {
 }
 
 // ---------------------------------------------------------------- settings
-#define CLIPPER_VERSION "1.71"                                        // (the same as the app's: release488.go)
+#define CLIPPER_VERSION "1.8"                                         // (the same as the app's: release488.go)
 struct Settings {
     int monitor = 0, outW = 0, outH = 0, fps = 60, mbps = 50, preset = 1, clipSec = 30;
     WORD hotkey = MAKEWORD(VK_F10, HOTKEYF_ALT);
@@ -329,6 +335,7 @@ static std::vector<MonItem> listMonitors() {
 }
 
 #include "gamesrc48.h"
+#include "capwin.h"
 #include "viewcap48.h"
 #include "keepbuf.h"
 // ---------------------------------------------------------------- recorder
@@ -617,7 +624,7 @@ struct Recorder {
 
     // cursor overlay (pointer data comes free with each Desktop Duplication frame)
     bool curOn = false;
-    CP<ID3D11VertexShader> cvs; CP<ID3D11PixelShader> cps, cpsDown; CP<ID3D11SamplerState> csm; CP<ID3D11Buffer> cbDown; CP<ID3D11RenderTargetView> pvBgRTV; CP<ID3D11ShaderResourceView> bgraSRV;
+    CP<ID3D11VertexShader> cvs; CP<ID3D11PixelShader> cps, cpsDown, cpsFlip; bool turnOver(ID3D11ShaderResourceView* from); CP<ID3D11SamplerState> csm; CP<ID3D11Buffer> cbDown; CP<ID3D11RenderTargetView> pvBgRTV; CP<ID3D11ShaderResourceView> bgraSRV;
     CP<ID3D11BlendState> cbAlpha, cbInvert, cbPremul; CP<ID3D11PixelShader> cpsOv; CP<ID3D11RasterizerState> crs;
     CP<ID3D11RenderTargetView> bgraRTV;
     CP<ID3D11ShaderResourceView> curSRV, invSRV; int curW = 0, curH = 0;
@@ -672,6 +679,7 @@ struct Recorder {
     std::atomic<ULONGLONG> lastPacket{0};
     WPARAM generation=0;
     std::atomic<int64_t> stored{0};
+    std::vector<std::pair<int64_t, std::wstring>> srcNotes;            // how what's captured changed while it ran: from which frame on (dgM)
     std::atomic<int64_t> dgFrames{0}, dgSent{0}, dgMerged{0}; std::atomic<int> dgLoop{0}, mergedPerS{0}; std::mutex dgM; std::wstring dgErr;
     std::wstring diag();
     bool initMf();
@@ -682,7 +690,7 @@ struct Recorder {
     void stop();
     bool initNvenc();
     bool ensureSrc(const D3D11_TEXTURE2D_DESC& d);
-    HRESULT openDup();
+    HRESULT openDup(); CP<IDXGIOutput1> dupOut; bool findOutput(const wchar_t* name, HMONITOR mon, CP<IDXGIOutput1>& o);   // dupOut: the screen Desktop Duplication reads
     void videoLoop();
     void drain(std::vector<uint8_t>& tmp, int64_t keep, int64_t upTo);
     void audioLoop(AudioTrack* t);
@@ -702,7 +710,21 @@ static std::vector<int> g_audioGains;
 
 HRESULT Recorder::openDup() {
     dup.reset();
-    return output->DuplicateOutput(dev, &dup);
+    IDXGIOutput1* o = dupOut ? dupOut.p : output.p; return o ? o->DuplicateOutput(dev, &dup) : DXGI_ERROR_NOT_FOUND;
+}
+// a screen of this graphics card, by its name or its handle, as Windows has it now (after a change of the screens the outputs known before are the old ones)
+bool Recorder::findOutput(const wchar_t* name, HMONITOR mon, CP<IDXGIOutput1>& o) {
+    DXGI_ADAPTER_DESC1 mine{}; if (!adapter || FAILED(adapter->GetDesc1(&mine))) return false;
+    CP<IDXGIFactory1> f; if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&f))) return false;
+    for (UINT i = 0;; i++) {
+        CP<IDXGIAdapter1> a; if (f->EnumAdapters1(i, &a) != S_OK) return false;
+        DXGI_ADAPTER_DESC1 d{}; if (FAILED(a->GetDesc1(&d)) || memcmp(&d.AdapterLuid, &mine.AdapterLuid, sizeof(LUID))) continue;
+        for (UINT k = 0;; k++) {
+            CP<IDXGIOutput> x; if (a->EnumOutputs(k, &x) != S_OK) return false;
+            DXGI_OUTPUT_DESC od{}; if (FAILED(x->GetDesc(&od)) || !od.AttachedToDesktop || !(mon ? od.Monitor == mon : !wcscmp(od.DeviceName, name))) continue;
+            o.reset(); return SUCCEEDED(x->QueryInterface(__uuidof(IDXGIOutput1), (void**)&o));
+        }
+    }
 }
 
 bool Recorder::start(const Settings& st) {
@@ -776,7 +798,7 @@ bool Recorder::start(const Settings& st) {
     }
     nSent = nGot = nReady = ver = 0; for (auto& v : slotVer) v = -1;
     ++generation; lastPacket=0;
-    stored = 0; dgFrames = 0; dgSent = 0; { std::lock_guard<std::mutex> l(dgM); dgErr.clear(); }
+    stored = 0; dgFrames = 0; dgSent = 0; { std::lock_guard<std::mutex> l(dgM); dgErr.clear(); srcNotes.clear(); }
     shadersOk = initCursor(); curOn = s.cursor && shadersOk; ptrForget(false); ptrGen = ~0ull; ptrKept = PtrMark(); ptrDue = 0;
     if (shadersOk) { D3D11_SAMPLER_DESC sd{}; sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR; sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP; sd.MaxLOD = D3D11_FLOAT32_MAX;
                      ovSm.reset(); if (FAILED(dev->CreateSamplerState(&sd, &ovSm))) ovSm.reset(); }
@@ -820,11 +842,11 @@ void Recorder::stop() {
     inV.reset(); vp.reset(); vpe.reset(); bgra.reset();
     barRTV.clear(); ctx1.reset(); for (int i = 0; i < NP; i++) { outV[i].reset(); nv12[i].reset(); }
     pvOV.reset(); pvNv.reset(); pvDrop();
-    bgraRTV.reset(); bgraSRV.reset(); patch.reset(); curSRV.reset(); invSRV.reset(); cvs.reset(); cps.reset(); cpsDown.reset(); cbDown.reset(); pvBgRTV.reset(); csm.reset(); cbAlpha.reset(); cbInvert.reset(); cbPremul.reset(); cpsOv.reset(); crs.reset();
+    bgraRTV.reset(); bgraSRV.reset(); patch.reset(); curSRV.reset(); invSRV.reset(); cvs.reset(); cps.reset(); cpsDown.reset(); cpsFlip.reset(); cbDown.reset(); pvBgRTV.reset(); csm.reset(); cbAlpha.reset(); cbInvert.reset(); cbPremul.reset(); cpsOv.reset(); crs.reset();
     curOn = false; ptrIn = false; patchValid = false; patchW = patchH = curW = curH = 0;
     swMode = swVis = swHad = false; for (auto& r : swr) { r.st.reset(); r.tp.reset(); r.busy = false; } swT.reset(); swLast.reset(); swCur = nullptr; swId = 0; swHash = 0;   // (nothing of the software pointer's outlives the device and the images it was found with)
     { std::lock_guard<std::mutex> l(cm); curQ.clear(); curShapes.clear(); curShapeId = 0; geos.clear(); }
-    dup.reset(); vctx.reset(); vdev.reset(); ctx.reset(); dev.reset(); output.reset(); adapter.reset();
+    dup.reset(); dupOut.reset(); vctx.reset(); vdev.reset(); ctx.reset(); dev.reset(); output.reset(); adapter.reset();
     srcFmt = DXGI_FORMAT_UNKNOWN;
 }
 
@@ -1288,6 +1310,7 @@ bool Recorder::initCursor() {
         "O vs(uint i:SV_VertexID){O o;float2 t=float2(i&1,i>>1);o.t=t;o.p=float4(t.x*2-1,1-t.y*2,0,1);return o;}"
         "Texture2D tx;SamplerState sm;"
         "float4 ps(O i):SV_Target{return tx.Sample(sm,i.t);}"
+        "float4 pf(O i):SV_Target{return float4(tx.Sample(sm,float2(i.t.x,1-i.t.y)).rgb,1);}"   // (rows turned over: a picture from OpenGL)
         // 1.48: the screen view's downscale - 4x4 bilinear taps over each output pixel's footprint (a box of up to 8x8 source pixels)
         "cbuffer C:register(b0){float2 st;float2 pad;};"
         "float4 pd(O i):SV_Target{float4 c=0;[unroll]for(int y=0;y<4;y++)[unroll]for(int x=0;x<4;x++)c+=tx.Sample(sm,i.t+st*(float2(x,y)-1.5));return float4(c.rgb/16,1);}";   // (1.48: opaque - a game hands over any alpha)
@@ -1302,6 +1325,8 @@ bool Recorder::initCursor() {
              SUCCEEDED(dev->CreatePixelShader(pb->GetBufferPointer(), pb->GetBufferSize(), nullptr, &cps));
         CP<ID3DBlob> po; cpsOv.reset();
         if (ok && SUCCEEDED(compile(kOvPs, sizeof kOvPs - 1, nullptr, nullptr, nullptr, "ov", "ps_4_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &po, nullptr))) dev->CreatePixelShader(po->GetBufferPointer(), po->GetBufferSize(), nullptr, &cpsOv);
+        CP<ID3DBlob> fb; cpsFlip.reset();
+        if (ok && SUCCEEDED(compile(hlsl, sizeof hlsl - 1, nullptr, nullptr, nullptr, "pf", "ps_4_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &fb, nullptr))) dev->CreatePixelShader(fb->GetBufferPointer(), fb->GetBufferSize(), nullptr, &cpsFlip);
         CP<ID3DBlob> db;
         if (ok && SUCCEEDED(compile(hlsl, sizeof hlsl - 1, nullptr, nullptr, nullptr, "pd", "ps_4_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &db, nullptr))) {
             cpsDown.reset(); dev->CreatePixelShader(db->GetBufferPointer(), db->GetBufferSize(), nullptr, &cpsDown);
@@ -1326,6 +1351,16 @@ bool Recorder::initCursor() {
     return SUCCEEDED(dev->CreateRasterizerState(&rd, &crs));
 }
 
+// a picture whose rows run bottom-up into bgra, the right way round (one draw, as cheap as the copy it stands for)
+bool Recorder::turnOver(ID3D11ShaderResourceView* from) {
+    if (!cpsFlip || !cvs || !bgraRTV || !csm || !crs) return false;
+    D3D11_VIEWPORT v{0, 0, (float)srcW, (float)srcH, 0, 1}; const float bf[4] = {}; ID3D11ShaderResourceView* none = nullptr;
+    ctx->OMSetRenderTargets(1, &bgraRTV.p, nullptr); ctx->OMSetBlendState(nullptr, bf, 0xffffffff); ctx->RSSetState(crs); ctx->RSSetViewports(1, &v);
+    ctx->IASetInputLayout(nullptr); ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP); ctx->VSSetShader(cvs, nullptr, 0); ctx->PSSetShader(cpsFlip, nullptr, 0);
+    ctx->PSSetShaderResources(0, 1, &from); ctx->PSSetSamplers(0, 1, &csm.p); ctx->Draw(4, 0); ctx->PSSetShaderResources(0, 1, &none);
+    ID3D11RenderTargetView* nort = nullptr; ctx->OMSetRenderTargets(1, &nort, nullptr);
+    return true;
+}
 // Runs only when the cursor *shape* changes. Converts any DD shape type into an alpha image + optional invert mask.
 void Recorder::buildCursor(const DXGI_OUTDUPL_POINTER_SHAPE_INFO& si, const uint8_t* b) {
     curSRV.reset(); invSRV.reset(); curW = curH = 0; curBlank = false;
@@ -1394,7 +1429,7 @@ void Recorder::ptrForget(bool asks) {
 // = the colour, 255 = inverts what's under it), for Graphics Capture without the pointer: drawn by drawCursor like
 // Duplication's. False: no usable image. The same image again (hash): nothing rebuilt.
 bool Recorder::wpShape(HCURSOR hc) {
-    ICONINFO ii{}; if (!GetIconInfo(hc, &ii)) return false;
+    ICONINFO ii{}; if (!GetIconInfo(hc, &ii)) { const HICON mine = CopyIcon((HICON)hc); const bool ok = mine && GetIconInfo(mine, &ii); if (mine) DestroyIcon(mine); if (!ok) return false; }   // (another program's: a copy of it can be read where it can't)
     HDC dc = GetDC(nullptr);
     auto bits = [&](HBITMAP hb, int& w, int& h, std::vector<uint32_t>& px) {
         BITMAP bm{}; if (!hb || !GetObjectW(hb, sizeof bm, &bm)) return false;
@@ -1766,8 +1801,7 @@ void Recorder::videoLoop() {
     wg.every = std::max(11000, 10000000 / (fps * 5));                 // (never under a millisecond: Windows then gives about 50 a second)
     // (five updates a frame at most: each still nearest its own time, without a copy of all 360 a second for a 60 fps clip)
     const int64_t keep = (int64_t)(s.clipSec + 1) * fps + 16;  // clip + half a keyframe interval (the save starts at the nearest keyframe) + B-frame slack
-    HWND fullWin = nullptr; bool fullCov = false; int64_t fullAt = 0;
-    int64_t n = 0, lastRetry = 0, dupFailSince = 0, fpsWin = qpc(), fpsCount = 0, loopCount = 0;
+    int64_t n = 0, dupFailSince = 0, fpsWin = qpc(), fpsCount = 0, loopCount = 0;
     bool have = false, dirty = false, curDirty = false, srcErr = false, encErr = false, restartAsked = false; int encStall = 0; float kx = 1, ky = 1;
     std::vector<uint8_t> tmp;
     if (enc && nvAsync) nvo.start(&nv, enc, bs, ev, npool, [this, keep, au = std::vector<uint8_t>()](const uint8_t* d, size_t len, int64_t idx, bool key) mutable {
@@ -1807,25 +1841,25 @@ void Recorder::videoLoop() {
         fprintf(stderr, "capture: %s (chosen: %s%s), %d fps, screen %dx%d at %.2f Hz, Windows build %lu%s\n", useWgc ? "Graphics Capture" : "Desktop Duplication", (s.capMethod == 1) != g_capFlip ? "Graphics Capture" : "Desktop Duplication",
                 g_capFlip ? ", it had stopped twice" : "", fps, srcW, srcH, refreshHz, os.dwBuildNumber, s.capMethod == 1 && !useWgc && !wg.rateLifted ? " (its Graphics Capture gives 60 updates a second at most)" : ""); fflush(stderr);
     }
-    // ---- 1.48 Game Capture (gamesrc48.h): while the opted-in game is in front, only the game is captured - its window
-    // (gsCur 1) or its own frames (gsCur 2, hook48.dll); otherwise the screen, as chosen. One capture at a time: the screen's
-    // is stopped while the game's runs (a hook takes over only once its first frame is in - nothing freezes meanwhile).
-    const bool baseWgc = useWgc; const POINT monOrg = outOrg;
-    HMONITOR monH = nullptr; { DXGI_OUTPUT_DESC od{}; if (output && SUCCEEDED(output->GetDesc(&od))) monH = od.Monitor; }
-    int gsCur = 0, gsWant = 0; int64_t gsWantAt = 0, gsOrgAt = 0, gsHookT0 = 0; HWND gsWin = nullptr, gsBadWin = nullptr; uint32_t gsPid = 0;
-    bool gsHook = false, gsHookWait = false; std::shared_ptr<HookConn48> gsConn; long gsSeq = -1;
-    uint32_t gsPxGen = 0; HANDLE gsPxMap = nullptr; uint8_t* gsPx = nullptr; size_t gsPxSize = 0;
-    std::map<uint64_t, CP<ID3D11Texture2D>> gsTex;
-    bool gsWinCapped = false;
-    int64_t gsWinFrameAt = 0, gsFullAt = 0; bool gsFullVal = false; HWND gsFullWin = nullptr; RECT gsBadRect{};
-    // the game's window covers this monitor (borderless or exclusive fullscreen): then the screen IS the game - and window
-    // capture of such a window can stop getting new pictures (Windows shows it without composing the desktop): frozen
-    auto gsFull = [&](HWND w) {
-        RECT r{}; MONITORINFO mi{}; mi.cbSize = sizeof mi;
-        HMONITOR m = w ? MonitorFromWindow(w, MONITOR_DEFAULTTONULL) : nullptr;
-        if (!m || m != monH || !GetWindowRect(w, &r) || !GetMonitorInfoW(m, &mi)) return false;
-        return r.left <= mi.rcMonitor.left && r.top <= mi.rcMonitor.top && r.right >= mi.rcMonitor.right && r.bottom >= mi.rcMonitor.bottom;
-    };
+    // ---- what's captured: the screen (gsCur 0) - or, while an opted-in game is in front (gamesrc48.h), only the game: its window (1) or its
+    // own frames (2, hook48.dll). One capture at a time: the screen's is stopped while the game's runs (a hook takes over only once its first
+    // frame is in - nothing freezes meanwhile). Which of Windows' two ways reads a screen, and when that changes: capsrc.h.
+    const POINT monOrg = outOrg; dupOut = output;
+    HMONITOR monH = nullptr; wchar_t monName[32] = L""; { DXGI_OUTPUT_DESC od{}; if (output && SUCCEEDED(output->GetDesc(&od))) { monH = od.Monitor; wcsncpy(monName, od.DeviceName, 31); } }
+    CapPolicy pol; pol.f = g_freq; pol.wgc = useWgc && monH; QuietWatch quiet; quiet.start(g_freq, qpc());
+    ScreenOwner own[2]; FrontSee front; int64_t lookAt = 0, picAt = qpc(); HWND likelyFor = nullptr; bool likely = false, pic = false; FullFixWin fix; bool toldStuck = false;
+    HMONITOR dupMon = monH;                                    // the screen Desktop Duplication reads: the recorded one, or the one a game fills
+    int gsCur = 0, gsWant = 0; int64_t gsWantAt = 0, gsOrgAt = 0, gsHookT0 = 0; HWND gsWin = nullptr; uint32_t gsPid = 0;
+    bool gsHook = false, gsHookWait = false, gsScr = false; std::shared_ptr<HookConn48> gsConn; long gsSeq = -1;   // gsScr: the game's picture is read from the screen it fills
+    int64_t shownT = 0;                                        // when the picture that's in hand was on the screen: one from another source never goes back before it
+    long gsGen = -1; CP<ID3D11Texture2D> gsTex[HK_RING]; CP<ID3D11ShaderResourceView> gsSrv[HK_RING]; CP<ID3D11Query> gsRead[HK_RING]; bool gsBusy[HK_RING] = {}; CP<ID3D11Fence> gsFence; int64_t gsSlot = -1;
+    // the graphics card finishes a game's frame some time after the game showed it: a hook's frames are taken that much later (gsLag), each for
+    // the slot it was made for - looked at right away, some would be missed and the one before them recorded twice
+    int64_t gsLat = 0, gsLag = 0, gsSeen[HK_RING] = {};
+    int64_t gsHeard = 0, gsBadAt = 0; bool gsRest = false; long gsRestSeq = 0;   // the hook has gone quiet: the game's window or screen meanwhile
+    bool gsWinCapped = false; HWND gsNoWin = nullptr, gsFar = nullptr;          // window capture is held to 60 a second on this Windows / won't start for this window
+    // how what's captured changed while recording, for the clip's comment and engine.log
+    auto note = [&](const wchar_t* w) { std::lock_guard<std::mutex> l(dgM); if (srcNotes.empty() || srcNotes.back().second != w) { srcNotes.push_back({n, w}); if (srcNotes.size() > 400) srcNotes.erase(srcNotes.begin()); fprintf(stderr, "capture: frame %lld: %ls\n", (long long)n, w); fflush(stderr); } };
     SIZE gsCli{};                                              // (a game's own frames can be of another size than its window: scaled by Windows or the game)
     auto gsOrigin = [&] {
         if (!gsWin) return;
@@ -1841,71 +1875,98 @@ void Recorder::videoLoop() {
     // what's captured changed: the pointer is looked for afresh. (One that was showing when a game's own frames took over stayed "there": drawn
     // into every frame at the same spot, though the game had hidden it)
     auto newSource = [&] { ptrForget(gsHook || (useWgc && wg.cursorOff)); ptrGen = frameGen; curDirty = true; };
-    auto gsScreenOff = [&] { wPend.reset(); wPendK = -1; if (useWgc) wg.stop(); useWgc = false; dup.reset(); nextTex.reset(); nextK = -1; };
+    auto wgOff = [&] { wPend.reset(); wPendK = -1; if (useWgc) wg.stop(); useWgc = false; };
+    auto srcOff = [&] { wgOff(); dup.reset(); nextTex.reset(); nextK = -1; };
+    auto gsFree = [&] { for (int i = 0; i < HK_RING; i++) { gsTex[i].reset(); gsSrv[i].reset(); if (gsBusy[i] && gsConn && gsConn->hdr) gsConn->hdr->f[i].busy = 0; gsBusy[i] = false; } gsFence.reset(); gsGen = -1; };
     auto gsHookOff = [&] {
+        if (gsConn && gsConn->hdr && gsConn->hdr->taken > 0) { const Hook48Hdr* h = gsConn->hdr; fprintf(stderr, "hook: %hs, %ld frames taken, %.1f us of the game's time each, %ld passed over (all textures in use)\n", h->msg, h->taken, h->spent / 10.0 / h->taken, h->missed); fflush(stderr); }
         if (gsConn && gsConn->hdr) gsConn->hdr->active = 0;
-        gsHook = gsHookWait = false;
-        if (gsPx) { UnmapViewOfFile(gsPx); gsPx = nullptr; } if (gsPxMap) { CloseHandle(gsPxMap); gsPxMap = nullptr; } gsPxGen = 0; gsTex.clear();
+        gsFree(); gsHook = gsHookWait = gsRest = false;
     };
-    auto gsToScreen = [&] {
+    // the recorded screen again (keepScreen, below, opens it the right way)
+    auto toScreen = [&] {
         gsHookOff();
-        if (gsCur != 0) {
-            wPend.reset(); wPendK = -1; if (useWgc) wg.stop();
-            useWgc = baseWgc && monH && wg.start(dev, monH, wgBuf);
-            if (!useWgc) { useWgc = false; lastRetry = 0; }          // (Desktop Duplication opens again below)
-            outOrg = monOrg; g_pvReset = true; newSource();
-        }
-        gsCur = 0; gsWin = nullptr;
+        if (gsCur != 0 || dupMon != monH) { srcOff(); dupOut = output; dupMon = monH; outOrg = monOrg; pol.next = 0; pol.lost = pol.tries = 0; g_pvReset = true; newSource(); note(L"the screen"); }
+        gsCur = 0; gsWin = nullptr; gsScr = false;
     };
-    auto gsToWindow = [&](HWND w) {
-        if (gsHook || gsHookWait) gsHookOff();
-        RoInitialize(RO_INIT_MULTITHREADED);
-        gsScreenOff();
-        if (wg.startWindow(dev, w, wgBuf)) {
-            if (!wg.rateLifted && fps > 60) {                          // (60 a second at most on this Windows: the screen's capture records more)
-                wPend.reset(); wg.stop(); gsWinCapped = true; gsCur = 1; gsToScreen();
-                postStatus(L"Game Capture (window): Windows limits window capture to 60 fps here (24H2 lifts it) - capturing the screen for " + std::to_wstring(fps) + L" fps.");
-                return;
+    // the game's own picture without a hook: its window - or, when it fills a screen, that screen (the same picture. Window capture of such a
+    // window can stop without a word, and takes the pointer away from the player: capsrc.h). false: neither can be had
+    auto readGame = [&](HWND w) -> bool {
+        if (front.covers && front.w == w && front.mon) {
+            CP<IDXGIOutput1> o; if (front.mon == monH) o = output; else findOutput(L"", front.mon, o);
+            if (o) {
+                srcOff(); dupOut = o; dupMon = front.mon; outOrg = {front.screen.l, front.screen.t}; pol.next = 0; pol.lost = pol.tries = 0; gsScr = true; gsWin = w; g_pvReset = true; newSource();
+                note(L"the game, from the screen it fills"); return true;
             }
-            useWgc = true; gsCur = 1; gsWin = w; gsOrigin(); gsWinFrameAt = qpc(); g_pvReset = true; newSource(); return;
+            if (front.owned) {                                  // (another graphics card's screen: only a hook sees this one)
+                if (gsFar != w) { gsFar = w; postStatus(L"Game Capture: this game is in exclusive fullscreen on a screen of another graphics card, where only Hook can read it. Set it to borderless - the chosen screen is recorded meanwhile."); }
+                return false;
+            }
         }
-        postStatus(L"Game Capture (window): " + wg.err + L" - capturing the screen instead.");
-        gsBadWin = w; gsCur = 1; gsToScreen();
+        if (gsWinCapped || w == gsNoWin) return false;
+        RoInitialize(RO_INIT_MULTITHREADED); srcOff();
+        if (!wg.startWindow(dev, w, wgBuf)) { postStatus(L"Game Capture (window): " + wg.err + L"."); gsNoWin = w; return false; }
+        if (!wg.rateLifted && fps > 60) {                      // (60 a second at most on this Windows: the screen's capture records more)
+            useWgc = true; wgOff(); gsWinCapped = true;
+            postStatus(L"Game Capture (window): Windows limits window capture to 60 fps here (24H2 lifts it) - capturing the screen for " + std::to_wstring(fps) + L" fps."); return false;
+        }
+        useWgc = true; gsScr = false; gsWin = w; g_pvReset = true; newSource(); quiet.start(g_freq, qpc()); note(L"the game's window"); return true;
     };
-    // a hook frame into bgra (Direct3D 11: the game's shared texture, GPU to GPU; OpenGL: from shared memory)
+    auto toWindow = [&](HWND w) {
+        if (gsHook || gsHookWait) gsHookOff();
+        gsCur = 1; if (!readGame(w)) toScreen(); else gsOrigin();
+    };
+    // a hook's frames (Direct3D 11 textures the game filled, GPU to GPU): the newest finished one that belongs to this slot or an earlier one
     auto takeHook = [&](bool& gpuWork) {
         Hook48Hdr* h = gsConn ? gsConn->hdr : nullptr; if (!h) return;
-        const long sq = h->seq; if (sq == gsSeq) return;
-        const uint32_t cur = h->cur % HK_RING;
-        if (h->kind == HK_D3D11) {
-            const uint64_t hv = h->handle[cur]; if (!hv) return;
-            if (gsTex.size() > HK_RING) gsTex.clear();                    // (the game made new ones: the old are gone)
-            auto& t = gsTex[hv];
-            if (!t && FAILED(dev->OpenSharedResource((HANDLE)(uintptr_t)hv, __uuidof(ID3D11Texture2D), (void**)&t))) {
-                // (the game draws on another graphics card, say): never stuck on its last frame - its window instead
-                gsTex.erase(hv); gsConn->err = L"Clipper couldn't open the game's frames (the game may run on another graphics card)";
-                gsConn->state = 3; gsCur = 2; gsToScreen(); postStatus(L"Game Capture (hook): " + gsConn->err + L" - using window capture for this game.");
-                return;
+        for (int i = 0; i < HK_RING; i++) if (gsBusy[i] && (!gsRead[i] || ctx->GetData(gsRead[i], nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_FALSE)) { gsBusy[i] = false; h->f[i].busy = 0; }   // (read: the game may write there again)
+        h->at = n; const long sq = h->seq; if (sq == gsSeq && gsGen == h->gen) return;
+        auto fail = [&](const wchar_t* why) {                  // (never stuck on its last frame: its window instead)
+            gsConn->err = why; gsConn->state = 3; gsHookOff(); postStatus(L"Game Capture (hook): " + gsConn->err + L" - using window capture for this game.");
+            gsCur = 1; if (!gsWin || !readGame(gsWin)) toScreen();
+        };
+        if (gsGen != h->gen) {                                  // (the game made its textures afresh: a new size, fullscreen on or off, its graphics started again)
+            gsFree(); gsGen = h->gen; gsSlot = -1;
+            const int cnt = std::min<int>(h->ring, HK_RING); HANDLE gp = nullptr; CP<ID3D11Device1> d1; CP<ID3D11Device5> d5; bool ok = cnt > 0;
+            if (h->nt || h->fenceHandle) gp = OpenProcess(PROCESS_DUP_HANDLE, FALSE, gsPid);
+            auto mine = [&](uint64_t v) { HANDLE x = nullptr; if (!gp || !DuplicateHandle(gp, (HANDLE)(uintptr_t)v, GetCurrentProcess(), &x, 0, FALSE, DUPLICATE_SAME_ACCESS)) x = nullptr; return x; };
+            if (h->nt) ok = ok && gp && SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11Device1), (void**)&d1));
+            for (int i = 0; ok && i < cnt; i++) {
+                if (h->nt) { HANDLE x = mine(h->handle[i]); ok = x && SUCCEEDED(d1->OpenSharedResource1(x, __uuidof(ID3D11Texture2D), (void**)&gsTex[i])); if (x) CloseHandle(x); }
+                else ok = SUCCEEDED(dev->OpenSharedResource((HANDLE)(uintptr_t)h->handle[i], __uuidof(ID3D11Texture2D), (void**)&gsTex[i]));
+                D3D11_QUERY_DESC q{D3D11_QUERY_EVENT, 0}; if (ok && !gsRead[i] && FAILED(dev->CreateQuery(&q, &gsRead[i]))) gsRead[i].reset();
             }
-            D3D11_TEXTURE2D_DESC d; t->GetDesc(&d);
-            if (!ensureSrc(d)) { gsSeq = sq; return; }
-            ctx->CopyResource(bgra, t);
-        } else if (h->kind == HK_GL) {
-            if (h->pxGen != gsPxGen) {
-                if (gsPx) UnmapViewOfFile(gsPx); if (gsPxMap) CloseHandle(gsPxMap); gsPx = nullptr; gsPxMap = nullptr; gsPxSize = 0;
-                wchar_t nm[96]; swprintf(nm, 96, L"Local\\Clipper48HookPx_%lu_%lu", (unsigned long)gsPid, (unsigned long)h->pxGen);
-                if ((gsPxMap = OpenFileMappingW(FILE_MAP_READ, FALSE, nm)) && (gsPx = (uint8_t*)MapViewOfFile(gsPxMap, FILE_MAP_READ, 0, 0, 0))) {
-                    MEMORY_BASIC_INFORMATION mi{}; if (VirtualQuery(gsPx, &mi, sizeof mi)) gsPxSize = mi.RegionSize;
-                }
-                gsPxGen = h->pxGen;
+            if (ok && h->fenceHandle) {
+                HANDLE x = mine(h->fenceHandle); if (!x || FAILED(dev->QueryInterface(__uuidof(ID3D11Device5), (void**)&d5)) || FAILED(d5->OpenSharedFence(x, __uuidof(ID3D11Fence), (void**)&gsFence))) gsFence.reset(); if (x) CloseHandle(x);
             }
-            D3D11_TEXTURE2D_DESC d{}; d.Width = h->w; d.Height = h->h; const size_t one = (size_t)d.Width * d.Height * 4;
-            if (!gsPx || !one || gsPxSize < one * HK_RING) return;
-            d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-            if (!ensureSrc(d)) { gsSeq = sq; return; }
-            for (int k = 0; k < 3; k++) { const long w0 = h->writes; ctx->UpdateSubresource(bgra, 0, nullptr, gsPx + h->cur % HK_RING * one, d.Width * 4, 0); if (h->writes - w0 < 2) break; }   // (overwritten while it was read: the newest one instead)
-        } else return;
-        gsSeq = sq; have = dirty = gpuWork = true; patchValid = false; frameGen++; fpsCount++; if (swMode) swRequest(n);
+            ok = ok && gsFence;
+            if (gp) CloseHandle(gp);
+            if (gsGen != h->gen) { gsFree(); return; }          // (made again meanwhile)
+            if (!ok) {                                          // (it may be letting go of them right now, for a new size: looked at again at the next frame. A second of that: it can't be had)
+                gsFree(); const int64_t t = qpc(); if (!gsBadAt) gsBadAt = t;
+                if (t - gsBadAt < g_freq) return;
+                gsBadAt = 0; fail(L"Clipper couldn't open the game's frames (the game may run on another graphics card)"); return;
+            }
+            gsBadAt = 0;
+        }
+        // finished, for this slot or one before it, and newer than the last one
+        if (!gsFence) { gsGen = -1; return; }
+        const uint64_t done = gsFence->GetCompletedValue(); int best = -1; int64_t bs = gsSlot;
+        {
+            const int64_t t = qpc(), one = g_freq / fps; gsLat -= gsLat >> 7;
+            for (int i = 0; i < (int)std::min<uint32_t>(h->ring, HK_RING); i++) if (h->f[i].slot >= 0 && h->f[i].slot != gsSeen[i] && h->f[i].fence <= done) { gsSeen[i] = h->f[i].slot; gsLat = std::max(gsLat, std::min(t - h->f[i].qpc, g_freq / 10)); }
+            gsLag = std::clamp<int64_t>(gsLat + one / 8, 0, std::min<int64_t>(g_freq / 20, ((int64_t)h->ring - 4) * one));
+        }
+        for (int i = 0; i < (int)std::min<uint32_t>(h->ring, HK_RING); i++) { const Hook48Frame& f = h->f[i]; const int64_t k = f.slot; if (k > bs && k <= n && f.fence <= done && !gsBusy[i] && gsTex[i] && f.qpc > shownT) { bs = k; best = i; } }
+        if (best < 0) return;
+        InterlockedExchange(&h->f[best].busy, 1); if (h->f[best].slot != bs || gsGen != h->gen) { h->f[best].busy = 0; return; }   // (written again in that moment)
+        D3D11_TEXTURE2D_DESC d; gsTex[best]->GetDesc(&d);
+        if (!ensureSrc(d)) { h->f[best].busy = 0; gsSeq = sq; return; }
+        if (h->flip) { if (!gsSrv[best] && FAILED(dev->CreateShaderResourceView(gsTex[best], nullptr, &gsSrv[best]))) gsSrv[best].reset(); if (!gsSrv[best] || !turnOver(gsSrv[best])) { h->f[best].busy = 0; fail(L"Clipper couldn't read the game's frames"); return; } }
+        else ctx->CopyResource(bgra, gsTex[best]);
+        gsBusy[best] = true; if (gsRead[best]) ctx->End(gsRead[best]);
+        shownT = h->f[best].qpc; gsSlot = bs; bool more = false; for (uint32_t i = 0; i < h->ring && i < HK_RING; i++) more |= h->f[i].slot > bs; if (!more) gsSeq = sq;
+        gsHeard = qpc(); pic = have = dirty = gpuWork = true; patchValid = false; frameGen++; fpsCount++; if (swMode) swRequest(n);
     };
     // what's in front decides - each loop (a few microseconds); a change holds 80 ms first (alt-tabbing back and forth
     // doesn't restart capture with every flicker)
@@ -1915,31 +1976,20 @@ void Recorder::videoLoop() {
         if (gm && gp) {
             fw = GetForegroundWindow(); DWORD fp = 0;
             if (fw) GetWindowThreadProcessId(fw, &fp);
-            if (fp == gp && !IsIconic(fw) && fw != gsBadWin) want = gm;
-        }
-        if (want == 1 || gsBadWin) {                            // (looked at 20 times a second)
-            if (fw != gsFullWin || now - gsFullAt > g_freq / 20) {
-                gsFullAt = now; gsFullWin = fw; gsFullVal = gsFull(fw);
-                RECT r{}; if (gsBadWin && (!IsWindow(gsBadWin) || (GetWindowRect(gsBadWin, &r) && memcmp(&r, &gsBadRect, sizeof r)))) gsBadWin = nullptr;   // (it changed: window capture gets another go)
-            }
-            if (want == 1 && gsFullVal) want = 0;               // fullscreen: the screen's capture (same picture, never frozen)
-        }
-        // window capture that stopped getting pictures for 1.5 s while the game is in front: the screen's instead, until the
-        // window changes (a mode switch Windows stops composing - fullscreen on another monitor, independent flip)
-        if (gsCur == 1 && want == 1 && fw == gsWin && now - gsWinFrameAt > g_freq * 3 / 2) {
-            gsBadWin = gsWin; GetWindowRect(gsWin, &gsBadRect); want = 0;
-            postStatus(L"Game Capture (window): the game's window stopped updating - capturing the screen while it's like this.");
+            if (fp == gp && !IsIconic(fw)) want = gm;
         }
         if (want == 2 && gsConn && gsPid == gp && gsConn->state.load() == 3) want = 1;   // (its hook failed: its window)
-        if (want == 1 && gsWinCapped) want = 0;                // (window capture is held to 60 fps on this Windows)
+        if (want == 1 && front.w == fw && front.covers && front.mon == monH) want = 0;   // it fills the recorded screen: that's the same picture
+        if (want == 1 && (gsWinCapped || fw == gsNoWin || (fw == gsFar && front.w == fw && front.owned))) want = 0;
         if (want != gsWant) { gsWant = want; gsWantAt = now; }
+        if (gsConn && gsConn->hdr) gsConn->hdr->wnd = (uint32_t)(uintptr_t)(want == 2 && gsPid == gp ? fw : nullptr);
         if (gsHookWait) {                                      // loading the hook: the screen stays until its first frame
             Hook48Hdr* h = gsConn->hdr;
             if (gsWant != 2) { gsHookOff(); }
             else if (gsConn->state.load() == 2 && h) {
-                if (!h->active) { h->maxFps = (uint32_t)std::max(1, fps); h->active = 1; gsHookT0 = now; gsSeq = h->seq; }
+                if (!h->active) { h->maxFps = (uint32_t)std::max(1, fps); h->t0 = t0 - g_freq / (2 * fps); for (auto& f : h->f) f.busy = 0; h->taken = h->missed = 0; h->spent = 0; h->at = 0; gsHookT0 = now; gsSeq = h->seq; gsBadAt = 0; h->active = 1; }
                 if (h->seq != gsSeq && h->status == HK_OK) {
-                    gsScreenOff(); gsHook = true; gsHookWait = false; gsCur = 2; gsWin = fw; gsSeq = -1; gsOrigin(); g_pvReset = true; newSource();
+                    srcOff(); gsHook = true; gsHookWait = false; gsCur = 2; gsScr = false; dupMon = monH; dupOut = output; gsWin = fw; gsSeq = -1; gsSlot = -1; gsHeard = now; gsOrigin(); g_pvReset = true; newSource(); note(L"the game's own frames");
                     postStatus(fmt(L"Game Capture: %hs", h->msg));
                 } else if (now - gsHookT0 > 4 * g_freq || h->status == HK_UNSUPPORTED || h->status == HK_ERROR) {
                     gsConn->err = h->msg[0] ? utf8to16(h->msg) : L"no frame came from the game";
@@ -1950,27 +2000,88 @@ void Recorder::videoLoop() {
             else if (now - gsWantAt > 8 * g_freq) { gsConn->state = 3; gsConn->err = L"loading took too long"; gsHookOff(); }
             return;
         }
-        if (gsCur == 2 && gsConn && gsConn->hdr && !gsConn->hdr->dllAlive) { gsConn->state = 0; gsToScreen(); return; }   // (unloaded: loaded again next time)
+        if (gsCur == 2 && gsConn && gsConn->hdr && !gsConn->hdr->dllAlive) { gsConn->state = 0; toScreen(); return; }   // (unloaded: loaded again next time)
+        // its own frames have stopped coming while it's in front (its graphics start afresh, it loads, it shows them another way): what can be
+        // seen of it otherwise meanwhile - the hook stays, and takes over again once frames come
+        if (gsCur == 2 && gsWant == 2 && gsConn && gsConn->hdr) {
+            const Hook48Hdr* h = gsConn->hdr;
+            if (h->seq != gsSeq && !gsRest) gsHeard = std::max(gsHeard, h->qpc);
+            if (!gsRest && now - gsHeard > g_freq * 7 / 10) { gsRestSeq = h->seq; gsRest = true; gsHook = false; if (!readGame(fw)) { gsHook = true; gsHeard = now; gsRest = false; } }
+            else if (gsRest && h->seq - gsRestSeq > 3 && now - h->qpc < g_freq / 4) { srcOff(); dupMon = monH; dupOut = output; gsRest = false; gsHook = true; gsScr = false; gsSeq = -1; gsHeard = now; gsWin = fw; gsOrigin(); newSource(); note(L"the game's own frames"); }
+        }
         const bool winChanged = gsCur != 0 && gsWant == gsCur && fw && fw != gsWin;
-        if ((gsWant != gsCur || winChanged) && now - gsWantAt >= g_freq * 8 / 100) {
-            if (gsWant == 0) gsToScreen();
-            else if (gsWant == 1) gsToWindow(fw);
+        const bool fillsNow = front.covers && front.w == fw && front.mon != monH, byScr = (gsCur == 1 || gsRest) && gsWant == gsCur && fw == gsWin && front.w == fw && gsScr != (gsRest ? front.covers : fillsNow);   // (it went fullscreen, or came out of it)
+        if ((gsWant != gsCur || winChanged || byScr) && (now - gsWantAt >= g_freq * 8 / 100 || (useWgc && front.owned))) {   // (at once where a Graphics Capture session would take the pointer)
+            if (gsWant == 0 || (gsCur == 2 && gsPid != gp)) toScreen();   // (straight from one hooked game to another: its own hook, at the next look)
+            else if (gsWant == 1) toWindow(fw);
+            else if (gsRest) { if (!readGame(fw)) { gsRest = false; gsHook = true; gsHeard = now; } }
+            else if (gsCur == 2) { gsWin = fw; gsOrigin(); }   // (another window of the same game: the hook stays in)
             else { gsPid = gp; gsConn = hookConn48(gp, fps); gsHookWait = true; gsHookT0 = now; }
         }
-        if (gsCur != 0 && now - gsOrgAt > g_freq / 4) { gsOrgAt = now; gsOrigin(); }   // (the window moved)
+        if (gsCur != 0 && !gsScr && now - gsOrgAt > g_freq / 4) { gsOrgAt = now; gsOrigin(); }   // (the window moved)
     };
-    // Gone quiet: a still screen - or capture that stopped without a word (a monitor taken away, a driver's hiccup), recording one frozen
-    // picture from then on. Somebody using the PC while nothing changes for 4 s: it's opened again, and starts with the whole picture
-    // whatever that is. (A screen that really is still: less and less often, up to once a minute.)
-    int64_t heardAt = qpc(), probeEvery = 4 * g_freq; int probeN = 0;
-    auto heard = [&] { heardAt = qpc(); if (++probeN > 2) probeEvery = 4 * g_freq; };
-    auto probe = [&](int64_t now) {
-        LASTINPUTINFO li{sizeof li}; if (!GetLastInputInfo(&li) || GetTickCount() - li.dwTime > 1500) return;
-        heardAt = now; probeN = 0; probeEvery = std::min(probeEvery * 2, 60 * g_freq);
-        if (!useWgc) { dup.reset(); lastRetry = 0; return; }
-        wPend.reset(); wPendK = -1; wg.stop();
-        if (gsCur == 1) { if (!wg.startWindow(dev, gsWin, wgBuf)) gsToScreen(); }
-        else if (!monH || !wg.start(dev, monH, wgBuf)) { useWgc = false; lastRetry = 0; askRestart(L"Display changed - restarting capture."); }
+    // the program in front (60 times a second, a few microseconds)
+    auto look = [&](int64_t now) {
+        if (now - lookAt < g_freq / 60) return; lookAt = now;
+        FrontSee f; f.w = GetForegroundWindow(); f.mon = f.w ? MonitorFromWindow(f.w, MONITOR_DEFAULTTONULL) : nullptr; MONITORINFO mi{}; mi.cbSize = sizeof mi; RECT r{};
+        if (f.mon && GetWindowRect(f.w, &r) && GetMonitorInfoW(f.mon, &mi)) { f.box = capBox(r); f.screen = capBox(mi.rcMonitor); f.covers = r.left <= mi.rcMonitor.left && r.top <= mi.rcMonitor.top && r.right >= mi.rcMonitor.right && r.bottom >= mi.rcMonitor.bottom; }
+        if (f.covers && f.w != likelyFor) { likelyFor = f.w; likely = likelyGame(f.w); }
+        f.fills = f.covers && likely;
+        f.owned = own[0].owned(f.mon, now, g_freq) || (monH != f.mon && own[1].owned(monH, now, g_freq));   // (whichever screen: an open Graphics Capture session takes the pointer from both)
+        if (f.fills != front.fills || f.w != front.w) { g_fullFront = f.fills; setGpuPriority(!g_blendRunning); }
+        if (f.owned != front.owned) note(f.owned ? L"a game owns the screen (exclusive fullscreen)" : L"no game owns the screen any more");
+        front = f; pol.see(now, f.fills || g_gameFront.load(std::memory_order_relaxed), f.owned);
+        LASTINPUTINFO li{sizeof li}; const int64_t idle = GetLastInputInfo(&li) ? (int64_t)(GetTickCount() - li.dwTime) * g_freq / 1000 : INT64_MAX;
+        // an owned screen that can't be read, although it's asked for afresh each time: the game's window a pixel taller (FullFix)
+        if (!gsHook && !useWgc && (f.fills || fix.fx.on)) {
+            const bool blind = f.owned && (pol.stuck(now) || (now - picAt > g_freq * 3 / 2 && idle < g_freq * 3 / 2)), can = winBuild() >= 26100 && GetSystemMetrics(SM_CMONITORS) > 1 && !(blind && d3dExclusive());
+            if (blind || fix.fx.on) {
+                const int d = can || fix.fx.on ? fix.step(now, f, blind && can, pic) : 0; pic = false;
+                if (d == FullFix::Grow) { pol.lost = pol.tries = 0; pol.next = now; picAt = now; note(L"this Windows can't read the game's exclusive fullscreen: its window is one pixel taller while Clipper records"); }
+                else if (blind && !fix.fx.on && !toldStuck) { toldStuck = true; note(L"this screen can't be read: no picture from it");
+                    postStatus(L"This game's exclusive fullscreen can't be recorded on this Windows. Set it to borderless (or use Hook) - the recording has a still picture meanwhile."); }
+            }
+        }
+        if (pic && !f.owned) { pic = false; toldStuck = false; }
+        // gone quiet: a still screen - or capture that stopped without a word (a monitor taken away, a driver's hiccup), one frozen picture from
+        // then on. It's read the other way, or opened again, and starts with the picture as it is
+        if (have && !gsHook && !gsHookWait && (useWgc || dup) && quiet.ask(now, idle, f.covers)) {
+            if (!useWgc) { dup.reset(); pol.next = now; }
+            else if (gsCur == 0) pol.dupUntil = now + 20 * g_freq;
+            else if (gsWin) { wPend.reset(); wPendK = -1; wg.stop(); if (!wg.startWindow(dev, gsWin, wgBuf)) { useWgc = false; toScreen(); } }
+        }
+    };
+    // while a screen is read (the recorded one, or the one a game fills): read the right way, and running
+    auto keepScreen = [&](int64_t now) {
+        if (gsHook || (gsCur != 0 && !gsScr)) return;
+        if (pol.dup(now) || dupMon != monH) {
+            if (dup || !pol.may(now)) { if (useWgc && pol.owned) wgOff(); return; }
+            const HRESULT hr = openDup();
+            if (SUCCEEDED(hr)) {
+                pol.opened(); dupFailSince = 0; quiet.sound(now); const bool over = useWgc; wgOff(); if (over) { newSource(); note(L"read with Desktop Duplication"); }
+                POINT cp; if (curOn && liveOk && GetCursorPos(&cp)) { ptrPos = dxPos = {cp.x - outOrg.x - curHot.x, cp.y - outOrg.y - curHot.y}; liveCal = dxSeen = false; curDirty = true; }   // (the pointer: where it is now, until it's reported)
+                return;
+            }
+            pol.failed(now); if (useWgc && pol.owned) wgOff();
+            if (dev->GetDeviceRemovedReason() != S_OK) { askRestart(L"GPU driver was reset - restarting capture."); return; }
+            if (useWgc) { pol.dupNotUntil = now + 5 * g_freq; return; }   // (another program has it: Graphics Capture carries on while Windows draws the screen)
+            if (hr == E_ACCESSDENIED || hr == DXGI_ERROR_SESSION_DISCONNECTED) { dupFailSince = 0; return; }   // the lock screen, a UAC prompt: until it's gone
+            if (!dupFailSince) dupFailSince = now;
+            if (pol.tries % 8 == 4 && dupMon == monH) {        // the screens were changed: this one as Windows has it now
+                CP<IDXGIOutput1> o; if (findOutput(monName, nullptr, o)) { DXGI_OUTPUT_DESC od{}; o->GetDesc(&od); output = o; dupOut = o; monH = dupMon = od.Monitor; }
+            }
+            if (now - dupFailSince > 5 * g_freq) {
+                if (dupMon != monH) { gsNoWin = nullptr; toScreen(); return; }
+                if (pol.wgc && !pol.owned) { pol.dupNotUntil = now + 10 * g_freq; return; }
+                if (!pol.owned) askRestart(L"Display changed - restarting capture.");
+            }
+        } else if (!useWgc) {
+            if (monH && wg.start(dev, monH, wgBuf)) { dup.reset(); nextTex.reset(); nextK = -1; useWgc = true; quiet.start(g_freq, now); newSource(); note(L"read with Graphics Capture"); }
+            else {
+                CP<IDXGIOutput1> o; if (findOutput(monName, nullptr, o)) { DXGI_OUTPUT_DESC od{}; o->GetDesc(&od); output = o; dupOut = o; monH = dupMon = od.Monitor; }
+                pol.dupUntil = now + 5 * g_freq;
+            }
+        }
     };
     // the slot (frame index) of an update made at QPC time pt
     auto slotOf = [&](int64_t pt) {
@@ -1984,10 +2095,10 @@ void Recorder::videoLoop() {
     };
     // a Windows Graphics Capture update into bgra (as the image of slot n)
     auto takeWgc = [&](wgc::Frame* f, bool& gpuWork) {
-        CP<ID3D11Texture2D> t; heard();
+        CP<ID3D11Texture2D> t; quiet.sound(qpc());
         if (wgc::MonitorCapture::texture(f, t)) {
             D3D11_TEXTURE2D_DESC d; t->GetDesc(&d);
-            if (gsCur == 1) gsWinFrameAt = qpc();
+            picAt = qpc(); pic = true; shownT = wgc::MonitorCapture::qpcOf(f, g_freq);
             if (ensureSrc(d)) { ctx->CopyResource(bgra, t); have = dirty = gpuWork = true; patchValid = false; frameGen++; fpsCount++; if (swMode) swRequest(n); }
             else if (!srcErr) { srcErr = true; std::wstring e = fmt(L"GPU video processor can't scale %dx%d -> %dx%d.", (int)d.Width, (int)d.Height, encW, encH); { std::lock_guard<std::mutex> l(dgM); dgErr = e; } postStatus(L"ERROR: " + e); }
         }
@@ -2005,11 +2116,11 @@ void Recorder::videoLoop() {
         HRESULT hr = dup->AcquireNextFrame(ms, &fi, &res);
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) return 0;
         if (hr != S_OK) {
-            dup.reset(); lastRetry = 0;                        // access lost (mode change, UAC, fullscreen switch): reopen
+            dup.reset(); pol.loss(qpc());                      // access lost (mode change, UAC, fullscreen switch): opened again at once
             if (dev->GetDeviceRemovedReason() != S_OK) askRestart(L"GPU driver was reset - restarting capture.");
             return -1;
         }
-        int r = 0; heard();
+        int r = 0;
         if (curOn) {
             if (fi.LastMouseUpdateTime.QuadPart != 0) {
                 if (ptr.say(fi.PointerPosition.Visible != FALSE)) curDirty = true; dxPos = fi.PointerPosition.Position; dxSeen = true;
@@ -2022,6 +2133,7 @@ void Recorder::videoLoop() {
             }
         }
         if (fi.LastPresentTime.QuadPart != 0) {                // image changed (not just the cursor)
+            quiet.sound(qpc()); pol.picture(); picAt = qpc(); pic = true; shownT = fi.LastPresentTime.QuadPart;
             if (fi.AccumulatedFrames > 1) dgMerged += fi.AccumulatedFrames - 1;
             CP<ID3D11Texture2D> tex;
             if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&tex))) {
@@ -2048,29 +2160,18 @@ void Recorder::videoLoop() {
         int64_t now = qpc();
         // Running late: with Graphics Capture nothing is lost yet - Windows keeps the last updates (wgBuf) with their times - so the
         // frames are caught up on. With Desktop Duplication they're gone: those slots are skipped, every other keeps its true time.
-        { int64_t slot = (now - t0) * fps / g_freq; const int64_t wait = useWgc ? wgLate : 0; if (slot - n > wait) { lt.skipped(slot - n); n = slot; } }
+        { int64_t slot = (now - t0) * fps / g_freq; const int64_t wait = useWgc ? wgLate : gsHook ? gsLag * fps / g_freq + 3 : 0; if (slot - n > wait) { lt.skipped(slot - n); n = slot; } }
         lt.begin(now, g_capView.load(std::memory_order_relaxed));
         bool gpuWork = false;
-        gsTick(now);
+        look(now); gsTick(now);
         { const int ga = gsHookWait ? 3 : gsCur; if (g_gsActive.load(std::memory_order_relaxed) != ga) g_gsActive.store(ga); }
         if (nextK >= 0 && nextK <= n) {                         // the image that came in early for this slot
             ctx->CopyResource(bgra, nextTex); nextK = -1; have = dirty = gpuWork = true; patchValid = false; frameGen++; if (swMode) swRequest(n);
         }
-        // (re)open duplication if needed
-        if (!useWgc && !dup && !gsHook && now - lastRetry > g_freq / 4) {
-            lastRetry = now;
-            HRESULT hr = openDup();
-            if (SUCCEEDED(hr)) { dupFailSince = 0; POINT cp; if (curOn && liveOk && GetCursorPos(&cp)) { ptrPos = dxPos = {cp.x - outOrg.x - curHot.x, cp.y - outOrg.y - curHot.y}; liveCal = dxSeen = false; curDirty = true; } }   // (the pointer: where it is now, until it's reported)
-            else if (dev->GetDeviceRemovedReason() != S_OK) askRestart(L"GPU driver was reset - restarting capture.");
-            else if (hr != E_ACCESSDENIED && hr != DXGI_ERROR_SESSION_DISCONNECTED) {   // not just UAC / lock screen
-                if (!dupFailSince) dupFailSince = now;
-                else if (now - dupFailSince > 5 * g_freq) askRestart(L"Display changed - restarting capture.");
-            }
-        }
-        if (have && !gsHook && !gsHookWait && (useWgc || dup) && now - heardAt > probeEvery) probe(now);
+        keepScreen(now);
         // Windows Graphics Capture that never delivered a first image (2 s): Desktop Duplication instead, or the buffer stays empty
         if (useWgc && !have && now - t0 > 2 * g_freq) {
-            wPend.reset(); wg.stop(); useWgc = false; lastRetry = 0; newSource();
+            wgOff(); pol.wgc = false; pol.next = 0; newSource();
             postStatus(L"Windows Graphics Capture delivered no image - using Desktop Duplication for this session.");
             fprintf(stderr, "capture: no image from Graphics Capture in 2 s, Desktop Duplication for now\n"); fflush(stderr);
         }
@@ -2094,15 +2195,11 @@ void Recorder::videoLoop() {
             if (r == 2 || r < 0) break;
             if (ms == 0 && r == 0) { sleepUntil(dl); if (dup && acquire(0, gpuWork) < 0) {} break; }
         }
-        if (!useWgc && !dup) sleepUntil(dl);
+        if (!useWgc && !dup) sleepUntil(dl + (gsHook ? gsLag : 0));
         if (gsHook) takeHook(gpuWork);
         now = qpc();
         lt.waited(now);
         loopCount++;
-        if (now - fullAt > g_freq / 4) {                         // a program that covers its monitor: a game, known by name or not
-            fullAt = now; const HWND fw = GetForegroundWindow();
-            if (fw != fullWin || coversMonitor(fw) != fullCov) { fullWin = fw; fullCov = coversMonitor(fw); g_fullFront = fullCov && likelyGame(fw); setGpuPriority(!g_blendRunning); }
-        }
         // ahead of everything on the GPU only while a game is in front; on the desktop as any app: ahead of Windows' own drawing
         // of the screen, a pointer that Windows draws itself (big or custom pointers, HDR) waited for Clipper and lagged
         if (const int gp = gameFront() ? 7 : 0; gp != gpuPrio) {
@@ -2122,7 +2219,7 @@ void Recorder::videoLoop() {
                 //  read isn't drawn - unless it's the one that was read before)
                 if (shown && (ci.hCursor == wpBad ? now - wpAt > g_freq / 10 : ci.hCursor != wpCur || now - wpAt > g_freq / 4)) { wpAt = now; if (wpShape(ci.hCursor)) { wpCur = ci.hCursor; wpBad = nullptr; } else if (ci.hCursor != wpCur || !curSRV) { wpCur = nullptr; wpBad = ci.hCursor; } }
                 const bool vis = shown && wpCur == ci.hCursor && curSRV;
-                if (vis) { const POINT np = inPic(ci.ptScreenPos); if (np.x != ptrPos.x || np.y != ptrPos.y) { ptrPos = np; curDirty = true; } }
+                if (vis) { POINT at = ci.ptScreenPos; if (gsHook && gsLag > g_freq / 250) ptrThen(t0 + n * g_freq / fps, at); const POINT np = inPic(at); if (np.x != ptrPos.x || np.y != ptrPos.y) { ptrPos = np; curDirty = true; } }
                 if (ptr.say(vis)) curDirty = true;
             } else {
                 // software pointer (see swMode): its image can change every frame (WacOS grows it when shaken)
@@ -2170,7 +2267,7 @@ void Recorder::videoLoop() {
                 // when it has asked for one. Both can take a moment (its signals come through callbacks): wait for them, but only as
                 // long as there's time before the next frame is due - that time is slept through anyway, so the game never waits
                 // (Graphics Capture: Windows keeps what comes meanwhile, so nearly as long as that lasts)
-                const int64_t nextDue = t0 + (n + (useWgc ? std::max<int64_t>(1, wgLate - 1) : 1)) * g_freq / fps, asked = qpc();
+                const int64_t nextDue = t0 + (n + (useWgc ? std::max<int64_t>(1, wgLate - 1) : 1) + (gsHook ? gsLag * fps / g_freq : 0)) * g_freq / fps, asked = qpc();
                 auto msLeft = [&] { const int64_t left = nextDue - qpc(); return left > 0 ? (int)(left * 1000 / g_freq) : 0; };
                 const bool slotFree = (nSent < npool || mfe->nOut >= nSent - npool + 1 || mfe->waitOut(nSent - npool + 1, msLeft()))
                                       && (mfe->wantsInput() || mfe->waitInput(msLeft()));
@@ -2873,6 +2970,18 @@ static std::wstring g_bufferDir,g_bufferGame,g_pendingDir,g_pendingGame;
 static bool g_engine=false;
 static int g_profileFps, g_profileMbps, g_profileCQ, g_profileLength, g_extension;
 static std::wstring g_profileDir,g_profileGame;
+// whose clip a file is, kept inside it: the app's stable number for the game with the name it had (the number is what counts: a game
+// renamed later is still the same one). The app says so for the game in front ("profile") and for each clip opened ("gameof").
+static std::mutex g_gameM; static std::map<std::wstring,std::wstring> g_gameIds;            // name -> number
+static std::map<std::wstring,std::pair<std::wstring,std::wstring>> g_gameOf;                 // clip (lower case) -> number, name
+static std::wstring lowerPath(std::wstring p) { for (auto& c : p) c = (wchar_t)towlower(c); return p; }
+static std::wstring gameLine(const std::wstring& id, std::wstring name) {
+    if (id.empty()) return L""; for (auto& c : name) if (c < 32 || c == L'[' || c == L']') c = L' ';
+    return L"Game: " + name + L" [clipper-game:" + id + L"]";
+}
+static std::wstring gameLineOf(const std::wstring& name) { std::lock_guard<std::mutex> l(g_gameM); auto i = g_gameIds.find(name); return i == g_gameIds.end() || name.empty() ? L"" : gameLine(i->second, name); }
+static std::pair<std::wstring,std::wstring> gameOfClip(const std::wstring& path) { std::lock_guard<std::mutex> l(g_gameM); auto i = g_gameOf.find(lowerPath(path)); return i == g_gameOf.end() ? std::pair<std::wstring,std::wstring>() : i->second; }
+static void setGameOf(const std::wstring& path, const std::pair<std::wstring,std::wstring>& g) { std::lock_guard<std::mutex> l(g_gameM); if (g.first.empty()) g_gameOf.erase(lowerPath(path)); else g_gameOf[lowerPath(path)] = g; }
 // 1.48: the buffer is sized for the longest clip any profile asks for (switching games never restarts it for a length),
 // an encoder change waits for the game to stay in front 2 s, and FFmpeg (from the app) stitches a restart's two parts
 static int g_profileMaxLen = 0; static std::wstring g_ffmpeg48;
@@ -2982,9 +3091,10 @@ static void toggleClipping() {
 // ---- this PC's parts, checked once when Clipper opens (in the background): which GPU / CPU does what
 #define WM_HWINFO (WM_APP + 41)
 static gmf::Hardware g_hw; static std::atomic<bool> g_hwReady{false};
-// Blurring is made for NVIDIA GPUs: with only an AMD or Intel one it runs on the CPU, and the app warns that it isn't supported yet
+// An AMD or Intel graphics card blurs through its driver's OpenCL (clrt.h). Without that the blur runs on the processor, and the app says so first
+static bool clThere() { static const bool on = [] { wchar_t d[MAX_PATH]{}; const UINT n = GetSystemDirectoryW(d, MAX_PATH); return n && n < MAX_PATH && GetFileAttributesW((std::wstring(d) + L"\\OpenCL.dll").c_str()) != INVALID_FILE_ATTRIBUTES; }(); return on; }
 static bool noBlurGpu() {
-    if (!g_hwReady || g_hw.cudaUsable) return false;
+    if (!g_hwReady || g_hw.cudaUsable || clThere()) return false;
     for (auto& g : g_hw.gpus) if (g.vendor == gmf::V_AMD || g.vendor == gmf::V_INTEL) return true;
     return false;
 }
@@ -2994,7 +3104,7 @@ static void updateHwInfo() {
     if (gp.empty()) gp = L"no GPU found";
     std::wstring rec = !g_rec.encName.empty() ? g_rec.encName : g_set.clipping ? L"starting..." : L"off";
     std::wstring t = L"This PC: " + gp + L"; " + (g_hw.cpu.empty() ? std::wstring(L"CPU") : g_hw.cpu) + fmt(L" (%d threads).\n", g_hw.threads)
-                   + L"Recording on: " + rec + L".  Blur: " + (g_hw.cudaUsable ? std::wstring(L"NVIDIA GPU (CUDA)") : noBlurGpu() ? fmt(L"CPU engine on %d threads (this GPU isn't supported yet)", g_hw.threads)
+                   + L"Recording on: " + rec + L".  Blur: " + (g_hw.cudaUsable ? std::wstring(L"NVIDIA GPU (CUDA)") : noBlurGpu() ? fmt(L"CPU engine on %d threads (this GPU's driver has no OpenCL)", g_hw.threads) : !g_hw.gpus.empty() && clThere() ? std::wstring(L"your GPU (OpenCL)")
                                                                      : fmt(L"CPU engine on %d threads, encoded on the GPU", g_hw.threads)) + L".";
     if (g_clipOnly) t = L"Capture engine: " + rec;
     SetWindowTextW(H(IDC_HWINFO), t.c_str());
@@ -3013,6 +3123,12 @@ static void hwCheckAsync() {
             // screen view started meanwhile waited for it)
             for (int i = 0; i < 30 || ((g_rec.run.load() || g_capView.load()) && i < 600); i++) Sleep(1000);
             gpuPrewarm();
+        } else if (clThere() && !h.gpus.empty()) {        // AMD / Intel: the same, in a process of its own (the driver's compiler leaves with it)
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+            for (int i = 0; i < 30 || ((g_rec.run.load() || g_capView.load()) && i < 600); i++) Sleep(1000);
+            wchar_t me[MAX_PATH]{}; GetModuleFileNameW(nullptr, me, MAX_PATH); std::wstring cmd = L"\"" + std::wstring(me) + L"\" --gpu-prepare";
+            STARTUPINFOW si{}; si.cb = sizeof si; PROCESS_INFORMATION pi{};
+            if (CreateProcessW(me, &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | IDLE_PRIORITY_CLASS, nullptr, nullptr, &si, &pi)) { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
         }
     }).detach();
 }
@@ -3475,10 +3591,18 @@ static std::wstring captureInfo() {
                s.capMethod == 1 ? L"Windows Graphics Capture" : L"Desktop Duplication", s.clipSec);
 }
 // a recorded file's comment: what matters first, then the details
-static std::string clipComment(const MkvJob& j, std::wstring note, const std::wstring& how) {
+// how a clip's frames a..b were captured, where that changed on the way (fullscreen on or off, a hook that fell silent, a screen that couldn't be read)
+static std::wstring captureChanges(int64_t a, int64_t b, int fps) {
+    if (b < a || !g_rec.run || g_rec.s.fps != fps) return L"";
+    std::wstring r, first; std::lock_guard<std::mutex> l(g_rec.dgM); int k = 0;
+    for (auto& e : g_rec.srcNotes) { if (e.first <= a) first = e.second; else if (e.first <= b && k++ < 24) r += fmt(L"\r\n  %.1f s: ", (double)(e.first - a) / fps) + e.second; }
+    if (first.empty() && r.empty()) return L"";
+    return L"\r\nCaptured from: " + (first.empty() ? std::wstring(L"the screen") : first) + r;
+}
+static std::string clipComment(const MkvJob& j, std::wstring note, const std::wstring& how, const std::wstring& game) {
     int64_t a = INT64_MAX, b = INT64_MIN; for (auto& v : j.video) { a = std::min(a, v->idx); b = std::max(b, v->idx); }
     while (!note.empty() && note[0] == L' ') note.erase(0, 1);
-    return utf8(fmt(L"Recorded with Clipper " CLIPPER_VERSION "\r\n%dx%d, %d fps, %.1f s\r\n", j.w, j.h, j.fps, b >= a ? (double)(b - a + 1) / std::max(1, j.fps) : 0.0) + (note.empty() ? L"" : note + L"\r\n") + L"" REPORT_CUT "\r\n" + how);
+    return utf8(L"Recorded with Clipper " CLIPPER_VERSION "\r\n" + (game.empty() ? L"" : game + L"\r\n") + fmt(L"%dx%d, %d fps, %.1f s\r\n", j.w, j.h, j.fps, b >= a ? (double)(b - a + 1) / std::max(1, j.fps) : 0.0) + (note.empty() ? L"" : note + L"\r\n") + L"" REPORT_CUT "\r\n" + how + captureChanges(a, b, j.fps));
 }
 // the rescued buffer (see RescueBuf), written as its own clip next to the new one
 // 1.48: one clip across a capture restart. The part before it (trimmed from a keyframe so the whole is about the clip length)
@@ -3713,7 +3837,7 @@ static void saveClip(int seconds) {
     for (auto& p : parts) p.job->mixAudio = g_mixClips;
     g_saving++;
     const int clipFps = job->fps;
-    const std::wstring capInfo = captureInfo();
+    const std::wstring capInfo = captureInfo(), gameTag = gameLineOf(game);
     const Target48 target = clipTarget48(); const int capMbps = partMbps >= 0 ? partMbps : g_rec.s.mbps, capCq = partCq >= 0 ? partCq : g_rec.s.cq;   // (what it was captured at)
     // 1.48: the "Clip saved" popup shows the moment the clip is asked for - making it can take a few seconds (joining the
     // parts from before a game switch, encoding to the game's settings, drawing the overlays in); a failure still says so
@@ -3721,10 +3845,10 @@ static void saveClip(int seconds) {
     if (!redo) captureSignal(extending && parts.empty() && !needsEncode48(target, clipFps, capMbps, capCq) && !layers ? 4 : 1);
     g_redo = false;
     auto mark = std::make_shared<SaveMark>(rg, seconds, dir, game, base);
-    std::thread([job, rg, dir, base, clipFps, pin, dropNote, capInfo,chain,ticket, first48, last48, parts, seconds, target, capMbps, capCq, layers, mark, redo]() mutable {
+    std::thread([job, rg, dir, base, clipFps, pin, dropNote, capInfo, gameTag, chain,ticket, first48, last48, parts, seconds, target, capMbps, capCq, layers, mark, redo]() mutable {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); if (redo) dropHalves(dir, base);
         if (rg) job->load = [rg](uint64_t off, uint32_t n, void* dst) { return rg->read(off, n, dst); };
-        job->comment = clipComment(*job, dropNote, capInfo);
+        job->comment = clipComment(*job, dropNote, capInfo, gameTag);
         std::wstring msg;
         while(chain->turn.load()!=ticket) Sleep(5); // workers only, never capture
         size_t frames=job->video.size();
@@ -4035,10 +4159,10 @@ static void recStop(const wchar_t* why, bool endingCapture) {
         for (auto& q : g_rs.video) { VPkt& v = (*all)[i++]; v.idx = idx += q.step; v.key = q.size >> 31; v.size = q.size & 0x7FFFFFFF; v.off = q.off; job->video.emplace_back(all, &v); }
         std::deque<RecSession::Pk>().swap(g_rs.video); }
     std::vector<std::pair<uint64_t, uint32_t>> ptrAt; ptrAt.swap(g_rs.ptrAt); g_rs.ptr = {};
-    std::wstring dir = g_rs.dir, base = g_rs.base; const std::wstring home = g_rs.dir, spill = g_rs.spill;
+    std::wstring dir = g_rs.dir, base = g_rs.base, gameTag; const std::wstring home = g_rs.dir, spill = g_rs.spill;
     ULONGLONG most = 0;
     for (auto& s : g_rs.seen) if (s.second.first > most) {           // saved with that game's clips, under its name
-        most = s.second.first; base = clipBase(s.first, g_rs.began, true);
+        most = s.second.first; base = clipBase(s.first, g_rs.began, true); gameTag = gameLineOf(s.first);
         dir = s.second.second.empty() ? g_rs.dir : s.second.second;
     }
     g_rs.seen.clear();
@@ -4053,7 +4177,7 @@ static void recStop(const wchar_t* why, bool endingCapture) {
     const bool segment=g_resuming && !ioErr && !g_lowSpace;
     const Target48 tgt = g_rs.tgt; const int capFps = g_rec.s.fps, capMbps = g_rs.capMbps, capCq = g_rs.capCq;
     const bool sceneToo = g_layersOn.load() && !g_ovOk.load();       // (the overlays aren't in the frames: kept beside it)
-    std::thread([job, ptrAt, dir, base, home, spill, gap, ioErr, capInfo,segment, first48=frameTime48(*job,false), last48=frameTime48(*job,true), tgt, capFps, capMbps, capCq, sceneToo]() mutable {
+    std::thread([job, ptrAt, dir, base, home, spill, gap, ioErr, capInfo, gameTag, segment, first48=frameTime48(*job,false), last48=frameTime48(*job,true), tgt, capFps, capMbps, capCq, sceneToo]() mutable {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         const std::wstring dropNote = missingFramesNote(*job);
         HANDLE rf = CreateFileW(spill.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
@@ -4063,7 +4187,7 @@ static void recStop(const wchar_t* why, bool endingCapture) {
             job->load = [rf](uint64_t off, uint32_t n, void* d) { OVERLAPPED o{}; o.Offset = (DWORD)off; o.OffsetHigh = (DWORD)(off >> 32); DWORD got = 0; return ReadFile(rf, d, n, &got, &o) && got == n; };
             { std::vector<CursorData> ps; for (auto& q : ptrAt) { std::vector<uint8_t> b(q.second); CursorData c; if (job->load(q.first, q.second, b.data()) && c.parse(b)) ps.push_back(std::move(c)); } job->cursorBlob = ptrOf(*job, std::move(ps)); }
             std::wstring part = spill + L".part";
-            job->comment=clipComment(*job, dropNote, capInfo);
+            job->comment=clipComment(*job, dropNote, capInfo, gameTag);
             bool ok = writeClip(*job, part);
             for (int k = 0; k < 3 && !ok; k++) {                       // no room beside it: on another drive
                 LARGE_INTEGER sz{}; GetFileSizeEx(rf, &sz);
@@ -4407,6 +4531,7 @@ static std::wstring trimText(double a, double b) {
     return L"  [trim " + fmt(L"%.2f", a < 0 ? 0.0 : a) + L" - " + (b < 0 ? std::wstring(L"end") : fmt(L"%.2f", b)) + L" s]";
 }
 static void updateOpenButton();
+static void edLabels(); static bool edBusyChanged();
 static void refreshQueue() {
     HWND lb = H(IDC_QUEUE); if (!lb) return;
     std::vector<std::wstring> lines;
@@ -4443,6 +4568,7 @@ static void refreshQueue() {
     updateBlendButton();
     EnableWindow(H(IDC_QCLEAR), queueCount(Q_DONE) + queueCount(Q_FAIL) + queueCount(Q_CANCEL) > 0);
     updateOpenButton();
+    if (edBusyChanged()) edLabels();                                 // (its job began or is over, all of it: what can be done with the open clip now)
 }
 // ---- the clip list's file actions: Copy, Show in folder, Open (right-click)
 // the files behind the highlighted clips: a done clip's export (while it's there), else the clip itself; both: the clip too
@@ -4987,7 +5113,31 @@ static void blendWorker() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORIT
         std::wstring custom;
         std::wstring blurDir;
         if(it.blur) {std::lock_guard<std::mutex> l(g_qMtx);blurDir=g_blurDir;}
-        if (layered || !it.customName.empty() || !blurDir.empty()) {
+        // an earlier render is never written over: "name (blur).mkv", "name (blur) (2).mkv" ... - free with everything that's made on the way to it
+        auto claim = [&](const std::wstring& root, const std::wstring& ext) -> std::wstring {
+            for (int n=1;n<=9999;n++) {
+                auto candidate = root + (n==1 ? L"" : fmt(L" (%d)",n));
+                auto available = [&](const std::wstring& suffix) {
+                    const auto p=candidate+suffix;
+                    return GetFileAttributesW(p.c_str())==INVALID_FILE_ATTRIBUTES && GetLastError()==ERROR_FILE_NOT_FOUND;
+                };
+                if (available(ext) && available(ext+L".part") && available(ext+L".trim.part") &&
+                    (!it.blur || (available(L".mkv") && available(L".mkv.part") && available(L".blend.mkv") && available(L".blend.mkv.part") && available(L" (partial)"+ext)))) {
+                    std::lock_guard<std::mutex> guard(g_qMtx);
+                    g_rendered.push_back(candidate+ext);
+                    if(it.blur) {
+                        g_rendered.push_back(candidate+L".blend.mkv");
+                        g_rendered.push_back(candidate+L" (partial)"+ext);
+                    }
+                    while(g_rendered.size()>512) g_rendered.pop_front();
+                    return candidate;
+                }
+                if (candidate.size()>=MAX_PATH-16) break;
+            }
+            return L"";
+        };
+        const wchar_t* const kNoName = L"Choose a shorter or different output filename";
+        if (layered || it.blur || !it.customName.empty()) {
             if(!blurDir.empty() && !ensureDir(blurDir)){
                 setItem(it.id,Q_FAIL,L"Cannot access blur folder: "+blurDir);
                 failed++;postQueueRefresh(true);continue;
@@ -5004,31 +5154,12 @@ static void blendWorker() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORIT
             const std::wstring ext = fmtExt(outputFmt);
             if (leaf.size()>ext.size() && !_wcsicmp(leaf.c_str()+leaf.size()-ext.size(),ext.c_str())) leaf.resize(leaf.size()-ext.size());
             const auto root = blurDir.empty()?it.path.substr(0,it.path.find_last_of(L"\\/")+1)+leaf:joinPath(blurDir,leaf);
-            for (int n=1;n<=9999;n++) {
-                auto candidate = root + (n==1 ? L"" : fmt(L" (%d)",n));
-                auto available = [&](const std::wstring& suffix) {
-                    const auto p=candidate+suffix;
-                    return GetFileAttributesW(p.c_str())==INVALID_FILE_ATTRIBUTES && GetLastError()==ERROR_FILE_NOT_FOUND;
-                };
-                if (available(ext) && available(ext+L".part") && available(ext+L".trim.part") &&
-                    (!it.blur || (available(L".mkv") && available(L".mkv.part") && available(L".blend.mkv") && available(L".blend.mkv.part") && available(L" (partial)"+ext)))) {
-                    custom=candidate;
-                    std::lock_guard<std::mutex> guard(g_qMtx);
-                    g_rendered.push_back(custom+ext);
-                    if(it.blur) {
-                        g_rendered.push_back(custom+L".blend.mkv");
-                        g_rendered.push_back(custom+L" (partial)"+ext);
-                    }
-                    while(g_rendered.size()>512) g_rendered.pop_front();
-                    break;
-                }
-                if (candidate.size()>=MAX_PATH-16) break;
-            }
-            if (custom.empty()) {setItem(it.id,Q_FAIL,L"Choose a shorter or different output filename");failed++;postQueueRefresh(true);continue;}
+            custom = claim(root, ext);
+            if (custom.empty()) {setItem(it.id,Q_FAIL,kNoName);failed++;postQueueRefresh(true);continue;}
         }
         const auto final48=custom+fmtExt(outputFmt);
         if(layered)custom=custom.substr(0,custom.find_last_of(L"\\/")+1)+L".clipper-base-"+uniqueSaveId();
-        const DWORD publishFlags = MOVEFILE_WRITE_THROUGH | (custom.empty()?MOVEFILE_REPLACE_EXISTING:0);
+        const DWORD publishFlags = MOVEFILE_WRITE_THROUGH;
         if (it.blur) {
             BlendCfg c; c.customBase=custom;
             std::wstring extra = it.mute.empty() ? L"" : L"muted"; if (sp.mb > 0) extra += (extra.empty() ? L"" : L", ") + std::wstring(sp.tag); if (k4) extra += (extra.empty() ? L"" : L", ") + std::wstring(L"4K");
@@ -5070,14 +5201,19 @@ static void blendWorker() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORIT
                 else { err = e2 == L"cancelled" ? e2 : L"blurred, but the export after it failed: " + e2 + L" (the blurred .mkv is kept)"; if (e2 == L"cancelled") DeleteFileW(out.c_str()); out.clear(); }
             }
         } else {                                                        // no blur: a lossless trim, or an H.264 export to a size
-            std::vector<std::wstring> parts; if (trimmed) parts.push_back(L"trimmed"); if (!it.mute.empty()) parts.push_back(L"muted"); if (!it.mono.empty()) parts.push_back(L"mono"); if (!it.levels.empty()) parts.push_back(L"volume"); if (sp.mb > 0) parts.push_back(sp.tag); if (k4) parts.push_back(L"4K");
+            std::vector<std::wstring> parts; if (trimmed) parts.push_back(L"trimmed"); if (!it.mute.empty()) parts.push_back(L"muted"); if (!it.mono.empty()) parts.push_back(L"mono"); if (it.levels.size()) parts.push_back(L"volume"); if (!it.levels.late.empty()) parts.push_back(L"mics lined up"); if (sp.mb > 0) parts.push_back(sp.tag); if (k4) parts.push_back(L"4K");
             const bool edits = trimmed || !it.mute.empty() || !it.mono.empty() || !it.levels.empty();
             std::wstring tag; for (size_t i = 0; i < parts.size(); i++) tag += (i ? L", " : L"") + parts[i];
             const std::wstring base = stemOf(it.path);
             const int srcCodec = fileVideoCodec(it.path);
             const int fmtD = cont >= 0 ? cont : sp.mb > 0 ? FMT_MP4 : FMT_MKV;
             const bool reenc = sp.mb > 0 || k4 || (needAv1 && srcCodec != 2);
-            const std::wstring o2 = (custom.empty() ? base + (tag.empty() ? (reenc ? L" (export)" : L"") : L" (" + tag + L")") : custom) + fmtExt(fmtD), part = o2 + L".part";
+            if (custom.empty()) {
+                const std::wstring root = base + (tag.empty() ? (reenc ? L" (export)" : L"") : L" (" + tag + L")");
+                custom = _wcsicmp((root + fmtExt(fmtD)).c_str(), it.path.c_str()) ? claim(root, fmtExt(fmtD)) : root;   // (the clip itself: nothing to do, below)
+                if (custom.empty()) {setItem(it.id,Q_FAIL,kNoName);failed++;postQueueRefresh(true);continue;}
+            }
+            const std::wstring o2 = custom + fmtExt(fmtD), part = o2 + L".part";
             std::vector<std::wstring> temps{part, o2 + L".trim.part"}; if (layered) temps.push_back(o2);
             BlurJournal journal(it, temps);
             auto finishPart = [&](bool okp) { if (okp) { if (MoveFileExW(part.c_str(), o2.c_str(), publishFlags)) out = o2; else { err = L"Could not rename output. Finished file retained at " + part; } } else DeleteFileW(part.c_str()); };
@@ -5119,7 +5255,8 @@ static void blendWorker() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORIT
         if (!out.empty()) {
             ok++; lastInfo = shortReport(winfo); lastName = name;
             {   const bool blurred = winfo.find(L"" REPORT_CUT) != std::wstring::npos;   // kept in the file (Explorer: Comments)
-                const std::wstring cm = (blurred ? L"Blurred" : L"Exported") + std::wstring(L" with Clipper " CLIPPER_VERSION) + (blurred ? L"\n" : L": " + name + L"\n") + winfo + (blurred ? L"\nClip: " + name + L"\nApp: Clipper " CLIPPER_VERSION : L"");
+                const auto whose = gameOfClip(it.path); const std::wstring gl = gameLine(whose.first, whose.second); setGameOf(out, whose);   // (and what's made from this one)
+                const std::wstring cm = (blurred ? L"Blurred" : L"Exported") + std::wstring(L" with Clipper " CLIPPER_VERSION) + (blurred ? L"\n" : L": " + name + L"\n") + (gl.empty() ? L"" : gl + L"\n") + winfo + (blurred ? L"\nClip: " + name + L"\nApp: Clipper " CLIPPER_VERSION : L"");
                 const std::wstring ext = out.size() > 5 ? out.substr(out.find_last_of(L'.')) : L"";
                 if (!_wcsicmp(ext.c_str(), L".mkv") || !_wcsicmp(ext.c_str(), L".webm")) mkv_add_comment(out.c_str(), cm);
                 else if (!_wcsicmp(ext.c_str(), L".mp4") || !_wcsicmp(ext.c_str(), L".mov")) mp4_add_comment(out.c_str(), cm); }
@@ -5174,7 +5311,7 @@ static void startWorker(bool all = false) {                 // UI thread. all: t
 static void startBlend() {                                  // the Frame blend / Cancel button
     if (g_blendRunning && !g_runAll && workToDo(true)) { g_runAll = true; updateBlendButton(); status(L"The queue is blended after the clip in progress."); return; }
     if (g_blendRunning) { g_blendCancel = true; g_blendStopEarly = false; status(L"Cancelling frame blend (the clip being blended stops within a frame; waiting clips stay in the list)..."); return; }
-    if (!workToDo(true)) { status(L"Nothing queued yet: open a clip, set its trim, and press \"Add to queue\" (or Q). Do that for each clip, then press Blend queue."); updateBlendButton(); return; }
+    if (!workToDo(true)) { status(L"Nothing queued yet: open a clip, set its trim, and press \"Add to queue\" (or Q). Do that for each clip, then press Blur queue."); updateBlendButton(); return; }
     startWorker(true);
 }
 
@@ -5575,10 +5712,12 @@ static void edTrackBoxes() {
                                 : g_ed.tracks.empty() ? (g_ed.waveLoading ? L"Reading the audio tracks..." : L"This clip has no audio.")
                                 : L"Set a track to 0% to leave it out of the export.");
 }
-static std::wstring g_edShownMsg;
+static std::wstring g_edShownMsg; static bool g_edBusy = false;
+static bool edBusyChanged() { if (!g_ed.active) return false; bool b = false; std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.id == g_ed.itemId && (q.state == Q_RUN || (q.state == Q_WAIT && q.now))) b = true; return b != g_edBusy; }
 static void edLabels() {
     auto mmss = [](double s2) { int m = (int)(s2 / 60); return fmt(L"%d:%05.2f", m, s2 - m * 60); };
-    bool running = false; { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.id == g_ed.itemId && q.state == Q_RUN) running = true; }
+    bool running = false; { std::lock_guard<std::mutex> l(g_qMtx); for (auto& q : g_queue) if (q.id == g_ed.itemId && (q.state == Q_RUN || (q.state == Q_WAIT && q.now))) running = true; }
+    g_edBusy = running;
     const bool have = g_ed.active && !g_ed.thumbs.empty();
     std::wstring tl;
     if (!g_ed.active) tl = L"No clip open";
@@ -5649,7 +5788,7 @@ static bool edApply(bool requeue) {
             if (requeue && q.state != Q_WAIT) { q.state = Q_WAIT; q.prog = 0; q.note.clear(); requeued = true; }
         }
     }
-    if (running) { g_ed.msg = L"This clip is being blended right now - wait for it (or cancel it in the list) to change it."; edLabels(); return false; }
+    if (running) { g_ed.msg = L"This clip is being blended right now - wait for it, or press Cancel, to change it."; edLabels(); return false; }
     refreshQueue();
     if (requeued) g_ed.msg = L"The clip is waiting in the list again with this trim.";
     edLabels(); return true;
@@ -5797,7 +5936,8 @@ static void edPreview(double len = 2.5, bool solo = false) {
         BlendCfg c; std::wstring err;
         if (makeBlendCfg(o, true, c, err)) {
             c.tIn = a; c.tOut = b; c.preview = r->pv.get(); int last = -1;
-            if (!previewClip(path, c, g_ed.cancelPrev, [&](double p, double sp) { int pct = (int)(p * 100); if (sp < 0) pct /= 4; if (pct != last) { last = pct; PostMessageW(g_wnd, WM_ED_PROGRESS, 1, pct); } }, err)) r->err = err;
+            auto pr = [&](double p, double sp) { int pct = (int)(p * 100); if (sp < 0) pct /= 4; if (pct != last) { last = pct; PostMessageW(g_wnd, WM_ED_PROGRESS, 1, pct); } };
+            if (!previewClip(path, c, g_ed.cancelPrev, pr, err)) r->err = err;
         } else r->err = err;
         if (!PostMessageW(g_wnd, WM_ED_PREVIEW, 0, (LPARAM)r)) delete r;
     });
@@ -5841,7 +5981,7 @@ static void edExport(bool blur, bool solo = false) {
     if (!hasScene && !blur && !trimmed && g_ed.mute.empty() && g_ed.mono.empty() && g_ed.levels.empty() && preset == 0 && !g_set.export4k && !g_set.ftypeOn) { g_ed.msg = L"Nothing to do: mark a start / end, adjust track volume, pick a Discord size, 4K or a file type first."; edLabels(); return; }
     {   std::lock_guard<std::mutex> l(g_qMtx);
         for (auto& qi : g_queue) if (qi.id == g_ed.itemId) {
-            if (qi.state == Q_RUN) return;
+            if (qi.state == Q_RUN || (qi.state == Q_WAIT && qi.now)) return;   // (one press, one job)
             qi.tIn = g_ed.tIn; qi.tOut = g_ed.tOut; qi.mute = g_ed.mute; qi.mono = g_ed.mono; qi.levels=g_ed.levels; qi.blur = blur; qi.preset = preset; qi.delAfter = del; qi.copyAfter = copy; qi.solo = solo;
             qi.state = Q_WAIT; qi.now = true; qi.prog = 0; qi.note.clear();
         }
@@ -5853,7 +5993,7 @@ static void edExport(bool blur, bool solo = false) {
     if (preset) m += L" for " + (preset == kCustomPreset ? presetTag(preset) : std::wstring(kSizePresets[preset].name));
     if (g_set.export4k) m += L" in 4K";
     if (g_set.ftypeOn) m += L" as " + std::wstring(kFileTypes[std::max(0, std::min(kNumFileTypes - 1, g_set.ftype))].name);
-    m += L" - progress in the list on the left";
+    m += L" - its card shows how far it is";
     if (del) m += L"; the original goes to the Recycle Bin once the result is checked";
     if (copy) m += L"; it's copied to the clipboard when done";
     g_ed.msg = m + L"."; edLabels();
@@ -5890,8 +6030,8 @@ static void edQueue() {
     }
     const std::wstring part = g_ed.tIn > 0 || g_ed.tOut > 0 ? fmt(L" (%.2f - %.2f s)", g_ed.tIn < 0 ? 0 : g_ed.tIn, g_ed.tOut < 0 ? g_ed.dur : g_ed.tOut) : std::wstring(L" (whole clip)");
     std::wstring m = L"Queued " + name + part + fmt(L" - %d in the queue.", queued);
-    if (next) { openEditor(next); m += L" Opened the next clip: " + baseName(g_ed.path) + L". Press Blend queue when you're done."; }
-    else m += L" That was the last one - press Blend queue (bottom left) to blur them all.";
+    if (next) { openEditor(next); m += L" Opened the next clip: " + baseName(g_ed.path) + L". Press Blur queue when you're done."; }
+    else m += L" That was the last one - press Blur queue to blur them all.";
     g_ed.msg = m; g_edShownMsg.clear(); edLabels();
 }
 // the "To DaVinci" shortcut: a key message only reaches this thread when a Clipper window has the keyboard focus, and it's also
@@ -6138,12 +6278,30 @@ static void libRequest(std::vector<int> indices) {
         }
     });
 }
-static void engLibThumb(int index, const SmallFrame& f);
+static void engLibThumb(int index, const SmallFrame& f, double dur);
+// The pictures of the clips in the list (Clips and Home show them): one frame of each, asked for by number and sent under minus that number.
+// A newer request ends the one before it
+static std::atomic<int> g_shotRun{0};
+static void clipShots(std::vector<std::pair<int, std::wstring>> want) {
+    const int run = ++g_shotRun; if (want.empty()) return;
+    try {
+        std::thread([want = std::move(want), run] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            static std::mutex decode; std::lock_guard<std::mutex> l(decode);
+            FrameGrabber g;
+            for (auto& w : want) {
+                if (g_shotRun.load() != run) return;
+                SmallFrame f; double dur = 0, fps = 0;
+                if (g.grab(w.second, 0.33, 320, f, dur, fps) && g_shotRun.load() == run) engLibThumb(-w.first, f, dur);
+            }
+        }).detach();
+    } catch (const std::exception&) {}
+}
 static void libOnThumb(LibThumb* r) {
     if (!g_lib.active || r->gen != g_lib.gen || r->index < 0 || r->index >= (int)g_lib.all.size()) { delete r; return; }
     LibItem& it = g_lib.all[(size_t)r->index];
     if (r->ok) {
-        engLibThumb(r->index, r->f);
+        engLibThumb(r->index, r->f, r->dur);
         it.dur = r->dur; it.fps = r->fps;
         if(g_engine){g_delivered[r->index]=true; delete r;return;}
         HDC sdc = GetDC(g_wnd); HDC dc = CreateCompatibleDC(sdc); HBITMAP bm = CreateCompatibleBitmap(sdc, g_lib.tw, g_lib.th); HGDIOBJ ob = SelectObject(dc, bm);
@@ -6834,8 +6992,8 @@ static void buildUI() {
     tip(ctl(L"BUTTON", L"Keep progress", 0, -2000, 0, 100, 22, IDC_BLENDKEEP), L"Stops the blur here and keeps what's done: the file is finished as it is (\"... (partial)\"), ready to watch. With Turbo that\u2019s what\u2019s in one piece from the start. Waiting clips stay in the list.");
     tip(ctl(L"BUTTON", L"Date exports now", C, -2000, 0, 212, 22, IDC_NOWDATE), L"On: an export is dated when it was made (newest exports sort first). Off: it keeps the original clip's dates (plus the trim start), so exports sort in the order they were recorded.");
     tip(ctl(L"BUTTON", L"Delete original after export", C, ex + 12, GY + 96, GW3 - 24, 22, IDC_DELORIG), L"After an export is checked (it opens, has the full length and the kept audio), the original is moved to the Recycle Bin - never deleted for good. If Windows can't recycle it (too big for the Recycle Bin, or a drive without one) it asks before anything is deleted, and you can say no.");
-    tip(boldCtl(ctl(L"BUTTON", L"Add to queue (A)", B, ex + 12, GH + GY - 68, GW3 - 24, 28, IDE_QUEUE)), L"Puts the open clip in the queue with its trim and audio levels, and opens the next clip that isn't queued yet. Go through your clips like that, then press Blend queue (bottom left) to blur them all in one go. On a queued clip it takes it back out.");
-    tip(ctl(L"BUTTON", L"Blur now", B, ex + 12, GH + GY - 38, 96, 28, IDE_BLUR), L"Blur only this clip using its trim and track volumes. Choose the destination in Settings under Blur output.");
+    tip(boldCtl(ctl(L"BUTTON", L"Add to queue (A)", B, ex + 12, GH + GY - 68, GW3 - 24, 28, IDE_QUEUE)), L"Puts the open clip in the queue with its trim and audio levels, and opens the next clip that isn't queued yet. Go through your clips like that, then press Blur queue, which comes up over Blur now, to blur them all in one go. On a queued clip it takes it back out.");
+    tip(ctl(L"BUTTON", L"Blur now", B, ex + 12, GH + GY - 38, 96, 28, IDE_BLUR), L"Blur only this clip using its trim and track volumes. Where it goes: Recording, under Folders.");
     tip(ctl(L"BUTTON", L"Export without blur", B, ex + 112, GH + GY - 38, GW3 - 124, 28, IDE_TRIMONLY), L"Export this clip with its trim and volume settings. Original quality copies video from the previous keyframe. A size target re-encodes from the exact frame.");
 
     // ================= Library page
@@ -6998,7 +7156,9 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int show) {
     // the NVIDIA driver's compiled-kernel cache: big enough to keep Clipper's blur (it's rebuilt only when Clipper changes)
     { wchar_t v[32]; if (!GetEnvironmentVariableW(L"CUDA_CACHE_MAXSIZE", v, 32)) SetEnvironmentVariableW(L"CUDA_CACHE_MAXSIZE", L"4294967296"); }
     { int argc = 0; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc); const bool w = argv && argc == 3 && !wcscmp(argv[1], L"--blur-worker"); const std::wstring job = w ? argv[2] : L"";
-      if (argv) LocalFree(argv); if (w) return bp::workerMain(job); }   // one blur, in its own process (blurproc.h)
+      const bool prep = argv && argc == 2 && !wcscmp(argv[1], L"--gpu-prepare");   // the blur's kernels compiled by an AMD or Intel driver, and kept (hwCheckAsync)
+      if (argv) LocalFree(argv); if (w) return bp::workerMain(job);
+      if (prep) { ClRt& R = clRt(); if (R.ok) { R.cacheDir = clCacheDir(); ClRt::Module m; R.makeModule(&m); } return 0; } }   // one blur, in its own process (blurproc.h)
     g_blendExec = bp::run; bp::g_capturing = [] { return g_rec.run.load() || recOn(); };
     g_blendNote = [](const std::wstring& m) { postStatus(m); };
     std::vector<std::wstring> startPaths;                           // "Clipper.exe --blend <files>" (Explorer menu)

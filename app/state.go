@@ -53,6 +53,7 @@ type Track struct {
 	Name string `json:"nm"`
 	M    int    `json:"m"`
 	Mo   int    `json:"mo"`
+	La   int    `json:"la"` // Sync: taken this much earlier (microseconds)
 	Dc   int    `json:"dc"`
 }
 
@@ -117,15 +118,19 @@ type Wave struct {
 }
 type Thumb struct {
 	W, H int
-	Pix  []byte // BGRA
+	Pix  []byte  // BGRA
+	seen int     // when it was last in view (requestThumbs)
+	D    float64 // how long the clip is: it comes with its picture
 }
 
 type EngineState struct {
 	ramBytes int64
 	baseDir  string
 	levels   []int
+	mics     map[string][]int // Sync: how late the audio tracks of the clips looked at are (micsync18.go)
 
 	thumbBytes int
+	thumbTurn  int
 	viewport   string
 	viewIDs    map[int]bool
 	mu         sync.Mutex
@@ -136,10 +141,13 @@ type EngineState struct {
 	lib        LibState
 	misc       Misc
 	wave       Wave
-	thumbs     map[int]*Thumb // library thumbnails by item index
-	up         bool           // the engine is running
-	err        string         // why it isn't
-	gen        atomic.Uint64  // bumped on every change
+	thumbs     map[int]*Thumb       // library thumbnails by item index
+	kept18     map[fileKey18]*Thumb // those of every clip seen lately, by its file: back on the page they're there at once (thumbs18.go)
+	looked18   map[fileKey18]bool   // looked for among the ones kept on the disk
+	shots      map[int]*Thumb       // pictures of the clips in the list, by their numbers (strip18.go)
+	up         bool                 // the engine is running
+	err        string               // why it isn't
+	gen        atomic.Uint64        // bumped on every change
 	libGen     int
 	pend       map[int]pending // what the app just set, shown until the engine confirms
 	last       bool            // shown from last time until the engine answers (laststate.go)
@@ -174,6 +182,14 @@ func (st *EngineState) apply(line []byte) {
 			json.Unmarshal(v, &st.ramBytes)
 		case "levels":
 			json.Unmarshal(v, &st.levels)
+		case "mics":
+			var m mics18
+			if json.Unmarshal(v, &m) == nil && m.P != "" {
+				if st.mics == nil || len(st.mics) >= maxMics18 {
+					st.mics = map[string][]int{}
+				}
+				st.mics[m.P] = m.L
+			}
 
 		case "hello":
 			st.viewport = ""
@@ -235,21 +251,38 @@ func (st *EngineState) apply(line []byte) {
 		case "thumb":
 			var t struct {
 				X, W, H int
+				Len     float64
 				D       string
 			}
-			if json.Unmarshal(v, &t) == nil && t.W > 0 && t.H > 0 && t.W <= 2048 && t.H <= 2048 && t.W%2 == 0 && t.H%2 == 0 && (st.viewIDs == nil || st.viewIDs[t.X]) {
+			if json.Unmarshal(v, &t) == nil && t.W > 0 && t.H > 0 && t.W <= 2048 && t.H <= 2048 && t.W%2 == 0 && t.H%2 == 0 && (t.X < 0 || st.viewIDs == nil || st.viewIDs[t.X]) {
 				if raw, err := base64.StdEncoding.DecodeString(t.D); err == nil && len(raw) >= t.W*t.H*3/2 {
-					n := t.W * t.H * 4
-					if old := st.thumbs[t.X]; old != nil {
-						st.thumbBytes -= len(old.Pix)
-						delete(st.thumbs, t.X)
+					if t.X < 0 { // a clip in the list (strip18.go)
+						if st.shots == nil {
+							st.shots = map[int]*Thumb{}
+						}
+						blankTeal488(raw, t.W, t.H)
+						th := &Thumb{W: t.W, H: t.H, Pix: nv12ToBGRA(raw[:t.W*t.H], raw[t.W*t.H:], t.W, t.W, t.H)}
+						if th.W > shotW18 { // (as large as a card shows it on a 4K screen: a long list stays small)
+							h := max(1, th.H*shotW18/th.W)
+							px := make([]byte, shotW18*h*4)
+							shrink48(px, shotW18, h, th.Pix, th.W, th.H)
+							th = &Thumb{W: shotW18, H: h, Pix: px}
+						}
+						st.shots[-t.X] = th
+						continue
 					}
-					if st.thumbBytes+n > 24<<20 {
+					n := t.W * t.H * 4
+					if st.thumbs[t.X] != nil { // (there already: a picture never changes under your eyes)
+						continue
+					}
+					if st.thinThumbs(mostThumbBytes - n); st.thumbBytes+n > mostThumbBytes {
 						continue
 					}
 					st.thumbBytes += n
 					blankTeal488(raw, t.W, t.H)
-					st.thumbs[t.X] = &Thumb{t.W, t.H, nv12ToBGRA(raw[:t.W*t.H], raw[t.W*t.H:], t.W, t.W, t.H)}
+					th := &Thumb{W: t.W, H: t.H, Pix: nv12ToBGRA(raw[:t.W*t.H], raw[t.W*t.H:], t.W, t.W, t.H), seen: st.thumbTurn, D: t.Len}
+					st.thumbs[t.X] = th
+					st.keep18(t.X, th)
 				}
 			}
 		}

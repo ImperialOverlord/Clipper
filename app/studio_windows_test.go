@@ -185,12 +185,12 @@ func TestRouting43(t *testing.T) {
 		return out
 	}
 	got := poll("D:\\Games\\APEX\\bin\\r5apex.exe")
-	if !strings.Contains(got, cmdLine("profile", "C:\\Clips\\Apex", "138", "0", "0", "0", "Apex")) || !strings.Contains(got, cmdLine("replaykeys", "12", "113", "90")) {
+	if !strings.Contains(got, strings.TrimSuffix(cmdLine("profile", "C:\\Clips\\Apex", "138", "0", "0", "0", "Apex"), "\n")+"\t") || !strings.Contains(got, cmdLine("replaykeys", "12", "113", "90")) {
 		t.Fatal(got)
 	}
 	u.set.Profiles[1].UseDefault = true
 	u.profileChanged()
-	if got := poll("D:\\Games\\APEX\\bin\\r5apex.exe"); !strings.Contains(got, cmdLine("profile", "C:\\Clips", "138", "0", "0", "0", "Apex")) {
+	if got := poll("D:\\Games\\APEX\\bin\\r5apex.exe"); !strings.Contains(got, strings.TrimSuffix(cmdLine("profile", "C:\\Clips", "138", "0", "0", "0", "Apex"), "\n")+"\t") {
 		t.Fatal("default with FPS", got)
 	}
 	for _, exe := range []string{"D:\\Games\\Apex2\\r.exe", "D:\\Games\\Apex\\bin\\launcher.exe", "C:\\Windows\\explorer.exe"} {

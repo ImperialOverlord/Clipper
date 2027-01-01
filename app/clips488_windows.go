@@ -2,6 +2,7 @@ package main
 
 import (
 	"math"
+	"slices"
 	"time"
 )
 
@@ -18,6 +19,8 @@ type clipsPlay488 struct {
 	strip      *strip482
 	stripPath  string
 	mute, open bool
+	last       Frame // the picture it was left on, and the clip's: shown at once when the page is back
+	lastPath   string
 }
 
 func (s *sceneEditor) on(path string) bool {
@@ -73,9 +76,45 @@ func (a *appUI) clipsOpen(ed EdState) {
 	if p.strip != nil && p.stripPath == ed.Path {
 		v.strip, v.stopStrip = p.strip, func() {}
 	}
-	a.seekWatch(max(0, pos-.2/ed.R), true)
-	v.pos = pos
 	p.sent = pos
+	if u := a.u; u.pfx != nil || u.t-a.lastSwitch < .15 { // (pages are changing: nothing's started for one that may be left again in a moment)
+		v.run = &watchRun482{cancel: func() {}, pos: pos, began: time.Now(), clk: newClock488(v.speed)}
+		if p.lastPath == ed.Path {
+			v.run.frame = p.last
+		}
+		v.parked, v.paused, v.pos, v.from = true, true, pos, pos
+		u.busy = true
+		return
+	}
+	a.clipsStart(pos, ed.R)
+}
+
+func (a *appUI) clipsStart(pos, rate float64) {
+	v := &a.watch
+	a.seekWatch(max(0, pos-.2/rate), true)
+	v.pos = pos
+}
+
+// clipsLeave: another page: the engine knows where the clip was, and its picture is there as soon as you're back
+func (a *appUI) clipsLeave() {
+	v, p := &a.watch, &a.clipPlay
+	if !v.clips || v.run == nil {
+		return
+	}
+	v.run.mu.Lock()
+	pos, f := v.pos, v.run.frame
+	if !v.paused {
+		pos = v.run.pos
+	}
+	v.run.mu.Unlock()
+	if f.W == 0 {
+		f = v.held
+	}
+	if f.W > 0 && !v.parked {
+		f.Pix = slices.Clone(f.Pix)
+		p.last, p.lastPath = f, v.path
+	}
+	a.u.eng.Send("edpos", fmtF(pos, 6))
 }
 
 // clipsView draws the open clip; false: the engine's view does (nothing open, an export, the blur preview's two views)
@@ -100,6 +139,11 @@ func (a *appUI) clipsView(c *mCanvas, r rect, ed EdState) bool {
 			p.bad = ""
 		}
 		a.clipsOpen(ed)
+		if v.parked && u.pfx == nil && u.t-a.lastSwitch >= .15 {
+			a.clipsStart(v.pos, ed.R)
+		} else if v.parked {
+			u.busy = true
+		}
 	}
 	if !v.clips || v.run == nil {
 		return false
@@ -129,6 +173,8 @@ func (a *appUI) clipsView(c *mCanvas, r rect, ed EdState) bool {
 					g = 0
 				}
 				v.levels.gain[i].Store(int32(g))
+				v.levels.late[i].Store(int32(t.La))
+				v.levels.mono[i].Store(t.Mo == 1)
 			}
 		}
 		if a.cfg != nil && a.cfg.open && !v.paused {
@@ -138,9 +184,16 @@ func (a *appUI) clipsView(c *mCanvas, r rect, ed EdState) bool {
 	}
 	var alt *Frame
 	if a.seekHeld || !has {
-		if f := u.eng.FrameOf(0, ed.ID, int(r.w), int(r.h)); f != nil && f.W > 0 && f.H > 0 {
-			alt = f
+		if !a.scrub.on {
+			a.scrub.begin(math.Inf(1))
 		}
+		want := v.pos
+		if a.seekHeld {
+			want = a.seekT
+		}
+		alt = a.scrub.pick(u.eng.FrameOf(0, ed.ID, int(r.w), int(r.h)), want)
+	} else if u.rec {
+		a.scrub = scrub18{}
 	}
 	a.watchPicture(c, r, alt)
 	if u.rec && v.paused && !a.seekHeld && p.ext && math.Abs(v.pos-p.sent) > 1e-6 && time.Since(p.sentAt) > 60*time.Millisecond {
@@ -150,7 +203,9 @@ func (a *appUI) clipsView(c *mCanvas, r rect, ed EdState) bool {
 	return true
 }
 
-func (a *appUI) clipsPlaying() bool { return a.watch.clips && !a.watch.paused }
+func (a *appUI) clipsPlaying() bool {
+	return a.watch.clips && (!a.watch.paused || a.seekHeld && a.clipPlay.resume)
+}
 func (a *appUI) clipsPos() float64  { return a.watch.pos }
 func (a *appUI) clipsZoom() float64 { return a.watch.zoom.level() }
 
@@ -175,7 +230,7 @@ func (a *appUI) clipsSeek(t, rate float64, play bool) {
 	v := &a.watch
 	n := math.Round(clampF(t, 0, max(0, v.duration-1/rate)) * rate)
 	a.seekWatch(max(0, (n-.2)/rate), !play)
-	v.pos = n / rate
+	v.pos, v.put = n/rate, n/rate
 }
 
 // clipsGrab / clipsDrop: the timeline is dragged - the engine's picture follows it - and let go

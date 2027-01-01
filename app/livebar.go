@@ -1,7 +1,7 @@
 package main
 
 // The bar under the live view is the clip from end to end, filled where its frames are made, so the picture above it is always the
-// end of what's filled. With Turbo several stretches fill at once; a dot marks the one the picture is from.
+// end of what's filled. With Turbo several stretches fill at once: a dot marks the one the picture is from.
 
 import (
 	"math"
@@ -20,7 +20,7 @@ type liveBarCtl struct {
 	shown []madeRange
 }
 
-// madeRanges: "0-253,500-748*", in thousandths; none if it isn't that
+// madeRanges: "0-253*,500-748", in thousandths; none if it isn't that
 func madeRanges(v string) (o []madeRange) {
 	for _, f := range strings.Split(v, ",") {
 		r := madeRange{pic: strings.HasSuffix(f, "*")}
@@ -81,7 +81,7 @@ func (a *appUI) liveBar(c *mCanvas, r rect, it QItem, p float64, run bool) {
 		l.frame = u.frameNo
 		l.step(to, math.Min(.1, u.dt))
 		delete(a.progs, "scanbar")
-		u.busy = true // (the light in it keeps moving, as in every bar at work)
+		u.ambient, u.calm = true, true // (the light in it keeps moving, as in every bar at work)
 	}
 	h := newH().f(u.t)
 	for _, m := range l.shown {

@@ -120,7 +120,7 @@ func TestTrimLoudness483(t *testing.T) {
 		if out, e := tool48(ctx, "ffmpeg", append(args, "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "libx264", "-c:a", "pcm_s16le", src)...).CombinedOutput(); e != nil {
 			t.Skip("ffmpeg", e, string(out))
 		}
-		res, e := exportTrim488(ctx, src, .5, 1.5, func(int) {}, 0, 0, row.master, "")
+		res, e := exportTrim488(ctx, src, .5, 1.5, func(int) {}, 0, 0, row.master, "", trim18{})
 		if e != nil {
 			t.Fatal(e)
 		}

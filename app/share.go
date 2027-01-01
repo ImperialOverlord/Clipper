@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -338,46 +339,47 @@ func selectedLibrary(lib LibState) string {
 	}
 	return path
 }
-func (u *UI) linkButton(c *mCanvas, id string, r rect, path string) bool {
-	label := "Create link"
+
+// linkState: what a link's button says now, and whether it can be pressed. id: which button it is (an upload shows on the one that began it)
+type linkState struct {
+	label, tip string
+	can, show  bool
+	pct        int
+}
+
+func (u *UI) linkState(id, path string) (l linkState) {
 	v := &u.eng.links
 	v.mu.Lock()
 	current, pct, origin, rate := v.current, v.percent, v.origin, v.rate
-	queued := false
-	for _, j := range v.queue {
-		if j.path == path {
-			queued = true
-			break
-		}
-	}
+	queued := slices.ContainsFunc(v.queue, func(j shareJob) bool { return j.path == path })
 	v.mu.Unlock()
-	active := current != "" && current == path
-	show := current != "" && origin == id
-	if id == "share:export" && path == "" && !show {
-		return false
-	}
-	if show {
-		label = itoa(pct) + "%"
-		if pct == 100 {
-			label = "Finalizing…"
-		}
-	} else if queued {
-		label = "Queued"
-	}
-	tip := u.shareInfo() + " File " + filepath.Base(path)
+	l = linkState{label: "Create link", tip: u.shareInfo() + " File " + filepath.Base(path), show: current != "" && origin == id, pct: pct}
 	if id == "share:library" || id == "watch:share" {
-		tip = "Upload a public 60 FPS copy and copy the link"
+		l.tip = "Upload a public 60 FPS copy and copy the link"
 	}
-	if show {
-		tip = filepath.Base(current) + " · " + itoa(pct) + "%" + rate
+	switch {
+	case l.show && pct == 100:
+		l.label = "Finalizing…"
+	case l.show:
+		l.label = itoa(pct) + "%"
+	case queued:
+		l.label = "Queued"
 	}
-	if u.btn(c, id, r, label, stGlass, path != "" && !show && !active && !queued, tip) {
+	if l.show {
+		l.tip = filepath.Base(current) + " · " + itoa(pct) + "%" + rate
+	}
+	l.can = path != "" && !l.show && current != path && !queued
+	return l
+}
+
+func (u *UI) linkButton(c *mCanvas, id string, r rect, path string) {
+	l := u.linkState(id, path)
+	if u.btn(c, id, r, l.label, stGlass, l.can, l.tip) {
 		u.eng.shareSized486(path, id, u.ui.shareLimit486())
 	}
-	if show {
-		u.uploadBar(c, id, r, pct)
+	if l.show {
+		u.uploadBar(c, id, r, l.pct)
 	}
-	return true
 }
 func (u *UI) uploadBar(c *mCanvas, id string, r rect, pct int) {
 	s := u.s

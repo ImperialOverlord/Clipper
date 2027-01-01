@@ -114,6 +114,7 @@ func TestPanels38(t *testing.T) {
 	u.page = pageLive
 	u.set.Glass.Zoom = true
 	u.set.Glass.Motion = 0
+	*u.sw() = SwitchSettings{"rise", 1} // (the switch this is about; the default is another)
 	u.frame(c, .016)
 	for _, page := range []int{pageClips, pageLibrary} {
 		u.ui.goPage(page)

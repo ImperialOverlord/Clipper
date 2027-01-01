@@ -52,7 +52,7 @@ type enginePlat struct {
 
 func newEnginePlat() enginePlat { return enginePlat{up: make(chan struct{}, 1)} }
 
-var slotBytes = [3]int{4 << 20, 4 << 20, 24 << 20}
+var slotBytes = [slots18]int{4 << 20, 4 << 20, 24 << 20}
 
 func (e *Engine) running() bool { return e.plat.alive.Load() }
 
@@ -545,8 +545,8 @@ func (e *Engine) replaceView(p unsafe.Pointer) {
 
 // Convert the latest completed shared frame directly for its view.
 func (e *Engine) frameReader() {
-	var last [3]uint32
-	var lastSize [3]uint64
+	var last [slots18]uint32
+	var lastSize [slots18]uint64
 
 	var generation uint64
 	parked := false
@@ -559,7 +559,7 @@ func (e *Engine) frameReader() {
 		if e.hidden.Load() {
 			if !parked {
 				e.fmu.Lock()
-				e.frames = [3]*Frame{}
+				e.frames = [slots18]*Frame{}
 				e.fmu.Unlock()
 				parked = true
 			}
@@ -568,8 +568,8 @@ func (e *Engine) frameReader() {
 		if parked || generation != e.plat.generation {
 			parked = false
 			generation = e.plat.generation
-			last, lastRing = [3]uint32{}, 0
-			lastSize = [3]uint64{}
+			last, lastRing = [slots18]uint32{}, 0
+			lastSize = [slots18]uint64{}
 
 			idle = 0
 		}
@@ -577,7 +577,7 @@ func (e *Engine) frameReader() {
 			return false
 		}
 		if e.reconvert.Swap(false) {
-			last, lastSize, lastRing = [3]uint32{}, [3]uint64{}, 0
+			last, lastSize, lastRing = [slots18]uint32{}, [slots18]uint64{}, 0
 		}
 		if e.want[2].Load() == 0 && e.bgBuf[0] != nil { // (no screen view in the window's own picture: no pixels kept)
 			e.bgBuf = [3][]byte{}
@@ -589,7 +589,7 @@ func (e *Engine) frameReader() {
 			}
 		}
 		off := uintptr(0)
-		for i := 0; i < 3; i++ {
+		for i := range slotBytes {
 			hdr := (*[16]int32)(unsafe.Add(base, off))
 			seq := uint32(atomic.LoadInt32(&hdr[0]))
 			want := e.want[i].Load()
@@ -608,7 +608,7 @@ func (e *Engine) frameReader() {
 				}
 				if uint32(atomic.LoadInt32(&hdr[0])) == seq {
 					last[i], lastSize[i] = seq, want
-					if i == 2 {
+					if i >= 2 {
 						atomic.StoreInt32(&hdr[1], int32(seq))
 					}
 					if f != nil || w == 0 && h == 0 {

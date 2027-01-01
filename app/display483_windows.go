@@ -2,6 +2,8 @@ package main
 
 import (
 	"math"
+	"runtime"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 )
@@ -59,9 +61,110 @@ type display483 struct {
 	pending                                  bool   // 1.48: positioned, but hidden until it presents a new picture
 	screen                                   bool   // the screen view's (present488)
 	blit                                     bool   // drawn into the window's own surface, not flipped
+	prep                                     *prep483
 }
 
+// prep483: a surface that's being made or let go, on a thread of its own: Windows and the driver take their time over either (a device, its
+// shaders, its buffers), and the window's own pictures never wait for it. Only its window is the UI's to make and to destroy.
+type prep483 struct {
+	g    display483
+	ok   bool
+	busy bool
+	done atomic.Bool
+}
+
+var gone483 []*prep483 // (the UI's: surfaces nobody wants any more, until they're gone)
+
+// prepared: there's a surface to draw on (it's made in the background when there isn't; wake: as soon as it's there)
+func (g *display483) prepared(parent uintptr, w, h int, wake func()) bool {
+	if g.dev != 0 {
+		return true
+	}
+	p := g.prep
+	if p == nil {
+		hw := childWindow488(parent, w, h)
+		if hw == 0 {
+			g.failed = true
+			return false
+		}
+		p = &prep483{g: display483{hwnd: hw}}
+		g.prep = p
+		go func() {
+			defer wake()
+			defer p.done.Store(true)
+			defer caught48("video surface")
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			p.ok = p.g.open(0, w, h)
+			p.g.bw, p.g.bh = w, h
+		}()
+		return false
+	}
+	if !p.done.Load() {
+		return false
+	}
+	g.prep = nil
+	if !p.ok {
+		p.g.close()
+		g.failed = true
+		return false
+	}
+	*g = p.g
+	return true
+}
+
+// close: it stays in front until the window has shown its own picture (sweep483), then it goes
 func (g *display483) close() {
+	if p := g.prep; p != nil {
+		p.busy = true
+		gone483 = append(gone483, p)
+	}
+	if g.hwnd != 0 || g.dev != 0 {
+		p := &prep483{g: *g}
+		p.g.prep = nil
+		p.g.leaving = p.g.leaving || p.g.visible && !p.g.pending
+		gone483 = append(gone483, p)
+	}
+	*g = display483{}
+}
+
+// sweep483: after each frame of the window (and while it's hidden): what's been closed goes
+func sweep483(wake func()) {
+	rest := gone483[:0]
+	for _, p := range gone483 {
+		if p.busy { // (being made, or let go)
+			if !p.done.Load() {
+				rest = append(rest, p)
+				continue
+			}
+			p.busy = false
+			p.done.Store(false)
+			if p.g.dev == 0 && p.g.chain == 0 && p.g.ctx == 0 {
+				if p.g.hwnd != 0 {
+					pDestroyWindow.Call(p.g.hwnd)
+				}
+				continue
+			}
+		}
+		p.g.leaveNow()
+		pShowWindow.Call(p.g.hwnd, 0)
+		p.busy = true
+		go func(p *prep483) {
+			defer wake()
+			defer p.done.Store(true)
+			defer caught48("video surface")
+			hw := p.g.hwnd
+			p.g.hwnd = 0
+			p.g.release()
+			p.g.hwnd = hw
+		}(p)
+		rest = append(rest, p)
+	}
+	clear(gone483[len(rest):])
+	gone483 = rest
+}
+
+func (g *display483) release() {
 	if g.ctx != 0 {
 		g.ctx.call(110)
 	}

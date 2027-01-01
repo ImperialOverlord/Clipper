@@ -18,24 +18,30 @@ func (u *UI) requestThumbs(items []LibItem, gen int) {
 	}
 	st.viewport = key
 	st.viewIDs = make(map[int]bool, len(items))
+	var look []fileKey18 // (kept on the disk, perhaps: looked for there first)
 	args := []string{"viewport", itoa(gen)}
 	for i := range items {
 		id := items[i].X
 		st.viewIDs[id] = true
-		if st.thumbs[id] != nil && items[i].D > 0 {
+		if k := keyOf18(items[i]); st.thumbs[id] == nil && !st.looked18[k] {
+			look = append(look, k)
+			continue
+		}
+		if st.thumbs[id] != nil {
 			args = append(args, "+"+itoa(id))
 		} else {
 			args = append(args, itoa(id))
 		}
 	}
-	var gone []string
-	for id, t := range st.thumbs {
-		if !st.viewIDs[id] {
-			delete(st.thumbs, id)
-			st.thumbBytes -= len(t.Pix)
-			gone = append(gone, itoa(int(uintptrOf(t.Pix)))+":")
+	// (the pictures of clips just scrolled past stay a while: the ones seen longest ago go first)
+	st.thumbTurn++
+	for id := range st.viewIDs {
+		if t := st.thumbs[id]; t != nil {
+			t.seen = st.thumbTurn
 		}
 	}
+	gone := st.thinThumbs(keepThumbBytes)
+	st.look18(look, u.eng.wake)
 	st.mu.Unlock()
 	if len(gone) > 0 { // (the others' scaled copies stay)
 		for k := range scaleCache {
@@ -48,6 +54,37 @@ func (u *UI) requestThumbs(items []LibItem, gen int) {
 	}
 	u.eng.Send(args...)
 }
+
+// keepThumbBytes: how much of them is kept beside the ones in view; mostThumbBytes: in all
+const keepThumbBytes, mostThumbBytes = 20 << 20, 32 << 20
+
+// thinThumbs: no more than most of them, but every one in view. Says whose scaled copies can go. (st.mu held)
+func (st *EngineState) thinThumbs(most int) (gone []string) {
+	for st.thumbBytes > most {
+		old, at := -1, st.thumbTurn+1
+		for id, t := range st.thumbs {
+			if !st.viewIDs[id] && t.seen < at {
+				old, at = id, t.seen
+			}
+		}
+		if old < 0 {
+			break
+		}
+		t := st.thumbs[old]
+		delete(st.thumbs, old)
+		st.thumbBytes -= len(t.Pix)
+		gone = append(gone, itoa(int(uintptrOf(t.Pix)))+":")
+	}
+	return
+}
+
+// askThumbs: the page is back: what it shows is asked for again, less what's still here
+func (st *EngineState) askThumbs() {
+	st.mu.Lock()
+	st.viewport = ""
+	st.mu.Unlock()
+}
+
 func (st *EngineState) dropThumbs() {
 	st.mu.Lock()
 	defer st.mu.Unlock()

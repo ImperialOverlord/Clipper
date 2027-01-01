@@ -362,7 +362,7 @@ func (p *present488) run() {
 		p.e.ringAim488(0, 0)
 		v.drop()
 		g.hwnd = 0 // (the window belongs to the app's own thread)
-		g.close()
+		g.release()
 		p.done.Store(true)
 		if p.e.wake != nil {
 			p.e.wake()

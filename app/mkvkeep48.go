@@ -1,11 +1,9 @@
 package main
 
 import (
-	"bytes"
 	"errors"
 	"io"
 	"os"
-	"slices"
 )
 
 // What another program wrote into a file, on the disk: a power cut can't undo it any more.
@@ -133,94 +131,4 @@ func keepAttachments48(from, to string) error {
 		_, err = out.WriteAt(b[:], at+4)
 	}
 	return err
-}
-
-// The times (in seconds) of an MKV's keyframes, from its own list of them. Asking FFprobe meant reading the whole file: an hour's recording
-// is tens of gigabytes. False: there's no list.
-func mkvKeys48(r io.ReaderAt, size int64) ([]float64, bool) {
-	const segment, seekHead, info, cues, cluster = 0x18538067, 0x114D9B74, 0x1549A966, 0x1C53BB6B, 0x1F43B675
-	load := func(at, n int64) []byte {
-		if n < 0 || n > 64<<20 || at+n > size {
-			return nil
-		}
-		b := make([]byte, n)
-		if _, err := r.ReadAt(b, at); err != nil && err != io.EOF {
-			return nil
-		}
-		return b
-	}
-	each := func(b []byte, f func(id uint32, body []byte)) {
-		for at := int64(0); at < int64(len(b)); {
-			id, n, body, err := ebml48(bytes.NewReader(b), at)
-			if err != nil || n < 0 || body+n > int64(len(b)) {
-				return
-			}
-			f(id, b[body:body+n])
-			at = body + n
-		}
-	}
-	num := func(b []byte) (v uint64) {
-		for _, c := range b {
-			v = v<<8 | uint64(c)
-		}
-		return v
-	}
-	_, n, b, err := ebml48(r, 0)
-	if err != nil || n < 0 {
-		return nil, false
-	}
-	id, n, at, err := ebml48(r, b+n)
-	if err != nil || id != segment {
-		return nil, false
-	}
-	end, base, list, scale := size, at, int64(-1), 1e6
-	if n >= 0 {
-		end = min(end, at+n)
-	}
-	for at < end {
-		id, n, body, err := ebml48(r, at)
-		if err != nil || n < 0 {
-			return nil, false
-		}
-		switch id {
-		case seekHead:
-			each(load(body, n), func(_ uint32, b []byte) {
-				var what, where uint64
-				each(b, func(id uint32, b []byte) {
-					if id == 0x53AB {
-						what = num(b)
-					} else if id == 0x53AC {
-						where = num(b)
-					}
-				})
-				if what == cues && where < uint64(size) {
-					list = base + int64(where)
-				}
-			})
-		case info:
-			each(load(body, n), func(id uint32, b []byte) {
-				if id == 0x2AD7B1 && num(b) > 0 {
-					scale = float64(num(b))
-				}
-			})
-		case cues:
-			var out []float64
-			each(load(body, n), func(id uint32, b []byte) {
-				each(b, func(id uint32, b []byte) {
-					if id == 0xB3 {
-						out = append(out, float64(num(b))*scale/1e9)
-					}
-				})
-			})
-			slices.Sort(out)
-			return slices.Compact(out), len(out) > 0
-		case cluster: // (the pictures: the list stands behind them)
-			if list > at {
-				at, list = list, -1
-				continue
-			}
-		}
-		at = body + n
-	}
-	return nil, false
 }

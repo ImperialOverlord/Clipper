@@ -3,11 +3,8 @@
 package main
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -17,6 +14,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 // ---- Settings > Check for updates: the newest release's .exe from GitHub. Already the same file: "up to date". Else it's
@@ -39,30 +37,6 @@ func setUpd(u *UI, s string) {
 	if u.eng != nil && u.eng.wake != nil {
 		u.eng.wake()
 	}
-}
-
-type ghRelease struct {
-	TagName string `json:"tag_name"`
-	Name    string `json:"name"`
-	Assets  []struct {
-		Name   string `json:"name"`
-		URL    string `json:"browser_download_url"`
-		Size   int64  `json:"size"`
-		Digest string `json:"digest"` // "sha256:..." (GitHub fills it for newer uploads)
-	} `json:"assets"`
-}
-
-func fileSHA(p string) (string, error) {
-	f, err := os.Open(p)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func unusedUpdatePath(path, tag string) string {
@@ -254,4 +228,34 @@ func uReleaseLabel(s string) string {
 		return "A new Clipper release"
 	}
 	return s
+}
+
+var (
+	pKnownFolder   = shell32.NewProc("SHGetKnownFolderPath")
+	pCoTaskMemFree = syscall.NewLazyDLL("ole32.dll").NewProc("CoTaskMemFree")
+)
+
+// downloads18: the Downloads folder, wherever it is
+func downloads18() string {
+	id := syscall.GUID{Data1: 0x374DE290, Data2: 0x123F, Data3: 0x4565, Data4: [8]byte{0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B}}
+	var p *uint16
+	r, _, _ := pKnownFolder.Call(uintptr(unsafe.Pointer(&id)), 0, 0, uintptr(unsafe.Pointer(&p)))
+	if p != nil {
+		defer pCoTaskMemFree.Call(uintptr(unsafe.Pointer(p)))
+	}
+	if r == 0 && p != nil {
+		if d := syscall.UTF16ToString(unsafe.Slice(p, wlen18(p))); d != "" {
+			return d
+		}
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, "Downloads")
+}
+
+func wlen18(p *uint16) int {
+	n := 0
+	for q := p; *q != 0; q = (*uint16)(unsafe.Add(unsafe.Pointer(q), 2)) {
+		n++
+	}
+	return n
 }

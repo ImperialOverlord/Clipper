@@ -97,14 +97,10 @@ func (s *sceneEditor) toolbar(a *appUI, c *mCanvas, r *rect, ed EdState) {
 	}
 	b := rect{r.x, r.y, w, 30 * k}
 	if u.btn(c, "scene:screen", b, label, stGlass, true, "Your screen, live: as it's captured with the buffer on, the desktop with it off") {
-		a.capOn = !a.capOn
-		u.changed = true
-		// (never an old picture when it comes back: it starts from the next one)
-		u.eng.releaseFrames()
-		a.lastScreen = nil
+		a.flipScreen()
 	}
 	b.x += w + gap
-	if u.btn(c, "scene:add", b, "Add overlay", stPrimary, true, "Add to the open clip, or use Show screen to set up future recordings") {
+	if u.btn(c, "scene:add", b, "Add overlay", stGlass, true, "Add to the open clip, or use Show screen to set up future recordings") {
 		opts := []string{"Picture, GIF or video", "Web browser"}
 		u.openPopup(&popup{id: "scene:add", at: mPt{b.x, b.y + b.h}, opts: opts, sel: -1, speed: 1, pick: func(i int) {
 			if i < 0 {

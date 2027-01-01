@@ -5,8 +5,8 @@ import (
 	"testing"
 )
 
-// The buttons under the clip list: a row coming or going slides the others along, at most a few pixels a frame - they never jump a row
-// and slide back - and nothing moves for what changed while the window was away.
+// The buttons at the foot of the Clips panel: the queue's row opens and shuts over them and they stay where they are - nothing ever jumps or
+// goes one way and back - and nothing moves for what changed while the window was away.
 func TestClipButtonsNeverJump(t *testing.T) {
 	u, c, _ := qualityUI(t)
 	st := u.eng.st
@@ -24,7 +24,7 @@ func TestClipButtonsNeverJump(t *testing.T) {
 		}
 		return rect{}, false
 	}
-	watch := []string{"cut:show", "c" + itoa(IDC_OPEN), "c" + itoa(IDC_QCLEAR), "c" + itoa(IDC_QREMOVE), "share:clip", "c" + itoa(IDC_BLEND)}
+	watch := []string{"c" + itoa(IDC_QREMOVE), "share:clip", "c" + itoa(IDC_OPEN), "c" + itoa(IDC_COPYRES), "c" + itoa(IDE_BLUR), "c" + itoa(IDC_BLEND)}
 	run := func(what string, most float64) {
 		was := map[string]rect{}
 		for _, id := range watch {
@@ -86,8 +86,13 @@ func TestClipButtonsNeverJump(t *testing.T) {
 	}
 	glidePic48(c, "acts_mid")
 	run("nothing picked", 12)
-	if _, ok := at("share:clip"); ok {
+	if _, ok := at("c" + itoa(IDC_QREMOVE)); ok {
 		t.Fatal("still there with nothing picked")
+	}
+	for _, h := range u.prevHits {
+		if h.id == "share:clip" && h.hand {
+			t.Fatal("a link of nothing")
+		}
 	}
 	st.q.Sel = []int{1}
 	run("picked", 12)

@@ -40,8 +40,8 @@ func TestMarquee32(t *testing.T) {
 		start, end, expected string
 		ctrl                 bool
 	}{
-		{pageClips, "q:4", "q:1", "qsel 1 2 3 4", false},
-		{pageClips, "q:1", "q:2", "qsel 1 2 8", true},
+		{pageClips, "q:10", "q:12", "qsel 10 11 12", false}, // (newest first)
+		{pageClips, "q:12", "q:11", "qsel 8 11 12", true},
 		{pageLibrary, "lib:8", "lib:1", "lsel 1 2 3 6 7 8", false},
 	} {
 		u.page = tc.page
@@ -69,13 +69,13 @@ func TestMarquee32(t *testing.T) {
 func TestSelection33(t *testing.T) {
 	u, c := ui32(t)
 	u.frame(c, .016)
-	press := point32(t, u, "q:1", evDown)
-	move := point32(t, u, "q:3", evMove)
-	move.x += 18
+	press := point32(t, u, "q:12", evDown)
+	move := point32(t, u, "q:10", evMove)
+	move.y += 18
 	u.events = []event{press, move}
 	u.frame(c, .016)
-	if b := u.ui.clipMq.box; b.w != 18 || b.x != press.x {
-		t.Fatal("marquee forced to row width", b)
+	if b := u.ui.strip.sel.box; b.h != 18 || b.y != press.y {
+		t.Fatal("marquee forced to the cards' height", b)
 	}
 	move.k = evUp
 	u.events = []event{move}
@@ -124,7 +124,7 @@ func TestProgress33(t *testing.T) {
 	u.eng.st.q.Sel = []int{1}
 	u.eng.st.ed.ID = 1
 	u.eng.st.lib.Items[0].Sel = 1
-	ids := []string{"share:clip", "share:export", "share:auto", "share:library"}
+	ids := []string{"share:clip", "share:auto", "share:library"}
 	for _, origin := range ids {
 		v.origin = origin
 		v.automatic = origin == "share:auto"
@@ -148,6 +148,7 @@ func TestEdit33(t *testing.T) {
 	e.A = 1
 	e.Suggested = "clip (blur).mkv"
 	e.CustomName = "first"
+	u.set.Folds = map[string]bool{"file": true}
 	u.frame(c, .016)
 	press := point32(t, u, "filename:1", evDown)
 	release := press

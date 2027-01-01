@@ -62,6 +62,7 @@ func shot(t *testing.T, c *mCanvas, name string) {
 // More options comes into view whole, smoothly; the chain's configs come out under its switch and are dragged into order
 func TestConfigChain(t *testing.T) {
 	u, c, find := qualityUI(t)
+	c = newCanvas(1440, 720, make([]byte, 1440*720*4)) // (a low window: the panel is taller than its place)
 	a, st := u.ui, u.eng.st
 	st.ctl[IDC_CHAIN] = Ctl{I: IDC_CHAIN, E: 1, C: "k", T: "Config chain"}
 	st.ctl[IDC_CHAINLIST] = Ctl{I: IDC_CHAINLIST, E: 1, C: "e"}
@@ -111,8 +112,8 @@ func TestConfigChain(t *testing.T) {
 		}
 		last = sc.pos
 	})
-	if !a.exportMore || sc.max <= max || sc.pos <= was || steps < 8 {
-		t.Fatal("didn't scroll to the options: ", a.exportMore, was, sc.pos, max, sc.max, steps)
+	if !a.foldOpen("more") || sc.max <= max || sc.pos <= was || steps < 8 {
+		t.Fatal("didn't scroll to the options: ", a.foldOpen("more"), was, sc.pos, max, sc.max, steps)
 	}
 	view := a.inspView
 	all := []string{"export:more", "c" + itoa(IDC_CHAIN), "c" + itoa(IDC_AV1), "c" + itoa(IDC_NOWDATE), "c" + itoa(IDC_DELORIG), "export:sequence"}
@@ -327,7 +328,7 @@ func TestHomeRateOutlineFades(t *testing.T) {
 		lum := func() int { // the button's top edge (drawn only where the frame says something changed)
 			u.frame(c, 1./60)
 			engineNow(u)
-			top, half := 0, map[bool]float64{false: 22, true: 17}[full]*u.s
+			top, half := 0, 22*u.s
 			for y := int(r.cy()-half) - 1; y <= int(r.cy()-half)+1; y++ {
 				top = max(top, int(c.Pix[(y*c.W+int(r.cx()))*4+1]))
 			}

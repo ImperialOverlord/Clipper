@@ -44,8 +44,14 @@ func main() {
 	}
 	// one window at a time: a second start brings the first one forward
 	_, _, merr := pCreateMutexW.Call(0, 1, uintptr(unsafe.Pointer(u16("Clipper_window_single_instance"))))
-	if errno, ok := merr.(syscall.Errno); ok && errno == 183 { // ERROR_ALREADY_EXISTS
-		if h, _, _ := pFindWindowW.Call(uintptr(unsafe.Pointer(u16("ClipperWindow"))), 0); h != 0 {
+	if errno, ok := merr.(syscall.Errno); ok && (errno == 183 || errno == 5) { // ERROR_ALREADY_EXISTS; ERROR_ACCESS_DENIED: it runs as administrator
+		var h uintptr
+		for i := 0; i < 80 && h == 0; i++ { // (it may be starting up itself: started twice in a row)
+			if h, _, _ = pFindWindowW.Call(uintptr(unsafe.Pointer(u16("ClipperWindow"))), 0); h == 0 {
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
+		if h != 0 {
 			pAllowSetFg.Call(^uintptr(0)) // ASFW_ANY: the running one may come to the front
 			if files := blendArgs48(os.Args[1:]); len(files) > 0 {
 				handPaths48(h, files)
@@ -57,6 +63,7 @@ func main() {
 	startClock()
 	startMark("main")
 	fonts := readFonts()
+	seedStarter() // (someone who never had Clipper: starter.go)
 	back := bringBack()
 	keepSoon() // (the copy is brought up to date a moment later)
 	set := loadSettings()

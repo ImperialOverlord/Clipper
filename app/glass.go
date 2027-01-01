@@ -284,33 +284,60 @@ type fieldGlass struct {
 func (u *UI) drawGlass(c *mCanvas, x, y, w, h, r float64, tint mCol, style int, hov, prs, lx, ly float64) {
 	u.drawGlassSource(c, nil, x, y, w, h, r, tint, style, hov, prs, lx, ly)
 }
+
+// glassLook: the newest glass of each size and kind, wherever it was
+var glassLook = map[glassKey]*glassPiece{}
+
+// glassEdge: glass cut off by the edge of a scroll view, by the part of the picture round it that it was made from
+type edgeKey struct {
+	glassKey
+	read [4]int
+}
+
+var glassEdge = map[edgeKey]*glassPiece{}
+
+func lookKey(k glassKey) glassKey { k.x, k.y, k.hov, k.gen = 0, 0, 0, 0; return k }
+
+// glassShadow: DROP: an outline, a near shadow and a soft one below (cached: a shadow looks the same anywhere)
+func (u *UI) glassShadow(c *mCanvas, x, y, w, h, r float64) {
+	s := u.s
+	sk := u.shadowK()
+	pad := 24 * s
+	u.layer(c, "gshadow|"+ftoa(math.Round(r))+"|"+ftoa(sk), x, y, w, h, pad, func(c *mCanvas, x, y float64) {
+		c.fill([][]mPt{roundRect(x-.5*s, y-.5*s, w+s, h+s, r+.5*s)}, solid(withA(c8(0, 0, 0, 255), .32*sk)))
+		for _, l := range [][3]float64{{1, 2, .18}, {8, 22, .45}} {
+			k := l[2] * sk
+			sp := -10 * s
+			if l[0] == 1 {
+				sp = 0
+			}
+			for i := 0; i < 4; i++ { // a blurred shadow as a few growing, fading rounded boxes
+				g := (l[1]*s/2)*float64(i)/3 + sp*.5
+				a := k * (1 - float64(i)/4) * .35
+				c.fill([][]mPt{roundRect(x-g, y+l[0]*s-g, w+2*g, h+2*g, r+math.Max(0, g))}, solid(withA(c8(0, 0, 0, 255), a)))
+			}
+		}
+	})
+}
+
 func (u *UI) drawGlassSource(c *mCanvas, live *fieldGlass, x, y, w, h, r float64, tint mCol, style int, hov, prs, lx, ly float64) {
 	if c.NoDraw || w < 4 || h < 4 {
 		return
 	}
 	s := u.s
 	gv := u.gv
-	shadows := func() { // DROP: an outline, a near shadow and a soft one below (cached: a shadow looks the same anywhere)
-		sk := u.shadowK()
-		pad := 24 * s
-		u.layer(c, "gshadow|"+ftoa(math.Round(r))+"|"+ftoa(sk), x, y, w, h, pad, func(c *mCanvas, x, y float64) {
-			c.fill([][]mPt{roundRect(x-.5*s, y-.5*s, w+s, h+s, r+.5*s)}, solid(withA(c8(0, 0, 0, 255), .32*sk)))
-			for _, l := range [][3]float64{{1, 2, .18}, {8, 22, .45}} {
-				k := l[2] * sk
-				sp := -10 * s
-				if l[0] == 1 {
-					sp = 0
-				}
-				for i := 0; i < 4; i++ { // a blurred shadow as a few growing, fading rounded boxes
-					g := (l[1]*s/2)*float64(i)/3 + sp*.5
-					a := k * (1 - float64(i)/4) * .35
-					c.fill([][]mPt{roundRect(x-g, y+l[0]*s-g, w+2*g, h+2*g, r+math.Max(0, g))}, solid(withA(c8(0, 0, 0, 255), a)))
-				}
-			}
-		})
+	// on a panel that's glass itself (a dialog, the config window) what's behind a control is that panel: the page's colours come through it
+	// already, and drawn out a second time they were loud patches of blue and orange in some buttons and none in others
+	on, look := u.onPanel, style
+	if on.w > 0 && style != stFloat {
+		gv.sat, gv.blur = 1, math.Max(2.5*gv.blur, 14)
+		look += 100
+	} else {
+		on = rect{}
 	}
+	shadows := func() { u.glassShadow(c, x, y, w, h, r) }
 	keyFor := func(x, y, w, h float64) glassKey {
-		return glassKey{int(x), int(math.Floor(y) + u.glassDY), int(w), int(h), int(r), style, int(tint.A*64) + int(tint.R)<<8 + int(tint.G)<<16 + int(tint.B)<<24, u.page, u.staticGen} // (what's behind differs per page)
+		return glassKey{int(x), int(math.Floor(y) + u.glassDY), int(w), int(h), int(r), look, int(tint.A*64) + int(tint.R)<<8 + int(tint.G)<<16 + int(tint.B)<<24, u.page, u.staticGen} // (what's behind differs per page)
 	}
 	if u.flatGlass > 0 && style != stFloat {
 		u.layer(c, "flat|"+ftoa(r)+"|"+ftoa(tint.A)+ftoa(tint.R)+ftoa(tint.G)+ftoa(tint.B)+"|"+ftoa(gv.hl)+ftoa(gv.specTop)+ftoa(gv.specBot), x, y, w, h, 2, func(c *mCanvas, x, y float64) {
@@ -380,16 +407,6 @@ func (u *UI) drawGlassSource(c *mCanvas, live *fieldGlass, x, y, w, h, r float64
 		light()
 		return
 	}
-	// over this frame's time budget for new glass (a resize, a theme change): a quick stand-in now, the real glass in
-	// the next frames, a few pieces at a time, so the window never stalls
-	if live == nil && !u.grab && u.noBudget == 0 && (u.resizing || u.glassSpent > 6*time.Millisecond) {
-		shadows()
-		u.quickGlass(c, x, y, w, h, r, tint)
-		light()
-		u.redo = append(u.redo, rect{x - 40*s, y - 40*s, w + 80*s, h + 80*s})
-		u.busy = true
-		return
-	}
 	// the region read: the box plus room for the bend
 	band := math.Max(1.5*s, math.Min(44*s, math.Min(w, h)*0.46))
 	if style == stFloat { // floating glass: frosted all through (CSS backdrop blur), the lens only at its rim
@@ -409,7 +426,11 @@ func (u *UI) drawGlassSource(c *mCanvas, live *fieldGlass, x, y, w, h, r float64
 		pc[3] = min(pc[3], int(math.Floor(u.hclip.y+u.hclip.h)))
 	}
 	clamped := X0 < pc[0] && pc[0] > 0 || Y0 < pc[1] && pc[1] > 0 || X1 > pc[2] && pc[2] < u.W || Y1 > pc[3] && pc[3] < u.H // (the window's own edge is no clamp)
-	if u.revealing > 0 {                                                                                                    // a row unrolling: only its own band is drawn yet (the rows round it come later): read that, keep nothing
+	if on.w > 0 {                                                                                                           // (nothing from beside the panel)
+		in := 14 * s
+		pc = [4]int{max(pc[0], int(on.x+in)), max(pc[1], int(on.y+in)), min(pc[2], int(on.x+on.w-in)), min(pc[3], int(on.y+on.h-in))}
+	}
+	if u.revealing > 0 { // a row unrolling: only its own band is drawn yet (the rows round it come later): read that, keep nothing
 		pc = [4]int{max(pc[0], c.clip[0]), max(pc[1], c.clip[1]), min(pc[2], c.clip[2]), min(pc[3], c.clip[3])}
 		clamped = true
 	}
@@ -417,6 +438,36 @@ func (u *UI) drawGlassSource(c *mCanvas, live *fieldGlass, x, y, w, h, r float64
 	X1, Y1 = min(X1, pc[2]), min(Y1, pc[3])
 	rw, rh := X1-X0, Y1-Y0
 	if rw <= 2 || rh <= 2 {
+		return
+	}
+	// cut off at the edge of a scroll view or of what's being painted: kept by what of the picture it read. (Made afresh every time,
+	// two of them next to each other on a busy processor used up each other's time, and the page never finished drawing)
+	keepEdge := clamped && live == nil && !u.grab && u.reuseGlass == nil && u.revealing <= 0 && style != stFloat
+	ekey := edgeKey{key, [4]int{X0 - int(math.Floor(x)), Y0 - int(math.Floor(y)), rw, rh}}
+	if keepEdge {
+		if pc := glassEdge[ekey]; pc != nil {
+			q := *pc
+			q.x0, q.y0 = int(math.Floor(x)), int(math.Floor(y))
+			shadows()
+			u.blitPiece(c, &q)
+			light()
+			return
+		}
+	}
+	// over this frame's time budget for new glass (a resize, a theme change): a quick stand-in now, the real glass in
+	// the next frames, a few pieces at a time, so the window never stalls
+	if live == nil && !u.grab && u.noBudget == 0 && (u.resizing || u.glassSpent > 6*time.Millisecond) {
+		shadows()
+		if last := glassLook[lookKey(key)]; last != nil { // (as it was a moment ago: a stand-in of another look flashed while a slider of the glass was dragged)
+			q := *last
+			q.x0, q.y0 = int(math.Floor(x)), int(math.Floor(y))
+			u.blitPiece(c, &q)
+		} else {
+			u.quickGlass(c, x, y, w, h, r, tint)
+		}
+		light()
+		u.redo = append(u.redo, rect{x - 40*s, y - 40*s, w + 80*s, h + 80*s})
+		u.busy = true
 		return
 	}
 	var sharp []float32
@@ -762,11 +813,16 @@ func (u *UI) drawGlassSource(c *mCanvas, live *fieldGlass, x, y, w, h, r float64
 	} else {
 		parallelRows(0, bh, shadeRows)
 	}
+	if style != stFloat && !u.grab && live == nil && u.reuseGlass == nil {
+		retainPiece(glassLook, lookKey(key), piece, 6<<20, pieceSize)
+	}
 	if live != nil {
 		live.piece = piece
 		if clamped {
 			live.piece = nil
 		}
+	} else if keepEdge {
+		retainPiece(glassEdge, ekey, piece, 2<<20, pieceSize)
 	} else if !clamped && style != stFloat { // (floating glass is never read back from the cache: keeping it only filled memory)
 		retainPiece(glassCache, key, piece, 16<<20, pieceSize)
 	}
@@ -1034,8 +1090,8 @@ func (u *UI) layerPiece(key string, x, y, w, h, pad float64, draw func(c *mCanva
 	if pw <= 0 || ph <= 0 || pw*ph > 16<<20 {
 		return nil
 	}
-	fx, fy := x-math.Floor(x), y-math.Floor(y)
-	k := layerKey{key + "|" + T.key + "|" + ftoa(u.s) + "|" + ftoa(math.Round(fx*4)/4) + "|" + ftoa(math.Round(fy*4)/4), pw, ph}
+	fx, fy := math.Round((x-math.Floor(x))*4)/4, math.Round((y-math.Floor(y))*4)/4 // (drawn at just what it's kept under: the same wherever it was first needed)
+	k := layerKey{key + "|" + T.key + "|" + ftoa(u.s) + "|" + ftoa(fx) + "|" + ftoa(fy), pw, ph}
 	p, ok := layerCache[k]
 	if !ok && debugLayers {
 		println("layer miss", k.key, k.w, k.h)

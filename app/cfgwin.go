@@ -423,6 +423,10 @@ type cfgWin struct {
 	restart             bool
 	composedOnce        bool
 	under               []byte // the page under it, as last repainted
+	base                []byte // the dimmed page and the glass, behind the window's own frame (cfgKeepBase)
+	baseLR              rect
+	baseOK              bool
+	onBase              bool // painted on that now
 	underOK             bool
 	frozen, hadMarks    bool
 	fLR, fList          rect
@@ -757,15 +761,19 @@ func (a *appUI) drawConfig(c *mCanvas) {
 		}
 		return
 	}
-	// a repaint: keep the page as it is under the window, dim it, then (settled) the frame and the list
-	a.cfgKeepUnder(c)
-	if sa > .002 {
-		dimRect(c, sa)
+	if !w.onBase {
+		// a repaint: keep the page as it is under the window, dim it, then (settled) the frame and the list
+		a.cfgKeepUnder(c)
+		if sa > .002 {
+			dimRect(c, sa)
+		}
+		if w.compose {
+			w.baseOK = false
+			return // (composed on top of the page by cfgCompose)
+		}
+		a.cfgFrost(c, box, box, 1)
+		a.cfgKeepBase(c, lr)
 	}
-	if w.compose {
-		return // (composed on top of the page by cfgCompose)
-	}
-	a.cfgFrost(c, box, box, 1)
 	a.cfgFrameLayer(box, lr)
 	q := glassPiece{int(lr.x), int(lr.y), int(lr.w), int(lr.h), w.frame}
 	u.blitPiece(c, &q)
@@ -777,6 +785,43 @@ func (a *appUI) drawConfig(c *mCanvas) {
 			blitBGRA(c, f.Pix, f.W, f.H, int(r.x+(r.w-float64(f.W))/2), int(r.y+(r.h-float64(f.H))/2), roundedMask(r, 14*s))
 		}
 	}
+}
+
+// cfgKeepBase: what's behind the settled window's own frame and list, just painted. While nothing under it changes, the window alone is painted
+// again on top of this (cfgOnBase): a wheel that turns and a list that's scrolled don't draw the page, the dimming and the glass each time
+func (a *appUI) cfgKeepBase(c *mCanvas, lr rect) {
+	u, w := a.u, a.cfg
+	if n := u.W * u.H * 4; len(w.base) != n {
+		w.base, w.baseOK = make([]byte, n), false
+	}
+	if w.baseLR != lr {
+		w.baseLR, w.baseOK = lr, false
+	}
+	x0, y0, x1, y1 := max(c.clip[0], int(lr.x)), max(c.clip[1], int(lr.y)), min(c.clip[2], int(lr.x+lr.w)), min(c.clip[3], int(lr.y+lr.h))
+	if x1 <= x0 {
+		return
+	}
+	for y := y0; y < y1; y++ {
+		copy(w.base[(y*u.W+x0)*4:(y*u.W+x1)*4], c.Pix[(y*u.W+x0)*4:(y*u.W+x1)*4])
+	}
+	if x0 <= max(0, int(lr.x)) && y0 <= max(0, int(lr.y)) && x1 >= min(u.W, int(lr.x+lr.w)) && y1 >= min(u.H, int(lr.y+lr.h)) {
+		w.baseOK = true
+	}
+}
+
+// cfgOnBase: r shows nothing but the window, and what's behind it is kept: put there, ready for the window to be painted on it
+func (a *appUI) cfgOnBase(c *mCanvas, r rect) bool {
+	u, w := a.u, a.cfg
+	if w == nil || !w.open || w.compose || w.closing || !w.baseOK || len(w.base) != len(c.Pix) ||
+		u.modal.animating || u.pop != nil || u.picker != nil || u.dialog != nil || u.toastT > 0 || u.tipDue() && u.tipText != "" ||
+		r.x < w.baseLR.x || r.y < w.baseLR.y || r.x+r.w > w.baseLR.x+w.baseLR.w || r.y+r.h > w.baseLR.y+w.baseLR.h {
+		return false
+	}
+	for y := int(r.y); y < int(r.y+r.h); y++ {
+		o := (y*u.W + int(r.x)) * 4
+		copy(c.Pix[o:o+int(r.w)*4], w.base[o:])
+	}
+	return true
 }
 
 func (w *cfgWin) listMark() rect {
@@ -1219,7 +1264,7 @@ func (a *appUI) cfgTick() {
 	if w.file == nil {
 		return
 	}
-	if w.file.dirty && u.t-w.lastWrite > .12 {
+	if w.file.dirty && (u.t-w.changeT > .3 || u.t-w.lastWrite > 3) { // (once it stands still: a file's written between two frames of a turning wheel otherwise)
 		w.file.save()
 		w.lastWrite, w.savedT = u.t, u.t
 	}
@@ -1690,14 +1735,11 @@ func (u *UI) wheelDraw(c *mCanvas, wh *cfgWheel, id, tip string, name func(strin
 				if rate <= 0 {
 					rate = 22
 				}
+				// (exact at any refresh rate)
 				om := rate / k
-				steps := max(1, int(math.Ceil(u.dt*om/.2)))
-				dt := u.dt / float64(steps)
-				for i := 0; i < steps; i++ {
-					acc := om*om*(wh.target-wh.pos) - 2*om*wh.vel
-					wh.vel += acc * dt
-					wh.pos += wh.vel * dt
-				}
+				d := wh.pos - wh.target
+				step, decay := (wh.vel+om*d)*u.dt, math.Exp(-om*u.dt)
+				wh.pos, wh.vel = wh.target+(d+step)*decay, (wh.vel-om*step)*decay
 				if math.Abs(wh.target-wh.pos) < .002 && math.Abs(wh.vel) < .05 {
 					wh.pos, wh.vel = wh.target, 0
 				}
@@ -1721,24 +1763,21 @@ func (u *UI) wheelDraw(c *mCanvas, wh *cfgWheel, id, tip string, name func(strin
 		if band > 0 {
 			c.fill([][]mPt{roundRect(r.x, cy-ih/2, r.w, ih, 10*s)}, solid(ink(16*band)))
 		}
-		base := math.Floor(wh.pos)
+		base, mid := math.Floor(wh.pos), nameMid18(cy, s)
 		for j := -6; j <= 7; j++ {
 			i := base + float64(j)
 			ang := (i - wh.pos) * cfgStep
 			if math.Abs(ang) > 1.52 {
 				continue
 			}
-			yy := cy + math.Sin(ang)*rad
+			yy := mid + math.Sin(ang)*rad
 			cs := math.Cos(ang)
-			near := clampF(1-math.Abs(yy-cy)/ih, 0, 1)
-			px := math.Round((12.5+2.5*cs+1*near)*4) / 4
+			near := clampF(1-math.Abs(yy-mid)/ih, 0, 1)
 			col := mixC(muted(), textC(), near)
 			col.A *= math.Pow(cs, 1.6)
 			edge := clampF((yy-r.y)/(ih*.9), 0, 1) * clampF((r.y+r.h-yy)/(ih*.9), 0, 1)
 			col.A *= .25 + .75*edge
-			txt := name(vals[cfgMod(int(i), n)])
-			txt = u.fit(txt, px, r.w-24*s, near > .5)
-			u.textC(c, rect{r.x, yy - ih/2, r.w, ih}, txt, px, col, near > .5)
+			u.nameAt(c, u.name18(name(vals[cfgMod(int(i), n)]), r.w-24*s, r.cx()), r.cx(), yy, 12.5+2.5*cs+near, smooth5(near), col)
 		}
 	}
 	c.clip = oc

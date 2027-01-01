@@ -417,7 +417,7 @@ func (tm *trayMenu) render() {
 	u.t = tm.t
 	defer func() { u.t = ut }()
 	h := newH().f(math.Round(op*255), math.Round(dy*4))
-	h.f(tm.glow.y, math.Round(tm.glow.a*100))
+	h.f(tm.glow.y, math.Round(tm.glow.a*100), math.Round(tm.glow.v*shutter18))
 	tm.intro.hash(u, h)
 	tm.click.hash(u, h)
 	live := tm.intro.live(u) || tm.click.live(u)

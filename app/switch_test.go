@@ -13,7 +13,7 @@ func switchUI(t *testing.T) (*UI, *mCanvas, func(n int, ev ...event)) {
 	for _, id := range []int{IDC_TURBO, IDC_AV1, IDC_NOWDATE, IDC_DELORIG, IDE_K4, IDE_COPY, IDE_FTON} {
 		st.ctl[id] = Ctl{I: id, E: 1, C: "k", T: "Switch", K: 1}
 	}
-	u.ui.exportMore = true
+	u.set.Folds = map[string]bool{"more": true, "file": true}
 	run := func(n int, ev ...event) {
 		for i := range n {
 			if i == 0 && len(ev) > 0 {

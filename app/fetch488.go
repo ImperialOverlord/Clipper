@@ -112,3 +112,16 @@ func fetchFile(cli *http.Client, url, path string, size int64, quiet, pause time
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
+
+func fileSHA(p string) (string, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}

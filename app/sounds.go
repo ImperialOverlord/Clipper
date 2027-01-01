@@ -197,9 +197,9 @@ func (u *UI) feedbackControls(c *mCanvas, x, y, w float64) float64 {
 		}
 	}
 	y += 39 * s
-	if u.set.ShowSave {
+	y += u.unfold(c, "alerts:position", u.set.ShowSave, x, y, w, func(y float64) float64 {
 		u.dropdownField(c, &u.feedbackGlass[3], "alerts:position", u.ui.field(c, "position", x, y, w, "Screen position", 174*s), positions, clampI(u.set.SavePosition, 0, 5), true, "The notification slides in from the selected edge.", func(p int) { u.set.SavePosition = p; u.save(); preview(1) })
-		y += 44 * s
-	}
+		return 44 * s
+	})
 	return y - top
 }

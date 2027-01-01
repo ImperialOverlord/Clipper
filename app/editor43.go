@@ -15,6 +15,7 @@ type cutSession struct {
 	cutState
 	undo, redo []cutState
 	expanded   bool
+	rows       []string // (the rows shown last, by clip and how many times it's there)
 	rate       renderRate
 }
 type renderRate struct {
@@ -145,7 +146,24 @@ func (a *appUI) trackSlider(c *mCanvas, x, y, w float64, ed EdState, index int, 
 		a.rememberClip(ed)
 		u.eng.Send("mono", itoa(index), itoa(1-t.Mo))
 	}
-	u.slider(c, id, rect{x, y + 19*k, w - 68*k, 24 * k}, float64(v), 0, hi, enabled, hint, func(value float64) {
+	sw := w - 68*k
+	found := a.micLate18(ed.Path, index, len(ed.Tr))
+	if show := u.ease(id+"#sync", b2f(t.La > 0 || found > 0), 14); show > .01 {
+		st := stGlass
+		if t.La > 0 {
+			st = stOn
+		}
+		if u.btn(c, "sync:"+itoa(index), rect{x + w - 126*k, y + 19*k, 60 * k, 24 * k}, "Sync", st, enabled && t.Dc == 1 && v > 0, syncTip18(max(t.La, found), t.La > 0)) {
+			a.rememberClip(ed)
+			us := found
+			if t.La > 0 {
+				us = 0
+			}
+			u.eng.Send("ed43", "late", itoa(ed.ID), n, itoa(us))
+		}
+		sw -= 66 * k * show
+	}
+	u.slider(c, id, rect{x, y + 19*k, sw, 24 * k}, float64(v), 0, hi, enabled, hint, func(value float64) {
 		next := int(math.Round(value))
 		if t.Dc == 0 {
 			if value < 50 {
@@ -177,35 +195,6 @@ func (a *appUI) trackSlider(c *mCanvas, x, y, w float64, ed EdState, index int, 
 	return 46 * k
 }
 
-// Keep the source list available above the sequence while arranging clips.
-func (a *appUI) sequence(c *mCanvas, area rect, ed EdState, q QState) float64 {
-	u, s := a.u, &a.cuts
-	k := u.s
-	h := 30 * k
-	open := u.ease("cut:open", b2f(s.expanded), 23)
-	panel := math.Round(open * math.Min(area.h*.55, (90+35*float64(len(s.order)))*k))
-	style := stGlass
-	if s.expanded {
-		style = stOn
-	}
-	label := "Sequence"
-	if len(s.order) > 0 {
-		label += "  ·  " + itoa(len(s.order))
-	}
-	y := area.y + area.h - panel - 38*k
-	if u.btn(c, "cut:show", rect{area.x, y, area.w, h}, label, style, true, "Arrange two or more clips into one video") {
-		s.expanded = !s.expanded
-		u.changed = true
-	}
-	if panel >= 2 {
-		r := rect{area.x, y + 34*k, area.w, panel}
-		u.scrollArea(c, "sequence", r, func(c *mCanvas, oy float64) float64 {
-			return a.sequenceRows(c, r.x, r.y+oy, r.w-8*k, ed, q)
-		})
-	}
-	return panel + 38*k
-}
-
 func (a *appUI) sequenceRows(c *mCanvas, x, y, w float64, ed EdState, q QState) float64 {
 	u, s := a.u, &a.cuts
 	k, top := u.s, y
@@ -227,7 +216,24 @@ func (a *appUI) sequenceRows(c *mCanvas, x, y, w float64, ed EdState, q QState) 
 		running = running || it.St == 1
 	}
 	valid := len(s.order) >= 2 && !running
+	// a row goes to its new place when one's added, taken out or moved; a new one comes in
+	times, rows := map[int]int{}, make([]string, len(s.order))
 	for i, id := range s.order {
+		times[id]++
+		rows[i] = itoa(id) + "." + itoa(times[id])
+		if u.rec && !slices.Contains(s.rows, rows[i]) {
+			u.anim["cut:in:"+rows[i]] = 0
+		}
+	}
+	if u.rec {
+		s.rows = rows
+	}
+	for i, id := range s.order {
+		place := rows[i]
+		in, home := u.ease("cut:in:"+place, 1, 14), y
+		y = top + u.slideTo("cut:y:"+place, "", y-top, false)
+		oa := c.Alpha
+		c.Alpha = oa * in
 		item, ok := src[id]
 		valid = valid && ok
 		key := "cut:row" + itoa(i)
@@ -256,11 +262,15 @@ func (a *appUI) sequenceRows(c *mCanvas, x, y, w float64, ed EdState, q QState) 
 				s.order[i], s.order[i+change] = s.order[i+change], s.order[i]
 			}
 			u.changed = true
-			return y - top + 40*k
+			change = 2
 		}
-		y += 35 * k
+		c.Alpha = oa
+		if change == 2 {
+			return home - top + 40*k
+		}
+		y = home + 35*k
 	}
-	if u.btn(c, "cut:save", rect{x, y, w, h}, "Export sequence", stPrimary, valid, "Combine two or more clips of the same resolution. Saved in the recording folder.") {
+	if u.btn(c, "cut:save", rect{x, top + u.slideTo("cut:save", "", y-top, false), w, h}, "Export sequence", stPrimary, valid, "Combine two or more clips of the same resolution. Saved in the recording folder.") {
 		u.eng.Send(s.args(s.order)...)
 	}
 	return y - top + 38*k
@@ -278,6 +288,9 @@ func stateArgs43(ed EdState) []string {
 		}
 		if t.Mo == 1 {
 			args = append(args, "-"+n)
+		}
+		if t.La > 0 {
+			args = append(args, n+"@"+itoa(t.La))
 		}
 	}
 	return args

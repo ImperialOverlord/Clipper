@@ -162,6 +162,38 @@ func (a *appUI) configNames() []string {
 	return names
 }
 
+// configWheel18: the wheel over the config's name (or over 1 2 3 in the config window): up the one before, down the next, one a notch. Finer
+// wheels and trackpads send parts of a notch: they add up, and a pause or the other way starts over. True: it was over one of those, and
+// nothing else gets it (at the first and the last too: the page doesn't jump away)
+func (a *appUI) configWheel18(id string, d float64) bool {
+	name, tabs := id == "c"+itoa(IDC_CFGSEL), strings.HasPrefix(id, "cfg:cs")
+	if !name && !tabs || d == 0 {
+		return false
+	}
+	u, k := a.u, a.ctl(IDC_CFGSEL)
+	n := &a.cfgNotch
+	if (n.sum > 0) != (d > 0) || u.t-n.t > .35 {
+		n.sum = 0
+	}
+	n.sum, n.t = n.sum+d, u.t
+	step := int(n.sum) // (whole notches)
+	n.sum -= float64(step)
+	if step == 0 || k.E == 0 {
+		return true
+	}
+	if tabs {
+		if a.cfg != nil && a.cfg.liveNow {
+			a.cfgSwitch(clampI(a.cfg.idx-step, 0, 2))
+		}
+		return true
+	}
+	if i := clampI(k.S-step, 0, max(0, len(k.O)-1)); i != k.S && len(k.O) == 3 {
+		u.eng.Set(IDC_CFGSEL, itoa(i))
+		u.changed = true
+	}
+	return true
+}
+
 // configs: config 1, 2 and 3, always in that order; a star marks the ones pinned
 func (a *appUI) configs(c *mCanvas, r rect) {
 	u := a.u
@@ -237,20 +269,19 @@ func (u *UI) outputControls(c *mCanvas, x, y, w float64) float64 {
 		u.set.BlurEnabled = !u.set.BlurEnabled
 		update()
 	}
-	if !u.set.BlurEnabled {
-		return 32 * s
-	}
 	label, tip := u.set.BlurDir, "New exports go here. Click to choose another folder."
 	if label == "" {
 		label, tip = "Choose a folder…", "Until you choose one, blurred videos are saved beside the original."
 	}
-	if u.btn(c, "output:choose", rect{x, y + 40*s, w, 34 * s}, label, stGlass, true, tip) {
-		if d := chooseGameFile("folder"); d != "" {
-			u.set.BlurDir = d
-			update()
+	return 32*s + u.unfold(c, "output:choose", u.set.BlurEnabled, x, y+32*s, w, func(y float64) float64 {
+		if u.btn(c, "output:choose", rect{x, y + 8*s, w, 34 * s}, label, stGlass, true, tip) {
+			if d := chooseGameFile("folder"); d != "" {
+				u.set.BlurDir = d
+				update()
+			}
 		}
-	}
-	return 74 * s
+		return 42 * s
+	})
 }
 
 var settingWords = map[string]string{
@@ -258,6 +289,7 @@ var settingWords = map[string]string{
 	"set:app":      "app startup start windows tray close exit quit",
 	"set:home":     "noob simple home clean layout panels status bottom text line views progress show numbers blur preview open recording audio devices",
 	"set:share":    "share link links legacy catbox pomf savedly upload public",
+	"set:uwu":      "ultimate windows utility uwu optimize faster fps performance download windows 11 pc",
 	"set:engine":   "restart update settings folder files",
 	"set:bindings": "keyboard shortcuts keys editing undo redo tabs navigation",
 }

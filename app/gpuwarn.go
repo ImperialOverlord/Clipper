@@ -1,16 +1,17 @@
 package main
 
-// Blurring on a PC whose GPU isn't an NVIDIA one: nothing is greyed out, but every button that blurs asks first.
+// AMD and Intel GPUs blur through their driver's OpenCL. Where the driver has none the processor does it, a lot slower: every button that
+// blurs says so first.
 
 const (
-	gpuWarnTitle = "Your GPU isn't supported yet"
-	gpuWarnBody  = "Blurring only supports NVIDIA GPUs right now. You can still use it, but if the result is bad or it's very slow, that's why."
+	gpuWarnTitle = "Your graphics driver can't blur"
+	gpuWarnBody  = "The driver of your AMD or Intel GPU comes without OpenCL, so your processor does the blurring. It looks the same but takes much longer. Updating the graphics driver usually fixes this."
 )
 
-// otherGPU: only an AMD or Intel GPU here
+// otherGPU: only an AMD or Intel GPU here, and its driver has no OpenCL
 func (u *UI) otherGPU() bool { return u.eng.st.Misc().NoBlur == 1 }
 
-// blurAsk: do starts a blur. With an unsupported GPU the pop-up comes first: Continue does it, Cancel doesn't
+// blurAsk: do starts a blur. Without a GPU to do it the pop-up comes first: Continue does it, Cancel doesn't
 func (a *appUI) blurAsk(do func()) {
 	u := a.u
 	if !u.otherGPU() {

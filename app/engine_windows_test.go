@@ -58,7 +58,7 @@ func TestPreviewRestart(t *testing.T) {
 	go e.frameReader()
 	defer func() { e.quit.Store(true); e.replaceView(nil) }()
 	for _, level := range []byte{16, 235} {
-		h, err := syscall.CreateFileMapping(syscall.InvalidHandle, nil, syscall.PAGE_READWRITE, 0, 32<<20, nil)
+		h, err := syscall.CreateFileMapping(syscall.InvalidHandle, nil, syscall.PAGE_READWRITE, 0, mapped18(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -43,6 +44,9 @@ func sameGame48(a, b gameProfile) bool {
 	if a.Match == "" || b.Match == "" {
 		return a.Match == b.Match
 	}
+	if splitByHand18(a) || splitByHand18(b) {
+		return strings.EqualFold(altKey48(a), altKey48(b))
+	}
 	if strings.EqualFold(strings.TrimSpace(safeGameName(a.Folder)), strings.TrimSpace(safeGameName(b.Folder))) && a.Folder != "" {
 		return true
 	}
@@ -52,6 +56,29 @@ func sameGame48(a, b gameProfile) bool {
 			if xt == yt && (xt && strings.EqualFold(strings.TrimRight(x, `\`), strings.TrimRight(y, `\`)) || !xt && sameExe48(x, y)) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// apart18: places split off by hand (lower case): never one with another game by themselves
+var apart18 atomic.Pointer[map[string]bool]
+
+func keepApart18(l []string) {
+	m := map[string]bool{}
+	for _, a := range l {
+		m[strings.ToLower(a)] = true
+	}
+	apart18.Store(&m)
+}
+func splitByHand18(p gameProfile) bool {
+	m := apart18.Load()
+	if m == nil || len(*m) == 0 {
+		return false
+	}
+	for _, a := range places18(p) {
+		if (*m)[strings.ToLower(a)] {
+			return true
 		}
 	}
 	return false
@@ -123,7 +150,6 @@ type deviceGain struct {
 type studioState struct {
 	procCh             chan map[uint32]string
 	procNames          map[string]bool
-	moveFailed         bool // the clean-up of renamed folders didn't work this time
 	libraryEditor      bool
 	filter, filterName string // the Library: "" all, "game:…", or a folder
 	advanced           bool
@@ -131,7 +157,8 @@ type studioState struct {
 
 	selected                                            string
 	scan                                                chan []gameProfile
-	renamed                                             chan renameDone488 // a game being renamed, or the one-time clean-up
+	java                                                map[uint32]javaSeen18 // the Java programs running, and whether they're Minecraft
+	tidied                                              bool
 	scanned                                             bool
 	foreground, active, dir, base, profileCmd, trackCmd string
 	nextPoll, nextSpace                                 time.Time
@@ -269,8 +296,9 @@ func (u *UI) addGames(ps []gameProfile) int {
 			continue
 		}
 		dup := false
+		mc := isMinecraft18(p) && !ownName18(p)
 		for i := range u.set.Profiles {
-			if sameGame48(u.set.Profiles[i], p) { // (the same game found again elsewhere: one folder)
+			if sameGame48(u.set.Profiles[i], p) || mc && i == u.minecraftEntry18() { // (the same game found again elsewhere: one folder)
 				mergeGame48(&u.set.Profiles[i], p)
 				dup = true
 				break
@@ -456,7 +484,13 @@ func (u *UI) studioTick() {
 		u.eng.Send(args...)
 		t.trackCmd = line
 	}
-	u.renameTick488()
+	u.syncBook18()
+	if !t.tidied && t.base != "" {
+		t.tidied = true
+		u.tidyGames18()
+	}
+	u.saveBook18(false)
+	u.tellGames18()
 	if (u.set.SortGames || u.page == pageLibrary) && !t.scanned {
 		u.startScan()
 	}
@@ -468,12 +502,13 @@ func (u *UI) studioTick() {
 	} else {
 		t.foreground = ""
 	}
-	title := knownGames[strings.ToLower(filepath.Base(t.foreground))]
-	i := matchGame(u.set.Profiles, t.foreground)
+	fgPID := foregroundPID48()
+	title := u.knownTitle18(t.foreground, fgPID)
+	i := u.gameOf18(t.foreground, fgPID)
 	if i < 0 && u.set.SortGames {
 		if title != "" {
 			u.addGames([]gameProfile{{Match: t.foreground, Folder: title}})
-			i = matchGame(u.set.Profiles, t.foreground)
+			i = u.gameOf18(t.foreground, fgPID)
 			u.profileChanged()
 		}
 	}
@@ -537,7 +572,7 @@ func (u *UI) studioTick() {
 	// or another app doesn't switch the encoder: no restarts, no conversions, every clip whole at the game's settings.
 	// (Where a clip goes still follows what's in front when it's saved: the game's folder, or the desktop's.)
 	if i >= 0 && !u.set.Profiles[i].Ignore && u.set.Profiles[i].Match != "" {
-		if pid := foregroundPID48(); pid != 0 && (pid != t.lockPID || t.lockMatch != u.set.Profiles[i].Match) {
+		if pid := fgPID; pid != 0 && (pid != t.lockPID || t.lockMatch != u.set.Profiles[i].Match) {
 			t.lockPID, t.lockMatch, t.lockCheck = pid, u.set.Profiles[i].Match, now.Add(time.Second)
 		}
 	}
@@ -596,7 +631,13 @@ func (u *UI) studioTick() {
 		t.gsCmd, t.gsHellos = key, u.eng.st.Hellos()
 	}
 	u.presence488(cp)
-	args = []string{"profile", dir, itoa(cp.FPS), itoa(cp.Rate), itoa(cp.Quality), itoa(cp.Length), title}
+	id := ""
+	if g := u.book.of(p); g != nil && title != "" {
+		id = g.ID
+	} else if title != "" {
+		id = u.book.named(title)
+	}
+	args = []string{"profile", dir, itoa(cp.FPS), itoa(cp.Rate), itoa(cp.Quality), itoa(cp.Length), title, id}
 	if key := cmdLine(args...); t.profileCmd != key {
 		u.eng.Send(args...)
 		t.profileCmd = key
@@ -642,11 +683,7 @@ func (u *UI) profileControls(c *mCanvas, x, y, w float64) float64 {
 	}
 	if u.btn(c, "games:add", rect{x + bw + 8*s, y, bw, 38 * s}, "Add app…", stGlass, true, "Choose the game's running executable.") {
 		if path := chooseGameFile("exe"); path != "" {
-			name := knownGames[strings.ToLower(filepath.Base(path))]
-			if name == "" {
-				name = safeGameName(stem(path))
-			}
-			u.addGames([]gameProfile{{Match: path, Folder: name}})
+			u.addGames([]gameProfile{{Match: path, Folder: nameFor18(path)}})
 			t.selected = u.profile(path).Match
 			u.profileChanged()
 		}
@@ -682,39 +719,40 @@ func (u *UI) profileControls(c *mCanvas, x, y, w float64) float64 {
 		}
 		y += 36 * s
 	}
-	if !u.set.PlainCards {
+	y += u.unfold(c, "games:color", !u.set.PlainCards, x, y, w, func(y float64) float64 {
 		ck := colorKey488(p)
 		_, picked := u.gameColor488(ck)
-		fr := field("games:color", "Clip color")
+		fr := u.ui.field(c, "games:color", x, y, w, "Clip color", 178*s)
 		u.gameSwatch488(c, "games:swatch", rect{fr.x, fr.y + 3*s, 56 * s, 28 * s}, ck)
 		if u.btn(c, "games:autocolor", rect{fr.x + 66*s, fr.y, fr.w - 66*s, 34 * s}, "Use the icon's color", stGlass, picked, "Back to the color of the game's own icon.") {
 			u.set.IconColors = with488(u.set.IconColors, ck, "") // (read again: the icon may have changed)
 			delete(u.iconTried, ck)
 			u.setGameColor488(ck, "")
 		}
-	}
+		return 45 * s
+	})
 	if u.toggle(c, "games:default", rect{x, y, w, 32 * s}, "Use default save location", p.UseDefault, true, "Save directly in the main recording folder without a game subfolder. Your custom location is remembered.") {
 		u.keepFolder(*p)
 		p.UseDefault = !p.UseDefault
 		u.profileChanged()
 	}
 	y += 38 * s
-	if !p.UseDefault {
-		u.textBox(c, key+":name", field("foldername", "Folder name"), p.Folder, false, true, "Renames the game, its folder and the clips in it. Press Enter to save, Esc to cancel.", func(v string) { u.renameGame488(keys[selected], v) })
-		if u.btn(c, "games:choose", rect{x, y, bw, 38 * s}, "Choose location…", stGlass, true, "Save inside a different drive or directory.") {
+	y += u.unfold(c, "games:place", !p.UseDefault, x, y, w, func(y float64) float64 {
+		u.textBox(c, key+":name", u.ui.field(c, "foldername", x, y, w, "Folder name", 178*s), p.Folder, false, true, "What the game is called, and the folder its next clips go to. Clips you have stay where they are. Enter saves, Esc cancels.", func(v string) { u.renameGame488(keys[selected], v) })
+		if u.btn(c, "games:choose", rect{x, y + 45*s, bw, 38 * s}, "Choose location…", stGlass, true, "Save inside a different drive or directory.") {
 			if d := chooseGameFile("folder"); d != "" {
 				u.keepFolder(*p)
 				p.Parent = d
 				u.profileChanged()
 			}
 		}
-		if u.btn(c, "games:reset", rect{x + bw + 8*s, y, bw, 38 * s}, "Reset parent folder", stGlass, p.Parent != "", "Keep the named subfolder under the main recording folder.") {
+		if u.btn(c, "games:reset", rect{x + bw + 8*s, y + 45*s, bw, 38 * s}, "Reset parent folder", stGlass, p.Parent != "", "Keep the named subfolder under the main recording folder.") {
 			u.keepFolder(*p)
 			p.Parent = ""
 			u.profileChanged()
 		}
-		y += 50 * s
-	}
+		return 95 * s
+	})
 	dest := destination(*p, t.base)
 	if dest == "" {
 		dest = "Recording folder"
@@ -727,6 +765,7 @@ func (u *UI) profileControls(c *mCanvas, x, y, w float64) float64 {
 		preview = "Turn on Organize clips by game to use   " + dest
 	}
 	y += u.para(c, "games:path", x, y, w, preview, 13, textC()) + 14*s
+	y += u.gamePlaces18(c, p, x, y, w)
 	label = "Customize recording settings"
 	if t.advanced {
 		label = "Hide recording settings"
@@ -845,6 +884,9 @@ func (u *UI) scanGames488(t *studioState) {
 				names[exe] = true
 			}
 		}
+		if u.set.SortGames || u.minecraftEntry18() >= 0 { // (whichever Java it runs in)
+			names["javaw.exe"], names["java.exe"] = true, true
+		}
 		t.procNames = names // (never changed afterwards: read off this thread)
 	}
 	if !t.procsSeen { // the first look: known before the engine is told anything
@@ -869,8 +911,15 @@ func (u *UI) foundGames488(t *studioState, running map[uint32]string) {
 	var pick uint32
 	var pickPath string
 	for pid, path := range running {
+		if isJava18(path) && strings.ContainsAny(path, `\/`) && u.gameOf18(path, pid) < 0 && u.kindOf18(path, pid) <= 0 {
+			delete(running, pid) // (some other Java program, or nothing says yet: looked at again next time)
+			continue
+		}
 		seen[pid] = true
 		if t.procsSeen && !t.procs[pid] { // launched since the last look
+			if t.lockPID != 0 && processAlive48(t.lockPID) && u.lockedGame18(path, pid) {
+				continue // (another window of the game being captured: it's switched to when it comes to the front, not before)
+			}
 			pick, pickPath = pid, path
 		}
 	}
@@ -884,7 +933,7 @@ func (u *UI) foundGames488(t *studioState, running map[uint32]string) {
 	if pick == 0 || pick == t.lockPID {
 		return
 	}
-	i := matchGame(u.set.Profiles, pickPath)
+	i := u.gameOf18(pickPath, pick)
 	if bare := !strings.ContainsAny(pickPath, `\/`); i < 0 && bare { // (its path withheld: by the program's name)
 		for k, g := range u.set.Profiles {
 			if g.Match != "" && strings.EqualFold(exeBase48(g.Match), pickPath) {
@@ -894,13 +943,80 @@ func (u *UI) foundGames488(t *studioState, running map[uint32]string) {
 		}
 	}
 	if i < 0 && u.set.SortGames && strings.ContainsAny(pickPath, `\/`) {
-		if title := knownGames[strings.ToLower(filepath.Base(pickPath))]; title != "" {
+		if title := u.knownTitle18(pickPath, pick); title != "" {
 			u.addGames([]gameProfile{{Match: pickPath, Folder: title}})
-			i = matchGame(u.set.Profiles, pickPath)
+			i = u.gameOf18(pickPath, pick)
 			u.profileChanged()
 		}
 	}
 	if i >= 0 && !u.set.Profiles[i].Ignore && u.set.Profiles[i].Match != "" {
 		t.lockPID, t.lockMatch, t.lockCheck = pick, u.set.Profiles[i].Match, time.Now().Add(time.Second)
 	}
+}
+
+func (u *UI) lockedGame18(path string, pid uint32) bool {
+	i := u.gameOf18(path, pid)
+	return i >= 0 && u.set.Profiles[i].Match == u.tools.lockMatch
+}
+
+// gamePlaces18: where the game runs from, one line each once there are several, with the way to part them; and to make it one with another
+func (u *UI) gamePlaces18(c *mCanvas, p *gameProfile, x, y, w float64) float64 {
+	s, top := u.s, y
+	if n := len(u.book.Undo); n > 0 {
+		what := u.book.Undo[n-1].What
+		if u.btn(c, "games:undo", rect{x, y, w, 34 * s}, "Undo: "+what, stGlass, true, "Takes back the last change to your games. No clip was moved by it.") {
+			u.undoBook18()
+		}
+		y += 44 * s
+	}
+	if p.Match == "" {
+		return y - top
+	}
+	if all := places18(*p); len(all) > 1 {
+		match := p.Match
+		y += u.para(c, "games:places", x, y, w, "Runs from "+itoa(len(all))+" places. All of them share this folder.", 13, muted()) + 4*s
+		for i, a := range all {
+			r := rect{x, y, w - 78*s, 30 * s}
+			u.mark("games:place"+itoa(i), r, newH().s(a).h)
+			if !c.NoDraw {
+				u.textFit(c, r.x, r.y+r.h/2, r.w, tailPath18(a, 62), 12.5, textC(), false)
+			}
+			u.addHit("games:place"+itoa(i), r, true, a)
+			if u.btn(c, "games:split"+itoa(i), rect{x + w - 70*s, y, 70 * s, 28 * s}, "Split", stGlass, true, "Make this one a game of its own, with its own folder.") {
+				u.splitGame18(match, a)
+				return y - top
+			}
+			y += 34 * s
+		}
+		y += 6 * s
+	}
+	names, keys := []string{"Choose a game…"}, []string{""}
+	for _, g := range u.set.Profiles {
+		if g.Match != "" && g.Match != p.Match {
+			names, keys = append(names, g.Folder), append(keys, g.Match)
+		}
+	}
+	if len(keys) > 1 {
+		match := p.Match
+		r := rect{x + 178*s, y, w - 178*s, 34 * s}
+		u.mark("games:withl", rect{x, y, 170 * s, 34 * s}, newH().h)
+		if !c.NoDraw {
+			u.textFit(c, x, y+17*s, 170*s, "Same game as", 13.5, muted(), false)
+		}
+		u.dropdown(c, "games:with", r, names, 0, true, "Two entries for one game: make them one. New clips go to the other one's folder.", func(i int) {
+			if i > 0 {
+				u.askMerge18(keys[i], match)
+			}
+		})
+		y += 45 * s
+	}
+	return y - top
+}
+
+// tailPath18: the end of a path, where launchers differ
+func tailPath18(p string, n int) string {
+	if r := []rune(p); len(r) > n {
+		return "…" + string(r[len(r)-n+1:])
+	}
+	return p
 }

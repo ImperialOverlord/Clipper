@@ -73,6 +73,7 @@ func init() {
 		}
 		return out
 	}
+	procFacts18 = procFacts18w
 	foregroundPID48 = func() uint32 {
 		hwnd, _, _ := pGetForeground2.Call()
 		if hwnd == 0 {

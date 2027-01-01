@@ -115,14 +115,32 @@ func (u *UI) setCapture488(key string, mode int) {
 	u.changed = true
 }
 
-// gameCardH488: the Home card's height (0: no game with its own settings running)
+// gameCardH488: the Home card's height (0: no game with its own settings running). It opens when one starts, closes when it ends, and folds to
+// one line while its settings are hidden (Hide settings)
 func (a *appUI) gameCardH488() float64 {
 	u := a.u
-	p := u.profile(u.tools.lockMatch)
-	if u.tools.lockMatch == "" || p == nil || p.Ignore {
-		return 0
+	want := 0.0
+	if a.gameShown18() != nil {
+		want = 150 * u.s
+		if u.set.HideGameBox {
+			want = 48 * u.s
+		}
 	}
-	return 150 * u.s
+	h := u.ease("home:game#h", want, 16)
+	if math.Abs(h-want) < .4 {
+		h = want
+		u.anim["home:game#h"] = h
+	}
+	return h
+}
+
+// gameShown18: the running game with settings of its own (nil: none)
+func (a *appUI) gameShown18() *gameProfile {
+	p := a.u.profile(a.u.tools.lockMatch)
+	if a.u.tools.lockMatch == "" || p == nil || p.Ignore {
+		return nil
+	}
+	return p
 }
 
 // gameCard488 (1.48): under the screen on Home while a game with its own settings runs - its FPS, clip length, bitrate,
@@ -131,22 +149,42 @@ func (a *appUI) gameCard488(c *mCanvas, x, y, w float64) float64 {
 	u := a.u
 	s := u.s
 	h := a.gameCardH488()
-	if h == 0 {
-		return 0
+	p := a.gameShown18()
+	if h < 4*s || p == nil {
+		return h
 	}
+	shown := clampF((h/s-48)/102, 0, 1) // how far it's open
 	key := u.tools.lockMatch
-	p := u.profile(key)
 	card := rect{x, y, w, h}
 	u.mark("home:game", card, newH().s(p.Folder).f(w, float64(p.Capture)).h)
 	pad := 16 * s
 	if !c.NoDraw {
 		u.card(c, card.x, card.y, card.w, card.h, 14*s, 11, false)
+	}
+	if h < 150*s { // (what's in it comes up out of its edge, and goes back into it)
+		cc := *c
+		cc.setClip(math.Max(card.x, float64(c.clip[0])), math.Max(card.y, float64(c.clip[1])), math.Min(card.x+card.w, float64(c.clip[2])), math.Min(card.y+card.h, float64(c.clip[3])))
+		c = &cc
+	}
+	if !c.NoDraw {
 		drawGlyph(c, "folder", x+pad+9*s, y+24*s, 18*s, withA(u.accent, .95), s)
 		tw := u.tw(p.Folder, 15, true)
-		u.textFit(c, x+pad+26*s, y+24*s, w-200*s, p.Folder, 15, textC(), true)
-		u.textFit(c, x+pad+26*s+tw+10*s, y+24*s, w-tw-240*s, "running · recording at its own settings", 12.5, muted(), false)
+		u.textFit(c, x+pad+26*s, y+24*s, w-310*s, p.Folder, 15, textC(), true)
+		u.textFit(c, x+pad+26*s+tw+10*s, y+24*s, w-tw-350*s, "running · recording at its own settings", 12.5, muted(), false)
 	}
-	if u.btn(c, "home:game:all", rect{x + w - pad - 104*s, y + 10*s, 104 * s, 28 * s}, "All games…", stQuiet, true, "Every game's own recording settings (Recording > Games)") {
+	hide := "Hide settings"
+	if u.set.HideGameBox {
+		hide = "Show settings"
+	}
+	if u.btn(c, "home:game:hide", rect{x + w - pad - 108*s, y + 10*s, 108 * s, 28 * s}, hide, stGlass, true, "The settings Clipper uses while this game runs. Hidden, they still apply.") {
+		u.set.HideGameBox = !u.set.HideGameBox
+		u.save()
+		u.changed = true
+	}
+	if shown <= .02 {
+		return h
+	}
+	if u.btn(c, "home:game:all", rect{x + w - pad - 218*s, y + 10*s, 104 * s, 28 * s}, "All games…", stQuiet, shown > .5, "Every game's own recording settings (Recording > Games)") {
 		u.page = pageRecording
 		u.changed = true
 	}
@@ -250,7 +288,7 @@ func (u *UI) gameTable(c *mCanvas, x, y, w float64) float64 {
 			}
 		}
 		if naming {
-			u.textBox(c, nameID, nameR, p.Folder, false, true, "Rename the game, its folder and its clips. Enter saves, Esc cancels.", func(v string) { u.renameGame488(p.Match, v) })
+			u.textBox(c, nameID, nameR, p.Folder, false, true, "What the game is called, and the folder its next clips go to. Enter saves, Esc cancels.", func(v string) { u.renameGame488(p.Match, v) })
 		} else if i > 0 {
 			u.addHit(nameID, nameR, true, "Click to rename "+p.Folder)
 		}
@@ -270,7 +308,7 @@ func (u *UI) gameTable(c *mCanvas, x, y, w float64) float64 {
 	if u.tools.scan != nil {
 		label = "Scanning for games…"
 	}
-	if u.btn(c, "rec:manage", rect{x, y + 2*s, w, 36 * s}, label, stGlass, true, "Find installed games, add an app's .exe, rename a game's folder or move it.") {
+	if u.btn(c, "rec:manage", rect{x, y + 2*s, w, 36 * s}, label, stGlass, true, "Find installed games, add an app's .exe, choose where a game's clips go, combine or split games.") {
 		u.openGameEditor()
 	}
 	return y - top + 44*s

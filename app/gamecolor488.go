@@ -69,14 +69,19 @@ type clipGame488 struct {
 	key   string // its filter: "game:…"
 	label string
 	color string // whose colour (see gameColor488)
+	id    string // its number (gamebook.go; "": the desktop, or a name only)
 }
 type profNames488 struct {
 	game  clipGame488
 	names []string // everything it's called, normalised
 	words []string // and as words
-	dir   string
+	dirs  []string // its folder, and those it saved to before
 }
 type clipIndex488 struct {
+	ids      *gameBook18
+	byID     map[string]clipGame488
+	sure     map[string]bool // clips whose name or folder says it outright (not a word somewhere in it)
+	learn    [][2]string
 	sig      uint64
 	profs    []profNames488
 	byPath   map[string]clipGame488
@@ -87,6 +92,7 @@ type clipIndex488 struct {
 	games    []clipGame488 // the shown items'
 	dirs     []string
 	labels   []string
+	tints    []string // and the colour each game has (as gameColor488 takes it; "": no game)
 	orphans  map[string]clipGame488
 	desktop  clipGame488
 	baseDir  string
@@ -94,7 +100,7 @@ type clipIndex488 struct {
 }
 
 func (u *UI) indexSig488() uint64 {
-	h := newH().s(u.tools.base, u.set.BlurDir, u.ui.ctl(IDC_WATCHDIR).T).f(float64(len(u.set.PastFolders)))
+	h := newH().s(u.tools.base, u.set.BlurDir, u.ui.ctl(IDC_WATCHDIR).T).f(float64(len(u.set.PastFolders))).f(float64(u.book.rev))
 	for i := range u.set.Profiles {
 		p := &u.set.Profiles[i]
 		h = h.s(p.Match, p.Folder, p.Parent).b(p.UseDefault).b(p.Tree).f(float64(len(p.Also)))
@@ -105,9 +111,10 @@ func (u *UI) indexSig488() uint64 {
 func (x *clipIndex488) rebuild(u *UI) {
 	x.byPath = map[string]clipGame488{}
 	x.orphans = map[string]clipGame488{}
+	x.sure = map[string]bool{}
 	x.profs = x.profs[:0]
 	x.baseDir = lower488(u.tools.base)
-	x.desktop = clipGame488{gameKey488 + "desktop", "Desktop", "desktop"}
+	x.desktop = clipGame488{key: gameKey488 + "desktop", label: "Desktop", color: "desktop"}
 	for i := range u.set.Profiles {
 		p := &u.set.Profiles[i]
 		d := lower488(destination(*p, u.tools.base))
@@ -117,9 +124,9 @@ func (x *clipIndex488) rebuild(u *UI) {
 			}
 			continue
 		}
-		pn := profNames488{game: clipGame488{gameKey488 + norm488(p.Folder), p.Folder, strings.ToLower(p.Match)}, dir: d}
-		if p.UseDefault || d == x.baseDir {
-			pn.dir = ""
+		pn := profNames488{game: clipGame488{key: gameKey488 + norm488(p.Folder), label: p.Folder, color: strings.ToLower(p.Match)}}
+		if d != "" && !p.UseDefault && d != x.baseDir {
+			pn.dirs = []string{d}
 		}
 		add := func(s string) {
 			n := norm488(s)
@@ -149,6 +156,7 @@ func (x *clipIndex488) rebuild(u *UI) {
 		}
 		x.profs = append(x.profs, pn)
 	}
+	x.book(u)
 }
 
 // bare488: a name without a number at its end ("overwatch2": "overwatch", true)
@@ -178,6 +186,7 @@ func (x *clipIndex488) find(path string) clipGame488 {
 		for i := range x.profs {
 			for _, a := range x.profs[i].names {
 				if a == n {
+					x.sure[path] = dated
 					return x.profs[i].game
 				}
 			}
@@ -187,8 +196,11 @@ func (x *clipIndex488) find(path string) clipGame488 {
 	dir := dirOf488(path)
 	ld, ln := lower488(dir), norm488(exeBase48(dir))
 	for i := range x.profs {
-		if x.profs[i].dir != "" && x.profs[i].dir == ld {
-			return x.profs[i].game
+		for _, d := range x.profs[i].dirs {
+			if d == ld {
+				x.sure[path] = true
+				return x.profs[i].game
+			}
 		}
 	}
 	// 3. a game's name anywhere in it (a renamed clip): the longest one
@@ -216,7 +228,7 @@ func (x *clipIndex488) find(path string) clipGame488 {
 		if dated { // 5. a game with no profile any more: its own entry
 			g, ok := x.orphans[n]
 			if !ok {
-				g = clipGame488{gameKey488 + n, title, "name:" + n}
+				g = clipGame488{key: gameKey488 + n, label: title, color: "name:" + n}
 				x.orphans[n] = g
 			}
 			return g
@@ -239,9 +251,11 @@ func (x *clipIndex488) find(path string) clipGame488 {
 func (u *UI) clips488() (LibState, []clipGame488) {
 	x := &u.clipIdx
 	lib := u.eng.st.Lib()
+	u.syncBook18()
 	sig := u.indexSig488()
 	src := unsafe.SliceData(lib.Items)
 	f := u.tools.filter
+	u.readTags18(lib.Items)
 	if x.prepared && x.sig == sig && x.src == src && x.n == len(lib.Items) && x.filter == f {
 		lib.Items = x.items
 		return lib, x.games
@@ -258,7 +272,7 @@ func (u *UI) clips488() (LibState, []clipGame488) {
 		fdir = lower488(f)
 	}
 	for _, it := range lib.Items {
-		g := x.of(it.P)
+		g := x.whose(it)
 		count[g.key]++
 		seen[g.key] = g
 		if fdir != "" && lower488(dirOf488(it.P)) != fdir || fdir == "" && f != "" && g.key != f {
@@ -273,7 +287,7 @@ func (u *UI) clips488() (LibState, []clipGame488) {
 		x.items = lib.Items
 	}
 	// the choices: all, every game with clips here, the desktop, then plain folders
-	x.dirs, x.labels = []string{""}, []string{"All clips"}
+	x.dirs, x.labels, x.tints = []string{""}, []string{"All clips"}, []string{""}
 	if len(lib.Items) > 0 {
 		x.labels[0] += "  ·  " + itoa(len(lib.Items))
 	}
@@ -298,6 +312,7 @@ func (u *UI) clips488() (LibState, []clipGame488) {
 	sort.Slice(games, func(i, j int) bool { return strings.ToLower(games[i].label) < strings.ToLower(games[j].label) })
 	for _, g := range append(games, x.desktop) {
 		x.dirs = append(x.dirs, g.key)
+		x.tints = append(x.tints, g.color)
 		x.labels = append(x.labels, g.label+"  ·  "+itoa(count[g.key]))
 	}
 	had := map[string]bool{}
@@ -305,6 +320,7 @@ func (u *UI) clips488() (LibState, []clipGame488) {
 		if k := lower488(path); k != "" && !had[k] {
 			had[k] = true
 			x.dirs = append(x.dirs, path)
+			x.tints = append(x.tints, "")
 			x.labels = append(x.labels, "Folder:  "+name)
 		}
 	}
@@ -317,6 +333,7 @@ func (u *UI) clips488() (LibState, []clipGame488) {
 		folder(f, filepath.Base(f))
 	}
 	lib.Items = x.items
+	u.learned18()
 	return lib, x.games
 }
 

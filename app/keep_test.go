@@ -32,7 +32,7 @@ func keepFixture(t *testing.T) Settings {
 		t.Fatal(err)
 	}
 	put(t, "clipper.ini", ini16)
-	for i, n := range keptFiles[3:] {
+	for i, n := range keptConfigs {
 		put(t, n, strings.Replace(strings.Replace(defaultBlurCfgText, "blur amount: 1", "blur amount: 1.5", 1), "blur output fps: 60", "blur output fps: 1"+itoa(i)+"4", 1))
 	}
 	if b := restoreSettings(); len(b) > 0 {
@@ -179,7 +179,7 @@ func TestResetByOlder(t *testing.T) {
 			put(t, "app.json", string(def))
 			put(t, "library-settings.json", `{"Schema":1,"Profiles":null,"PastFolders":null,"SortGames":true}`)
 			put(t, "clipper.ini", defIni)
-			for _, n := range keptFiles[3:] {
+			for _, n := range keptConfigs {
 				put(t, n, defaultBlurCfgText)
 			}
 		},
@@ -330,7 +330,7 @@ func TestLittleReset(t *testing.T) {
 	}
 	put(t, "clipper.ini", "[clipper]\r\nsaved_by=1.6\r\nfps=240\r\nclip_seconds=30\r\n")
 	one := strings.Replace(defaultBlurCfgText, "blur amount: 1", "blur amount: 0.8", 1)
-	for _, n := range keptFiles[3:] {
+	for _, n := range keptConfigs {
 		put(t, n, one)
 	}
 	if b := restoreSettings(); len(b) > 0 {
@@ -340,7 +340,7 @@ func TestLittleReset(t *testing.T) {
 	put(t, "app.json", string(def))
 	put(t, "library-settings.json", `{"Schema":1,"Profiles":null,"PastFolders":null}`)
 	put(t, "clipper.ini", "[clipper]\r\nfps=60\r\nclip_seconds=30\r\n")
-	for _, n := range keptFiles[3:] {
+	for _, n := range keptConfigs {
 		put(t, n, defaultBlurCfgText)
 	}
 	restoreSettings()
@@ -351,7 +351,7 @@ func TestLittleReset(t *testing.T) {
 	if _, i := iniRead([]byte(get("clipper.ini"))); i["fps"] != "240" {
 		t.Fatal("clipper.ini:", i)
 	}
-	for _, n := range keptFiles[3:] {
+	for _, n := range keptConfigs {
 		if get(n) != one {
 			t.Fatal(n, "isn't as it was")
 		}

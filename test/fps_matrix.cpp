@@ -47,6 +47,20 @@ static double pitchOf(double t) { return .08 * SPD * std::sin(t * 9); }
 static double focal(double t) { const double f = W * .5; return MOUSE == 6 && t > SECS * .5 ? f * 1.5 : f; }   // 90 degrees wide; aiming: 67
 struct Fl { std::vector<float> y, uv; };
 static void casingAt(double t, double& x, double& y) { const double P = .09, u = t - P * std::floor(t / P); const int n = (int)std::floor(t / P); x = W * (.52 + .04 * hashf(n, 5)) + W * 4.6 * u; y = H * .62 - H * 5. * u + H * 30. * u * u; }
+// gun=1: a weapon held in the lower right that is put away (turns, drops out of the picture) and taken out again, in the middle of all the rest. gun=2: a thin blade that spins
+// past, a knife being drawn. panel=1: a see-through panel with writing on it, top left
+static int GUN = 0, PANEL = 0; static double LEAD = 0;   // (lead: seconds before the weapon moves - time to learn what's HUD)
+static void gunAt(double t, double& px, double& py, double& a) { t -= LEAD;
+    auto ease = [](double u) { u = std::min(1., std::max(0., u)); return u * u * (3 - 2 * u); };
+    if (GUN == 2) { a = -2.6 + 26. * t - 20 * t * t; px = W * (.60 + .10 * std::sin(t * 13)); py = H * (.74 + .06 * std::cos(t * 17)); return; }
+    const double k = ease((t - .03) / .13) - ease((t - .19) / .14); a = .04 * std::sin(t * 11) + 1.15 * k; px = W * (.86 + .010 * std::sin(t * 9) - .05 * k); py = H * (1.02 + .012 * std::cos(t * 13) + .62 * k); }
+static bool gunCol(double x, double y, double px, double py, double ca, double sa, float* c) {
+    const double X = (x - px) * ca + (y - py) * sa, Y = -(x - px) * sa + (y - py) * ca, u = X / W, v = Y / W;
+    if (GUN == 2) { if (u < -.30 || u > .06) return false; const double b = u < 0 ? .013 * std::min(1., (u + .30) / .10) : .017; if (std::fabs(v) > b) return false;
+        const float t = tex(X * 2 + 300, Y * 6 + 900); c[0] = u < 0 ? 150 + 70 * t + (v < -b * .4 ? 25 : 0) : 45 + 50 * t; c[1] = 126; c[2] = 130; return true; }
+    const bool barrel = u > -.40 && u < -.10 && v > -.262 && v < -.236, body = u > -.26 && u < .05 && v > -.250 && v < -.185, grip = u > -.10 && u < -.045 && v > -.19 && v < -.05, mag = u > -.19 && u < -.145 && v > -.19 && v < -.09, sight = u > -.13 && u < -.09 && v > -.275 && v < -.24, arm = u > -.085 && u < .20 && v > -.10 + .5 * std::fabs(u) * (u < 0) && v < .3;
+    if (!(barrel || body || grip || mag || sight || arm)) return false; const float t = tex(X * 1.7 + 1200, Y * 1.7 + 1500); const bool edge = body && (v > -.189 || v < -.246 || std::fmod(u + 1, .06) < .004);
+    c[0] = edge ? 190 : arm && !grip && !body ? 95 + 90 * t : barrel || sight ? 38 + 40 * t : 60 + 80 * t; c[1] = arm ? 112 : 126; c[2] = arm ? 150 : 129; return true; }
 static void scene(double t, Fl& f) {
     f.y.resize(W * H); f.uv.resize(W * H / 2);
     const double cx = camX(t), cy = camY(t), mx = W * 0.5 + W * 0.3 * std::sin(t * 7), my = H * 0.45 + 30 * std::cos(t * 5), hw = W * 0.05, hh = H * 0.14;
@@ -66,8 +80,11 @@ static void scene(double t, Fl& f) {
         if (std::fabs(x - mx) < hw && std::fabs(y - my) < hh) { c[0] = 60 + 150 * tex((x - mx) * 1.3 + 700, (y - my) * 1.3 + 300); c[1] = 100; c[2] = 175; return; }
         world(x, y, c); };
     float c[3];
-    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { col(x + 0.5, y + 0.5, c); f.y[y * W + x] = c[0]; }
-    for (int y = 0; y < H / 2; y++) for (int x = 0; x < W / 2; x++) { col(2 * x + 1, 2 * y + 1, c); f.uv[y * W + 2 * x] = c[1]; f.uv[y * W + 2 * x + 1] = c[2]; }
+    double qx = 0, qy = 0, qa = 0; if (GUN) gunAt(t, qx, qy, qa); const double qc = std::cos(qa), qs = std::sin(qa);
+    auto col2 = [&](double x, double y, float* c) { const bool in = PANEL && x > 14 && x < W * .26 && y > 14 && y < H * .24; if (!in && GUN) { const bool cross = std::fabs(x - W / 2) < 7 && std::fabs(y - H / 2) < 7, hud = x > 12 && x < 92 && y > H - 28 && y < H - 12; if (!cross && !hud && gunCol(x, y, qx, qy, qc, qs, c)) return; }
+        col(x, y, c); if (in) { const int gx = ((int)x - 20) / 2, gy = ((int)y - 20) / 2; const bool k = gx >= 0 && gy >= 0 && gy % 7 < 5 && gx % 6 < 5 && gx < W * .11 && hashf(gx / 6 * 31 + gx % 6 / 2, gy / 7 * 17 + gy % 7 + 900) > .5f; c[0] = k ? 60 + .45f * c[0] + 110 : .55f * c[0] + .45f * 30; c[1] = .6f * c[1] + .4f * 128; c[2] = .6f * c[2] + .4f * 128; } };
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { (GUN || PANEL ? col2(x + 0.5, y + 0.5, c) : col(x + 0.5, y + 0.5, c)); f.y[y * W + x] = c[0]; }
+    for (int y = 0; y < H / 2; y++) for (int x = 0; x < W / 2; x++) { (GUN || PANEL ? col2(2 * x + 1, 2 * y + 1, c) : col(2 * x + 1, 2 * y + 1, c)); f.uv[y * W + 2 * x] = c[1]; f.uv[y * W + 2 * x + 1] = c[2]; }
 }
 #ifdef IC_SHARE
 // the block searches as the GPU does them (kernels.cu, k_small / k_obj): the blocks with something to look for on a list, their places shared out, the best by
@@ -82,12 +99,13 @@ struct SplitBackend : CpuBackend {
         for (size_t k = 0; k < l.size(); k++) ic_small_end(a, b, p, w, h, l[k] % bw, l[k] / bw, in, bw, bh, &best[2 * k], o + 2 * l[k]);
         return true; }
     bool edgeFix(uint64_t A, uint64_t B, int p, int w, int h, uint64_t in, uint64_t out, int bw, int bh, int mode, const int* vp, uint64_t other) override {
-        if (mode != 9) return CpuBackend::edgeFix(A, B, p, w, h, in, out, bw, bh, mode, vp, other);
+        if (mode != 9 || !(vp[0] & 255)) return CpuBackend::edgeFix(A, B, p, w, h, in, out, bw, bh, mode, vp, other);
         const ic_u8 *a = (const ic_u8*)A, *b = (const ic_u8*)B; const short *f = (const short*)in, *r = (const short*)other; short* o = (short*)out; blocks += bw * bh;
-        for (int i = 0; i < bw * bh; i++) { o[2 * i] = f[2 * i]; o[2 * i + 1] = f[2 * i + 1]; ic_smallq q; if (!ic_obj_px(a, b, p, w, h, f, r, bw, i % bw, i / bw, &q)) continue; listed++;
-            std::vector<unsigned> rows(3 * IC_SHARE, 77u); unsigned best[3] = {~0u, ~0u, ~0u};
-            for (int c = IC_OBJ_D; c-- > 0;) ic_obj_part(a, b, p, w, h, f, r, bw, bh, i % bw, i / bw, c, rows.data(), vp[0]);
+        for (int i = 0; i < bw * bh; i++) { o[2 * i] = f[2 * i]; o[2 * i + 1] = f[2 * i + 1]; if (ic_obj_skip(vp[0], i % bw, i / bw)) continue; ic_smallq q; if (!ic_obj_px(a, b, p, w, h, f, r, bw, i % bw, i / bw, &q)) continue; listed++;
+            std::vector<unsigned> rows(3 * IC_SHARE, 77u); unsigned best[6] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
+            for (int c = IC_OBJ_D + 1; c-- > 0;) ic_obj_part(a, b, p, w, h, f, r, bw, bh, i % bw, i / bw, c, rows.data(), vp[0]);
             for (int c = 21; c-- > 0;) best[c / 7] = std::min(best[c / 7], ic_obj_part2(a, b, p, w, h, f, r, bw, bh, i % bw, i / bw, rows.data(), c / 7, c % 7));
+            for (int c = 27; c-- > 0;) best[3 + c / 9] = std::min(best[3 + c / 9], ic_obj_part3(a, b, p, w, h, f, r, bw, bh, i % bw, i / bw, rows.data(), best, c / 9, c % 9));
             ic_obj_end(a, b, p, w, h, f, r, o, bw, bh, i % bw, i / bw, rows.data(), best); }
         return true; }
 };
@@ -95,8 +113,8 @@ struct SplitBackend : CpuBackend {
 struct PathBackend : SplitBackend {
     long long me0 = 0, meStill = 0, copies = 0, pairs = 0, calmN = 0, calmAll = 0, sums = 0, draws = 0;
     bool box(uint64_t a, uint64_t b, uint64_t d, int p, int w, int h, int n, int v) override { copies++; return CpuBackend::box(a, b, d, p, w, h, n, v); }
-    bool me(uint64_t A, uint64_t B, int p, int w, int h, uint64_t par, int pbw, int pbh, uint64_t out, int bw, int bh, int R, int lambda, uint64_t tf, int tbw, int tbh, int ls, float ts, int still, uint64_t ovl) override {
-        if (!CpuBackend::me(A, B, p, w, h, par, pbw, pbh, out, bw, bh, R, lambda, tf, tbw, tbh, ls, ts, still, ovl)) return false;
+    bool me(uint64_t A, uint64_t B, int p, int w, int h, uint64_t par, int pbw, int pbh, uint64_t out, int bw, int bh, int R, int lambda, uint64_t tf, int tbw, int tbh, int ls, float ts, int still, uint64_t ovl, uint64_t turn, int back) override {
+        if (!CpuBackend::me(A, B, p, w, h, par, pbw, pbh, out, bw, bh, R, lambda, tf, tbw, tbh, ls, ts, still, ovl, turn, back)) return false;
         if (!ls && still) { const short* f = (const short*)out; for (int i = 0; i < bw * bh; i++) { me0++; meStill += !f[2 * i] && !f[2 * i + 1]; } } return true; }
     bool calm(uint64_t a, uint64_t b, uint64_t cA, uint64_t cB, int bw, int bh, uint64_t o) override { if (!CpuBackend::calm(a, b, cA, cB, bw, bh, o)) return false; for (int i = 0; i < bw * bh; i++) { calmAll++; calmN += ((const uint8_t*)o)[i] != 0; } return true; }
     bool synth(uint64_t A, uint64_t B, int p, int w, int h, uint64_t fab, uint64_t fba, int bw, int bh, int cut, const ic_sublist& sl, uint64_t accY, uint64_t accUV, int hasCur, const ic_curpair& cp, uint64_t spA, uint64_t spB, uint64_t bg) override {
@@ -112,7 +130,7 @@ int main(int argc, char** argv) {
     if (argc < 3) { printf("fps_matrix <in> <out> [name=value ...]\n"); return 2; }
     const double src = atof(argv[1]), out = atof(argv[2]); std::map<std::string, std::string> o; for (int i = 3; i < argc; i++) { const char* e = strchr(argv[i], '='); if (e) o[std::string(argv[i], (size_t)(e - argv[i]))] = e + 1; }
     auto num = [&](const char* n, double d) { auto it = o.find(n); return it == o.end() ? d : atof(it->second.c_str()); };
-    W = (int)num("w", 480); H = W * 9 / 16 / 2 * 2; SPD = num("speed", 1); SECS = num("secs", .35); TURN = (int)num("turn", 0); CASING = (int)num("casing", 1); MOUSE = (int)num("mouse", 0); LINES = (int)num("lines", 0);
+    W = (int)num("w", 480); H = W * 9 / 16 / 2 * 2; SPD = num("speed", 1); SECS = num("secs", .35); TURN = (int)num("turn", 0); CASING = (int)num("casing", 1); GUN = (int)num("gun", 0); LEAD = num("lead", 0); SECS += LEAD; PANEL = (int)num("panel", 0); MOUSE = (int)num("mouse", 0); LINES = (int)num("lines", 0);
     const bool vfr = num("vfr", 0) > 0, ac = num("auto", 1) > 0, sb = num("smart", 1) > 0; const float NA = (float)num("noise", 2); mkTex();
     BlurSettings b; b.blur = true; b.amount = num("amount", 1); b.outFps = out; b.weighting = o.count("weighting") ? o["weighting"] : "equal"; b.retime = num("retime", 1) > 0; b.hudSharp = ac || sb; b.camModel = 1; b.interpolate = ac;
     { char t[32]; snprintf(t, sizeof t, "%.0f", ac ? gaplessFps(src, out) : num("interp", 0)); b.interpolatedFps = t; if (!ac && num("interp", 0) > src) b.interpolate = true; }
@@ -139,7 +157,7 @@ int main(int argc, char** argv) {
     InterpPipeline& le = e;
 #endif
     std::vector<uint8_t> dst((size_t)W * H * 3 / 2); std::vector<std::vector<uint8_t>> got;
-    le.post->outBuf = [&](int64_t) { return (uint64_t)(uintptr_t)dst.data(); }; le.post->emit = [&](uint64_t, int64_t) { got.push_back(dst); return true; };
+    le.post->outBuf = [&](int64_t) { return (uint64_t)(uintptr_t)dst.data(); }; le.post->emit = [&](uint64_t, int64_t) { got.push_back(dst); if (getenv("OUTHASH")) { static unsigned long long oh = 1469598103934665603ull; for (auto b : dst) oh = (oh ^ b) * 1099511628211ull; static int nn = 0; FILE* f = fopen(getenv("OUTHASH"), "w"); fprintf(f, "%016llx %d\n", oh, ++nn); fclose(f); } return true; };
     const double jit = num("jit", 0);                                   // the pictures are this much of a frame early or late, and nothing says so
     const double game = num("game", 0);                                 // the game draws this many frames a second, each recorded frame shows its latest
     std::vector<double> ft; for (int i = 0; i / src <= SECS; i++) { if (vfr && i > 1 && hashf(i, 7) < .12f) continue; ft.push_back((i + (vfr ? .6 * hashf(i, 3) : jit * 2 * (hashf(i * 7919 + 13, i ^ 0x55) - .5))) / src);
@@ -162,23 +180,29 @@ int main(int argc, char** argv) {
             !e.finish()) { printf("finish: %s\n", e.err.c_str()); return 1; } el += cpuNow() - t0; }
     uint64_t hs = 1469598103934665603ull; for (auto& g : got) for (uint8_t q : g) { hs ^= q; hs *= 1099511628211ull; }
     // against the truth: the whole picture; the casing's way; the crosshair; the HUD; the outer and the inner part of the view
-    double se[6] = {}, n[6] = {}; double worst = 99; const int from = std::min<int>(2 + (int)(KH * out + .5) * !ch.empty(), (int)got.size() / 3), to = (int)got.size() - std::max(2, (int)std::ceil((2.5 + 2 * KH * src) * out / src));
+    double se[8] = {}, n[8] = {}, ph[8] = {}, phT = 0; double worst = 99; const int from = std::min<int>(2 + (int)(KH * out + .5) * !ch.empty(), (int)got.size() / 3), to = (int)got.size() - std::max(2, (int)std::ceil((2.5 + 2 * KH * src) * out / src));
     if (num("psnr", 1) > 0) for (int k = from; k < to; k += std::max(1, (to - from) / 12)) {
         const double tc = (jit > 0 || game > 0 ? 0 : ft[0]) + k / out, half = ch.empty() ? .5 * b.amount / out : KH; const int N = ch.empty() ? 64 : KN; std::vector<float> acc((size_t)W * H, 0.f); std::vector<uint8_t> cs((size_t)W * H, 0);
         // (the true picture is the same for every build: kept in the folder TRUTH names, if any)
-        char tn[256] = ""; if (const char* td = getenv("TRUTH")) snprintf(tn, sizeof tn, "%s/%d_%g_%d_%d_%d_%.3f_%.6f_%.6f", td, W, SPD, TURN + 10 * LINES, CASING, MOUSE == 6, MOUSE == 6 ? SECS : 0, tc, half);
+        char tn[256] = ""; if (const char* td = getenv("TRUTH")) snprintf(tn, sizeof tn, "%s/%d_%g_%d_%d_%d_%.3f_%.6f_%.6f", td, W, SPD, TURN + 10 * LINES + 1000 * GUN + 100 * PANEL + 100000 * (int)(LEAD * 100), CASING, MOUSE == 6, MOUSE == 6 ? SECS : 0, tc, half);
         bool have = false; if (tn[0]) if (FILE* q = fopen(tn, "rb")) { have = fread(acc.data(), 4, acc.size(), q) == acc.size() && fread(cs.data(), 1, cs.size(), q) == cs.size(); fclose(q); }
         if (!have) { std::fill(acc.begin(), acc.end(), 0.f); std::fill(cs.begin(), cs.end(), 0); }
-        for (int q = 0; q < N && !have; q++) { const double tq = tc - half + 2 * half * (q + .5) / N; scene(tq, f); for (int i = 0; i < W * H; i++) acc[i] += f.y[i] * (ch.empty() ? 1.f / N : (float)kern[(size_t)q]); double gx, gy; casingAt(tq, gx, gy); if (CASING) for (int y = std::max(0, (int)gy - 3); y <= std::min(H - 1, (int)gy + 3); y++) for (int x = std::max(0, (int)gx - 5); x <= std::min(W - 1, (int)gx + 5); x++) cs[(size_t)y * W + x] = 1; }
+        for (int q = 0; q < N && !have; q++) { const double tq = tc - half + 2 * half * (q + .5) / N; scene(tq, f); for (int i = 0; i < W * H; i++) acc[i] += f.y[i] * (ch.empty() ? 1.f / N : (float)kern[(size_t)q]); double gx, gy; casingAt(tq, gx, gy); if (GUN) { double px, py, a; gunAt(tq, px, py, a); const double ca = std::cos(a), sa = std::sin(a); float cc[3]; for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) if (gunCol(x + .5, y + .5, px, py, ca, sa, cc)) cs[(size_t)y * W + x] = 2; }
+            if (CASING) for (int y = std::max(0, (int)gy - 3); y <= std::min(H - 1, (int)gy + 3); y++) for (int x = std::max(0, (int)gx - 5); x <= std::min(W - 1, (int)gx + 5); x++) cs[(size_t)y * W + x] = 1; }
         if (!have && tn[0]) if (FILE* q = fopen(tn, "wb")) { fwrite(acc.data(), 4, acc.size(), q); fwrite(cs.data(), 1, cs.size(), q); fclose(q); }
         if (o.count("show") && k == from + (int)num("frame", 4) * std::max(1, (to - from) / 12)) if (FILE* q = fopen(o["show"].c_str(), "wb")) { std::vector<uint8_t> t8(W * H); for (int i = 0; i < W * H; i++) t8[i] = (uint8_t)std::min(255.f, acc[i] + .5f); size_t nj = 0; for (size_t j = 0; j < ft.size(); j++) if (std::fabs(ft[j] - tc) < std::fabs(ft[nj] - tc)) nj = j;
             fwrite(got[k].data(), 1, W * H, q); fwrite(t8.data(), 1, W * H, q); fwrite(in[nj].data(), 1, W * H, q); fclose(q); }
         double sf = 0; for (int i = 0; i < W * H; i++) { const double d = got[k][i] - acc[i], d2 = d * d; const int x = i % W, y = i / W; sf += d2; se[0] += d2; n[0]++;
-            const int r = x > 4 && x < 100 && y > H - 36 && y < H - 4 ? 3 : std::abs(x - W / 2) < 16 && std::abs(y - H / 2) < 16 ? 2 : cs[i] ? 1 : x < W / 6 || x >= W - W / 6 ? 4 : 5; se[r] += d2; n[r]++; }
+            if (cs[i] == 2) { se[6] += d2; n[6]++; } if (PANEL && x > 14 && x < W * .26 && y > 14 && y < H * .24) { se[7] += d2; n[7]++; }
+            const int r = x > 4 && x < 100 && y > H - 36 && y < H - 4 ? 3 : std::abs(x - W / 2) < 16 && std::abs(y - H / 2) < 16 ? 2 : cs[i] == 1 ? 1 : x < W / 6 || x >= W - W / 6 ? 4 : 5; se[r] += d2; n[r]++; }
         if (o.count("frames")) printf("[%d %.1f] ", k, 10 * std::log10(65025. * W * H / std::max(1e-9, sf)));
+        // where the error jumps from one pixel to the next by more than 5 levels, and twice as much as on either side: specks, in how many of 1000 places;
+        // squares: how many more of them at the edges of the 8x8 blocks than at the other even ones (which the pairs of pixels share)
+        { auto e = [&](int x, int y) { return got[k][y * W + x] - acc[y * W + x]; }; auto hit = [&](int x, int y, int dx, int dy) { const double j = std::fabs(e(x, y) - e(x - dx, y - dy)); return j > 5 && j > 2 * std::max(std::fabs(e(x + dx, y + dy) - e(x, y)), std::fabs(e(x - dx, y - dy) - e(x - 2 * dx, y - 2 * dy))); };
+          for (int y = 8; y < H / 8 * 8; y++) for (int x = 8; x < W / 8 * 8; x++) { if (hit(x, y, 1, 0)) ph[x & 7]++; if (hit(x, y, 0, 1)) ph[y & 7]++; phT += 2; } }
         worst = std::min(worst, 10 * std::log10(65025. * W * H / std::max(1e-9, sf))); }
     auto P_ = [&](int r) { return n[r] ? 10 * std::log10(65025. * n[r] / std::max(1e-9, se[r])) : 0.; };
-    printf("%g>%g %s%s | %6.2f dB worst %5.2f mid %5.1f sides %5.1f casing %5.1f cross %5.1f hud %5.1f | %6.1f ms/in %6.1f ms/out %d>%d frames | %s", src, out, vfr ? "vfr " : "", argc > 3 ? [&] { static std::string a; for (int i = 3; i < argc; i++) a += std::string(argv[i]) + " "; return a.c_str(); }() : "", P_(0), worst, P_(5), P_(4), P_(1), P_(2), P_(3),
+    printf("%g>%g %s%s | %6.2f dB worst %5.2f mid %5.1f sides %5.1f casing %5.1f cross %5.1f hud %5.1f gun %5.1f panel %5.1f squares %.2f specks %.2f | %6.1f ms/in %6.1f ms/out %d>%d frames | %s", src, out, vfr ? "vfr " : "", argc > 3 ? [&] { static std::string a; for (int i = 3; i < argc; i++) a += std::string(argv[i]) + " "; return a.c_str(); }() : "", P_(0), worst, P_(5), P_(4), P_(1), P_(2), P_(3), P_(6), P_(7), phT ? 1000 * 8 * std::max(0., ph[0] - (ph[2] + ph[4] + ph[6]) / 3) / phT : 0., phT ? 1000 * (ph[0] + ph[1] + ph[2] + ph[3] + ph[4] + ph[5] + ph[6] + ph[7]) / phT : 0.,
            el * 1000 / ft.size(), el * 1000 / std::max<size_t>(1, got.size()), (int)ft.size(), (int)got.size(), "");
     if (o.count("share")) printf("error: casing %.0f%% cross %.0f%% hud %.0f%% sides %.0f%% rest %.0f%% | ", 100 * se[1] / se[0], 100 * se[2] / se[0], 100 * se[3] / se[0], 100 * se[4] / se[0], 100 * se[5] / se[0]);
     printf("bf %d interp %.0f plans %lld+%lld cam %lld/%lld mouse %lld %016llx\n", bf, s.interpFps, (long long)e.planned(), (long long)e.planReused(), (long long)e.camPairs(), (long long)e.camDrawn(), (long long)e.mousePairs(), (unsigned long long)hs);

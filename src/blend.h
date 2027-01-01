@@ -25,9 +25,26 @@
 #include "interp_engine.h"
 
 // ------------------------------------------------------------------ minimal Matroska reader (block index + on-demand reads)
+// a video's colours as its file states them (HDR: BT.2020, PQ or HLG, the mastering screen's, the brightest pixel): what's copied without being made
+// anew keeps them, whichever kind of file it goes to. The picture itself carries most of it too; players differ in which of the two they believe
+struct VidColor {
+    int prim = 0, trc = 0, mat = 0, range = 0, cll = 0, fall = 0; bool screen = false; double m[10] = {0};   // range 1 limited, 2 full; m: red, green, blue, white (x, y each), brightest, darkest (cd/m2)
+    bool any() const { return prim || trc || mat || range || cll || screen; }
+    void mkv(uint32_t id, double f, uint64_t u) {                       // an element inside Matroska's Colour
+        if (id == 0x55B1) mat = (int)u; else if (id == 0x55B9) range = (int)u; else if (id == 0x55BA) trc = (int)u; else if (id == 0x55BB) prim = (int)u; else if (id == 0x55BC) cll = (int)u; else if (id == 0x55BD) fall = (int)u;
+        else if (id >= 0x55D1 && id <= 0x55DA) { m[id - 0x55D1] = f; screen = true; } }
+    void toMkv(EB& vi) const {
+        if (!any()) return; EB c, d; if (mat) c.u(0x55B1, (uint64_t)mat); if (range) c.u(0x55B9, (uint64_t)range); if (trc) c.u(0x55BA, (uint64_t)trc); if (prim) c.u(0x55BB, (uint64_t)prim); if (cll) { c.u(0x55BC, (uint64_t)cll); c.u(0x55BD, (uint64_t)fall); }
+        if (screen) { for (int i = 0; i < 10; i++) d.f(0x55D1 + i, m[i]); c.el(0x55D0, d); } vi.el(0x55B0, c); }
+    void mp4(const char* box, const uint8_t* p, size_t n) {
+        auto b2 = [&](size_t i) { return (int)p[i] << 8 | p[i + 1]; }; auto b4 = [&](size_t i) { return (double)((uint32_t)p[i] << 24 | (uint32_t)p[i + 1] << 16 | (uint32_t)p[i + 2] << 8 | p[i + 3]); };
+        if (!strcmp(box, "colr") && n >= 10 && (!memcmp(p, "nclx", 4) || !memcmp(p, "nclc", 4))) { prim = b2(4); trc = b2(6); mat = b2(8); range = p[3] == 'x' && n >= 11 && (p[10] & 0x80) ? 2 : 1; }
+        else if (!strcmp(box, "clli") && n >= 4) { cll = b2(0); fall = b2(2); }
+        else if (!strcmp(box, "mdcv") && n >= 24) { static const int at[8] = {8, 10, 0, 2, 4, 6, 12, 14}; for (int i = 0; i < 8; i++) m[i] = b2((size_t)at[i]) * .00002; m[8] = b4(16) * .0001; m[9] = b4(20) * .0001; screen = true; } }   // (green, blue, red there)
+};
 struct MkvTrackInfo {
     uint64_t num = 0, type = 0, w = 0, h = 0, defDur = 0, ch = 0, bits = 0;
-    double rate = 0; std::string codec, name; std::vector<uint8_t> priv;
+    double rate = 0; std::string codec, name; std::vector<uint8_t> priv; VidColor color; int fineUs = 0;   // (moveEarlier: what a whole millisecond left over)
 };
 struct MkvBlockRef { uint32_t track; int64_t t; bool key; int64_t off; uint32_t size; };
 
@@ -103,7 +120,8 @@ struct MkvReader {
                 else if (id == 0x63A2 && sz < (16u << 20)) { tr->priv.resize(sz); if (sz) rd(tr->priv.data(), sz); }
                 else if (id == 0xE0) { master = true; sub = 5; } else if (id == 0xE1) { master = true; sub = 6; }
                 break;
-            case 5: if (id == 0xB0) tr->w = uval(sz); else if (id == 0xBA) tr->h = uval(sz); break;
+            case 5: if (id == 0xB0) tr->w = uval(sz); else if (id == 0xBA) tr->h = uval(sz); else if (id == 0x55B0) { master = true; sub = 11; } break;
+            case 11: if (id == 0x55D0) { master = true; sub = 11; } else if (id >= 0x55D1 && id <= 0x55DA) tr->color.mkv((uint32_t)id, fval(sz), 0); else if (sz <= 8) tr->color.mkv((uint32_t)id, 0, uval(sz)); break;
             case 6: if (id == 0xB5) tr->rate = fval(sz); else if (id == 0x9F) tr->ch = uval(sz); else if (id == 0x6264) tr->bits = uval(sz); break;
             case 7:
                 if (id == 0xE7) clusterT = (int64_t)uval(sz);
@@ -246,6 +264,7 @@ struct MkvReader {
             else if ((et == fcc("hvc1") || et == fcc("hev1")) && child(e + 86, fcc("hvcC"), off, len)) { k.info.codec = "V_MPEGH/ISO/HEVC"; k.info.priv.assign(d.begin() + off, d.begin() + off + len); k.ok = true; }
             else if (et == fcc("av01") && child(e + 86, fcc("av1C"), off, len)) { k.info.codec = "V_AV1"; k.info.priv.assign(d.begin() + off, d.begin() + off + len); k.ok = true; }
             else k.info.codec = std::string("unsupported:") + std::string((const char*)&d[e + 4], 4);
+            for (const char* b : {"colr", "mdcv", "clli"}) if (child(e + 86, fcc(b), off, len)) k.info.color.mp4(b, d.data() + off, len);
         } else if (k.hdlr == "soun") {
             if (e + 8 + 28 > d.size()) return;
             k.info.type = 2; int ver = (d[e + 16] << 8) | d[e + 17];
@@ -349,6 +368,15 @@ struct MkvReader {
         filePath = path;
         const bool ok = parse(0, fsize, 0, nullptr, ct); readClusters();
         return ok && !tracks.empty();
+    }
+    // tracks taken earlier than the file has them (us; TrackLevels::late): their blocks get their new times and places here, so everything that
+    // reads the clip hears them there, copied or decoded. Block times are whole milliseconds; what's left is in fineUs, for who mixes samples
+    void moveEarlier(const std::map<uint64_t, int>& late) {
+        std::vector<MkvBlockRef> mv, rest;
+        for (auto& t : tracks) { auto q = late.find(t.num); if (t.type != 2 || q == late.end()) continue; const int ms = (int)std::lround(q->second / 1000.0); t.fineUs = q->second - ms * 1000;
+            rest.clear(); mv.clear(); for (auto& b : blocks) (b.track == t.num ? mv : rest).push_back(b);
+            size_t k = 0; blocks.clear(); for (auto& b : rest) { while (k < mv.size() && mv[k].t - ms <= b.t) { blocks.push_back(mv[k++]); blocks.back().t -= ms; } blocks.push_back(b); }
+            for (; k < mv.size(); k++) { blocks.push_back(mv[k]); blocks.back().t -= ms; } }
     }
     // Where every frame is: a few bytes read in each of them, tens of thousands in a clip at 360 fps, all over the file. One after the
     // other that's a disk's answer time each; the clusters don't depend on each other, so up to 8 are read side by side (each with
@@ -1062,6 +1090,8 @@ static HipRt& hipRt() {
     });
     return R;
 }
+#include "unpack.h"
+#include "clrt.h"                                                      // AMD and Intel: the same kernels through OpenCL
 static HipRt::PHostMalloc3 g_hipHostMalloc3 = nullptr; static HipRt::PHostMalloc2 g_hipHostMalloc2 = nullptr;
 // Host -> GPU copies, CUDA's guarantee on HIP: CUDA has read an ordinary host buffer by the time cuMemcpyHtoDAsync returns, so the
 // caller may change or free it right away (the backend does: the sub-frame list is rewritten for the next frame, the sharp-detail
@@ -1273,7 +1303,7 @@ struct CudaBackend : ICBackend {
     CUfunction fRace[4][2] = {};                         // [k_synth_fast, k_synth, k_draw, k_plan][as compiled, fewer registers]
     std::map<CUfunction, const char*> fName; std::map<std::string, double> took;   // GPU seconds per kernel (harvest)
     CudaFunctions* cu = nullptr; CUmodule mod = nullptr; CUdeviceptr sharpPtr = 0; int sharpSet = -1;   // ic_g_sharp in the module
-    CUfunction fC444 = nullptr, fCamVote = nullptr, fBoxW = nullptr, fRefineL = nullptr, fSmall = nullptr, fSmallEnd = nullptr, fObjL = nullptr, fObj = nullptr, fObj2 = nullptr, fObjEnd = nullptr;
+    CUfunction fMeC = nullptr, fC444 = nullptr, fCamVote = nullptr, fBoxW = nullptr, fRefineL = nullptr, fSmall = nullptr, fSmallEnd = nullptr, fObjL = nullptr, fObj = nullptr, fObj2 = nullptr, fObjEnd = nullptr;
     // the block searches shared out over many threads (k_small, k_obj): the list, the blocks' bests, their rows. Off: one thread a block (no room for it, or the GPU check says so)
     static const int kShare = 8192, kShareObj = 4096; bool split = true, ptx = false; CUdeviceptr shareBuf = 0; long long nShared = 0, nBox = 0; const char* noShare = nullptr;
     uint64_t shared(size_t off) const { return (uint64_t)shareBuf + off; }   // 0: the list, 4 (kShare + 1): the bests, + 12 kShare: the rows
@@ -1284,21 +1314,29 @@ struct CudaBackend : ICBackend {
         return zero(shared(0), 4) && zero(shared(4 * (kShare + 1)), bests, 0xff);
     }
     std::string fallbacks() const { std::string s = noShare ? noShare : ""; auto off = [&](bool on, const char* t) { if (on) s += (s.empty() ? "" : "; ") + std::string(t); }; off(!fBoxW, "streak copies a byte at a time"); off(!side, "one queue for decoding and blending"); off(!evEl, "no GPU timers"); return s; }
-    CUfunction fDown = nullptr, fMe = nullptr, fMed = nullptr, fSynth = nullptr, fFinal = nullptr, fDiff = nullptr, fBg = nullptr, fTiles = nullptr, fTrkD = nullptr, fTrkM = nullptr, fTrkT = nullptr, fOccFill = nullptr, fDragSad = nullptr, fDragMask = nullptr, fWideClean = nullptr, fDragExt = nullptr, fCamFix = nullptr, fBlkTex = nullptr, fConf = nullptr, fSmooth = nullptr, fCalm = nullptr, fRefine = nullptr, fOvlC = nullptr, fOvlM = nullptr, fOvlX = nullptr, fOvlFill = nullptr, fOvlCommit = nullptr, fBox = nullptr, fSynthF = nullptr, fOvlScat = nullptr, fBox2 = nullptr, fOvlSharp = nullptr, fOvlHold = nullptr, fHudCell = nullptr, fHudEdge = nullptr, fHudLine = nullptr, fHudBack = nullptr, fHudCells = nullptr, fHudVec = nullptr, fHudPlate = nullptr, fHudSee = nullptr, fHudHid = nullptr, fHudFill = nullptr, fLiteVote = nullptr, fLiteMask = nullptr, fLiteL = nullptr, fLite = nullptr, fLiteOwn = nullptr, fLiteSpread = nullptr, fLiteDone = nullptr, fStrip = nullptr, fFix[12] = {}, fPlan = nullptr, fDraw = nullptr, fDrawCam = nullptr, fGrad = nullptr, fOwn = nullptr, fPlanFill = nullptr;
+    CUfunction fDown = nullptr, fMe = nullptr, fMed = nullptr, fSynth = nullptr, fFinal = nullptr, fDiff = nullptr, fBg = nullptr, fTiles = nullptr, fTrkD = nullptr, fTrkM = nullptr, fTrkT = nullptr, fOccFill = nullptr, fDragSad = nullptr, fDragMask = nullptr, fWideClean = nullptr, fDragExt = nullptr, fCamFix = nullptr, fBlkTex = nullptr, fMid = nullptr, fLiteSoft = nullptr, fTurnS = nullptr, fTurnP = nullptr, fTiny = nullptr, fThing = nullptr, fThingF = nullptr, fConf = nullptr, fSmooth = nullptr, fCalm = nullptr, fRefine = nullptr, fOvlC = nullptr, fOvlM = nullptr, fOvlX = nullptr, fOvlFill = nullptr, fOvlCommit = nullptr, fBox = nullptr, fSynthF = nullptr, fOvlScat = nullptr, fBox2 = nullptr, fOvlSharp = nullptr, fOvlHold = nullptr, fHudCell = nullptr, fHudEdge = nullptr, fHudLine = nullptr, fHudBack = nullptr, fHudCells = nullptr, fHudVec = nullptr, fHudPlate = nullptr, fHudSee = nullptr, fHudHid = nullptr, fHudFill = nullptr, fLiteVote = nullptr, fLiteWide = nullptr, fLiteMask = nullptr, fLiteL = nullptr, fLite = nullptr, fLiteOwn = nullptr, fLiteSpread = nullptr, fLiteDone = nullptr, fStrip = nullptr, fFix[12] = {}, fPlan = nullptr, fDraw = nullptr, fDrawCam = nullptr, fGrad = nullptr, fOwn = nullptr, fPlanFill = nullptr;
     CUdeviceptr diffBuf = 0; size_t diffCap = 0; std::vector<unsigned> diffHost;
     // sub-frame lists go through device memory (a by-value kernel argument this big would be copied by every thread)
-    static const int kSlRing = 16; CUdeviceptr slRing = 0; int slNext = 0; CUdeviceptr doneBuf = 0, listBuf = 0, listBuf2 = 0;   // per quad: done by the lean kernel; the ones that weren't (how many, then their numbers)
+    static const int kSlRing = 16; CUdeviceptr slRing = 0; int slNext = 0; CUdeviceptr doneBuf = 0, listBuf = 0, listBuf2 = 0, listBuf3 = 0;   // per quad: done by the lean kernel; the ones that weren't (how many, then their numbers)
     long long leanStat[5] = {}; long long synthN = 0; uint8_t* statHost = nullptr; CUevent statEv = nullptr; bool statPending = false;
     typedef CUresult (CUDAAPI* PAllocHost)(void**, size_t); typedef CUresult (CUDAAPI* PFreeHost)(void*); PAllocHost allocHost = nullptr; PFreeHost freeHost = nullptr;
     std::string err;
     bool amd = false;                                    // running on the AMD HIP runtime (hipRt) instead of CUDA
+    bool open = false;                                   // on OpenCL (clRt): AMD and Intel
+    // the kernels through OpenCL: all there, as on CUDA (minus the builds with fewer registers, which are a matter of NVIDIA's compiler)
+    bool loadCl() {
+        ClRt& R = clRt(); if (!R.ok) { err = R.why; return false; }
+        open = true; evEl = clc::evTime; allocHost = clc::hostNew; freeHost = clc::hostEnd;
+        if (!load(&R.fn)) { if (!R.why.empty()) err = R.why; return false; }
+        return true;
+    }
     bool load(CudaFunctions* c, bool hip = false) {
         cu = c; amd = hip;
 #ifdef CLIPPER_AMD
         CUresult r = hip ? cu->cuModuleLoadData(&mod, (const void*)kHipFb) : tooOld(cu) ? (CUresult)209 : loadKernels(cu, &mod, &ptx);
 #else
         if (hip) { err = "this build has no AMD GPU kernels"; return false; }
-        CUresult r = tooOld(cu) ? (CUresult)209 : loadKernels(cu, &mod, &ptx);
+        CUresult r = open ? cu->cuModuleLoadData(&mod, nullptr) : tooOld(cu) ? (CUresult)209 : loadKernels(cu, &mod, &ptx);
 #endif
         if (r != CUDA_SUCCESS) { err = hip ? "the GPU kernels don't load on this Radeon (error " + std::to_string((int)r) + ": an older generation, or update the AMD driver)"
                                            : (int)r == 2 ? std::string("Out of GPU memory.") : (int)r == 209 /*no code for this GPU*/ ? std::string("Blurring needs a GTX 900 series card or newer.") : "GPU kernels failed to load (error " + std::to_string((int)r) + ") - update your NVIDIA driver"; return false; }
@@ -1307,21 +1345,21 @@ struct CudaBackend : ICBackend {
         if (hip) { HipRt& R = hipRt(); g_hipHostMalloc3 = R.hostMalloc3; g_hipHostMalloc2 = R.hostMalloc2;
                    cu->cuMemcpyHtoDAsync = hipH2DWrap;                     // host buffers may change right after the call (see hipH2DWrap)
                    evEl = R.elapsed ? hipElapsedWrap : nullptr; allocHost = (R.hostMalloc3 || R.hostMalloc2) && R.hostFree ? hipAllocHostWrap : nullptr; freeHost = R.hostFree ? hipFreeHostWrap : nullptr; }
-        else if (HMODULE nm = GetModuleHandleW(L"nvcuda.dll")) { evEl = (PEvEl)(void*)GetProcAddress(nm, "cuEventElapsedTime");
+        else if (HMODULE nm = open ? nullptr : GetModuleHandleW(L"nvcuda.dll")) { evEl = (PEvEl)(void*)GetProcAddress(nm, "cuEventElapsedTime");
             allocHost = (PAllocHost)(void*)GetProcAddress(nm, "cuMemAllocHost_v2"); freeHost = (PFreeHost)(void*)GetProcAddress(nm, "cuMemFreeHost"); }
-        if (!hip) { get(fLiteVote, "k_lite_vote"); get(fLiteMask, "k_lite_mask"); get(fLiteL, "k_lite_l"); get(fLite, "k_lite"); get(fLiteOwn, "k_lite_own"); get(fLiteSpread, "k_lite_spread"); get(fLiteDone, "k_lite_done"); get(fStrip, "k_strip"); get(fC444, "k_c444"); get(fBoxW, "k_boxw"); get(fRefineL, "k_refine_l"); get(fSmall, "k_small"); get(fSmallEnd, "k_small_end"); get(fObjL, "k_obj_l"); get(fObj, "k_obj"); get(fObj2, "k_obj2"); get(fObjEnd, "k_obj_end"); }
+        get(fMid, "k_mid"); get(fMeC, "k_me_c"); get(fTurnS, "k_turn_scan"); get(fTurnP, "k_turn_pick"); get(fTiny, "k_tiny"); get(fThing, "k_thing_scan"); get(fThingF, "k_thing_fine"); if (!hip) { get(fLiteVote, "k_lite_vote"); get(fLiteWide, "k_lite_wide"); get(fLiteMask, "k_lite_mask"); get(fLiteL, "k_lite_l"); get(fLiteSoft, "k_lite_soft"); get(fLite, "k_lite"); get(fLiteOwn, "k_lite_own"); get(fLiteSpread, "k_lite_spread"); get(fLiteDone, "k_lite_done"); get(fStrip, "k_strip"); get(fC444, "k_c444"); get(fBoxW, "k_boxw"); get(fRefineL, "k_refine_l"); get(fSmall, "k_small"); get(fSmallEnd, "k_small_end"); get(fObjL, "k_obj_l"); get(fObj, "k_obj"); get(fObj2, "k_obj2"); get(fObjEnd, "k_obj_end"); }
         if (!get(fDown, "k_down") || !get(fMe, "k_me") || !get(fMed, "k_median") || !get(fSynth, "k_synth") || !get(fFinal, "k_final") || !get(fDiff, "k_rowdiff") || !get(fBg, "k_bg") || !get(fTiles, "k_tiles") || !get(fTrkD, "k_trk_desc") || !get(fTrkM, "k_trk_match") || !get(fTrkT, "k_trk_tile") || !get(fOccFill, "k_occfill") || !get(fDragSad, "k_drag_sad") || !get(fDragMask, "k_drag_mask") || !get(fWideClean, "k_wide_clean") || !get(fDragExt, "k_drag_ext") || !get(fCamFix, "k_cam_fix") || !get(fBlkTex, "k_blk_tex") || !get(fConf, "k_conf") || !get(fSmooth, "k_smooth") || !get(fCalm, "k_calm") || !get(fRefine, "k_refine") || !get(fOvlC, "k_ovl_count") || !get(fHudCell, "k_hud_cell") || !get(fHudEdge, "k_hud_edge") || !get(fHudLine, "k_hud_line") || !get(fHudBack, "k_hud_back") || !get(fHudCells, "k_hud_cells") || !get(fHudVec, "k_hud_vec") || !get(fHudHid, "k_hud_hid") || !get(fHudFill, "k_hud_fill") || !get(fHudPlate, "k_hud_plate") || !get(fHudSee, "k_hud_see") || !get(fOvlM, "k_ovl_mask") || !get(fOvlX, "k_ovl_ctx") || !get(fOvlFill, "k_ovl_fill") || !get(fOvlCommit, "k_ovl_commit") || !get(fBox, "k_box") || !get(fSynthF, "k_synth_fast") || !get(fOvlScat, "k_ovl_scatter") || !get(fBox2, "k_box2") || !get(fOvlSharp, "k_ovl_sharp") || !get(fOvlHold, "k_ovl_hold") || !get(fPlan, "k_plan") || !get(fPlanFill, "k_plan_fill") || !get(fDraw, "k_draw") || !get(fDrawCam, "k_draw_cam") || !get(fCamVote, "k_cam_vote") || !get(fGrad, "k_blk_grad") || !get(fOwn, "k_own")) { err = "GPU kernels missing"; return false; }
         static const char* const ef[12] = {"k_ef_0", "k_ef_1", "k_ef_2", "k_ef_3", "k_ef_4", "k_ef_5", "k_ef_6", "k_ef_7", "k_ef_8", "k_ef_9", "k_ef_10", "k_ef_11"};
         for (int k = 0; k < 12; k++) if (ef[k] && !get(fFix[k], ef[k])) { err = "GPU kernels missing"; return false; }
         { size_t sz = 0; if (cu->cuModuleGetGlobal(&sharpPtr, &sz, mod, "ic_g_sharp") != CUDA_SUCCESS || sz != sizeof(int)) sharpPtr = 0; }   // sharp detail switch (0 at load)
-        if (!hip && evEl) { static const char* const lo[4] = {"k_synth_fast_lo", "k_synth_lo", "k_draw_lo", "k_plan_lo"}; const CUfunction as[4] = {fSynthF, fSynth, fDraw, fPlan};
+        if (!hip && !open && evEl) { static const char* const lo[4] = {"k_synth_fast_lo", "k_synth_lo", "k_draw_lo", "k_plan_lo"}; const CUfunction as[4] = {fSynthF, fSynth, fDraw, fPlan};
             for (int k = 0; k < 4; k++) if (get(fRace[k][1], lo[k])) { fRace[k][0] = as[k]; fName[fRace[k][1]] = fName[as[k]]; } }
         return true;
     }
     CUstream mq = nullptr;                               // everything else (Turbo: a queue of its own for each part of the clip, so the parts' work can overlap; else the context's)
     CUstream side = nullptr;                             // decoder input + dedup check: doesn't wait for the blending queue
     double waitGpu = 0;                                  // seconds spent waiting for GPU work
-    ~CudaBackend() { harvest(true); for (auto e : fEv) if (e) { cu->cuEventSynchronize(e); cu->cuEventDestroy(e); } for (auto h : fHost) if (h && freeHost) freeHost(h); for (auto e : evPool) cu->cuEventDestroy(e); if (statEv) cu->cuEventDestroy(statEv); if (statHost && freeHost) freeHost(statHost); if (side) cu->cuStreamDestroy(side); if (slRing) cu->cuMemFree(slRing); if (doneBuf) cu->cuMemFree(doneBuf); if (listBuf) cu->cuMemFree(listBuf); if (listBuf2) cu->cuMemFree(listBuf2); if (shareBuf) cu->cuMemFree(shareBuf); if (diffBuf) cu->cuMemFree(diffBuf); if (mod) cu->cuModuleUnload(mod); }
+    ~CudaBackend() { harvest(true); for (auto e : fEv) if (e) { cu->cuEventSynchronize(e); cu->cuEventDestroy(e); } for (auto h : fHost) if (h && freeHost) freeHost(h); for (auto e : evPool) cu->cuEventDestroy(e); if (statEv) cu->cuEventDestroy(statEv); if (statHost && freeHost) freeHost(statHost); if (side) cu->cuStreamDestroy(side); if (slRing) cu->cuMemFree(slRing); if (doneBuf) cu->cuMemFree(doneBuf); if (viewBuf) cu->cuMemFree(viewBuf); if (listBuf) cu->cuMemFree(listBuf); if (listBuf2) cu->cuMemFree(listBuf2); if (listBuf3) cu->cuMemFree(listBuf3); if (siftBuf) cu->cuMemFree(siftBuf); if (shareBuf) cu->cuMemFree(shareBuf); if (diffBuf) cu->cuMemFree(diffBuf); if (mod) cu->cuModuleUnload(mod); }
     // GPU time per stage (timed with GPU events around each launch, collected as they complete: no waiting), shown after a blend
     typedef CUresult (CUDAAPI* PEvEl)(float*, CUevent, CUevent); PEvEl evEl = nullptr;
     struct TEv { CUevent a, b; const char* cat; int race; double k; }; unsigned tick = 1; std::deque<TEv> tq; std::vector<CUevent> evPool;
@@ -1388,27 +1426,39 @@ struct CudaBackend : ICBackend {
         if (!gpuSaid(cu->cuEventSynchronize(fEv[slot]), "wait")) return false;
         memcpy(dst, fHost[slot], bytes); return true;
     }
+    // a kernel with a list (interp_sift.h): what's to be done is found first, then done by threads that all have some. One picture after another shares the list
+    CUdeviceptr siftBuf = 0; size_t siftCap = 0; bool sift = true;
+    bool siftRoom(int w, int h) {
+        const size_t need = ((size_t)w * h + 1) * 4; if (need <= siftCap) return true; if (siftBuf) { cu->cuStreamSynchronize(mq); cu->cuMemFree(siftBuf); } siftBuf = 0; siftCap = 0;
+        if (cu->cuMemAlloc(&siftBuf, need) == CUDA_SUCCESS) siftCap = need; else siftBuf = 0; return siftBuf != 0; }
+    template <int N> bool sifted(CUfunction f, int nx, int ny, int w, int h, void* (&a)[N]) {
+        void* b[N + 2]; for (int i = 0; i < N; i++) b[i] = a[i]; int go = 0; uint64_t l = 0; b[N] = &l; b[N + 1] = &go;
+        if (!sift || !siftRoom(w, h)) return launch(f, nx, ny, b);
+        l = (uint64_t)siftBuf; go = 1; if (cu->cuMemsetD8Async(siftBuf, 0, 4, mq) != CUDA_SUCCESS || !launch(f, nx, ny, b)) return false;
+        go = 2; return launch(f, 512, 128, b);
+    }
+    template <int N> bool whole(CUfunction f, int nx, int ny, void* (&a)[N]) { void* b[N + 2]; for (int i = 0; i < N; i++) b[i] = a[i]; int go = 0; uint64_t l = 0; b[N] = &l; b[N + 1] = &go; return launch(f, nx, ny, b); }
     bool ovlHold(uint64_t N, const ic_hold& q, int p, int w, int h, int bw, int bh, uint64_t H) override {
-        void* a[] = {&N, (void*)&q, &p, &w, &h, &bw, &bh, &H}; return launch(fOvlHold, (w + 7) / 8, h, a);
+        void* a[] = {&N, (void*)&q, &p, &w, &h, &bw, &bh, &H}; return sifted(fOvlHold, (w + 7) / 8, h, w, h, a);
     }
     bool ovlSharp(uint64_t accY, uint64_t accUV, uint64_t F, uint64_t L, uint64_t H, uint64_t R, uint64_t f0, uint64_t f1, int p, int w, int h, int bw, int bh, int lin, int dbg) override {
-        void* a[] = {&accY, &accUV, &F, &L, &H, &R, &f0, &f1, &p, &w, &h, &bw, &bh, &lin, &dbg}; return launch(fOvlSharp, (w + 7) / 8, h / 2, a);
+        void* a[] = {&accY, &accUV, &F, &L, &H, &R, &f0, &f1, &p, &w, &h, &bw, &bh, &lin, &dbg}; return sifted(fOvlSharp, (w + 7) / 8, h / 2, w, h, a);
     }
     bool strip(uint64_t S, uint64_t D, int p, int w, int h, int vert, int k) override {
         void* a[] = {&S, &D, &p, &w, &h, &vert, &k}; return launch(fStrip, ((vert ? w : w >> k) + 3) / 4, vert ? (h >> k) + (h / 2 >> k) : h + h / 2, a);
     }
     bool hudSee(uint64_t S, uint64_t V, uint64_t f0, uint64_t f1, uint64_t R, int p, int w, int h, int bw, int bh) override {
-        void* a[] = {&S, &f0, &f1, &R, &p, &w, &h, &bw, &bh, &V}; return launch(fHudSee, (w + 3) / 4, h, a);
+        void* a[] = {&S, &f0, &f1, &R, &p, &w, &h, &bw, &bh, &V}; return sifted(fHudSee, (w + 3) / 4, h, w, h, a);
     }
     bool hudVec(uint64_t S, uint64_t O, uint64_t f, uint64_t V, int sg, int p, int w, int h, int bw, int bh, uint64_t out) override {
-        void* a[] = {&S, &O, &f, &V, &sg, &p, &w, &h, &bw, &bh, &out}; return launch(fHudVec, bw, bh, a);
+        void* a[] = {&S, &O, &f, &V, &sg, &p, &w, &h, &bw, &bh, &out}; return sifted(fHudVec, bw, bh, w, h, a);
     }
     bool hudPlate(uint64_t S, uint64_t D, uint64_t V, uint64_t O0, uint64_t O1, uint64_t V0, uint64_t V1, uint64_t R, int how, int p, int w, int h, int bw, int bh) override {
         void* a[] = {&S, &D, &V, &O0, &O1, &V0, &V1, &R, &how, &p, &w, &h, &bw, &bh}; void* n[] = {&S, &V, &D, &R, &p, &w, &h, &bw, &bh}; void* l[] = {&D, &p, &h, &bw, &bh};
-        return (!(how & 10) || launch(fHudHid, bw, bh, n)) && (!(how & 2) || launch(fHudFill, bw, bh, l)) && launch(fHudPlate, (w + 7) / 8, h / 2, a);
+        return (!(how & 10) || launch(fHudHid, bw, bh, n)) && (!(how & 2) || launch(fHudFill, bw, bh, l)) && sifted(fHudPlate, (w + 7) / 8, h / 2, w, h, a);
     }
     bool hudBack(uint64_t A, uint64_t B, uint64_t fq, uint64_t fn, int p, int w, int h, int bw, int bh) override {
-        void* a[] = {&A, &B, &fq, &fn, &p, &w, &h, &bw, &bh}; return launch(fHudBack, (w + 7) / 8, h, a);
+        void* a[] = {&A, &B, &fq, &fn, &p, &w, &h, &bw, &bh}; return sifted(fHudBack, (w + 7) / 8, h, w, h, a);
     }
     bool hudCells(uint64_t F, uint64_t fab, int p, int w, int h, int bw, int bh, uint64_t out) override {
         void* a[] = {&F, &fab, &p, &w, &h, &bw, &bh, &out}; return launch(fHudCells, ic_ovl_b4w(w), ic_ovl_b4h(h), a);
@@ -1422,15 +1472,36 @@ struct CudaBackend : ICBackend {
         void* a[] = {&src, &sp, &sw, &sh, &dst, &dp, &dw, &dh}; return launch(fDown, dw, dh, a);
     }
     bool me(uint64_t A, uint64_t B, int p, int w, int h, uint64_t par, int pbw, int pbh, uint64_t out, int bw, int bh, int R, int lambda,
-            uint64_t tf, int tbw, int tbh, int ls, float ts, int still, uint64_t ovl) override {
-        void* a[] = {&A, &B, &p, &w, &h, &par, &pbw, &pbh, &out, &bw, &bh, &R, &lambda, &tf, &tbw, &tbh, &ls, &ts, &still, &ovl}; return launch(fMe, bw, bh, a);
+            uint64_t tf, int tbw, int tbh, int ls, float ts, int still, uint64_t ovl, uint64_t turn, int back) override {
+        if (!par && !ovl && (R & 255) == 8 && fMeC && bw * bh <= 8192 && shareReady(4)) { uint64_t rows = shared(4 * (kShare + 1) + 12 * (size_t)kShare); bool ok = true;   // (the coarsest level)
+            for (int go = 1; go <= (R >> 8 & 1 ? 4 : 2) && ok; go++) { void* c[] = {&A, &B, &p, &w, &h, &out, &bw, &bh, &R, &lambda, &tf, &tbw, &tbh, &ls, &ts, &turn, &back, &rows, &go}; ok = launch(fMeC, bw * bh, go == 1 ? 17 : go == 3 ? 2 * IC_WIDE_R / IC_WIDE_STEP + 1 : 1, c); } return ok; }
+        void* a[] = {&A, &B, &p, &w, &h, &par, &pbw, &pbh, &out, &bw, &bh, &R, &lambda, &tf, &tbw, &tbh, &ls, &ts, &still, &ovl, &turn, &back}; return R >> 9 & 1 ? sifted(fMe, bw, bh, w, h, a) : whole(fMe, bw, bh, a);
     }
+    // (on the queue the frames arrive by: waiting for it holds nothing up)
+    bool view(uint64_t A, uint64_t B, int p, int W, int H, bool useSide, float* S, uint8_t* small) override {
+        if (!fTurnS || !fTurnP || !fTiny) return false; CUstream st = useSide && side ? side : mq; int w = IC_PIC_W, h = ic_small_h(W, H), nw = 128, no = 0; const size_t one = (size_t)w * h, sb = (IC_TURN_BYTES + 63) & ~63, all = sb + 2 * one;
+        if (!viewBuf && cu->cuMemAlloc(&viewBuf, sb + 3 * (size_t)w * 128 + 4 * IC_THING_MAX) != CUDA_SUCCESS) { viewBuf = 0; return false; }
+        uint64_t V = viewBuf, a = V + sb, b = a + one; auto go = [&](CUfunction f, const char* n, int nx, int ny, void** q) { return given(n, false, st, [&] { return cu->cuLaunchKernel(f, (unsigned)((nx + 15) / 16), (unsigned)((ny + 15) / 16), 1, 16, 16, 1, 0, st, q, nullptr); }); };
+        void *a0[] = {&A, &p, &W, &H, &a, &w, &h}, *a1[] = {&B, &p, &W, &H, &b, &w, &h}; if (!gpuSaid(cu->cuMemsetD8Async(V, 0, sb, st), "clear") || !go(fTiny, "k_tiny", w, h, a0) || !go(fTiny, "k_tiny", w, h, a1)) return false;
+        for (int r = 0; r <= IC_TURN_ROUNDS; r++) { int n = r ? IC_TURN_NR : IC_TURN_N; void *q[] = {&a, &b, &w, &h, &V, &r, &n, &nw}, *z[] = {&V, &r, &W, &H, &no}; if (!go(fTurnS, "k_turn_scan", r ? n : nw, r ? 1 : (n + nw - 1) / nw, q) || !go(fTurnP, "k_turn_pick", 1, 1, z)) return false; }
+        viewHost.resize(all); { ScopedTime t{waitGpu}; if (!gpuSaid(cu->cuMemcpyDtoHAsync(viewHost.data(), V, all, st), "copy") || !gpuSaid(cu->cuStreamSynchronize(st), "wait")) return false; }
+        memcpy(S, viewHost.data(), 4 * IC_TURN_FL); memcpy(small, viewHost.data() + sb, 2 * one); return true;
+    }
+    bool thing(const uint32_t* L, int n, uint64_t FA, uint64_t FB, int p, const uint8_t*, const uint8_t* WB, int W, int H, bool useSide, float* S) override {   // (its picture B: the one view() has just made)
+        if (!fThing || !fThingF || !viewBuf) return false; CUstream st = useSide && side ? side : mq; int w = IC_PIC_W, h = ic_small_h(W, H), nw = 128, yes = 1; const size_t one = (size_t)w * h, sb = (IC_TURN_BYTES + 63) & ~63; uint64_t V = viewBuf, b = V + sb + one, m = b + one, l = (V + sb + 3 * (size_t)w * 128 + 3) & ~3ull;
+        auto go = [&](CUfunction f, const char* q, int nx, int ny, void** a) { return given(q, false, st, [&] { return cu->cuLaunchKernel(f, (unsigned)((nx + 15) / 16), (unsigned)((ny + 15) / 16), 1, 16, 16, 1, 0, st, a, nullptr); }); };
+        if (!gpuSaid(cu->cuMemsetD8Async(V, 0, sb, st), "clear") || !gpuSaid(cu->cuMemcpyHtoDAsync(V, S, 16, st), "copy") || !gpuSaid(cu->cuMemcpyHtoDAsync(V + 124, S + 31, 4, st), "copy") || !gpuSaid(cu->cuMemcpyHtoDAsync(m, WB, one, st), "copy") || !gpuSaid(cu->cuMemcpyHtoDAsync(l, L, 4 * (size_t)n, st), "copy")) return false;
+        for (int r = 0; r <= IC_TURN_ROUNDS; r++) { int k = r ? IC_THING_NR : IC_THING_N; void *q[] = {&l, &n, &b, &m, &w, &h, &V, &r, &k, &nw}, *z[] = {&V, &r, &W, &H, &yes}; if (!go(fThing, "k_thing_scan", r ? k : nw, r ? 1 : (k + nw - 1) / nw, q) || !go(fTurnP, "k_turn_pick", 1, 1, z)) return false; }
+        for (int r = IC_TURN_ROUNDS + 1; r <= IC_TURN_ROUNDS + IC_THING_FINE; r++) { void *q[] = {&l, &n, &FA, &FB, &p, &W, &H, &w, &h, &V, &r}, *z[] = {&V, &r, &W, &H, &yes}; if (!go(fThingF, "k_thing_fine", IC_THING_NR, 1, q) || !go(fTurnP, "k_turn_pick", 1, 1, z)) return false; }
+        ScopedTime t{waitGpu}; return gpuSaid(cu->cuMemcpyDtoHAsync(S, V, 4 * IC_TURN_FL, st), "copy") && gpuSaid(cu->cuStreamSynchronize(st), "wait");
+    }
+    CUdeviceptr viewBuf = 0; std::vector<uint8_t> viewHost;
     bool median(uint64_t in, uint64_t out, int bw, int bh) override { void* a[] = {&in, &out, &bw, &bh}; return launch(fMed, bw, bh, a); }
     bool edgeFix(uint64_t A, uint64_t B, int p, int w, int h, uint64_t in, uint64_t out, int bw, int bh, int mode, const int* vp, uint64_t other) override {
-        if (mode == 9 && other && (vp[0] & 255)) { int cap = std::min(kShareObj, (bw * bh + 127) / 128 * 128); if (shareReady(12 * (size_t)cap)) { int R = vp[0], far_ = R & 255;
+        if (mode == 9 && other && (vp[0] & 255)) { int cap = std::min(kShareObj, (bw * bh + 127) / 128 * 128); if (shareReady(24 * (size_t)cap)) { int R = vp[0], far_ = R & 255, s0 = 0, s1 = 1;
             uint64_t l = shared(0), b = shared(4 * (kShare + 1)), rows = b + 12 * (uint64_t)kShare;
-            void *a0[] = {&A, &B, &p, &w, &h, &in, &out, &bw, &bh, &other, &l, &cap, &R}, *a1[] = {&A, &B, &p, &w, &h, &in, &bw, &bh, &other, &l, &cap, &rows, &far_}, *a3[] = {&A, &B, &p, &w, &h, &in, &bw, &bh, &other, &l, &cap, &rows, &b}, *a2[] = {&A, &B, &p, &w, &h, &in, &out, &bw, &bh, &other, &l, &cap, &rows, &b};
-            return launch(fObjL, bw, bh, a0) && launch(fObj, IC_OBJ_D, cap, a1) && launch(fObj2, 21, cap, a3) && launch(fObjEnd, 128, cap / 128, a2); } }
+            void *a0[] = {&A, &B, &p, &w, &h, &in, &out, &bw, &bh, &other, &l, &cap, &R}, *a1[] = {&A, &B, &p, &w, &h, &in, &bw, &bh, &other, &l, &cap, &rows, &far_}, *a3[] = {&A, &B, &p, &w, &h, &in, &bw, &bh, &other, &l, &cap, &rows, &b, &s0}, *a4[] = {&A, &B, &p, &w, &h, &in, &bw, &bh, &other, &l, &cap, &rows, &b, &s1}, *a2[] = {&A, &B, &p, &w, &h, &in, &out, &bw, &bh, &other, &l, &cap, &rows, &b};
+            return launch(fObjL, bw, bh, a0) && launch(fObj, IC_OBJ_D + 1, cap, a1) && launch(fObj2, 21, cap, a3) && launch(fObj2, 27, cap, a4) && launch(fObjEnd, 128, cap / 128, a2); } }
         int v0 = vp[0], v1 = vp[1], v2 = vp[2], v3 = vp[3], v4 = mode >= 2 ? vp[4] : 0, v5 = mode >= 2 ? vp[5] : 0; void* a[] = {&A, &B, &p, &w, &h, &in, &out, &bw, &bh, &mode, &v0, &v1, &v2, &v3, &other, &v4, &v5}; return launch(fFix[mode < 12 && fFix[mode] ? mode : 0], bw, bh, a); }
     bool refine(uint64_t A, uint64_t B, int p, int w, int h, uint64_t f, uint64_t out, uint64_t tiles, int sg, int bw, int bh, uint64_t ovl, int col) override {
         int cap = std::min(kShare, (bw * bh + 127) / 128 * 128); if (shareReady(8 * (size_t)cap)) {
@@ -1443,7 +1514,7 @@ struct CudaBackend : ICBackend {
     bool overlay(uint64_t A, uint64_t B, int p, int w, int h, uint64_t fab, int bw, int bh, uint64_t C) override {
         const int tw = ic_ovl_tw(w), th = ic_ovl_th(h), w8 = (w + 7) / 8; const short* f = (const short*)(uintptr_t)fab; ic_u8* c = (ic_u8*)(uintptr_t)C;
         void *a0[] = {&fab, &bw, &bh, &C, &w, &h, &A, &B, &p}, *ac[] = {&fab, &bw, &bh, &w, &h}, *a1[] = {&A, &B, &p, &w, &h, &fab, &bw, &bh, &C}, *al[] = {&B, &p, &w, &h, &C}, *a2[] = {&C, &fab, &bw, &bh, &w, &h}, *a3[] = {&C, &fab, &bw, &bh, &w, &h, &A, &B, &p};
-        return launch(fHudCell, tw, th, ac) && launch(fOvlX, bw, bh, a0) && launch(fOvlC, w8, h, a1) && launch(fHudEdge, w8, h, a1) && launch(fHudLine, w8, h, al) && launch(fOvlM, w8, h, a2) && launch(fOvlFill, w8, h, a3) && launch(fOvlCommit, w8, h, a2) &&
+        return launch(fHudCell, tw, th, ac) && launch(fOvlX, bw, bh, a0) && sifted(fOvlC, w8, h, w, h, a1) && sifted(fHudEdge, w8, h, w, h, a1) && sifted(fHudLine, w8, h, w, h, al) && sifted(fOvlM, w8, h, w, h, a2) && sifted(fOvlFill, w8, h, w, h, a3) && sifted(fOvlCommit, w8, h, w, h, a2) &&
             copy((uint64_t)(uintptr_t)ic_ovl_mask(f, bw, bh), C + (uint64_t)w * h, (size_t)w * h) && zero((uint64_t)(uintptr_t)ic_ovl_flags(f, bw, bh, w, h), (size_t)tw * th) && zero((uint64_t)(uintptr_t)ic_ovl_pflags(c, w, h), (size_t)tw * th) && launch(fOvlScat, w8, h, a2);
     }
     bool dragSad(uint64_t A, uint64_t B, int p, int w, int h, const int* c, int n, uint64_t out, int bw, int bh) override {
@@ -1468,6 +1539,7 @@ struct CudaBackend : ICBackend {
     bool conf(uint64_t A, uint64_t B, int p, int w, int h, uint64_t F, int bw, int bh, uint64_t out) override {
         void* a[] = {&A, &B, &p, &w, &h, &F, &bw, &bh, &out}; return launch(fConf, bw, bh, a);
     }
+    bool midAt(uint64_t A, uint64_t M, int p, int w, int h, uint64_t F, int bw, int bh, float z0, uint64_t out) override { if (!fMid) return false; void* a[] = {&A, &M, &p, &w, &h, &F, &bw, &bh, &z0, &out}; return launch(fMid, bw / 2, bh, a); }
     bool blkTex(uint64_t A, int p, int w, int h, int bw, int bh, uint64_t out) override {
         void* a[] = {&A, &p, &w, &h, &bw, &bh, &out}; return launch(fBlkTex, bw, bh, a);
     }
@@ -1515,11 +1587,19 @@ struct CudaBackend : ICBackend {
         if (cu->cuMemsetD8Async(listBuf, 0, 4, mq) != CUDA_SUCCESS) return false;                 // (none left over yet)
         uint64_t ls = (uint64_t)listBuf, pl = sl.plan; bool ok = true;
         const uint64_t L = sl.lite == ~0ull ? 0 : sl.lite; uint64_t l2 = 0;                     // Fast's way of drawing: the pair's two layers (once), then the picture from them (interp_lite.h)
-        if (sl.liteNew) { int k = 0; void* o[] = {&A, &B, &p, &w, &h, &fab, &fba, &bw, &bh, &slp, (void*)&L, &k}; void* s[] = {&w, &h, &bw, &bh, (void*)&L}; void* v[] = {&bw, &bh, &slp, (void*)&L}; void* d[] = {&bw, &bh, (void*)&L}; void* m[] = {&A, &B, &p, &w, &h, (void*)&L, &bw, &bh, &slp};
-            for (; ok && k < IC_LT_PASS; k++) ok = launch(fLiteOwn, bw, bh, o);
-            ok = ok && launch(fLiteVote, bw, bh, v) && launch(fLiteSpread, bw, bh, s) && launch(fLiteDone, bw, bh, d) && launch(fLiteMask, w / 2, h / 2, m); }
-        void* l[] = {&A, &B, &p, &w, &h, (void*)&L, &bw, &bh, &cut, &slp, &accY, &accUV, &hasCur, &cp2, &dn, &ls, &l2};
-        if (sl.lite && !sl.plan) ok = ok && launch(fLite, w / 2, h / 2, l);
+        if (sl.liteNew) { int k = 0; void* o[] = {&A, &B, &p, &w, &h, &fab, &fba, &bw, &bh, &slp, (void*)&L, &k}; void* s[] = {&w, &h, &bw, &bh, &slp, (void*)&L}; void* v[] = {&bw, &bh, &slp, (void*)&L}; void* d[] = {&bw, &bh, &slp, (void*)&L}; void* m[] = {&A, &B, &p, &w, &h, (void*)&L, &bw, &bh, &slp};
+            for (; ok && k < IC_LT_PASS; k++) ok = k ? sifted(fLiteOwn, bw, bh, w, h, o) : whole(fLiteOwn, bw, bh, o);
+            ok = ok && launch(fLiteVote, bw, bh, v) && launch(fLiteSpread, bw, bh, s) && launch(fLiteDone, bw, bh, d) && sifted(fLiteMask, w / 2, h / 2, w, h, m);
+            int go = 0; uint64_t sb = sift && siftRoom(w, h) ? (uint64_t)siftBuf : 0; void* c[] = {&A, &B, &p, &w, &h, (void*)&L, &bw, &bh, &slp, &sb, &go};   // (the same quads again: interp_lite.h, ic_lite_clean_quad)
+            for (int i = 0; ok && i < IC_LT_CLEAN; i++) { go = sb ? 3 + i : -1 - i; ok = launch(fLiteMask, sb ? 512 : w / 2, sb ? 128 : h / 2, c); } }
+        uint64_t none = 0; void* l[] = {&A, &B, &p, &w, &h, (void*)&L, &bw, &bh, &cut, &slp, &accY, &accUV, &hasCur, &cp2, &dn, &ls, &l2, &none};
+        if (sl.lite && !sl.plan) {                               // (where one motion is all there is first, which is most of it; then, packed, the rest)
+            uint64_t sf = 0, few = 0; int dir = sl.wide - 1; void* l1[] = {&A, &B, &p, &w, &h, (void*)&L, &bw, &bh, &cut, &slp, &accY, &accUV, &hasCur, &cp2, &dn, &ls, &l2, &sf, &few}; void* lf[] = {&A, &B, &p, &w, &h, &bw, &bh, &slp, &accY, &accUV, &sf};
+            if (sift && fLiteSoft && siftRoom(w, h)) { if (!listBuf2 && cu->cuMemAlloc(&listBuf2, (nq0 + 1) * 4) != CUDA_SUCCESS) listBuf2 = 0; if (listBuf2 && (cu->cuMemsetD8Async(listBuf2, 0, 4, mq) != CUDA_SUCCESS || cu->cuMemsetD8Async(siftBuf, 0, 4, mq) != CUDA_SUCCESS)) return false; if (listBuf2) { l2 = (uint64_t)listBuf2; sf = (uint64_t)siftBuf; } }
+            if (l2 && sl.wide && fLiteWide) {                    // (long smears a few quads at a time, before all of it)
+                if (!listBuf3 && cu->cuMemAlloc(&listBuf3, (nq0 + 1) * 4) != CUDA_SUCCESS) listBuf3 = 0; if (listBuf3) { if (cu->cuMemsetD8Async(listBuf3, 0, 4, mq) != CUDA_SUCCESS) return false; few = (uint64_t)listBuf3;
+                    void* lw[] = {&A, &B, &p, &w, &h, (void*)&L, &bw, &bh, &cut, &slp, &accY, &accUV, &hasCur, &cp2, &dn, &dir, &few}; ok = ok && launch(fLiteWide, dir ? w / 2 : (w / 2 + 3) / 4, dir ? (h / 2 + 3) / 4 : h / 2, lw); } }
+            ok = ok && launch(fLite, w / 2, h / 2, l1) && (!l2 || (launch(fLiteL, w / 2, h / 2, l1) && launch(fLiteSoft, 512, 128, lf))); }
         else if (sl.plan) {                                    // Smart Blur: the pair's plan (once), the turn's quads, the plain ones ...
             uint64_t some = 0; void* ap[] = {&A, &B, &p, &w, &h, &fab, &fba, &bw, &bh, &slp, &hasCur, &cp2, &pl, &some}; void* aq[] = {&w, &h, &pl, &ls};
             void* ad[] = {&A, &B, &p, &w, &h, &fab, &fba, &bw, &bh, &cut, &slp, &accY, &accUV, &hasCur, &cp2, &dn, &ls, &pl, &l2};
@@ -2085,7 +2165,8 @@ static inline bool mfDecodeRun(MkvReader& rd, gmf::MfVideoDecoder& d, const std:
 // ---- the GPU against the CPU copy of the same kernels: a small moving scene (a turning camera, something crossing it, a still panel)
 // blurred by both, once per start before the first blur (a fraction of a second). They round a little differently, so not to the bit:
 // the PSNR between them, -1 when a side failed. A driver or a card that gets something wrong shows here and not in somebody's video.
-static double gpuCheck(CudaFunctions* cu, CudaBackend& gpu, bool plan, bool hud = true, bool lite = false) {
+// manual: the plain blend (Smart Blur and Auto config both off)
+static double gpuCheck(CudaFunctions* cu, CudaBackend& gpu, bool plan, bool hud = true, bool lite = false, bool manual = false) {
     const int W = 320, H = 192, P = 512, N = 4; const size_t fb = (size_t)P * H * 3 / 2; std::vector<std::vector<uint8_t>> in(N, std::vector<uint8_t>(fb, 128)), out[2];
     auto tex = [](int x, int y) { unsigned n = (unsigned)(x >> 2) * 374761393u + (unsigned)(y >> 2) * 668265263u; n = (n ^ (n >> 13)) * 1274126177u; return (int)((n ^ (n >> 16)) & 127); };
     for (int f = 0; f < N; f++) for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
@@ -2096,6 +2177,7 @@ static double gpuCheck(CudaFunctions* cu, CudaBackend& gpu, bool plan, bool hud 
     CpuBackend cpu; cpu.threads = 2;
     for (int g = 0; g < 2; g++) {
         ICBackend* be = g ? (ICBackend*)&gpu : (ICBackend*)&cpu; InterpPipeline e; InterpSettings s; s.srcFps = s.outFps = 60; s.interpFps = 1920; s.weights.assign(33, 1.0 / 33); s.continuous = s.hudSharp = s.hq = s.sharp = s.accurate = true; s.sampleStep = 0.5f; s.dynamic = false; s.overlay = hud; if (lite) s.quality = 0;
+        if (manual) { s.interpFps = 240; s.outFps = 30; s.weights.assign(9, 1.0 / 9); s.manualBlend = true; s.continuous = s.hudSharp = s.hq = s.sharp = s.accurate = s.overlay = false; s.camModel = 0; s.sampleStep = 0.f; }
         uint64_t dst = 0; if (!be->alloc(dst, fb)) return -1; bool ok = e.init(be, W, H, P, s, 0, nullptr, nullptr); if (ok) e.post->planOk = plan;
         e.post->outBuf = [&](int64_t) { return dst; };
         e.post->emit = [&](uint64_t, int64_t) { std::vector<uint8_t> o(fb); blendBeat();
@@ -2110,7 +2192,25 @@ static double gpuCheck(CudaFunctions* cu, CudaBackend& gpu, bool plan, bool hud 
     double se = 0; size_t n = 0; for (size_t k = 0; k < out[0].size(); k++) for (int y = 0; y < H * 3 / 2; y++) for (int x = 0; x < W; x++) { const double d = (double)out[0][k][(size_t)y * P + x] - out[1][k][(size_t)y * P + x]; se += d * d; n++; }
     return se > 0 ? std::min(99., 10 * std::log10(65025. * n / se)) : 99.;
 }
-struct GpuCheck { std::mutex m; bool done = false, liteDone = false, lite = true; double db = 0, was = 0; bool plan = true, hud = true, split = true, wide = true; };
+// where what the graphics driver made of the kernels is kept
+static std::string clCacheDir() {
+    wchar_t b[MAX_PATH]{}; const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", b, MAX_PATH); if (!n || n >= MAX_PATH) return "";
+    std::wstring d = std::wstring(b) + L"\\Clipper"; CreateDirectoryW(d.c_str(), nullptr); d += L"\\gpu"; CreateDirectoryW(d.c_str(), nullptr); d += L"\\";
+    const int k = WideCharToMultiByte(CP_UTF8, 0, d.c_str(), -1, nullptr, 0, nullptr, nullptr); std::string s(k ? k - 1 : 0, 0); if (k) WideCharToMultiByte(CP_UTF8, 0, d.c_str(), -1, &s[0], k, nullptr, nullptr); return s;
+}
+// A graphics card that isn't NVIDIA's gives the CPU engine's picture to the bit (clrt.h) - or it isn't used: checked before its first blur, with
+// every way of drawing that's about to be. Empty: it does.
+static std::string clCheck(const BlendCfg& c) {
+    static std::mutex m; static double sure = -2, fast = -2, plain = -2; std::lock_guard<std::mutex> l(m); GpuStage at("GPU check");
+    if (!c.autoBlur && !c.autoConfig) {                                // the plain blend is the same picture on every PC, to the bit, or the processor makes it
+        if (plain < -1.5) { CudaBackend t; plain = t.loadCl() ? gpuCheck(t.cu, t, true, false, false, true) : -1; }
+        return plain >= 98.9 ? "" : plain < 0 ? "the graphics driver failed the check" : "the graphics driver rounds the plain blend differently"; }
+    auto look = [](bool lite) { CudaBackend t; if (!t.loadCl()) return -1.; double w = gpuCheck(t.cu, t, true, true, lite); if (w >= 60 && !lite) w = std::min(w, gpuCheck(t.cu, t, false, true, false)); return w; };
+    if (sure < -1.5) sure = look(false); if (sure >= 60 && fast < -1.5 && c.autoBlur && c.smartQuality == 0) fast = look(true);
+    const double w = fast > -1.5 && c.autoBlur && c.smartQuality == 0 ? std::min(sure, fast) : sure;
+    if (w >= 60) return ""; char b[160]; if (w < 0) snprintf(b, sizeof b, "the graphics driver failed the check"); else snprintf(b, sizeof b, "the graphics driver's result is off (%.0f dB)", w); return b;
+}
+struct GpuCheck { std::mutex m; bool done = false, liteDone = false, lite = true; double db = 0, was = 0; bool plan = true, hud = true, split = true, wide = true, sift = true; };
 inline GpuCheck g_gpuCheck;                                            // (for as long as Clipper runs)
 // ---- live view of a blend's output (the app's Live page). A finished frame is copied when the chosen interval has passed; a blend
 // never waits for the viewer. GPU frames go to pinned memory with an async copy on the blend's own stream (no stall). A thread sleeps
@@ -2122,7 +2222,7 @@ struct LiveTap {
     std::mutex m; std::chrono::steady_clock::time_point last{};
     bool due() {                                                       // (Windows' tick count goes in steps of 16 ms: every other frame was missed by it)
         const int iv = intervalMs.load(); if (iv < 0 || !publish) return false;
-        std::lock_guard<std::mutex> l(m); const auto now = std::chrono::steady_clock::now(); if (now - last < std::chrono::milliseconds(iv == 0 ? 8 : iv)) return false;
+        std::lock_guard<std::mutex> l(m); const auto now = std::chrono::steady_clock::now(); if (now - last < std::chrono::milliseconds(std::max(iv, 8))) return false;
         last = now; return true;
     }
     bool taken() const { return !wanted || wanted(); }
@@ -2137,6 +2237,7 @@ typedef CUresult (CUDAAPI* PFN_cuMemFreeHost_t)(void*);
 struct LiveGpuCopy {                                                    // GPU -> pinned copies on their way to the viewer
     struct Buf { void* host = nullptr; size_t cap = 0; CUevent ev = nullptr; int pitch = 0, w = 0, h = 0; int64_t k = 0; bool used = false; } b[3];
     std::deque<int> way; std::mutex m; std::condition_variable go; std::thread th; bool quit = false; const std::atomic<bool>* on = nullptr;   // way: oldest first; on: Turbo's, whether this part is the one that's shown
+    bool shown() const { return !on || *on; }
     PFN_cuMemHostAlloc_t hostAlloc = nullptr; PFN_cuMemFreeHost_t freeHost = nullptr;
     void release(CudaFunctions* cu) {
         { std::lock_guard<std::mutex> l(m); quit = true; } go.notify_all(); if (th.joinable()) th.join();
@@ -2153,17 +2254,17 @@ struct LiveGpuCopy {                                                    // GPU -
             if (!ok) { quit = true; break; }                           // (the blend finds out by itself)
             for (;;) {
                 while (way.size() > 1 && cu->cuEventQuery(b[way[1]].ev) == CUDA_SUCCESS) { b[i].used = false; way.pop_front(); i = way.front(); }
-                if (quit || (on && !*on) || g_liveTap.intervalMs.load() < 0 || g_liveTap.taken()) break;
+                if (quit || !shown() || g_liveTap.intervalMs.load() < 0 || g_liveTap.taken()) break;
                 go.wait_for(l, std::chrono::milliseconds(4));
             }
             if (quit) break;
-            way.pop_front(); const bool show = !on || *on; l.unlock(); if (show && g_liveTap.publish) g_liveTap.publish((const uint8_t*)b[i].host, b[i].pitch, b[i].w, b[i].h, b[i].k); l.lock(); b[i].used = false;
+            way.pop_front(); const bool show = shown(); l.unlock(); if (show && g_liveTap.publish) g_liveTap.publish((const uint8_t*)b[i].host, b[i].pitch, b[i].w, b[i].h, b[i].k); l.lock(); b[i].used = false;
         }
         l.unlock(); if (ctx) cu->cuCtxPopCurrent(&was);
     }
     void step(CudaFunctions* cu, CUcontext ctx, uint64_t dev, int P, int W, int H, int64_t k, CUstream st) {
         Buf* f = nullptr; { std::lock_guard<std::mutex> l(m); if (quit) return; for (Buf& x : b) if (!x.used) { f = &x; break; } }
-        if (!f || !g_liveTap.due()) return;
+        if (!f || !shown() || !g_liveTap.due()) return;
         if (!hostAlloc) { HMODULE d = GetModuleHandleW(L"nvcuda.dll"); if (d) { hostAlloc = (PFN_cuMemHostAlloc_t)GetProcAddress(d, "cuMemHostAlloc"); freeHost = (PFN_cuMemFreeHost_t)GetProcAddress(d, "cuMemFreeHost"); } }
         const size_t need = (size_t)P * H * 3 / 2;
         if (need > f->cap) { if (f->host && freeHost) freeHost(f->host); f->host = nullptr; f->cap = 0; if (!hostAlloc || hostAlloc(&f->host, need, 0) != CUDA_SUCCESS) { f->host = nullptr; return; } f->cap = need; }
@@ -2192,6 +2293,7 @@ struct TurboPart; struct TurboRun; struct BlendRun;                       // (tu
 static int turboTake(TurboPart* t, int64_t k, const std::atomic<bool>* stop); static void turboPut(TurboPart* t, int64_t ms, bool key, std::vector<uint8_t>& d); 
 static std::shared_ptr<TurboRun> turboPlan(BlendRun& w, const BlendCfg& c, const std::wstring& in, const std::function<void(double, double)>& progress, std::chrono::steady_clock::time_point began); static bool turboWork(TurboRun& t);
 struct BlendRun {
+    double tReady = 0, tCheck = 0, tScan = 0, turboAlone = 0, turboTogether = 0, turboPiled = 0;   // seconds: until the first frame could be begun, of it the GPU check and the look over the clip; Turbo's (turbo.h)
     TurboPart* tp = nullptr; int turboParts = 0;                          // a part of a clip, or how many a clip was made in
     // what the engine did, for the comment (all the parts')
     struct Did { int64_t dup = 0, cam = 0, camDrawn = 0, eased = 0, mouse = 0, against = 0, drag = 0, retimed = 0, planned = 0, reused = 0; double off = 0; bool mouseUsed = false; int n = 0; } did;
@@ -2209,7 +2311,7 @@ struct BlendRun {
     std::function<bool()> beginOut; bool begun = false;                // host: the file header waits for the encoder's first keyframe (hvcc)
     // AMD Radeon: the GPU kernels through HIP (cb on hipRt's table); frames go up after decoding and down before encoding
     bool winDec = false;                                              // NVIDIA, but decoded by Windows (BlendCfg::safeDecode)
-    bool gpuHip = false; std::vector<uint8_t> hipUp, hipDn; std::string hipNote;
+    bool gpuHip = false, gpuCl = false; CudaFunctions* hf = nullptr; std::vector<uint8_t> hipUp, hipDn; std::string hipNote;   // gpuHip: a graphics card that isn't NVIDIA's blends (hf: its calls); gpuCl: through OpenCL, else HIP
     ICBackend* be() { return host ? (gpuHip ? (ICBackend*)cb.get() : (ICBackend*)hb.get()) : (ICBackend*)cb.get(); }
     // GPU interpolation + Blur blending
     std::unique_ptr<CudaBackend> cb; std::unique_ptr<InterpPipeline> eng; InterpSettings is; double preFps = 0;
@@ -2354,9 +2456,9 @@ struct BlendRun {
         if (host) {                                                      // CPU engine: the frame is in memory, done
             const uint8_t* y = (const uint8_t*)(uintptr_t)buf;
             if (gpuHip) {                                                // AMD GPU: this frame's blending, then down to memory
-                HipRt& R = hipRt(); if (hipDn.size() < (size_t)P * H * 3 / 2) hipDn.resize((size_t)P * H * 3 / 2);
+                if (hipDn.size() < (size_t)P * H * 3 / 2) hipDn.resize((size_t)P * H * 3 / 2);
                 ScopedTime tw{times.gpu};
-                if (R.fn.cuMemcpyDtoHAsync(hipDn.data(), (CUdeviceptr)buf, (size_t)P * H * 3 / 2, nullptr) != CUDA_SUCCESS || R.fn.cuStreamSynchronize(nullptr) != CUDA_SUCCESS) { err = L"GPU error while blending (AMD driver reset?)."; return false; }
+                if (!gpuSaid(hf->cuMemcpyDtoHAsync(hipDn.data(), (CUdeviceptr)buf, (size_t)P * H * 3 / 2, cb->mq), "copy") || !gpuSaid(hf->cuStreamSynchronize(cb->mq), "wait")) { err = L"GPU error while blending (driver reset?)."; return false; }
                 y = hipDn.data();
             }
             if (prev) {
@@ -2377,7 +2479,7 @@ struct BlendRun {
         }
         int sl = (int)(nAssigned % npool);
         if (outBufs[sl] != buf) { err = L"internal: output slot mismatch"; return false; }
-        if (g_liveTap.intervalMs.load() >= 0 && (!live.on || *live.on)) live.step(cu, ctx, buf, P, W, H, k, cb->mq);   // Live page: async copy, never waits
+        if (g_liveTap.intervalMs.load() >= 0) live.step(cu, ctx, buf, P, W, H, k, cb->mq);   // Live page: async copy, never waits
         if (!slotEv[sl] && cu->cuEventCreate(&slotEv[sl], CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS) { err = L"GPU error."; return false; }
         if (cu->cuEventRecord(slotEv[sl], cb->mq) != CUDA_SUCCESS) { err = L"GPU error."; return false; }
         if (!submitPending()) return false;                                // previous frame: its blending has had a whole frame to finish
@@ -2424,7 +2526,7 @@ struct BlendRun {
         if (s->dec) { if (const int n = s->seq.fits(f, nSurf)) return n; s->cv->cuvidDestroyDecoder(s->dec); s->dec = nullptr; }
         s->is444 = f->chroma_format == cudaVideoChromaFormat_444;
         if ((f->codec != cudaVideoCodec_HEVC && f->codec != cudaVideoCodec_H264 && f->codec != cudaVideoCodec_AV1) || (f->chroma_format != cudaVideoChromaFormat_420 && !s->is444)) { s->err = L"Unsupported video format (only 4:2:0 and 4:4:4 H.264 / HEVC / AV1)."; return 0; }
-        if (f->bit_depth_luma_minus8) { s->err = L"10-bit / HDR video isn't supported yet (8-bit only)."; return 0; }
+        if (f->bit_depth_luma_minus8) { s->err = L"This clip is 10-bit (HDR). Blurring works in 8-bit SDR and would change its colors, so it isn't blurred. Export only keeps it exactly as it is."; return 0; }
         int dw = f->display_area.right - f->display_area.left, dh = f->display_area.bottom - f->display_area.top;
         CUVIDDECODECREATEINFO ci{};                                        // (another size from here on: the decoder scales it to the clip's)
         ci.CodecType = f->codec; ci.ChromaFormat = f->chroma_format; ci.OutputFormat = s->is444 ? cudaVideoSurfaceFormat_YUV444 : cudaVideoSurfaceFormat_NV12; ci.bitDepthMinus8 = 0;
@@ -2735,7 +2837,7 @@ struct BlendRun {
             if (!anyVis && moved && curd.hasRaw && !curd.hasLive)
                 say(top, "Note: no pointer data. Windows drew the pointer into the picture itself (a software pointer, e.g. WacOS's Mac cursor) and this clip was recorded by an older Clipper, so it blurs as separate copies. Clips recorded now get the pointer data");
         }
-        if (host && !gpuHip && (hipRt().dll || !c.blur.gpu) && !hipNote.empty()) say(top, "Note: blended on the CPU (%s)", hipNote.c_str());
+        if (host && !gpuHip && !hipNote.empty()) say(top, "Note: blended on the CPU (%s)", hipNote.c_str());
         if (av1NoteMissing) say(top, host ? "Note: AV1 output needs an NVIDIA GPU here - HEVC used" : "Note: AV1 not available on this GPU (RTX 40 or newer needed) - HEVC used");
         // --- every detail
         if (preFps > 0) snprintf(t, sizeof t, "pre-interpolated %.0f -> ", preFps); else t[0] = 0;
@@ -2756,9 +2858,11 @@ struct BlendRun {
         if (is.linear) say(more, "Light: %s", is.linearMode == 2 ? "full linear light" : "balanced light");
         // timing: clip length vs time taken, and where the CPU waited (so the slowest engine is visible)
         const double gpu = times.gpu + (cb ? cb->waitGpu : 0), rest = std::max(0.0, took - gpu - times.enc);
-        if (c.turbo) say(more, turboParts ? "Turbo: on, %d at once" : "Turbo: on, the clip is made in one piece", turboParts);
+        if (c.turbo) say(more, turboParts ? "Turbo: on, %d at once (%.1f s together, %.1f s one alone, %.1f s waiting for what was made ahead)" : "Turbo: on, the clip is made in one piece", turboParts, turboTogether, turboAlone, turboPiled);
+        { FILETIME a{}, b{}, k{}, u{}; GetProcessTimes(GetCurrentProcess(), &a, &b, &k, &u); const auto sec = [](const FILETIME& f) { return (((uint64_t)f.dwHighDateTime << 32) | f.dwLowDateTime) * 1e-7; };
+          say(more, "Start: %.1f s before the first frame (GPU check %.1f s, looking over the clip %.1f s); processor: %.1f s of work", tReady, tCheck, tScan, sec(k) + sec(u)); }
         say(more, "Speed: took %.1f s for %.1f s of video (%.2fx real time), %.1f frames a second", took, clipS, x, took > 0 ? (double)nOut / took : 0.0);
-        if (host && gpuHip) say(more, "Path: AMD GPU blending (HIP) %.1f s, encoder %.1f s, decoder+CPU %.1f s", gpu, times.enc, rest);
+        if (host && gpuHip) say(more, "Path: %s blending (%s) %.1f s, encoder %.1f s, decoder+CPU %.1f s", gpuCl ? clRt().name.c_str() : "AMD GPU", gpuCl ? "OpenCL" : "HIP", gpu, times.enc, rest);
         else if (host) say(more, "Path: CPU engine on %d threads + decoder %.1f s, encoder %.1f s", hb ? hb->threads : 1, rest, times.enc);
         else {
             say(more, "Path: NVIDIA GPU blending %.1f s, encoder %.1f s, decoder+CPU %.1f s", gpu, times.enc, rest);
@@ -2770,7 +2874,7 @@ struct BlendRun {
             say(more, "GPU: %s, compute %d.%d, %.1f GB, driver with CUDA %d.%d, kernels %s", nm, mj, mn, (double)mem / (1 << 30), drv / 1000, drv % 1000 / 10, cb && cb->ptx ? "compiled by the driver" : "ready-made");
             std::string fb = cb ? cb->fallbacks() : "";              // what isn't used here, and why
             auto off = [&](bool on, const char* s) { if (on) fb += (fb.empty() ? "" : "; ") + std::string(s); };
-            off(!g_gpuCheck.split, "searches one thread a block (the GPU check)"); off(!g_gpuCheck.plan, "without pair plans (the GPU check)"); off(!g_gpuCheck.hud, "without the HUD's own handling (the GPU check)");
+            off(!g_gpuCheck.split, "searches one thread a block (the GPU check)"); off(!g_gpuCheck.sift, "the HUD in one go (the GPU check)"); off(!g_gpuCheck.plan, "without pair plans (the GPU check)"); off(!g_gpuCheck.hud, "without the HUD's own handling (the GPU check)");
             off(c.careful == 1, "one kernel at a time, searches one thread a block (the graphics driver had stopped)"); off(c.careful > 1, "the plainest kernels only (the graphics driver had stopped)"); off(winDec, vidCodec(*vt) == VC_AV1 ? "AV1 decoded on the CPU (not in a form this GPU reads)" : "Windows' decoder");
             say(more, "Fallbacks: %s", fb.empty() ? "none" : fb.c_str());
             if (!g_gpuCheck.done) say(more, "GPU check: not made (a careful retry)"); else if (g_gpuCheck.db < 0) say(more, "GPU check: couldn't be made");
@@ -2791,9 +2895,11 @@ struct BlendRun {
     // ---- the steps of a run (the parts of a clip in Turbo take them too: turbo.h)
     std::vector<const MkvBlockRef*> vids; size_t feedFrom = 0, feedTo = 0;   // the video's packets; the ones fed: [feedFrom, feedTo)
     std::vector<uint8_t> ps; int lenSize = 4;                             // parameter sets (Annex B), and how long a NAL's length is
+    const std::map<uint64_t, int>* late = nullptr;                        // audio tracks taken earlier (BlendCfg::levels)
     BlendRun* whole = nullptr;                                            // a part of a clip: the run it's a part of
     bool openClip(const std::wstring& inPath) {
         if (!rd.open(inPath.c_str())) { err = L"Couldn't read the clip."; return false; }
+        if (late) rd.moveEarlier(*late);
         for (auto& t : rd.tracks) if (t.type == 1 && vidCodec(t) >= 0) { vt = &t; break; }
         if (!vt) {
             for (auto& t : rd.tracks) if (t.type == 1) { err = L"Video codec not supported (" + std::wstring(t.codec.begin(), t.codec.end()) + L"): " + kCodecsText + L"."; return false; }
@@ -2816,10 +2922,18 @@ struct BlendRun {
     bool loadGpu(const BlendCfg& c) {
         host = !cudaUsable();
         if (host) {
-            HipRt& R = hipRt();                                        // AMD Radeon: the GPU kernels through the driver's HIP runtime
             if (!c.blur.gpu) hipNote = "gpu: false in the Blur config";
-            else if (R.ok && R.use()) { cb.reset(new CudaBackend()); if (cb->load(&R.fn, true)) gpuHip = true; else { hipNote = cb->err; cb.reset(); } }
-            else hipNote = R.why;
+            else if (c.careful > 1) hipNote = "the graphics driver stopped the blur before";
+            else {                                                     // AMD and Intel graphics: the same kernels through OpenCL (clrt.h)
+                ClRt& R = clRt(); if (R.ok) { if (R.cacheDir.empty()) R.cacheDir = clCacheDir();
+                    if (!R.building) R.building = [](int a, int n) { blendBeat(); if (g_blendNote) g_blendNote(a < n ? L"Preparing your graphics card for blurring (only the first time): " + std::to_wstring(a) + L" of " + std::to_wstring(n) : L"Your graphics card is ready."); }; }
+                if (c.careful) g_gpuTrace->step = 1;
+                cb.reset(new CudaBackend()); if (R.ok && cb->loadCl()) { gpuHip = gpuCl = true; hf = &R.fn; hipNote = clCheck(c); if (!hipNote.empty()) { gpuHip = gpuCl = false; cb.reset(); } } else { hipNote = R.why.empty() ? cb->err : R.why; cb.reset(); }
+#ifdef CLIPPER_AMD
+                if (!gpuHip) { HipRt& Q = hipRt(); if (Q.ok && Q.use()) { cb.reset(new CudaBackend()); if (cb->load(&Q.fn, true)) { gpuHip = true; hf = &Q.fn; } else cb.reset(); } }   // (AMD Radeon through the driver's HIP runtime)
+#endif
+            }
+            if (g_blendNote && !gpuHip && !whole) g_blendNote(L"Blurring on the processor (" + std::wstring(hipNote.begin(), hipNote.end()) + L").");
             if (!gpuHip) { hb.reset(new CpuBackend()); hb->threads = (int)std::max(1u, std::thread::hardware_concurrency()); }   // else: every CPU thread
         }
         else {
@@ -2833,12 +2947,12 @@ struct BlendRun {
         if (g_blendNote && !whole) g_blendNote(L"Preparing the GPU blur (on some GPUs the driver builds it the first time - up to a minute, once)...");
         if (!cb->load(cu)) { err = std::wstring(cb->err.begin(), cb->err.end()); return false; }
         blendBeat();                                                   // (from here on it's never long without one: blurproc.h)
-        { std::lock_guard<std::mutex> once(g_gpuCheck.m); if (!g_gpuCheck.done && !c.careful) { g_gpuCheck.done = true; [&] { GpuCheck& g = g_gpuCheck; CudaBackend t; if (!t.load(cu)) { g.db = -1; return; }   // (its own: buffers are sized by the first picture)
+        { ScopedTime tc{tCheck}; std::lock_guard<std::mutex> once(g_gpuCheck.m); if (!g_gpuCheck.done && !c.careful) { g_gpuCheck.done = true; [&] { GpuCheck& g = g_gpuCheck; CudaBackend t; if (!t.load(cu)) { g.db = -1; return; }   // (its own: buffers are sized by the first picture)
             for (auto& q : t.fRace) q[0] = q[1] = nullptr;             // (nor may a tiny picture decide which build of a kernel is faster)
             GpuStage at("GPU check"); g.db = g.was = gpuCheck(cu, t, true);
-            const CUfunction wide = t.fBoxW; for (int k = 1; k < 16 && g.db < 38; k++) { t.split = !(k & 1); t.fBoxW = k & 8 ? nullptr : wide; const double d = gpuCheck(cu, t, !(k & 2), !(k & 4)); if (d > g.db + 3) { g.split = !(k & 1); g.plan = !(k & 2); g.hud = !(k & 4); g.wide = !(k & 8); g.db = d; } } }(); }
+            const CUfunction wide = t.fBoxW; for (int k = 1; k < 32 && g.db < 38; k++) { t.sift = !(k & 1); t.split = !(k & 16); t.fBoxW = k & 8 ? nullptr : wide; const double d = gpuCheck(cu, t, !(k & 2), !(k & 4)); if (d > g.db + 3) { g.sift = !(k & 1); g.split = !(k & 16); g.plan = !(k & 2); g.hud = !(k & 4); g.wide = !(k & 8); g.db = d; } } }(); }
           if (c.autoBlur && c.smartQuality == 0 && !g_gpuCheck.liteDone && !c.careful) { g_gpuCheck.liteDone = true; CudaBackend t; if (t.load(cu)) { for (auto& q : t.fRace) q[0] = q[1] = nullptr; const double d = gpuCheck(cu, t, true, g_gpuCheck.hud, true); if (d >= 0 && d < 38) g_gpuCheck.lite = false; } }   // (Fast's own way of drawing, the first time it's asked for)
-          if (!g_gpuCheck.split || c.careful) cb->split = false; if (!g_gpuCheck.wide || c.careful) cb->fBoxW = nullptr; }   // (off then: the shared searches, the short way - everything through the full kernel - and, only if that isn't it, the HUD's part)
+          if (!g_gpuCheck.split || c.careful) cb->split = false; if (!g_gpuCheck.sift || c.careful) cb->sift = false; if (!g_gpuCheck.wide || c.careful) cb->fBoxW = nullptr; }   // (off then: the shared searches, the short way - everything through the full kernel - and, only if that isn't it, the HUD's part)
         }
         winDec = (c.safeDecode || !nvReads(*vt)) && !host;
         return true;
@@ -2856,9 +2970,8 @@ struct BlendRun {
               for (auto& sh : curd.shapes) {
                   int sw = 0, shh = 0; std::vector<uint8_t> spx = curd.sprite(sh, sw, shh);
                   CUdeviceptr d = 0;
-                  if (host && gpuHip) { uint64_t hd = 0; HipRt& R = hipRt();
-                      tcuMemcpyHtoDAsync_v2* up = hipH2DRaw();
-                      if (be()->alloc(hd, spx.size()) && (!up || up((CUdeviceptr)hd, spx.data(), spx.size(), nullptr) != CUDA_SUCCESS || R.fn.cuStreamSynchronize(nullptr) != CUDA_SUCCESS)) { be()->release(hd); hd = 0; }
+                  if (host && gpuHip) { uint64_t hd = 0;
+                      if (be()->alloc(hd, spx.size()) && (hf->cuMemcpyHtoDAsync((CUdeviceptr)hd, spx.data(), spx.size(), cb->mq) != CUDA_SUCCESS || hf->cuStreamSynchronize(cb->mq) != CUDA_SUCCESS)) { be()->release(hd); hd = 0; }
                       d = (CUdeviceptr)hd; }
                   else if (host) { uint64_t hd = 0; if (hb->alloc(hd, spx.size())) memcpy((void*)(uintptr_t)hd, spx.data(), spx.size()); d = (CUdeviceptr)hd; }
                   else if (cu->cuMemAlloc(&d, spx.size()) != CUDA_SUCCESS || cu->cuMemcpyHtoD(d, spx.data(), spx.size()) != CUDA_SUCCESS) { if (d) cu->cuMemFree(d); err = L"Out of GPU memory."; return false; }   // (without it the pointer would smear)
@@ -2968,7 +3081,7 @@ struct BlendRun {
         BlendCfg c = c0; if (c.chain.size() > 2) c.chain.resize(2); steps.assign(1, BlurStep()); steps[0].b = c.blur; for (auto& b : c.chain) { BlurStep q; q.b = b; steps.push_back(q); } for (auto& q : steps) q.out = q.b.outFps;
         c.blur = steps.back().b;                                           // (the file is made the way the last config says)
         outFps = c.blur.outFps;
-        if (!openClip(inPath)) return false;
+        late = &c.levels.late; if (!openClip(inPath)) return false;
         // trim / preview range: which frames to decode and feed, which outputs to keep
         prev = c.preview; tClip0 = INT64_MAX; for (auto* v : vids) tClip0 = std::min(tClip0, v->t);
         feedFrom = 0; feedTo = vids.size();
@@ -3001,9 +3114,9 @@ struct BlendRun {
         // auto config: blur amount, interpolation, dedup from the clip (AutoAnalysis); the rest of the config as it is
         BlurSettings b = steps[0].b; std::string autoRep;
         b.camModel = c.camMode; b.dragLock = c.dragLock; b.retime = !c.evenTiming; b.hudSharp = c.hudSharp; b.linearLight = c.linLight ? (b.linearLight ? b.linearLight : 1) : 0;
-        if (c.autoConfig && !analyze(vids, feedFrom, feedTo, ps, lenSize, b, autoRep, progress)) return false;
+        if (c.autoConfig) { ScopedTime ts{tScan}; if (!analyze(vids, feedFrom, feedTo, ps, lenSize, b, autoRep, progress)) return false; }
 
-        int bf = blurSetup(b, c, srcFps, steps[0].out, gpuHip, is, preFps, err); if (!bf) return false;
+        int bf = blurSetup(b, c, srcFps, steps[0].out, gpuHip && !gpuCl, is, preFps, err); if (!bf) return false;
         steps[0].b = b; steps[0].is = is; steps[0].src = srcFps; steps[0].bf = bf; steps[0].auto_ = autoRep; if (steps.size() > 1) { if (!chainSetup(steps, c, gpuHip, is, preFps, err)) return false; bf = 2 * is.chain->r + 1; }
         if (!host && (!g_gpuCheck.hud || c.careful > 1)) is.overlay = false;
 
@@ -3052,6 +3165,7 @@ struct BlendRun {
         };
         if (!prev && !host) { if (!beginOut()) return false; begun = true; }
 
+        tReady = std::chrono::duration<double>(std::chrono::steady_clock::now() - total.s).count();
         if (turbo) { closeEnc(); if (!turboWork(*turbo)) return false; }
         else if (host || winDec) {                                     // Windows' decoder -> memory frames -> the CPU engine (or up to the GPU)
             if (!mdec.init(vidCodec(*vt), W, H, srcFps)) { err = mdec.err; return false; }
@@ -3067,9 +3181,8 @@ struct BlendRun {
                 for (int r = 0; r < H / 2; r++) memcpy(d + (size_t)P * H + (size_t)r * P, uv + (size_t)r * pitch, (size_t)W);
                 if (winDec && (!gpuSaid(cu->cuMemcpyHtoDAsync((CUdeviceptr)fb, d, (size_t)P * H * 3 / 2, cb->side), "upload") || !gpuSaid(cu->cuStreamSynchronize(cb->side), "wait"))) { err = L"GPU error (upload)."; failed = true; return false; }
                 if (gpuHip) {                                            // on the side queue (blending keeps running), complete before use
-                    HipRt& R = hipRt(); CUstream st = cb->side;
-                    tcuMemcpyHtoDAsync_v2* up = hipH2DRaw();                 // (waited for right here: no staging copy needed)
-                    if (!up || up((CUdeviceptr)fb, d, (size_t)P * H * 3 / 2, st) != CUDA_SUCCESS || R.fn.cuStreamSynchronize(st) != CUDA_SUCCESS) { err = L"GPU upload failed (AMD)."; failed = true; return false; }
+                    CUstream st = cb->side;
+                    if (!gpuSaid(hf->cuMemcpyHtoDAsync((CUdeviceptr)fb, d, (size_t)P * H * 3 / 2, st), "upload") || !gpuSaid(hf->cuStreamSynchronize(st), "wait")) { err = L"GPU error (upload)."; failed = true; return false; }
                 }
                 if (firstT == INT64_MIN) { firstT = tms; rangeStart(tms); }
                 const int64_t idx = slotOf(tms, firstT, lastIdx, eng.get());
@@ -3208,13 +3321,40 @@ struct ClipScanner {
     // focused scan: the decoder's output is already small (tw x th), copied straight into the slot round(t * R) if still empty
     // the sharp picture / the player: only the pictures wanted are copied off the GPU (seeking decodes the rest and
     // drops them as they come out); the player gets each one handed over, in time
-    long long sharpWant = -1; bool sharpProvDone = true; std::function<void(SmallFrame&&)> sharpProv;
+    long long sharpWant = -1; bool sharpProvDone = true; double sharpProvAt = 0; std::function<void(SmallFrame&&)> sharpProv;   // sharpProvAt: that picture's own moment
     std::function<bool(long long, SmallFrame&)> playCb; SmallFrame playBuf;
+    // the pictures decoded on the way to the one wanted, 20 a second of clip at half size (dragging back over them needs no decoding at all)
+    std::map<long long, std::pair<long long, SmallFrame>> passed;    // by twentieth of a second: picture, its own number
+    std::function<bool()> moved; bool left = false;                   // moved: the playhead is elsewhere by now - left: stopped for that
+    long long passSlot(long long idx) const { return (long long)(idx * 20 / std::max(1.0, R)); }
+    bool passWants(long long idx) const { return sharpProv && sharpWant >= 0 && idx < sharpWant && !passed.count(passSlot(idx)); }
+    void passKeep(long long idx, const SmallFrame& f) {
+        SmallFrame o;
+        if (tw <= 960) o = f;
+        else {
+            o.w = (f.w / 2) & ~1; o.h = (f.h / 2) & ~1; o.y.resize((size_t)o.w * o.h); o.uv.resize((size_t)o.w * o.h / 2);
+            for (int y = 0; y < o.h; y++) { const uint8_t *a = &f.y[(size_t)2 * y * f.w], *b = a + f.w; uint8_t* d = &o.y[(size_t)y * o.w];
+                for (int x = 0; x < o.w; x++) d[x] = (uint8_t)((a[2 * x] + a[2 * x + 1] + b[2 * x] + b[2 * x + 1] + 2) >> 2); }
+            for (int y = 0; y < o.h / 2; y++) { const uint8_t *a = &f.uv[(size_t)2 * y * f.w], *b = a + f.w; uint8_t* d = &o.uv[(size_t)y * o.w];
+                for (int x = 0; x < o.w / 2; x++) for (int c = 0; c < 2; c++) d[2 * x + c] = (uint8_t)((a[4 * x + c] + a[4 * x + 2 + c] + b[4 * x + c] + b[4 * x + 2 + c] + 2) >> 2); }
+        }
+        const long long at = passSlot(sharpWant);
+        if (passed.size() >= 80) { auto a = passed.begin(), b = std::prev(passed.end()); passed.erase(at - a->first > b->first - at ? a : b); }   // (the farthest from the playhead goes)
+        passed[passSlot(idx)] = {idx, std::move(o)};
+    }
+    // a kept picture within a twentieth of a second of t: its moment, or -1
+    double passedAt(double t, SmallFrame& out) const {
+        const long long want = std::llround(t * R), s0 = passSlot(want); long long bd = std::max(1LL, (long long)std::llround(R / 20)) + 1; const SmallFrame* f = nullptr; long long at = 0;
+        for (long long k = s0 - 1; k <= s0 + 1; k++) if (auto it = passed.find(k); it != passed.end() && std::llabs(it->second.first - want) < bd) { bd = std::llabs(it->second.first - want); at = it->second.first; f = &it->second.second; }
+        if (!f) return -1;
+        out = *f; return (double)at / R;
+    }
     int focusedFrame(CUVIDPARSERDISPINFO* di, double t) {
         long long idx = std::llround(t * R); if (idx < 0 || idx >= (long long)filled.size() || filled[(size_t)idx]) return 1;
         const bool prov = !playCb && sharpWant >= 0 && !sharpProvDone && sharpProv && idx != sharpWant;
         if (playCb) { if (idx < sharpWant) return 1; }
-        else if (sharpWant >= 0 && std::llabs(idx - sharpWant) > 1 && !prov) return 1;
+        const bool keep = !playCb && passWants(idx);
+        if (!playCb && sharpWant >= 0 && std::llabs(idx - sharpWant) > 1 && !prov && !keep) return 1;
         CUVIDPROCPARAMS vp{}; vp.progressive_frame = di->progressive_frame; vp.top_field_first = di->top_field_first;
         unsigned long long dptr = 0; unsigned int pitch = 0;
         if (cv->cuvidMapVideoFrame(dec, di->picture_index, &dptr, &pitch, &vp) != CUDA_SUCCESS) { failed = true; err = L"NVDEC map failed."; return 0; }
@@ -3230,7 +3370,9 @@ struct ClipScanner {
         cv->cuvidUnmapVideoFrame(dec, dptr);
         if (!ok) { failed = true; err = L"GPU copy failed."; return 0; }
         if (playCb) { if (!playCb(idx, f)) { failed = true; err = L"stopped"; return 0; } return 1; }
-        if (prov) { sharpProvDone = true; sharpProv(std::move(local)); return 1; }
+        if (keep) passKeep(idx, local);
+        if (prov) { sharpProvDone = true; sharpProvAt = (double)idx / R; sharpProv(std::move(local)); return 1; }
+        if (sharpWant >= 0 && std::llabs(idx - sharpWant) > 1) return 1;
         filled[(size_t)idx] = 1; pend.push_back({(int)idx, std::move(local)});
         return 1;
     }
@@ -3319,15 +3461,16 @@ struct ClipScanner {
         }
         return true;
     }
+    size_t blockAt(double t) const { size_t n = 0; double bd = 1e18; for (size_t i = 0; i < vids.size(); i++) { const double d = std::fabs((vids[i]->t - t0) / 1000.0 - t); if (d < bd) { bd = d; n = i; } } return n; }   // the block shown at t
+    size_t keyOf(size_t ti) const { size_t g = ti; while (g > 0 && !vids[g]->key) g--; return g; }
+    double keyAfter(double t) const { for (size_t i = blockAt(t) + 1; i < vids.size(); i++) if (vids[i]->key) return (vids[i]->t - t0) / 1000.0; return 1e18; }
+    bool goesOn(double t) const { const size_t ti = blockAt(t); return keyOf(ti) == sG && ti >= sFed && (sharpMf || spr); }   // forward in the same interval: carried on from where the decoder is
     bool sharpDecode(double t, SmallFrame& out) {
-        filled.assign((size_t)std::ceil(dur * R) + 2, 0); pend.clear(); failed = false;
+        filled.assign((size_t)std::ceil(dur * R) + 2, 0); pend.clear(); failed = left = false;
         const long long want = std::llround(t * R);
         sharpWant = want; playCb = nullptr;
         struct WantOff { long long& w; ~WantOff() { w = -1; } } wantOff{sharpWant};
-        size_t ti = 0; double bd = 1e18;                                  // the block shown at t, and its keyframe
-        for (size_t i = 0; i < vids.size(); i++) { double d = std::fabs((vids[i]->t - t0) / 1000.0 - t); if (d < bd) { bd = d; ti = i; } }
-        size_t g = 0; for (size_t i = 0; i <= ti; i++) if (vids[i]->key) g = i;
-        const bool carryOn = g == sG && ti >= sFed && (sharpMf || spr);   // forward in the same interval
+        const size_t ti = blockAt(t), g = keyOf(ti); const bool carryOn = goesOn(t);
         sharpProvDone = carryOn || ti - g < 6 || !sharpProv;              // a long way from its keyframe: that shows first
         const size_t from = carryOn ? sFed : g, e = std::min(vids.size(), ti + 24);
         if (!carryOn) sharpReset();
@@ -3338,21 +3481,22 @@ struct ClipScanner {
         if (sharpMf) {
             auto onFrame = [&](const uint8_t* y, const uint8_t* uv, int pitch, int64_t tms) {
                 long long idx = std::llround((tms - t0) / 1000.0 * R);
-                if (!sharpProvDone && idx != want) {
-                    sharpProvDone = true; SmallFrame f; f.w = tw; f.h = th; f.y.resize((size_t)tw * th); f.uv.resize((size_t)tw * th / 2);
-                    gmf::nv12Scale(y, uv, pitch, W, H, f.y.data(), f.uv.data(), tw, tw, th); sharpProv(std::move(f)); return true;
-                }
-                if (std::llabs(idx - want) > 1) return true;
+                const bool prov = !sharpProvDone && idx != want, keep = passWants(idx);
+                if (std::llabs(idx - want) > 1 && !prov && !keep) return true;
                 SmallFrame f; f.w = tw; f.h = th; f.y.resize((size_t)tw * th); f.uv.resize((size_t)tw * th / 2);
                 gmf::nv12Scale(y, uv, pitch, W, H, f.y.data(), f.uv.data(), tw, tw, th);
+                if (keep) passKeep(idx, f);
+                if (prov) { sharpProvDone = true; sharpProvAt = (double)idx / R; sharpProv(std::move(f)); return true; }
+                if (std::llabs(idx - want) > 1) return true;
                 pend.push_back({(int)idx, std::move(f)});
                 return idx < want;
             };
             mdec.stopped = false;
             size_t i = from;
             bool ok = true;
-            for (; i < e && ok && !got; i++) { ok = mfDecodeRun(rd, mdec, vids, i, i + 1, ps, lenSize, onFrame, cancel, err, nullptr, mdec.ff != nullptr); pick(); if (mdec.stopped) { i++; break; } }
+            for (; i < e && ok && !got && !left; i++) { if (i > from && sharpProvDone && moved && moved()) { left = true; break; } ok = mfDecodeRun(rd, mdec, vids, i, i + 1, ps, lenSize, onFrame, cancel, err, nullptr, mdec.ff != nullptr); pick(); if (mdec.stopped) { i++; break; } }
             sFed = i;
+            if (left) return false;                                        // (its decoder stays where it is: the next one may carry on from here)
             if (ok && !got && mdec.ff) { if (!mdec.drain(onFrame)) err = mdec.err; pick(); sharpReset(); }   // (FFmpeg gives its last pictures at the end only)
             if (!ok) sharpReset();
             if (!got) pick();
@@ -3367,11 +3511,13 @@ struct ClipScanner {
         bool ok = true; size_t i = from;
         for (; i < e && ok; i++) {
             if (cancel && *cancel) { ok = false; break; }
+            if (i > from && sharpProvDone && moved && moved()) { left = true; break; }
             ok = feed(spr, i, i == g, ps, lenSize, pk, ab);
             if (pick()) { i++; break; }
         }
         sFed = i;
-        if (!ok) sharpReset();
+        if (left) {}                                                       // (its decoder stays where it is: the next one may carry on from here)
+        else if (!ok) sharpReset();
         else if (!got) {                                                   // still held back by the decoder: let it out
             CUVIDSOURCEDATAPACKET eos{}; eos.flags = CUVID_PKT_ENDOFSTREAM; cv->cuvidParseVideoData(spr, &eos);
             pick(); sharpReset();
@@ -3386,9 +3532,7 @@ struct ClipScanner {
         sharpReset();
         filled.assign((size_t)std::ceil(dur * R) + 2, 0); pend.clear(); failed = false;
         const long long want = std::llround(t * R);
-        size_t ti = 0; double bd = 1e18;
-        for (size_t i = 0; i < vids.size(); i++) { double d = std::fabs((vids[i]->t - t0) / 1000.0 - t); if (d < bd) { bd = d; ti = i; } }
-        size_t g = 0; for (size_t i = 0; i <= ti; i++) if (vids[i]->key) g = i;
+        const size_t g = keyOf(blockAt(t));
         LARGE_INTEGER qf, q0; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
         HANDLE tmr = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, 0x1F0003);
         if (!tmr) tmr = CreateWaitableTimerW(nullptr, TRUE, nullptr);

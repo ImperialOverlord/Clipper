@@ -116,7 +116,10 @@ func (u *UI) guideFrame(c *mCanvas, id, modal string, b rect, glyph, small, titl
 	if u.rec {
 		u.hits = u.hits[:0]
 	}
-	u.trackModal(modal, b, guideShade)
+	if u.rec && modal == "libraryEditor" {
+		u.frozen.due(u)
+	}
+	u.trackModal(modal, b, guideShade, 22*s)
 	u.mark(id, rect{0, 0, W, H}, newH().s(small, title, hint).f(b.w, b.h).h)
 	u.addHit(id+":shade", rect{0, 0, W, H}, false, "")
 	hints := u.wrap(hint, 13, b.w-56*s, false)

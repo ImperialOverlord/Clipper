@@ -243,7 +243,9 @@ func (u *UI) drawPicker(c *mCanvas) {
 	}
 	r, g, b := hsv2rgb(p.H, p.S, p.V)
 	hex := hexOf(r, g, b)
-	h := newH().f(op, dy, sc, p.H, p.S, p.V, b2f(p.dropping))
+	atS, atV := u.slideTo("pk:s", p.owner, p.S, u.dragged("pk:sv")), u.slideTo("pk:v", p.owner, p.V, u.dragged("pk:sv")) // (where their marks are)
+	atH := u.slideTo("pk:h", p.owner, p.H/360, u.dragged("pk:hue"))
+	h := newH().f(op, dy, sc, p.H, p.S, p.V, atH, atS, atV, b2f(p.dropping))
 	if p.dropping {
 		h.f(u.mx, u.my)
 	}
@@ -280,14 +282,14 @@ func (u *UI) drawPicker(c *mCanvas) {
 		}
 		lc.fill([][]mPt{roundRect(x, y, W, H, rad)}, linear(mPt{x, y}, mPt{x, y + H*.44}, withA(c8(255, 255, 255, 255), .10*u.gv.hl), withA(c8(255, 255, 255, 255), 0)))
 		// the square: white to the hue across, transparent to black down
-		hr, hg, hb := hsv2rgb(p.H, 1, 1)
+		hr, hg, hb := hsv2rgb(clampF(atH, 0, 1)*360, 1, 1)
 		lc.fill([][]mPt{roundRect(sv.x, sv.y, sv.w, sv.h, 12*s)}, fnPaint(func(px, py float64) mCol {
 			fx, fy := clampF((px-sv.x)/sv.w, 0, 1), clampF((py-sv.y)/sv.h, 0, 1)
 			v := 1 - fy
 			return mCol{(255 + (hr-255)*fx) * v, (255 + (hg-255)*fx) * v, (255 + (hb-255)*fx) * v, 1}
 		}))
 		lc.outline(roundRect(sv.x+.5, sv.y+.5, sv.w-1, sv.h-1, 12*s), true, 1, false, solid(withA(c8(255, 255, 255, 255), .12)))
-		dx, dyy := sv.x+p.S*sv.w, sv.y+(1-p.V)*sv.h
+		dx, dyy := sv.x+atS*sv.w, sv.y+(1-atV)*sv.h
 		lc.fill([][]mPt{circlePoly(dx, dyy+2*s, 9*s)}, solid(withA(c8(0, 0, 0, 255), .25)))
 		lc.fill([][]mPt{circlePoly(dx, dyy, 10*s)}, solid(withA(c8(0, 0, 0, 255), .35)))
 		lc.fill([][]mPt{circlePoly(dx, dyy, 9*s)}, solid(c8(255, 255, 255, 255)))
@@ -298,7 +300,7 @@ func (u *UI) drawPicker(c *mCanvas) {
 			return mCol{r, g, b, 1}
 		}))
 		lc.outline(roundRect(hue.x+.5, hue.y+.5, hue.w-1, hue.h-1, hue.h/2), true, 1, false, solid(withA(c8(255, 255, 255, 255), .15)))
-		kx := hue.x + p.H/360*hue.w
+		kx := hue.x + atH*hue.w
 		kx = clampF(kx, hue.x+8*s, hue.x+hue.w-8*s)
 		lc.fill([][]mPt{circlePoly(kx, hue.y+hue.h/2+1*s, 8.5*s)}, solid(withA(c8(0, 0, 0, 255), .3)))
 		lc.fill([][]mPt{circlePoly(kx, hue.y+hue.h/2, 8*s)}, solid(c8(255, 255, 255, 255)))

@@ -59,35 +59,3 @@ func TestKeepAttachments48(t *testing.T) {
 		t.Fatal("changed")
 	}
 }
-
-func TestKeyframeList48(t *testing.T) {
-	u := func(id uint32, v uint32) []byte {
-		return el48(id, false, []byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)})
-	}
-	head := el48(0x1A45DFA3, false, bytes.Repeat([]byte{0xEC}, 20))
-	info := el48(0x1549A966, false, u(0x2AD7B1, 1000000))
-	cluster := el48(0x1F43B675, true, bytes.Repeat([]byte{7}, 9000))
-	cues := el48(0x1C53BB6B, false, el48(0xBB, false, u(0xB3, 0)), el48(0xBB, false, u(0xB3, 2000)), el48(0xBB, false, u(0xB3, 4017)))
-	seek := func(at uint32) []byte {
-		return el48(0x114D9B74, false, el48(0x4DBB, false, u(0x53AB, 0x1C53BB6B), u(0x53AC, at)))
-	}
-	want := []float64{0, 2, 4.017}
-	for i, parts := range [][][]byte{
-		{seek(uint32(len(seek(0)) + len(info) + 3*len(cluster))), info, cluster, cluster, cluster, cues}, // (the list found through the file's own index)
-		{info, cluster, cluster, cues}, // (no index: past the pictures)
-	} {
-		b := append(append([]byte{}, head...), el48(0x18538067, true, parts...)...)
-		got, ok := mkvKeys48(bytes.NewReader(b), int64(len(b)))
-		if !ok || len(got) != 3 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
-			t.Errorf("%d: %v %v", i, got, ok)
-		}
-		if _, ok := mkvKeys48(bytes.NewReader(b[:len(b)-30]), int64(len(b)-30)); ok {
-			t.Errorf("%d: a list from a file cut off", i)
-		}
-	}
-	for _, b := range [][]byte{nil, []byte("ftypisom"), head} {
-		if _, ok := mkvKeys48(bytes.NewReader(b), int64(len(b))); ok {
-			t.Error("a list out of nothing")
-		}
-	}
-}

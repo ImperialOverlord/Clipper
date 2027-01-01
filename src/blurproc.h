@@ -29,7 +29,8 @@ struct Ar {
     void operator()(std::wstring& s) { size_t n = len(s.size()); if (n * 2 > b.size() && !out) { bad = true; n = 0; } s.resize(n); raw(&s[0], n * sizeof(wchar_t)); }
     template <class T> void operator()(std::vector<T>& v) { size_t n = len(v.size()); if (!out) v.assign(n, T()); for (auto& x : v) (*this)(x); }
     void operator()(BlurSettings& s);
-    void operator()(TrackLevels& m) { size_t n = len(m.size()); if (out) { for (auto& q : m) { uint64_t k = q.first; int v = q.second; (*this)(k); (*this)(v); } } else { m.clear(); for (size_t i = 0; i < n && !bad; i++) { uint64_t k = 0; int v = 0; (*this)(k); (*this)(v); m[k] = v; } } }
+    void operator()(std::map<uint64_t, int>& m) { size_t n = len(m.size()); if (out) { for (auto& q : m) { uint64_t k = q.first; int v = q.second; (*this)(k); (*this)(v); } } else { m.clear(); for (size_t i = 0; i < n && !bad; i++) { uint64_t k = 0; int v = 0; (*this)(k); (*this)(v); m[k] = v; } } }
+    void operator()(TrackLevels& m) { (*this)(static_cast<std::map<uint64_t, int>&>(m)); (*this)(m.late); }
     template <class T, class... R> void all(T& a, R&... r) { (*this)(a); if constexpr (sizeof...(r) > 0) all(r...); }
 };
 static void fields(Ar& a, BlurSettings& s) {
@@ -106,6 +107,28 @@ static std::wstring place(const GpuTrace& t) {                          // where
     std::wstring o = fmt(L", picture %d", t.picture.load()); if (t.stage[0]) o += L", " + w(t.stage); if (t.kernel[0]) o += L", " + w(t.kernel) + fmt(L" (%u)", t.launches.load());
     if (t.error) o += fmt(L", error %d in ", t.error.load()) + w(t.failed); return o;
 }
+// What the first blur finds out - that this graphics card gives the right picture, which builds of the kernels are faster on it, how many parts of a clip it
+// makes best at once - is kept for the next time Clipper starts. It counts for this very program, driver and card; a result that wasn't good isn't kept
+static std::wstring knownKey() {
+    uint64_t h = 1469598103934665603ull; const auto mix = [&h](const void* p, size_t n) { for (size_t i = 0; i < n; i++) h = (h ^ ((const uint8_t*)p)[i]) * 1099511628211ull; };
+    wchar_t f[MAX_PATH * 2], sys[MAX_PATH]; if (!GetModuleFileNameW(nullptr, f, MAX_PATH * 2) || !GetSystemDirectoryW(sys, MAX_PATH)) return L"";
+    FILE* e = _wfopen(f, L"rb"); if (!e) return L""; { std::vector<uint8_t> b(1 << 20); for (size_t n; (n = fread(b.data(), 1, b.size(), e)) > 0;) { h = (h ^ n) * 1099511628211ull; for (size_t i = 0; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, &b[i], 8); h = (h ^ v) * 1099511628211ull; } } } fclose(e);
+    WIN32_FILE_ATTRIBUTE_DATA a{}; if (!GetFileAttributesExW((std::wstring(sys) + L"\\nvcuda.dll").c_str(), GetFileExInfoStandard, &a)) return L""; mix(&a.ftLastWriteTime, sizeof a.ftLastWriteTime); mix(&a.nFileSizeLow, sizeof a.nFileSizeLow);
+    DISPLAY_DEVICEW d{}; d.cb = sizeof d; for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &d, 0); i++) mix(d.DeviceID, wcsnlen(d.DeviceID, 128) * sizeof(wchar_t));
+    return std::to_wstring(h); }
+static std::wstring knownFile() { wchar_t b[MAX_PATH]; const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", b, MAX_PATH); return clCacheDir().empty() || !n || n >= MAX_PATH ? L"" : std::wstring(b) + L"\\Clipper\\gpu\\known.bin"; }   // (the folder is made on the way)
+static void knownLoad() {
+    static bool once_ = false; if (once_) return; once_ = true; const std::wstring key = knownKey(), f = knownFile(); if (key.empty() || f.empty() || g_gpuCheck.done) return;
+    FILE* e = _wfopen(f.c_str(), L"rb"); if (!e) return; std::string b(65536, 0); b.resize(fread(&b[0], 1, b.size(), e)); fclose(e);
+    GpuCheck& g = g_gpuCheck; Ar a; a.out = false; a.b = b; std::wstring k; a.all(k); if (a.bad || k != key) return; check(a);
+    if (a.bad || g.db < 38 || !g.lite || !g.plan || !g.hud || !g.split || !g.wide) { g.done = g.liteDone = false; g.lite = g.plan = g.hud = g.split = g.wide = true; g.db = g.was = 0; for (auto& r : g_kernelRace) r.pick = -1; for (int& n : g_turboBest) n = 0; }
+}
+static void knownSave() {
+    static std::string last; GpuCheck& g = g_gpuCheck; if (!g.done || g.db < 38 || !g.lite || !g.plan || !g.hud || !g.split || !g.wide) return; const std::wstring key = knownKey(), f = knownFile(); if (key.empty() || f.empty()) return;
+    int was[3]; for (int i = 0; i < 3; i++) { was[i] = g_turboBest[i]; if (was[i] < 2) g_turboBest[i] = 0; }   // (one at a time may have been a bad moment: found out anew)
+    Ar a; std::wstring k = key; a.all(k); check(a); for (int i = 0; i < 3; i++) g_turboBest[i] = was[i]; if (a.b == last) return;
+    const std::wstring t = f + L".new"; FILE* e = _wfopen(t.c_str(), L"wb"); if (!e) return; const bool ok = fwrite(a.b.data(), 1, a.b.size(), e) == a.b.size(); if (fclose(e) || !ok || !MoveFileExW(t.c_str(), f.c_str(), MOVEFILE_REPLACE_EXISTING)) DeleteFileW(t.c_str()); else last = a.b;
+}
 inline bool (*g_capturing)() = nullptr;                              // the engine's: a recording or the replay buffer is on
 // Turbo's blur isn't put behind everything else, unless something is being recorded. On the GPU it's beside Clipper's own window, never ahead of it. Of its process alone: gone with it
 static void blurPriority(HANDLE p, bool fast) {
@@ -115,7 +138,7 @@ static void blurPriority(HANDLE p, bool fast) {
 static int once(const std::wstring& in, const std::wstring& part, BlendCfg& c, int fault, std::atomic<bool>& cancel, const std::function<void(double, double)>& progress, std::wstring& err, std::string& info, std::wstring& why) {
     static std::atomic<int> serial{0}; const std::wstring name = L"Local\\ClipperBlur_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(++serial);
     View v; if (!v.open(name, true)) return NOSTART;
-    Shm* s = v.s(); s->live = g_liveTap.intervalMs.load();
+    Shm* s = v.s(); s->live = g_liveTap.intervalMs.load(); knownLoad();
     { Ar a; std::wstring i2 = in, p2 = part; a.all(i2, p2, fault); fields(a, c); fields(a, g_scanCache); check(a); if (a.b.size() > kBlob || !v.put(kJobAt, a.b.data(), a.b.size())) return NOSTART; s->jobLen = (uint32_t)a.b.size(); }
     s->magic = kMagic; struct Ev { HANDLE h; ~Ev() { if (h) CloseHandle(h); } } ev{CreateEventW(nullptr, FALSE, FALSE, (name + L"_pic").c_str())}; const HANDLE fresh = ev.h;
     wchar_t exe[MAX_PATH * 2]; if (!GetModuleFileNameW(nullptr, exe, MAX_PATH * 2)) return NOSTART;
@@ -132,7 +155,7 @@ static int once(const std::wstring& in, const std::wstring& part, BlendCfg& c, i
         if (s->noteSeq != ns) { ns = s->noteSeq; s->note[511] = 0; if (g_blendNote) g_blendNote(s->note); }
         if (s->progSeq != ps) { ps = s->progSeq; { char b[256]; memcpy(b, s->made, sizeof b); b[255] = 0; g_liveMade.set(b); } progress(s->prog / 1e6, s->speed / 1e6); }
         if (s->picSeq != fs && g_liveTap.publish && g_liveTap.taken()) {   // (the newest there is by the time the last one was taken)
-            fs = s->picSeq; const auto i = s->pic[fs % 3]; const size_t n = (size_t)std::max(0, i.P) * std::max(0, i.H) * 3 / 2; if (n && n <= kPic && i.W <= i.P) g_liveTap.publish(v.p + kPicAt + fs % 3 * kPic, i.P, i.W, i.H, i.k); }
+            const uint32_t q = fs = s->picSeq; const auto i = s->pic[q % 3]; const size_t n = (size_t)std::max(0, i.P) * std::max(0, i.H) * 3 / 2; if (n && n <= kPic && i.W <= i.P) g_liveTap.publish(v.p + kPicAt + q % 3 * kPic, i.P, i.W, i.H, i.k); }
     };
     const HANDLE both[2] = {pi.hProcess, fresh};                         // (a picture is handed on the moment it's there)
     for (DWORD w; (w = WaitForMultipleObjects(fresh ? 2 : 1, both, FALSE, 12)) == WAIT_TIMEOUT || w == WAIT_OBJECT_0 + 1;) {
@@ -149,7 +172,7 @@ static int once(const std::wstring& in, const std::wstring& part, BlendCfg& c, i
         why = (hung ? L"no answer" : s->crash[0] ? std::wstring(s->crash) : fmt(L"code 0x%08lX", (unsigned long)code)) + place(s->trace); return DIED;
     }
     if (s->trace.error) why = L"GPU error" + place(s->trace);
-    if (s->outLen && s->outLen <= kBlob) { Ar o; o.out = false; o.b.assign((const char*)v.p + kOutAt, s->outLen); o.all(info); fields(o, g_scanCache); check(o); }
+    if (s->outLen && s->outLen <= kBlob) { Ar o; o.out = false; o.b.assign((const char*)v.p + kOutAt, s->outLen); o.all(info); fields(o, g_scanCache); check(o); if (!o.bad && s->state == 1 && !c.careful) knownSave(); }
     err = s->err; return s->state == 1 ? DONE : FAILED;
 }
 static void dropPart(const std::wstring& p) { for (int i = 0; i < 40 && !DeleteFileW(p.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND; i++) Sleep(50); }

@@ -7,6 +7,7 @@ package main
 
 import (
 	"math"
+	"strings"
 )
 
 type tsec struct {
@@ -22,6 +23,9 @@ type tsec struct {
 	snapX, snapY int
 	rowTop       []float64 // each row's top in the picture
 	snapOff      int       // (of a tall folder) the rows' picture starts this far down
+	seen         float64   // how much of the rows can be on screen while it moves: only that unrolls (motion18.go)
+	was          float64   // its height a frame ago, and where its rows were
+	rowWas       []float64
 }
 
 type tweakRow struct {
@@ -36,6 +40,10 @@ type tweakRow struct {
 }
 
 const twStepMs, twRowMs = 26.0, 180.0
+
+// rowMs: how long a row takes to unroll: longer the taller it is (the games' list is one row, far taller than the window: it was there, or
+// gone, in a couple of frames)
+func rowMs(h, s float64) float64 { return twRowMs + math.Min(220, .3*math.Max(0, h/s-60)) }
 
 func (a *appUI) sec(id string) *tsec {
 	t := a.secs[id]
@@ -52,38 +60,67 @@ func (a *appUI) tweakSection(c *mCanvas, id string, x, y, w float64, glyph, titl
 	s := u.s
 	st := a.sec(id)
 	n := len(rows)
-	total := float64(max(0, n-1))*twStepMs + twRowMs
-	if st.el > total {
-		st.el = total
+	sep := math.Max(1, math.Round(s))
+	hs, full := make([]float64, n), 0.0
+	for i, r := range rows {
+		if hs[i] = r.h; r.h == 0 {
+			hs[i] = 48 * s
+		}
+		full += hs[i] + sep
+	}
+	headH := 58 * s
+	if st.seen <= 0 {
+		st.seen = full
+	}
+	total := func() float64 { // (of what's seen of it)
+		t, y := 0., 0.
+		for i, h := range hs {
+			if m := math.Min(h, st.seen-y); m > 0 {
+				t = math.Max(t, float64(i)*twStepMs+rowMs(m, s))
+			}
+			y += h + sep
+		}
+		return math.Max(t, twRowMs)
+	}
+	if !st.anim {
+		st.el = 0
+		if st.open {
+			st.el = total()
+		}
+	}
+	all := total()
+	if st.el > all {
+		st.el = all
 		if !st.open {
 			st.el = 0
 		}
 	}
 	// the head opens / closes it on the press ()
-	headH := 58 * s
 	head := rect{x + 8*s, y + 6*s, w - 16*s, headH}
 	hid := "sec:" + id
 	if u.pressedNow(hid) {
 		st.open = !st.open
 		st.opening = st.open
 		if st.open && a.secView.h > 0 { // bring the whole folder into view (its top first, when it's taller)
-			fullH := 6*s + 58*s + 12*s + 4*s
-			for _, r := range rows {
-				h := r.h
-				if h == 0 {
-					h = 48 * s
-				}
-				fullH += h + math.Max(1, math.Round(s))
-			}
-			a.showWhole(a.secScroll, a.secView, y, fullH)
+			a.showWhole(a.secScroll, a.secView, y, 6*s+headH+12*s+4*s+full)
 		}
 		if !st.anim {
 			st.anim = true
+			// what's past the window's edge is there, or gone, at once: nobody sees it, and it took all the time
+			st.seen = full
+			if v := a.secView; v.h > 0 {
+				st.seen = math.Min(full, v.h)
+				if !st.open {
+					st.seen = clampF(v.y+v.h-(y+6*s+headH), 60*s, full)
+				}
+			}
+			all = total()
 			if st.open {
 				st.el = 0
 			} else {
-				st.el = total
+				st.el = all
 			}
+			st.was = 0
 		}
 		st.f = u.frameNo
 	}
@@ -100,13 +137,10 @@ func (a *appUI) tweakSection(c *mCanvas, id string, x, y, w float64, glyph, titl
 				st.el -= dt
 			}
 		}
-		if st.opening && st.el >= total || !st.opening && st.el <= 0 || !st.anim {
+		if st.opening && st.el >= all || !st.opening && st.el <= 0 || !st.anim {
 			st.anim = false
-			st.el = clampF(st.el, 0, total)
-			if !st.open {
-				st.el = 0
-			} else {
-				st.el = total
+			if st.el = 0; st.open {
+				st.el = all
 			}
 		}
 	}
@@ -114,20 +148,23 @@ func (a *appUI) tweakSection(c *mCanvas, id string, x, y, w float64, glyph, titl
 		u.busy = true
 	}
 	// rows: their bands (a hairline, then the row) as they unroll
-	sep := math.Max(1, math.Round(s))
 	type band struct {
 		y0, y1, op float64
 	}
 	bands := make([]band, n)
-	yy, yPrev := 0.0, 0.0
-	for i, r := range rows {
-		h := r.h
-		if h == 0 {
-			h = 48 * s
+	yy, yPrev, at := 0.0, 0.0, 0.0
+	for i, h := range hs {
+		m := h + sep
+		if st.anim {
+			m = clampF(st.seen-at, 0, m)
 		}
-		p := clampF((st.el-float64(i)*twStepMs)/twRowMs, 0, 1)
+		at += h + sep
+		p := 1.0
+		if st.anim || !st.open {
+			p = clampF((st.el-float64(i)*twStepMs)/rowMs(math.Min(h, m), s), 0, 1)
+		}
 		e := easeCurve(curveIOCubic, p)
-		yy += (h + sep) * e
+		yy += m * e
 		y1 := math.Floor(yy + .5)
 		if y1 > yPrev {
 			bands[i] = band{yPrev, y1, math.Min(1, e*3)}
@@ -140,15 +177,24 @@ func (a *appUI) tweakSection(c *mCanvas, id string, x, y, w float64, glyph, titl
 	if yPrev > 0 {
 		H += 4 * s
 	}
-	// where it will end: what follows is cached at its settled place, so it isn't redrawn as this moves
-	fullH := 6*s + headH + 12*s + 4*s
-	for _, r := range rows {
-		h := r.h
-		if h == 0 {
-			h = 48 * s
+	// what's in it and what's under it go down, or up, with it (motion18.go)
+	if st.anim && u.rec && a.secView.h > 0 {
+		if top, bt := y+6*s+headH, a.secView.y+a.secView.h; st.was > 0 {
+			dt := math.Max(u.dt, .001)
+			for i, b := range bands { // (a row goes where the ones over it leave it; the first one stays)
+				if i < len(st.rowWas) && b.y1 > b.y0 && top+b.y0 < bt {
+					u.moves(rect{x + 8*s, top + b.y0, w - 16*s, math.Min(b.y1-b.y0, bt-top-b.y0)}, 0, (b.y0-st.rowWas[i])/dt)
+				}
+			}
+			u.moves(rect{x, top + yPrev + 12*s, w, bt - (top + yPrev + 12*s)}, 0, (H-st.was)/dt)
 		}
-		fullH += h + sep
+		st.was, st.rowWas = H, st.rowWas[:0]
+		for _, b := range bands {
+			st.rowWas = append(st.rowWas, b.y0)
+		}
 	}
+	// where it will end: what follows is cached at its settled place, so it isn't redrawn as this moves
+	fullH := 6*s + headH + 12*s + 4*s + full
 	endH := 6*s + headH + 12*s
 	if st.open {
 		endH = fullH
@@ -168,7 +214,8 @@ func (a *appUI) tweakSection(c *mCanvas, id string, x, y, w float64, glyph, titl
 	if tot > 0 {
 		count = itoa(on) + " of " + itoa(tot) + " on"
 	}
-	u.mark("secbox:"+id, rect{x, y, w, H}, newH().f(w, H, st.el).s(count).h)
+	turn := u.ease(hid+"#turn", b2f(st.open), 13)
+	u.mark("secbox:"+id, rect{x, y, w, H}, newH().f(w, H, st.el, turn).s(count).h)
 	u.addHit(hid, rect{x + 6*s, y + 2*s, w - 12*s, headH + 10*s}, true, "") // the whole top of the card opens it
 	if !c.NoDraw {
 		if st.anim {
@@ -184,24 +231,13 @@ func (a *appUI) tweakSection(c *mCanvas, id string, x, y, w float64, glyph, titl
 			u.noPiece--
 			c.clip = oc
 		}
-		hv := u.ease(hid+"#h", b2f(u.hovered(hid)), 18)
-		if hv > .01 {
-			c.fill([][]mPt{roundRect(head.x, head.y, head.w, head.h, 14*s)}, solid(ink(10*hv)))
-		}
 		gx := head.x + 16*s + 13*s
 		drawGlyph(c, glyph, gx, head.cy(), 20*s, T.brandSoft, s)
 		tx := head.x + 16*s + 26*s + 14*s
 		u.textAt(c, tx, head.y+21*s, title, 15, textC(), true)
-		u.textAt(c, tx, head.y+40*s, sub, 12, withA(muted(), muted().A*.7), false)
 		cx := head.x + head.w - 16*s - 8*s
-		chev := 5 * s
-		cc := withA(T.text, .7)
-		if st.open {
-			c.stroke([]mPt{{cx - chev, head.cy() + chev/2}, {cx, head.cy() - chev/2}, {cx + chev, head.cy() + chev/2}}, false, 1.6*s, solid(cc))
-		} else {
-			c.stroke([]mPt{{cx - chev, head.cy() - chev/2}, {cx, head.cy() + chev/2}, {cx + chev, head.cy() - chev/2}}, false, 1.6*s, solid(cc))
-		}
-
+		u.textFit(c, tx, head.y+40*s, cx-tx-18*s, sub, 12, withA(muted(), muted().A*.7), false)
+		chevron18(c, cx, head.cy(), 5*s, turn, 1.6*s, solid(withA(T.text, .7)))
 	}
 	// the rows
 	top := y + 6*s + headH
@@ -368,12 +404,49 @@ func (a *appUI) tweakRowDraw(c *mCanvas, r tweakRow, rr rect) {
 	}
 }
 
+// recordingNow18: what a folder's settings are at the moment, under its name: seen without opening it ("": what's in it, as it says itself)
+func (a *appUI) recordingNow18(id string) string {
+	val := func(id int) string { return strings.TrimSpace(a.ctl(id).T) }
+	pick := func(id int) string {
+		if k := a.ctl(id); k.S >= 0 && k.S < len(k.O) {
+			return strings.TrimSpace(k.O[k.S])
+		}
+		return ""
+	}
+	var parts []string
+	add := func(v, before, after string) {
+		if v != "" && v != "0" {
+			parts = append(parts, before+v+after)
+		}
+	}
+	switch id {
+	case "capture":
+		add(pick(IDC_MON), "", "")
+		add(pick(IDC_CAPMETHOD), "", "")
+	case "encode":
+		add(pick(IDC_CODEC), "", "")
+		add(pick(IDC_RC), "", "")
+		add(pick(IDC_AFMT), "", "")
+	case "keys":
+		add(val(IDC_HK), "Save clip: ", "")
+		add(val(IDC_RECKEY), "Record: ", "")
+	case "folders":
+		return val(IDC_DIR)
+	case "games":
+		if n := len(a.u.set.Profiles); n == 1 {
+			return a.u.set.Profiles[0].Folder
+		} else if n > 1 {
+			return itoa(n) + " games, each with its folder and its own recording settings"
+		}
+	}
+	return strings.Join(parts, "   ·   ")
+}
+
 // ---- the page
 func (a *appUI) recording(c *mCanvas, r rect) {
 	u := a.u
 	s := u.s
-	footH := 58 * s
-	area := rect{r.x, r.y, r.w, r.h - footH}
+	area := r
 	combo := func(id int) func(c *mCanvas, r rect) { return func(c *mCanvas, r rect) { a.cCombo(c, id, r) } }
 	edit := func(id int) func(c *mCanvas, r rect) { return func(c *mCanvas, r rect) { a.cEdit(c, id, r) } }
 	hotkey := func(id int) func(c *mCanvas, r rect) { return func(c *mCanvas, r rect) { a.cHotkey(c, id, r) } }
@@ -406,9 +479,6 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 	capture := []tweakRow{
 		{id: "mon", glyph: "monitor", label: "Monitor", ctl: combo(IDC_MON), tip: tip(IDC_MON)},
 		{id: "cap", glyph: "capture", label: "Capture method", ctl: combo(IDC_CAPMETHOD), tip: tip(IDC_CAPMETHOD)},
-		{id: "res", glyph: "resize", label: "Resolution", ctl: combo(IDC_RES), tip: tip(IDC_RES)},
-		{id: "fps", glyph: "gauge", label: "FPS", ctl: edit(IDC_FPS), tip: tip(IDC_FPS)},
-		{id: "len", glyph: "clock", label: "Clip length (s)", ctl: edit(IDC_LEN), tip: tip(IDC_LEN)},
 		{id: "cur", glyph: "cursor", label: lbl(IDC_CURSOR, "Show mouse cursor"), ctl: sw(IDC_CURSOR), tog: IDC_CURSOR, tip: tip(IDC_CURSOR)},
 		{id: "disk", glyph: "disk", label: lbl(IDC_DISK, "Temp-file buffer"), ctl: sw(IDC_DISK), tog: IDC_DISK, tip: tip(IDC_DISK)},
 	}
@@ -416,13 +486,10 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 		{id: "codec", glyph: "film", label: "Codec", ctl: combo(IDC_CODEC), tip: tip(IDC_CODEC)},
 		{id: "rc", glyph: "sliders", label: "Rate control", ctl: combo(IDC_RC), tip: tip(IDC_RC)},
 	}
-	// Quality (small files) is constant quality: its CQ level comes right under it, and the bitrate is its cap;
-	// CBR has the bitrate alone (the engine's own window can't be relied on to say which are showing)
-	if rc := a.ctl(IDC_RC); rc.S != 1 {
-		enc = append(enc, tweakRow{id: "cq", glyph: "sparkle", label: "Quality (CQ)", ctl: edit(IDC_CQ), tip: tip(IDC_CQ)})
+	// Quality (small files) is constant quality: its level is at the top of the page (recBasics) and the bitrate here is its cap. CBR has the
+	// bitrate alone, up there
+	if a.ctl(IDC_RC).S != 1 {
 		enc = append(enc, tweakRow{id: "br", glyph: "gauge", label: "Max bitrate (Mbps)", ctl: edit(IDC_BR), tip: tip(IDC_BR)})
-	} else {
-		enc = append(enc, tweakRow{id: "br", glyph: "gauge", label: "Bitrate (Mbps)", ctl: edit(IDC_BR), tip: tip(IDC_BR)})
 	}
 	enc = append(enc, tweakRow{id: "preset", glyph: "bolt", label: "Preset", ctl: combo(IDC_PRESET), tip: tip(IDC_PRESET)},
 		tweakRow{id: "y444", glyph: "sparkle", label: "Full colour (4:4:4)", tip: "Keeps every pixel's colour - sharp coloured text and UI. NVIDIA (GTX 16 / RTX and newer); others record 4:2:0. Trims stay 4:4:4; blurred and size-limited videos come out 4:2:0. Files are larger and some players can't open them.",
@@ -461,6 +528,15 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 		}
 		folders = append(folders, a.bodyRow488("blurdir", u.outputControls))
 	}
+	// two columns when there's room, each wide enough for the games' table
+	w, colGap := math.Min(area.w, 1180*s), 0.0
+	if area.w >= 1300*s {
+		w, colGap = math.Min(area.w, pageW18*s+12*s), 2*s
+	}
+	colW := w
+	if colGap > 0 {
+		colW = (w - colGap) / 2
+	}
 	trkH := u.anim["trk#h"]
 	trkBody := func(c *mCanvas, x, y, w float64) float64 {
 		return a.audioTracks(c, x, y+6*s, w) + 16*s
@@ -469,7 +545,7 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 		// folder's contents on the first open)
 		mc := *c
 		mc.NoDraw = true
-		trkH = trkBody(&mc, 0, 0, math.Min(1180*s, float64(u.W)-64*s)-60*s)
+		trkH = trkBody(&mc, 0, 0, colW-60*s)
 		u.anim["trk#h"] = trkH
 	}
 	audio := []tweakRow{{id: "trk", h: trkH, body: func(c *mCanvas, x, y, w float64) float64 {
@@ -484,40 +560,85 @@ func (a *appUI) recording(c *mCanvas, r rect) {
 	a.secScroll, a.secView = "rec", area
 	a.followScroll()
 	u.scrollArea(c, "rec", area, func(c *mCanvas, oy float64) float64 {
-		w := math.Min(area.w, 1180*s)
 		x := area.x + (area.w-w)/2
 		y := area.y + oy
 		y0 := y
-		y += u.para(c, "rec:estimate", x+8*s, y, w-16*s, u.estimate(), 13, muted()) + 10*s
-		gd := u.glassDY
+		y += a.recBasics(c, rect{x + 6*s, y, w - 12*s, 0}) + 9*s
+		// (each column has its own way down, and its own folders on the move)
+		at, gd, gds := [2]float64{y, y}, u.glassDY, [2]float64{}
 		for _, sc := range []struct {
 			id, glyph, title, sub string
 			rows                  []tweakRow
+			col                   int // its column, where there are two
 		}{
-			{"capture", "monitor", "Capture", "What's recorded, how, and how much of it is kept", capture},
-			{"encode", "film", "Encoding", "Codec, rate control, quality, 4:4:4 colour and the audio format", enc},
-			{"audio", "speaker", "Audio tracks", "Each device is its own track (drag to reorder) and its capture volume", audio},
-			{"keys", "key", "Hotkeys", "Save a clip, record, send to DaVinci and extra replay lengths", keys},
-			{"folders", "folder", "Folders", map[bool]string{true: "Where your clips are saved", false: "Save folder, blurred videos and automatic blending"}[u.set.ClipOnly], folders},
-			{"games", "gauge", "Games", "Every detected game, its folder and its own recording settings", []tweakRow{a.bodyRow488("games", u.gameTable)}},
+			{"capture", "monitor", "Capture", "What's recorded, and how", capture, 0},
+			{"encode", "film", "Encoding", "Codec, rate control, 4:4:4 colour and the audio format", enc, 0},
+			{"audio", "speaker", "Audio tracks", "Each device is its own track (drag to reorder) and its capture volume", audio, 1},
+			{"keys", "key", "Hotkeys", "Save a clip, record, send to DaVinci and extra replay lengths", keys, 1},
+			{"folders", "folder", "Folders", map[bool]string{true: "Where your clips are saved", false: "Save folder, blurred videos and automatic blending"}[u.set.ClipOnly], folders, 0},
+			{"games", "gauge", "Games", "Every detected game, its folder and its own recording settings", []tweakRow{a.bodyRow488("games", u.gameTable)}, 1},
 		} {
-			y += a.tweakSection(c, sc.id, x, y, w, sc.glyph, sc.title, sc.sub, sc.rows) + 6*s
-			u.glassDY += a.secDelta // the folders below are cached where they'll settle
+			if now := a.recordingNow18(sc.id); now != "" {
+				sc.sub = now
+			}
+			col := sc.col
+			if colGap == 0 {
+				col = 0
+			}
+			u.glassDY = gd + gds[col]
+			at[col] += a.tweakSection(c, sc.id, x+float64(col)*(colW+colGap), at[col], colW, sc.glyph, sc.title, sc.sub, sc.rows)
+			gds[col] += a.secDelta // the folders below are cached where they'll settle
 		}
 		u.glassDY = gd
-		return y - y0 + 10*s
+		return math.Max(at[0], at[1]) - y0 + 10*s
 	})
-	// footer: the buffer's state (every change here is in use at once: no Apply)
-	st := amp(a.ctl(IDC_RECSTATE).T)
-	note := "Changes are used at once."
+}
+
+// recBasics: what's changed most, always out: the size and rate of what's recorded, how long a clip is, how good it looks, and what that comes to
+func (a *appUI) recBasics(c *mCanvas, r rect) float64 {
+	u, s := a.u, a.u.s
+	type field struct {
+		name string
+		id   int
+		ctl  func(c *mCanvas, id int, r rect)
+	}
+	list := []field{{"Resolution", IDC_RES, a.cCombo}, {"Frame rate (FPS)", IDC_FPS, a.cEdit}, {"Clip length (seconds)", IDC_LEN, a.cEdit}, {"Quality (CQ, lower is better)", IDC_CQ, a.cEdit}}
+	if a.ctl(IDC_RC).S == 1 {
+		list[3] = field{"Bitrate (Mbps)", IDC_BR, a.cEdit}
+	}
+	cols := 4
+	if r.w < 760*s {
+		cols = 2
+	}
+	pad, gap := 20*s, 14*s
+	h := 52*s + math.Ceil(float64(len(list))/float64(cols))*64*s + 8*s
+	u.mark("rec:basics", rect{r.x, r.y, r.w, h}, newH().f(r.w, h).h)
+	if !c.NoDraw {
+		u.card(c, r.x, r.y, r.w, h, 20*s, 18, false)
+		u.textAt(c, r.x+pad, r.y+25*s, "Basics", 15, textC(), true)
+	}
+	tw := u.tw("Basics", 15, true) + 16*s
+	say, note := u.estimate(), "Changes are used at once."
 	if m := u.eng.st.Misc(); m.Rec == 1 || m.Pending == 1 {
 		note = "Changes are used when the recording stops."
 	}
-	st += "   ·   " + note
-	u.mark("recst", rect{r.x, r.y + r.h - 46*s, r.w, 40 * s}, newH().s(st).h)
+	nw := u.tw(note, 12, false)
+	u.mark("rec:estimate", rect{r.x + pad + tw, r.y + 12*s, r.w - 2*pad - tw, 26 * s}, newH().s(say, note).h)
 	if !c.NoDraw {
-		u.textFit(c, r.x+6*s, r.y+r.h-26*s, r.w-12*s, st, 13, muted(), false)
+		u.textFit(c, r.x+pad+tw, r.y+26*s, r.w-2*pad-tw-nw-16*s, say, 12, muted(), false)
+		u.textAt(c, r.x+r.w-pad-nw, r.y+26*s, note, 12, muted(), false)
 	}
+	fw := (r.w - 2*pad - float64(cols-1)*gap) / float64(cols)
+	for i, f := range list {
+		fr := rect{r.x + pad + float64(i%cols)*(fw+gap), r.y + 48*s + float64(i/cols)*64*s, fw, 34 * s}
+		u.mark("rec:basics:"+itoa(i), rect{fr.x, fr.y, fw, 18 * s}, newH().s(f.name).f(fw).h)
+		if !c.NoDraw {
+			u.textFit(c, fr.x+2*s, fr.y+8*s, fw-4*s, f.name, 12, muted(), false)
+		}
+		fr.y += 20 * s
+		f.ctl(c, f.id, fr)
+	}
+	return h
 }
 
 // drawGlyph: small line icons standing in for Segoe glyphs (size: the icon's box)
@@ -562,6 +683,22 @@ func drawGlyph(c *mCanvas, name string, cx, cy, size float64, col mCol, s float6
 		box(-9, -6, 18, 12, 2.5)
 		dot(5, 0, 1.6)
 		line(P(-6, 0), P(1, 0))
+	case "play":
+		c.fill([][]mPt{{P(-5, -7), P(8, 0), P(-5, 7)}}, solid(col))
+	case "copy":
+		box(-3, -3, 11, 12, 2.5)
+		line(P(-5.5, 4), P(-6, 4), P(-8, 2), P(-8, -7), P(-6, -9), P(1, -9), P(3, -7), P(3, -5.5))
+	case "link":
+		c.stroke(append(arcPts(cx-4*k, cy+4*k, 4.6*k, math.Pi*.25, math.Pi*1.25), P(0, -3)), false, lw, solid(col))
+		c.stroke(append(arcPts(cx+4*k, cy-4*k, 4.6*k, -math.Pi*.75, math.Pi*.25), P(0, 3)), false, lw, solid(col))
+	case "send":
+		line(P(-9, 0), P(7, 0))
+		line(P(1, -6), P(7, 0), P(1, 6))
+		line(P(9.5, -8), P(9.5, 8))
+	case "more":
+		dot(-6.5, 0, 1.9)
+		dot(0, 0, 1.9)
+		dot(6.5, 0, 1.9)
 	case "film":
 		box(-9, -7, 18, 14, 2)
 		line(P(-5, -7), P(-5, 7))
@@ -639,6 +776,12 @@ func drawGlyph(c *mCanvas, name string, cx, cy, size float64, col mCol, s float6
 	default:
 		dot(0, 0, 3)
 	}
+}
+
+// chevron18: an arrow that points down (0) or up (1), or is on its way
+func chevron18(c *mCanvas, cx, cy, r, up, w float64, p mPaint) {
+	d := r / 2 * (1 - 2*up)
+	c.stroke([]mPt{{cx - r, cy - d}, {cx, cy + d}, {cx + r, cy - d}}, false, w, p)
 }
 
 // showWhole: something that opens at y in a scrolled area comes into view, fullH tall once it's open (its top first, when it's taller)

@@ -190,7 +190,13 @@ struct MonoMixer {
     }
 };
 #include <map>
-using TrackLevels = std::map<uint64_t,int>;
+// what the editor does to a clip's sound: each track's volume (%), and how much earlier a track is taken (microseconds: Sync, a mic that's
+// behind another). It goes wherever the volumes go: the list, its notes, the blur's own process, every kind of export
+struct TrackLevels : std::map<uint64_t,int> {
+    std::map<uint64_t,int> late;
+    bool empty() const { return std::map<uint64_t,int>::empty() && late.empty(); }
+    void clear() { std::map<uint64_t,int>::clear(); late.clear(); }
+};
 static inline int trackLevel(const TrackLevels& levels,uint64_t track) {
     auto it=levels.find(track);
     return it==levels.end()?100:it->second;

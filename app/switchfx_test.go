@@ -56,7 +56,7 @@ func TestSwitchEnds(t *testing.T) {
 			if k.id == "rise" {
 				continue
 			}
-			for _, way := range [][2]int{{pageThemes, pageLibrary}, {pageLibrary, pageRecording}} {
+			for _, way := range [][2]int{{pageThemes, pageLibrary}, {pageLibrary, pageRecording}, {pageHome, pageRecording}} {
 				u, c, step := switchFixture(t, 1000, 700, way[0])
 				u.set.Theme = theme
 				u.applyTheme()
@@ -65,7 +65,11 @@ func TestSwitchEnds(t *testing.T) {
 				old := append([]byte(nil), c.Pix...)
 				u.ui.goPage(way[1])
 				step(1, 1./60)
-				top, bt := u.pfx.top*c.W*4, u.pfx.bt*c.W*4
+				top, bt := u.pfx.top, u.pfx.bt*c.W*4
+				if u.pfx.headOn { // (the top bar: TestSwitchHead)
+					top = u.pfx.pageTop
+				}
+				top *= c.W * 4
 				if w, n := pixDiff(old[top:bt], c.Pix[top:bt]); n > 400 {
 					t.Fatal(theme, k.id, " doesn't begin at the old page: ", w, n)
 				}
@@ -191,7 +195,7 @@ func pic43(w, h, seed int) *Thumb {
 		x, y := i%w, i/w
 		px[4*i], px[4*i+1], px[4*i+2], px[4*i+3] = byte(60+x*150/w+seed*13), byte(40+y*170/h+seed*31), byte(120+(x+y+seed*40)%130), 255
 	}
-	return &Thumb{w, h, px}
+	return &Thumb{W: w, H: h, Pix: px}
 }
 
 // A preview goes round a few pages with the window to itself, and comes back to the very same picture, scroll and open folders

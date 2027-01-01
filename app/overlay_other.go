@@ -14,6 +14,7 @@ func (*appUI) clipsPlaying() bool                               { return false }
 func (*appUI) clipsPos() float64                                { return 0 }
 func (*appUI) clipsZoom() float64                               { return 1 }
 func (*appUI) clipsSync()                                       {}
+func (*appUI) clipsLeave()                                      {}
 func (*appUI) clipsToggle()                                     {}
 func (*appUI) clipsStep(int)                                    {}
 func (*appUI) clipsSeek(float64, float64, bool)                 {}

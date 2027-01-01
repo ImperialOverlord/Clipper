@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // newList: the engine looked through the folders again and found these
@@ -190,7 +191,15 @@ func TestLibraryPicturesKept(t *testing.T) {
 		t.Fatal("the renamed clip's picture is gone")
 	}
 	vp := sentViewports(u)
-	f := strings.Split(vp[0], "\t")
+	for end := time.Now().Add(5 * time.Second); len(vp) == 0 || !slices.Contains(strings.Split(vp[len(vp)-1], "\t"), "0"); { // (looked for on the disk first: then the engine makes it)
+		if time.Now().After(end) {
+			t.Fatal("never asked for: ", vp)
+		}
+		u.frame(c, 1./60)
+		vp = append(vp, sentViewports(u)...)
+		time.Sleep(time.Millisecond)
+	}
+	f := strings.Split(vp[len(vp)-1], "\t")
 	if f[1] != itoa(u.eng.st.Lib().Gen) || !slices.Contains(f, "0") || slices.Contains(f, "+0") || !slices.Contains(f, "+3") {
 		t.Fatal(vp)
 	}

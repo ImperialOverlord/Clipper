@@ -187,7 +187,7 @@ func TestView488(t *testing.T) {
 		t.Fatal("zoomed out", v.zoom, q)
 	}
 	// an export: no teal, at the master volume
-	res, err := exportTrim488(context.Background(), path, 1, 2, func(int) {}, 0, 0, 150, v.bars.filter(), 100)
+	res, err := exportTrim488(context.Background(), path, 1, 2, func(int) {}, 0, 0, 150, v.bars.filter(), trim18{}, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
