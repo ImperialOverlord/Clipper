@@ -27,9 +27,19 @@ func TestRedraw48(t *testing.T) {
 			u.ev = nil
 			u.frame(c, .05)
 		}
+		done := func() { // glass over a frame's time is drawn in the next ones, and it has to come to an end however slow the PC
+			for i := 0; len(u.redo) > 0; i++ {
+				if i == 60 {
+					t.Fatal(what, ": never finished drawing")
+				}
+				u.frame(c, 0)
+			}
+		}
+		done()
 		part := append([]byte(nil), c.Pix...)
 		u.full = true
 		u.frame(c, 0)
+		done()
 		bad, x0, y0, x1, y1 := 0, c.W, c.H, 0, 0
 		for i := 0; i < len(part); i += 4 {
 			for k := 0; k < 3; k++ {

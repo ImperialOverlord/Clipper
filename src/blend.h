@@ -7,6 +7,7 @@
 #include <cmath>
 #include <functional>
 #include <chrono>
+#include <sstream>
 #include <string>
 #include <vector>
 #include <deque>
@@ -852,45 +853,64 @@ static inline BlurSettings parseBlurConfig(const std::string& text) {
     return s;
 }
 
-// Blur's weighting functions (ported from blur/src/vapoursynth/blur/weighting.py)
-static inline std::vector<double> bl_normalize(std::vector<double> w) {
-    double mn = *std::min_element(w.begin(), w.end());
-    if (mn < 0) for (auto& x : w) x = x - mn + 1;
-    double t = 0; for (double x : w) t += x;
-    for (auto& x : w) x /= t;
-    return w;
-}
-static inline std::vector<double> bl_scale_range(int n, double a, double b) {
-    std::vector<double> r; if (n <= 1) { r.assign(n, a); return r; }
-    for (int i = 0; i < n; i++) r.push_back(a + i * (b - a) / (n - 1));
-    return r;
-}
-static inline std::vector<double> bl_gaussian(int n, double mean, double sd, double b0, double b1) {
-    std::vector<double> w; for (double x : bl_scale_range(n, b0, b1)) w.push_back(std::exp(-((x - mean) * (x - mean)) / (2 * sd * sd)));
-    return bl_normalize(w);
-}
-static inline bool blurWeights(const BlurSettings& s, int n, std::vector<double>& out, std::string& err) {
-    const std::string& t = s.weighting;
-    std::vector<double> w;
-    if (t == "equal") w.assign(n, 1.0 / n);
-    else if (t == "ascending" || (t == "triangle" && !s.triangleReverse)) { for (int i = 1; i <= n; i++) w.push_back(i); w = bl_normalize(w); }
-    else if (t == "descending" || (t == "triangle" && s.triangleReverse)) { for (int i = n; i >= 1; i--) w.push_back(i); w = bl_normalize(w); }
-    else if (t == "pyramid" || t == "pyramid_sym") { double h = (n - 1) / 2.0; for (int i = 0; i < n; i++) w.push_back(h - std::fabs(i - h) + 1); w = bl_normalize(w); }
-    else if (t == "gaussian") w = bl_gaussian(n, s.gMean, s.gStd, s.gB0, s.gB1);
-    else if (t == "gaussian_reverse") { w = bl_gaussian(n, s.gMean, s.gStd, s.gB0, s.gB1); std::reverse(w.begin(), w.end()); }
-    else if (t == "gaussian_sym") { double m = std::max(std::fabs(s.gB0), std::fabs(s.gB1)); w = bl_gaussian(n, 0, s.gStd, -m, m); }
-    else if (t == "vegas") { if (n % 2 == 0) { w.push_back(1); for (int i = 0; i < n - 2; i++) w.push_back(2); w.push_back(1); } else w.assign(n, 1); w = bl_normalize(w); }
-    else {                                                             // custom: "1, 2, 3, 2, 1" stretched to n
-        std::vector<double> cw; std::string cur;
-        for (char ch : t + ",") { if (ch == ',') { std::string x = bl_trim(cur); cur.clear(); if (x.empty()) continue;
-                                    char* e = nullptr; long v = strtol(x.c_str(), &e, 10); if (*e) { err = "invalid blur weighting '" + t + "'"; return false; } cw.push_back((double)v); }
-                                  else cur += ch; }
-        if (cw.empty()) { err = "invalid blur weighting '" + t + "'"; return false; }
-        for (double idx : bl_scale_range(n, 0, cw.size() - 0.1)) w.push_back(cw[(size_t)idx]);
-        w = bl_normalize(w);
+// ------------------------------------------------------------------ how much each frame in the shutter's time counts
+// A weighting is a curve over the n frames of the window, looked at frame by frame and scaled so that they add up to 1:
+//   equal       a shutter that is open or shut               ascending, descending   a ramp up to the newest frame, or down from the oldest
+//   pyramid     a ramp up to the middle and down again       vegas                   the trapezoid rule: with an even number the two ends count half
+//   gaussian    the bell curve exp(-(x - mean)^2 / 2 sigma^2), x going from one bound to the other; _reverse: its mirror image; _sym: about the middle
+//   "1, 2, 3"   a list of whole numbers, each holding for its share of the window
+struct ShutterCurve {
+    enum Shape { Flat, Up, Down, Peak, Trapezoid, Bell, List } shape = Flat;
+    bool mirrored = false; double mean = 0, sigma = 1, from = 0, to = 0; std::vector<double> list;
+
+    static bool pick(const BlurSettings& s, ShutterCurve& c) {        // false: no such weighting
+        static const struct { const char* name; Shape shape; } known[] = {{"equal", Flat}, {"ascending", Up}, {"descending", Down}, {"triangle", Up}, {"pyramid", Peak},
+            {"pyramid_sym", Peak}, {"vegas", Trapezoid}, {"gaussian", Bell}, {"gaussian_reverse", Bell}, {"gaussian_sym", Bell}};
+        c.sigma = s.gStd; c.mean = s.gMean; c.from = s.gB0; c.to = s.gB1;
+        for (const auto& k : known) if (s.weighting == k.name) {
+            c.shape = k.shape;
+            if (s.weighting == "triangle" && s.triangleReverse) c.shape = Down;
+            c.mirrored = s.weighting == "gaussian_reverse";
+            if (s.weighting == "gaussian_sym") { c.to = std::max(std::fabs(s.gB0), std::fabs(s.gB1)); c.from = -c.to; c.mean = 0; }
+            return true;
+        }
+        c.shape = List; std::istringstream in(s.weighting); std::string part;
+        while (std::getline(in, part, ',')) {
+            part = bl_trim(part); if (part.empty()) continue;
+            char* end = nullptr; const long v = std::strtol(part.c_str(), &end, 10); if (*end) return false;
+            c.list.push_back((double)v);
+        }
+        return !c.list.empty();
     }
-    for (double value : w) if (!std::isfinite(value)) { err="Invalid blur weights or zero sum"; return false; }
-    out = w; return true;
+    double at(int i, int n) const {                                   // frame i of n, the oldest first; not scaled yet
+        const int left = i, right = n - 1 - i;                          // how many lie on either side
+        auto along = [&](double a, double b) { return right + left ? a + left * (b - a) / (n - 1) : a; };
+        switch (shape) {
+        case Up: return left + 1;
+        case Down: return right + 1;
+        case Peak: return std::min(left, right) + 1;
+        case Trapezoid: return n % 2 == 0 && left && right ? 2 : 1;
+        case Bell: { const double off = along(from, to) - mean; return std::exp(-(off * off) / (2 * sigma * sigma)); }
+        case List: return list[(size_t)along(0, (double)list.size() - 0.1)];   // (a little short of the end: the last one holds too, and there is none after it)
+        default: return 1;
+        }
+    }
+    std::vector<double> over(int n) const {
+        std::vector<double> w; double low = 0, sum = 0;
+        for (int i = 0; i < n; i++) { w.push_back(at(i, n)); low = std::min(low, w.back()); }
+        if (low < 0) for (double& x : w) x = x - low + 1;               // (a frame can't count less than nothing: the lowest becomes 1)
+        for (double x : w) sum += x;
+        for (double& x : w) x /= sum;
+        if (mirrored) std::reverse(w.begin(), w.end());
+        return w;
+    }
+};
+static inline bool blurWeights(const BlurSettings& s, int n, std::vector<double>& out, std::string& err) {
+    ShutterCurve c;
+    if (!ShutterCurve::pick(s, c)) { err = "invalid blur weighting '" + s.weighting + "'"; return false; }
+    std::vector<double> w = c.over(n);
+    for (double x : w) if (!std::isfinite(x)) { err = "Invalid blur weights or zero sum"; return false; }
+    out.swap(w); return true;
 }
 
 // ------------------------------------------------------------------ Blur-style blender: centred weighted window + ChangeFPS frame pick

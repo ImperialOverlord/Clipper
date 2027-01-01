@@ -456,7 +456,16 @@ func (u *UI) drawGlassSource(c *mCanvas, live *fieldGlass, x, y, w, h, r float64
 	}
 	// over this frame's time budget for new glass (a resize, a theme change): a quick stand-in now, the real glass in
 	// the next frames, a few pieces at a time, so the window never stalls
-	if live == nil && !u.grab && u.noBudget == 0 && (u.resizing || u.glassSpent > 6*time.Millisecond) {
+	late := live == nil && !u.grab && u.noBudget == 0 && (u.resizing || u.glassSpent > 6*time.Millisecond)
+	if late && !u.resizing && !u.glassPaid && u.glassOwed[key] { // one that was put off before is made now, one a frame: whatever else takes up the time, it comes to an end
+		u.glassPaid, late = true, false
+	}
+	delete(u.glassOwed, key)
+	if late {
+		if u.glassOwed == nil || len(u.glassOwed) > 512 {
+			u.glassOwed = map[glassKey]bool{}
+		}
+		u.glassOwed[key] = true
 		shadows()
 		if last := glassLook[lookKey(key)]; last != nil { // (as it was a moment ago: a stand-in of another look flashed while a slider of the glass was dragged)
 			q := *last
@@ -466,7 +475,8 @@ func (u *UI) drawGlassSource(c *mCanvas, live *fieldGlass, x, y, w, h, r float64
 			u.quickGlass(c, x, y, w, h, r, tint)
 		}
 		light()
-		u.redo = append(u.redo, rect{x - 40*s, y - 40*s, w + 80*s, h + 80*s})
+		pad := math.Max(40*s, float64(m)+2) // (all that it reads: with less, a big panel counted as cut off, was never kept, and was made again with everything on it)
+		u.redo = append(u.redo, rect{x - pad, y - pad, w + 2*pad, h + 2*pad})
 		u.busy = true
 		return
 	}

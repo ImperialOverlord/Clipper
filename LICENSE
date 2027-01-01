@@ -16,8 +16,8 @@ What you may NOT do without prior written permission from the copyright holder:
   3. Remove or change this notice or the credits.
 
 The parts made by others keep their own licences, listed in README.md under "Licenses and credits"
-(NVIDIA's MIT-licensed NVENC headers; the Blur config format and frame weighting functions by f0e; the Go, MinGW-w64
-and GCC runtimes).
+(NVIDIA's MIT-licensed NVENC headers; the Blur config format by f0e; the Go, MinGW-w64 and GCC
+runtimes).
 
 The restrictions above apply only to Clipper's own materials. Third-party
 components retain their respective licenses. The bundled FFmpeg and ffprobe

@@ -939,7 +939,7 @@ then write its bytes into `src/hook48_dll.h` as `hook48_dll[]` and `hook48_dll_l
 **Checks** (`test/`): each file's first lines say what it proves and how to build it. `blend_regress.cpp` blurs a synthetic scene on
 the CPU copy of the kernels and prints a fingerprint and the PSNR of every mode against the ideal blur; `lowfps_objects.cpp` does it for a square, a turning
 bar, a bullet and a silhouette at 15 to 60 fps, with a score for ghost copies; `clip_blur.cpp` blurs frames of a real clip and
-compares them with an earlier result; `sequence_mix.cpp` covers sequences; `blur_process.cpp`
+compares them with an earlier result; `blur_weights.cpp` checks every frame weighting against its definition; `sequence_mix.cpp` covers sequences; `blur_process.cpp`
 (Windows) crashes, hangs and cancels a blur's process on purpose; `fidelity_check.cpp`
 covers banding and 4:4:4 colour, `sound_check.cpp` and `mix_check.cpp` the audio path, `mux_check.cpp` and `open_check.cpp`
 clip files, `ringtest.cpp` the replay buffer, `keepbuf.cpp` (Windows) kills and crashes an engine and checks that the next one has its
@@ -978,8 +978,7 @@ memory `Local\ClipperEngine-<token>`; see `src/engine_ipc.h`. Started on its own
 - **Game Capture:** Clipper's own code (`src/hook48/`). Its approach, a Present / SwapBuffers hook handing frames over in
   shared GPU textures and OpenGL frames through `WGL_NV_DX_interop`, follows OBS Studio's Game Capture; no OBS code is
   used. `WGL_NV_DX_interop` is a graphics driver extension from NVIDIA, also implemented by AMD and Intel.
-- **Blur** by f0e ([github.com/f0e/blur](https://github.com/f0e/blur), GPL v3): the blur configs follow its format, and the frame weighting
-  functions (`blurWeights` in `src/blend.h`) are ported from its `weighting.py`, which credits Smoothie (couleur-tweak-tips) and HFR-Resampler (dwiandhikaap).
+- **Blur configs:** the format, with its settings and the names of the weightings, follows [Blur](https://github.com/f0e/blur) by f0e. Clipper contains none of its code.
 - **Go:** the app is built with Go and contains its runtime and standard library, under the [BSD license](third_party/go/LICENSE).
 - **MinGW-w64 and GCC runtimes:** the engine contains parts of the [MinGW-w64](https://www.mingw-w64.org) runtime (Zope Public License, MIT and public domain) and of GCC's
   libstdc++ and libgcc (GPL v3 with the GCC Runtime Library Exception).

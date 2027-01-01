@@ -217,8 +217,10 @@ type UI struct {
 	ambient                  bool // only slow ambient motion (the recording light): a lower frame rate is plenty
 	resizing                 bool // the window is being resized: glass in its quick form until it stops
 	frameStart               time.Time
-	glassSpent               time.Duration // time spent on new glass this frame
-	redo                     []rect        // repaint these next frame (glass that got its quick form)
+	glassSpent               time.Duration     // time spent on new glass this frame
+	glassOwed                map[glassKey]bool // put off: a stand-in is shown
+	glassPaid                bool              // one of them was made this frame
+	redo                     []rect            // repaint these next frame (glass that got its quick form)
 	twCache                  map[twKey]float64
 	fitCache                 map[fitKey]string
 	scroll                   map[string]*scroller
@@ -416,6 +418,7 @@ func (u *UI) frameBase(c *mCanvas, dt float64) []rect {
 	u.frameNo++
 	u.frameStart = time.Now()
 	u.glassSpent = 0
+	u.glassPaid = false
 	win := c
 	u.win = win
 	was := append([]rect(nil), u.smeared...) // (motion18.go: what was blurred in the frame shown now)
