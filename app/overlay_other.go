@@ -6,6 +6,7 @@ type watch482 struct {
 	path  string
 	clips bool
 }
+type binWatch struct{}
 type clipsPlay488 struct{}
 
 func (*appUI) clipsSolo(EdState) bool                           { return false }

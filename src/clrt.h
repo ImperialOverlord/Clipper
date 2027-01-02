@@ -9,6 +9,7 @@
 // Without that - or when anything here fails - blurring runs on the CPU, with the same result.
 #pragma once
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -48,8 +49,15 @@ struct ClRt {
     // memory: every buffer is an allocation of its own; kernels are told of all of them, as they also reach them through addresses in lists
     std::map<uint64_t, Z> bufs; std::atomic<unsigned> epoch{1}; std::mutex bm;
     struct Queue { ClObj q; std::atomic<int> n{0}; };
-    Queue main0{nullptr};
-    struct Kernel { ClObj k = nullptr; std::string args; unsigned told = 0; Z group = 0; };
+    Queue main0{nullptr}; std::vector<ClObj> queues; std::mutex qm;     // (all of them: a buffer is let go when nothing that was told of it is still at work, whichever stretch of the clip it was for)
+    void finishAll() { clFinish(q0); std::lock_guard<std::mutex> l(qm); for (auto q : queues) clFinish(q); }
+    struct Kernel { ClObj k = nullptr; std::string args; unsigned told = 0; Z group = 0; double ns = 0; ClObj ev = nullptr; Z evGroups = 0; unsigned turn = 0; };   // ns: what a group of it took on this card; ev: the launch that's being timed
+    // Windows resets a graphics driver whose card is busy with one thing for 2 s, and a small one in the processor takes about that for the biggest kernels:
+    // no launch is longer than kSlice, it goes in strips then (the kernels know their place in the grid by get_global_id alone)
+    static constexpr double kSlice = 60e6;
+    Z rows(Kernel* f, Z gx, Z gy) {
+        if (f->ev) { I s = 1; if (clGetEventInfo(f->ev, 0x11D3, sizeof s, &s, nullptr) || s <= 0) { L t0 = 0, t1 = 0; if (!s && !clGetEventProfilingInfo(f->ev, 0x1282, 8, &t0, nullptr) && !clGetEventProfilingInfo(f->ev, 0x1283, 8, &t1, nullptr) && t1 > t0) f->ns = std::max(f->ns * .95, (double)(t1 - t0) / (double)f->evGroups); clReleaseEvent(f->ev); f->ev = nullptr; } }
+        if (gx * gy <= 64) return gy; return std::max<Z>(1, f->ns > 0 ? (Z)std::min((double)gy, kSlice / (f->ns * (double)gx)) : gy / 16); }   // (not timed yet: sixteen strips)
     struct Module { std::vector<ClObj> progs; std::map<std::string, Kernel*> ks; std::vector<Kernel*> sharp; };
     struct Event { ClObj e = nullptr; };
     struct Up { std::vector<uint8_t> b; ClObj e = nullptr; }; std::deque<Up*> ups; std::mutex um;   // what's on its way to the card (the caller may change its own at once)
@@ -161,6 +169,7 @@ struct ClRt {
         for (size_t i = 0; i < g.size(); i++) { for (auto& k : names[i]) defs[i] += " -DK_" + k; defs[i] += " -DK_k_set_sharp"; }
         std::atomic<int> next{0}, done{0}; const int n = (int)g.size(); std::vector<std::thread> th; const int nt = std::max(1, std::min(n, (int)std::thread::hardware_concurrency()));
         for (int w = 0; w < nt; w++) th.emplace_back([&] { for (int i; (i = next++) < n;) { progs[i] = program(defs[i], logs[i]); const int d = ++done; if (building) building(d, n); } });
+        for (int k = 1; done < n; k++) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); if (building && k % 20 == 0 && k < 24000) building(done, n); }   // (the driver's compiler can take minutes for the biggest one: it's at work, not stuck)
         for (auto& t : th) t.join();
         std::map<std::string, std::string> ar(table.begin(), table.end());
         for (int i = 0; i < n; i++) {
@@ -180,7 +189,11 @@ struct ClRt {
             if (r) return err(r); }
         if (f->told != epoch) { std::lock_guard<std::mutex> l2(bm); std::vector<uint64_t> v; for (auto& b : bufs) v.push_back(b.first); f->told = epoch; if (!v.empty()) if (const I r = clSetKernelExecInfo(f->k, 0x11B6, v.size() * 8, v.data())) return err(r); }
         const Z g[2] = {(Z)gx * bx, (Z)gy * by}, lo[2] = {bx, by}; const bool fits = (Z)bx * by <= maxGroup && (!f->group || (Z)bx * by <= f->group);
-        const I r = clEnqueueNDRangeKernel(queue(st), f->k, 2, nullptr, g, fits ? lo : nullptr, 0, nullptr, nullptr); if (!r) used(st); return err(r);
+        const Z step = rows(f, gx, gy); const bool time = !f->ev && (Z)gx * gy > 64 && (f->ns <= 0 || ++f->turn % 16 == 0);
+        for (Z y = 0; y < gy; y += step) { const Z n = std::min(step, (Z)gy - y), from[2] = {0, y * by}, some[2] = {g[0], n * by}; const bool t = time && !f->ev;
+            if (const I r = clEnqueueNDRangeKernel(queue(st), f->k, 2, step < gy ? from : nullptr, some, fits ? lo : nullptr, 0, nullptr, t ? &f->ev : nullptr)) { if (t) f->ev = nullptr; return err(r); }
+            if (t) f->evGroups = (Z)gx * n; if (step < gy) pushed(st); else used(st); }
+        return CUDA_SUCCESS;
     }
     // host -> card: read before this returns, as CUDA does (a copy of ours goes on its way; the caller's may change)
     CUresult up(uint64_t dst, const void* src, Z n, CUstream st) {
@@ -207,7 +220,7 @@ static ClRt& clRt();
 // ---- the CUDA calls
 namespace clc {
 static CUresult CUDAAPI memAlloc(CUdeviceptr* p, size_t n) { ClRt& R = clRt(); void* v = R.clSVMAlloc(R.ctx, 1, std::max<size_t>(n, 16), 64); *p = (CUdeviceptr)(uintptr_t)v; if (!v) return (CUresult)2; std::lock_guard<std::mutex> l(R.bm); R.bufs[(uint64_t)(uintptr_t)v] = n; ++R.epoch; return CUDA_SUCCESS; }
-static CUresult CUDAAPI memFree(CUdeviceptr p) { ClRt& R = clRt(); if (!p) return CUDA_SUCCESS; { std::lock_guard<std::mutex> l(R.m); std::lock_guard<std::mutex> l2(R.bm); R.bufs.erase((uint64_t)p); ++R.epoch; } R.clFinish(R.q0); R.clSVMFree(R.ctx, (void*)(uintptr_t)p); return CUDA_SUCCESS; }
+static CUresult CUDAAPI memFree(CUdeviceptr p) { ClRt& R = clRt(); if (!p) return CUDA_SUCCESS; { std::lock_guard<std::mutex> l(R.m); std::lock_guard<std::mutex> l2(R.bm); R.bufs.erase((uint64_t)p); ++R.epoch; } R.finishAll(); R.clSVMFree(R.ctx, (void*)(uintptr_t)p); return CUDA_SUCCESS; }
 static CUresult CUDAAPI fill(CUdeviceptr p, unsigned char v, size_t n, CUstream s) { ClRt& R = clRt(); if (!n) return CUDA_SUCCESS; const int r = R.clEnqueueSVMMemFill(R.queue(s), (void*)(uintptr_t)p, &v, 1, n, 0, nullptr, nullptr); if (!r) R.used(s); return ClRt::err(r); }
 static CUresult CUDAAPI dtod(CUdeviceptr d, CUdeviceptr a, size_t n, CUstream s) { ClRt& R = clRt(); const int r = R.clEnqueueSVMMemcpy(R.queue(s), 0, (void*)(uintptr_t)d, (void*)(uintptr_t)a, n, 0, nullptr, nullptr); if (!r) R.used(s); return ClRt::err(r); }
 static CUresult CUDAAPI dtoh(void* d, CUdeviceptr a, size_t n, CUstream s) { ClRt& R = clRt(); const int r = R.clEnqueueSVMMemcpy(R.queue(s), 0, d, (void*)(uintptr_t)a, n, 0, nullptr, nullptr); if (!r) R.pushed(s); return ClRt::err(r); }
@@ -219,8 +232,8 @@ static CUresult CUDAAPI loadData(CUmodule* m, const void*) { ClRt& R = clRt(); s
 static CUresult CUDAAPI unload(CUmodule) { return CUDA_SUCCESS; }
 static CUresult CUDAAPI getFn(CUfunction* f, CUmodule m, const char* n) { auto* md = (ClRt::Module*)m; auto it = md->ks.find(n); if (it == md->ks.end()) return (CUresult)500; *f = (CUfunction)it->second; return CUDA_SUCCESS; }
 static CUresult CUDAAPI getGlobal(CUdeviceptr* p, size_t* n, CUmodule, const char*) { *p = (CUdeviceptr)ClRt::kSharp; *n = 4; return CUDA_SUCCESS; }
-static CUresult CUDAAPI streamNew(CUstream* s, unsigned) { ClRt& R = clRt(); ClObj q = R.newQueue(); if (!q) return (CUresult)2; auto* x = new ClRt::Queue; x->q = q; *s = (CUstream)x; return CUDA_SUCCESS; }
-static CUresult CUDAAPI streamEnd(CUstream s) { ClRt& R = clRt(); if (s) { R.clFinish(R.queue(s)); R.clReleaseCommandQueue(R.queue(s)); delete (ClRt::Queue*)s; } return CUDA_SUCCESS; }
+static CUresult CUDAAPI streamNew(CUstream* s, unsigned) { ClRt& R = clRt(); ClObj q = R.newQueue(); if (!q) return (CUresult)2; auto* x = new ClRt::Queue; x->q = q; *s = (CUstream)x; std::lock_guard<std::mutex> l(R.qm); R.queues.push_back(q); return CUDA_SUCCESS; }
+static CUresult CUDAAPI streamEnd(CUstream s) { ClRt& R = clRt(); if (s) { { std::lock_guard<std::mutex> l(R.qm); R.queues.erase(std::remove(R.queues.begin(), R.queues.end(), R.queue(s)), R.queues.end()); } R.clFinish(R.queue(s)); R.clReleaseCommandQueue(R.queue(s)); delete (ClRt::Queue*)s; } return CUDA_SUCCESS; }
 static CUresult CUDAAPI streamWait(CUstream s) { ClRt& R = clRt(); return ClRt::err(R.clFinish(R.queue(s))); }
 static CUresult CUDAAPI evNew(CUevent* e, unsigned) { *e = (CUevent)new ClRt::Event; return CUDA_SUCCESS; }
 static CUresult CUDAAPI evEnd(CUevent e) { ClRt& R = clRt(); auto* x = (ClRt::Event*)e; if (x) { if (x->e) R.clReleaseEvent(x->e); delete x; } return CUDA_SUCCESS; }

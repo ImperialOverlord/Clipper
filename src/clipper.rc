@@ -2,8 +2,8 @@
 1 ICON "../app/app.ico"
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "clipper.manifest"
 1 VERSIONINFO
-FILEVERSION 1,80,0,0
-PRODUCTVERSION 1,80,0,0
+FILEVERSION 1,85,0,0
+PRODUCTVERSION 1,85,0,0
 FILEOS 0x40004
 FILETYPE 1
 FILESUBTYPE 0
@@ -14,12 +14,12 @@ BEGIN
    BEGIN
      VALUE "CompanyName", "Clipper"
      VALUE "FileDescription", "Clipper engine (recording and blending worker for Clipper)"
-     VALUE "FileVersion", "1.8"
+     VALUE "FileVersion", "1.85"
      VALUE "InternalName", "ClipperEngine"
      VALUE "LegalCopyright", "Clipper"
      VALUE "OriginalFilename", "ClipperEngine.exe"
      VALUE "ProductName", "Clipper"
-     VALUE "ProductVersion", "1.8"
+     VALUE "ProductVersion", "1.85"
      VALUE "Comments", "Companion process started by Clipper.exe. https://github.com/ImperialOverlord/Clipper"
    END
  END

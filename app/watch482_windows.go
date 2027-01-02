@@ -135,15 +135,18 @@ func (a *appUI) closeWatch() {
 	a.u.full = true
 }
 func (a *appUI) stepWatch(delta int) {
-	v := &a.watch
-	if len(v.items) == 0 {
-		return
+	if n := len(a.watch.items); n > 0 {
+		a.goWatch((a.watch.index+delta+n)%n, delta, a.watch.items)
 	}
+}
+
+// goWatch: on to items[idx], which comes in from the side dir says (0: it's just there)
+func (a *appUI) goWatch(idx, dir int, items []string) {
+	v := &a.watch
 	a.stepDrop()
 	a.peekEnd18()
-	idx := (v.index + delta + len(v.items)) % len(v.items)
-	if delta != 0 {
-		a.heroLeave('s', v.items[idx], float64(delta))
+	if dir != 0 {
+		a.heroLeave('s', items[idx], float64(dir))
 	}
 	if v.run != nil {
 		v.run.cancel()
@@ -159,7 +162,7 @@ func (a *appUI) stepWatch(delta int) {
 	}
 	v.display.leave() // (the last picture stays until the page shows the next clip)
 	v.display.run = nil
-	*v = watch482{path: v.items[idx], index: idx, items: v.items, mute: v.mute, mixes: v.mixes, levels: v.mixes[v.items[idx]], display: v.display, mixer: v.mixer, speed: v.speed}
+	*v = watch482{path: items[idx], index: idx, items: items, mute: v.mute, mixes: v.mixes, levels: v.mixes[items[idx]], display: v.display, mixer: v.mixer, speed: v.speed}
 	if v.levels != nil {
 		v.levels.muted.Store(v.mute)
 	}
@@ -171,11 +174,15 @@ func (a *appUI) stepWatch(delta int) {
 // heroLeave: the player's picture sets off: back to its card (c), or out of the way of the next clip's (s)
 func (a *appUI) heroLeave(kind byte, path string, dir float64) bool {
 	u, v := a.u, &a.watch
-	if v.clips || v.view.w < 2 || u.win == nil || u.pfx != nil && u.pfx.kind != nil && !u.pfx.first || u.hero != nil && kind == 's' {
+	view := v.view
+	if kind == 's' && view.w < 2 { // (no picture of the clip yet: the next one slides in all the same)
+		view = v.box
+	}
+	if v.clips || view.w < 2 || u.win == nil || u.pfx != nil && u.pfx.kind != nil && !u.pfx.first || u.hero != nil && kind == 's' {
 		return false
 	}
-	at := rect{math.Round(v.view.x), math.Round(v.view.y), math.Round(v.view.w), math.Round(v.view.h)}
-	if v.display.visible && v.run != nil { // (on a surface of its own: into the window's own picture, which shows once that goes)
+	at := rect{math.Round(view.x), math.Round(view.y), math.Round(view.w), math.Round(view.h)}
+	if v.display.visible && v.view.w >= 2 && v.run != nil { // (on a surface of its own: into the window's own picture, which shows once that goes)
 		v.run.mu.Lock()
 		f := v.run.frame
 		var px []byte
@@ -352,6 +359,7 @@ func (a *appUI) trimStart(share bool) {
 	})
 }
 func (a *appUI) watchTick() {
+	a.binTick()
 	if v := &a.watch; v.path != "" {
 		if want := pageLibrary; a.u.page != want && !v.clips || v.clips && a.u.page != pageClips {
 			a.closeWatch()
@@ -404,6 +412,10 @@ func (a *appUI) watchKey(e event) bool {
 		a.watch.hi = clampF(a.watch.pos, min(a.watch.duration, a.watch.lo+.1), a.watch.duration)
 	case 0x71:
 		a.beginRename(a.watch.path)
+	case 46: // (held down it's one clip, not one after the other)
+		if e.mods == 0 && !e.held {
+			a.watchDelete(a.watch.path)
+		}
 	case 'M':
 		a.watch.mute = !a.watch.mute
 		if a.watch.levels != nil {
@@ -434,6 +446,9 @@ func (a *appUI) watchDraw(c *mCanvas, r rect) {
 	}
 	if u.btn(c, "watch:back", rect{r.x, r.y, 94 * s, 34 * s}, "‹  Library", stGlass, true, "Back to Library · Escape") {
 		a.closeWatch()
+		return
+	}
+	if a.watchBin(c, rect{r.x + r.w - 94*s, r.y, 94 * s, 34 * s}) {
 		return
 	}
 	// 1.48: the clip's name, large, over the picture: click it to rename (Enter or clicking away saves, Escape cancels)

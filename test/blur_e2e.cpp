@@ -4,6 +4,9 @@
 //   blur_e2e.exe check ; blur_e2e.exe in.mp4 out.mkv [quality=2] [fps=60] [auto=1] [smart=1] [in=] [out=] [chain=360,60,24] [turbo=0] [cancel=frames] [live=1] [rec=.3: a recording runs from 30 to 60 %] [cfg=file]
 #include <windows.h>
 #include <shlobj.h>
+#ifdef MF_STANDIN
+#include "mf_standin.h"
+#endif
 #include "blend.h"
 #include "export.h"
 #include <map>

@@ -1046,6 +1046,9 @@ struct BlurBlender {
 // CUDA (NVIDIA) present and working: the NVDEC / CUDA / NVENC paths. Otherwise (AMD, Intel) Media Foundation + the CPU engine.
 static inline bool cudaUsable() {
     static int ok = -1; static std::mutex m; std::lock_guard<std::mutex> l(m);
+#ifdef CLIPPER_DEV
+    if (getenv("CLIPPER_NOCUDA")) return false;                    // (tests: as on a PC without an NVIDIA card)
+#endif
     if (ok < 0) { CudaFunctions* cu = nullptr; CuvidFunctions* cv = nullptr; ok = 0;
         if (cuda_load_functions(&cu, nullptr) >= 0 && cuvid_load_functions(&cv, nullptr) >= 0) { CUdevice d = 0; int n = 0;
             if (cu->cuInit(0) == CUDA_SUCCESS && cu->cuDeviceGetCount(&n) == CUDA_SUCCESS && n > 0 && cu->cuDeviceGet(&d, 0) == CUDA_SUCCESS) ok = 1; }
@@ -2225,10 +2228,10 @@ static std::string clCheck(const BlendCfg& c) {
     if (!c.autoBlur && !c.autoConfig) {                                // the plain blend is the same picture on every PC, to the bit, or the processor makes it
         if (plain < -1.5) { CudaBackend t; plain = t.loadCl() ? gpuCheck(t.cu, t, true, false, false, true) : -1; }
         return plain >= 98.9 ? "" : plain < 0 ? "the graphics driver failed the check" : "the graphics driver rounds the plain blend differently"; }
-    auto look = [](bool lite) { CudaBackend t; if (!t.loadCl()) return -1.; double w = gpuCheck(t.cu, t, true, true, lite); if (w >= 60 && !lite) w = std::min(w, gpuCheck(t.cu, t, false, true, false)); return w; };
-    if (sure < -1.5) sure = look(false); if (sure >= 60 && fast < -1.5 && c.autoBlur && c.smartQuality == 0) fast = look(true);
+    auto look = [](bool lite) { CudaBackend t; if (!t.loadCl()) return -1.; double w = gpuCheck(t.cu, t, true, true, lite); if (w >= 45 && !lite) w = std::min(w, gpuCheck(t.cu, t, false, true, false)); return w; };
+    if (sure < -1.5) sure = look(false); if (sure >= 45 && fast < -1.5 && c.autoBlur && c.smartQuality == 0) fast = look(true);
     const double w = fast > -1.5 && c.autoBlur && c.smartQuality == 0 ? std::min(sure, fast) : sure;
-    if (w >= 60) return ""; char b[160]; if (w < 0) snprintf(b, sizeof b, "the graphics driver failed the check"); else snprintf(b, sizeof b, "the graphics driver's result is off (%.0f dB)", w); return b;
+    if (w >= 45) return ""; char b[160]; if (w < 0) snprintf(b, sizeof b, "the graphics driver failed the check"); else snprintf(b, sizeof b, "the graphics driver's result is off (%.0f dB)", w); return b;   // (below 45 dB a difference could be seen)
 }
 struct GpuCheck { std::mutex m; bool done = false, liteDone = false, lite = true; double db = 0, was = 0; bool plan = true, hud = true, split = true, wide = true, sift = true; };
 inline GpuCheck g_gpuCheck;                                            // (for as long as Clipper runs)
@@ -2310,7 +2313,7 @@ struct NvSeq {
 };
 #define REPORT_CUT "-------- Details --------"
 struct TurboPart; struct TurboRun; struct BlendRun;                       // (turbo.h)
-static int turboTake(TurboPart* t, int64_t k, const std::atomic<bool>* stop); static void turboPut(TurboPart* t, int64_t ms, bool key, std::vector<uint8_t>& d); 
+static int turboTake(TurboPart* t, int64_t k, const std::atomic<bool>* stop); static void turboPut(TurboPart* t, int64_t ms, bool key, std::vector<uint8_t>& d); static void turboHead(TurboPart* t, const std::vector<uint8_t>& h); 
 static std::shared_ptr<TurboRun> turboPlan(BlendRun& w, const BlendCfg& c, const std::wstring& in, const std::function<void(double, double)>& progress, std::chrono::steady_clock::time_point began); static bool turboWork(TurboRun& t);
 struct BlendRun {
     double tReady = 0, tCheck = 0, tScan = 0, turboAlone = 0, turboTogether = 0, turboPiled = 0;   // seconds: until the first frame could be begun, of it the GPU check and the look over the clip; Turbo's (turbo.h)
@@ -2332,6 +2335,7 @@ struct BlendRun {
     // AMD Radeon: the GPU kernels through HIP (cb on hipRt's table); frames go up after decoding and down before encoding
     bool winDec = false;                                              // NVIDIA, but decoded by Windows (BlendCfg::safeDecode)
     bool gpuHip = false, gpuCl = false; CudaFunctions* hf = nullptr; std::vector<uint8_t> hipUp, hipDn; std::string hipNote;   // gpuHip: a graphics card that isn't NVIDIA's blends (hf: its calls); gpuCl: through OpenCL, else HIP
+    void vram(uint64_t& all, uint64_t& ours, bool& shared) const { all = ours = 0; shared = false; if (!gpuCl) return; ClRt& R = clRt(); all = R.mem; shared = R.shared; std::lock_guard<std::mutex> l(R.bm); for (auto& b : R.bufs) ours += b.second; }
     ICBackend* be() { return host ? (gpuHip ? (ICBackend*)cb.get() : (ICBackend*)hb.get()) : (ICBackend*)cb.get(); }
     // GPU interpolation + Blur blending
     std::unique_ptr<CudaBackend> cb; std::unique_ptr<InterpPipeline> eng; InterpSettings is; double preFps = 0;
@@ -2486,7 +2490,7 @@ struct BlendRun {
                 nv12Small(y, y + (size_t)P * H, P, W, H, prevS, prev->blurred[(size_t)k]); nAssigned++; nOut = std::max(nOut, k + 1);
                 return true;
             }
-            if (g_liveTap.intervalMs.load() >= 0 && g_liveTap.taken() && g_liveTap.due()) g_liveTap.publish(y, P, W, H, k);   // in memory already: straight to the viewer
+            if ((!live.on || *live.on) && g_liveTap.intervalMs.load() >= 0 && g_liveTap.taken() && g_liveTap.due()) g_liveTap.publish(y, P, W, H, k);   // in memory already: straight to the viewer
             { ScopedTime tw{times.enc}; if (!me->encode(y, y + (size_t)P * H, P, k, hpk)) { err = me->err; return false; } }
             nAssigned++; nOut = std::max(nOut, k + 1);
             return writeHostPkts();
@@ -2513,11 +2517,11 @@ struct BlendRun {
             if (!begun) {
                 if (hvcc.empty() && p.key) { std::vector<uint8_t> src = me->enc.seqHeader; src.insert(src.end(), p.data.begin(), p.data.end()); hvcc = mkv_build_hvcc(src.data(), src.size()); }
                 if (hvcc.empty()) { err = L"The GPU's encoder gave no VPS/SPS/PPS."; return false; }
-                if (!beginOut || !beginOut()) { if (err.empty()) err = L"Couldn't write the output file."; return false; }
+                if (tp) turboHead(tp, hvcc); else if (!beginOut || !beginOut()) { if (err.empty()) err = L"Couldn't write the output file."; return false; }
                 begun = true;
             }
             mkv_annexb_to_len(p.data.data(), p.data.size(), tmp);
-            const int64_t t = outMs(p.idx); const bool key = p.key || nGot == 0;
+            const int64_t t = outMs(p.idx); const bool key = p.key || nGot == 0; if (tp) { turboPut(tp, t, key, tmp); nGot++; continue; }
             if (!writeAudioUpTo(t) || !mw.block(1, t, key, key, tmp.data(), tmp.size())) { err = L"Couldn't write the output file (disk full?)."; return false; }
             nGot++;
         }
@@ -2948,7 +2952,7 @@ struct BlendRun {
                 ClRt& R = clRt(); if (R.ok) { if (R.cacheDir.empty()) R.cacheDir = clCacheDir();
                     if (!R.building) R.building = [](int a, int n) { blendBeat(); if (g_blendNote) g_blendNote(a < n ? L"Preparing your graphics card for blurring (only the first time): " + std::to_wstring(a) + L" of " + std::to_wstring(n) : L"Your graphics card is ready."); }; }
                 if (c.careful) g_gpuTrace->step = 1;
-                cb.reset(new CudaBackend()); if (R.ok && cb->loadCl()) { gpuHip = gpuCl = true; hf = &R.fn; hipNote = clCheck(c); if (!hipNote.empty()) { gpuHip = gpuCl = false; cb.reset(); } } else { hipNote = R.why.empty() ? cb->err : R.why; cb.reset(); }
+                cb.reset(new CudaBackend()); if (R.ok && cb->loadCl()) { gpuHip = gpuCl = true; hf = &R.fn; hipNote = whole ? std::string() : clCheck(c); if (!hipNote.empty()) { gpuHip = gpuCl = false; cb.reset(); } } else { hipNote = R.why.empty() ? cb->err : R.why; cb.reset(); }
 #ifdef CLIPPER_AMD
                 if (!gpuHip) { HipRt& Q = hipRt(); if (Q.ok && Q.use()) { cb.reset(new CudaBackend()); if (cb->load(&Q.fn, true)) { gpuHip = true; hf = &Q.fn; } else cb.reset(); } }   // (AMD Radeon through the driver's HIP runtime)
 #endif
@@ -3085,6 +3089,39 @@ struct BlendRun {
         if (failed || !err.empty()) { if (err.empty()) err = L"Decode error."; return false; }
         return true;
     }
+    // the packets through Windows' decoder (or FFmpeg's): memory frames, for the CPU engine or up to the graphics card
+    bool decodeWin(const std::function<void(double, double)>& progress, std::chrono::steady_clock::time_point began) {
+        if (!mdec.init(vidCodec(*vt), W, H, srcFps)) { err = mdec.err; return false; }
+        auto onFrame = [&](const uint8_t* y, const uint8_t* uv, int pitch, int64_t tms) -> bool {
+            blendBeat(); if (failed || rangeDone) return false;
+            if (g_blendStopEarly) { rangeDone = stoppedEarly = true; return false; }   // "Keep progress": the clip ends here
+            if (tms < accA || tms > accB) return true;                // outside the (trimmed) range
+            uint64_t fb = eng->acquireFrame();
+            if (!fb) { if (err.empty()) err = std::wstring(eng->err.begin(), eng->err.end()); if (err.empty()) err = L"Out of memory."; failed = true; return false; }
+            if ((gpuHip || winDec) && hipUp.size() < (size_t)P * H * 3 / 2) hipUp.assign((size_t)P * H * 3 / 2, 0);
+            uint8_t* d = gpuHip || winDec ? hipUp.data() : (uint8_t*)(uintptr_t)fb;   // AMD GPU: laid out in memory, then one upload
+            for (int r = 0; r < H; r++) memcpy(d + (size_t)r * P, y + (size_t)r * pitch, (size_t)W);
+            for (int r = 0; r < H / 2; r++) memcpy(d + (size_t)P * H + (size_t)r * P, uv + (size_t)r * pitch, (size_t)W);
+            if (winDec && (!gpuSaid(cu->cuMemcpyHtoDAsync((CUdeviceptr)fb, d, (size_t)P * H * 3 / 2, cb->side), "upload") || !gpuSaid(cu->cuStreamSynchronize(cb->side), "wait"))) { err = L"GPU error (upload)."; failed = true; return false; }
+            if (gpuHip) {                                            // on the side queue (blending keeps running), complete before use
+                CUstream st = cb->side;
+                if (!gpuSaid(hf->cuMemcpyHtoDAsync((CUdeviceptr)fb, d, (size_t)P * H * 3 / 2, st), "upload") || !gpuSaid(hf->cuStreamSynchronize(st), "wait")) { err = L"GPU error (upload)."; failed = true; return false; }
+            }
+            if (firstT == INT64_MIN) { firstT = tms; rangeStart(tms); }
+            const int64_t idx = slotOf(tms, firstT, lastIdx, eng.get());
+            lastIdx = idx;
+            if (prev) {
+                int64_t ka = (int64_t)std::ceil((idx - 0.5) * outFps / srcFps - 1e-9), kb = (int64_t)std::ceil((idx + 0.5) * outFps / srcFps - 1e-9);
+                ka = std::max(ka, k0); kb = std::min(kb, kEnd);
+                if (ka < kb) { SmallFrame sf; nv12Small(d, d + (size_t)P * H, P, W, H, prevS, sf); for (int64_t k = ka; k < kb; k++) prevOrig[k - k0] = sf; }
+            }
+            if (!eng->pushFrame(fb, idx)) { if (err.empty()) err = std::wstring(eng->err.begin(), eng->err.end()); failed = true; return false; }
+            return true;
+        };
+        const bool ok = mfDecodeRun(rd, mdec, vids, feedFrom, feedTo, ps, lenSize, onFrame, cancel, err, [&](size_t) { report(progress, std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count()); });
+        if (!ok || failed || !err.empty()) { if (err.empty()) err = L"Decode error."; return false; }
+        return true;
+    }
     bool flushEnc() {                                                     // what the encoder still holds
         if (!submitPending()) return false;
         if (!drainTo(nReady)) return false;
@@ -3147,7 +3184,7 @@ struct BlendRun {
                 CUdeviceptr d = 0; if (cu->cuMemAlloc(&d, (size_t)P * H * 3 / 2) != CUDA_SUCCESS) { err = L"Out of GPU memory."; return false; } outBufs[i] = d; }
         } else if (!(host ? initEncoderMf(c) : initEncoder(c))) return false;
         // Turbo: the clip in several stretches at once, each a run of its own; this one only reads the sound and writes the file
-        std::shared_ptr<TurboRun> turbo; if (c.turbo && !c.careful && !host && !winDec) turbo = turboPlan(*this, c, inPath, progress, total.s);
+        std::shared_ptr<TurboRun> turbo; if (c.turbo && !c.careful) turbo = turboPlan(*this, c, inPath, progress, total.s);
         if (!turbo && !initEngine(c)) return false;
 
         // output tracks: new HEVC / AV1 + the original audio tracks, untouched (a preview writes nothing). The CPU path writes this
@@ -3186,40 +3223,8 @@ struct BlendRun {
         if (!prev && !host) { if (!beginOut()) return false; begun = true; }
 
         tReady = std::chrono::duration<double>(std::chrono::steady_clock::now() - total.s).count();
-        if (turbo) { closeEnc(); if (!turboWork(*turbo)) return false; }
-        else if (host || winDec) {                                     // Windows' decoder -> memory frames -> the CPU engine (or up to the GPU)
-            if (!mdec.init(vidCodec(*vt), W, H, srcFps)) { err = mdec.err; return false; }
-            auto onFrame = [&](const uint8_t* y, const uint8_t* uv, int pitch, int64_t tms) -> bool {
-                blendBeat(); if (failed || rangeDone) return false;
-                if (g_blendStopEarly) { rangeDone = stoppedEarly = true; return false; }   // "Keep progress": the clip ends here
-                if (tms < accA || tms > accB) return true;                // outside the (trimmed) range
-                uint64_t fb = eng->acquireFrame();
-                if (!fb) { if (err.empty()) err = std::wstring(eng->err.begin(), eng->err.end()); if (err.empty()) err = L"Out of memory."; failed = true; return false; }
-                if ((gpuHip || winDec) && hipUp.size() < (size_t)P * H * 3 / 2) hipUp.assign((size_t)P * H * 3 / 2, 0);
-                uint8_t* d = gpuHip || winDec ? hipUp.data() : (uint8_t*)(uintptr_t)fb;   // AMD GPU: laid out in memory, then one upload
-                for (int r = 0; r < H; r++) memcpy(d + (size_t)r * P, y + (size_t)r * pitch, (size_t)W);
-                for (int r = 0; r < H / 2; r++) memcpy(d + (size_t)P * H + (size_t)r * P, uv + (size_t)r * pitch, (size_t)W);
-                if (winDec && (!gpuSaid(cu->cuMemcpyHtoDAsync((CUdeviceptr)fb, d, (size_t)P * H * 3 / 2, cb->side), "upload") || !gpuSaid(cu->cuStreamSynchronize(cb->side), "wait"))) { err = L"GPU error (upload)."; failed = true; return false; }
-                if (gpuHip) {                                            // on the side queue (blending keeps running), complete before use
-                    CUstream st = cb->side;
-                    if (!gpuSaid(hf->cuMemcpyHtoDAsync((CUdeviceptr)fb, d, (size_t)P * H * 3 / 2, st), "upload") || !gpuSaid(hf->cuStreamSynchronize(st), "wait")) { err = L"GPU error (upload)."; failed = true; return false; }
-                }
-                if (firstT == INT64_MIN) { firstT = tms; rangeStart(tms); }
-                const int64_t idx = slotOf(tms, firstT, lastIdx, eng.get());
-                lastIdx = idx;
-                if (prev) {
-                    int64_t ka = (int64_t)std::ceil((idx - 0.5) * outFps / srcFps - 1e-9), kb = (int64_t)std::ceil((idx + 0.5) * outFps / srcFps - 1e-9);
-                    ka = std::max(ka, k0); kb = std::min(kb, kEnd);
-                    if (ka < kb) { SmallFrame sf; nv12Small(d, d + (size_t)P * H, P, W, H, prevS, sf); for (int64_t k = ka; k < kb; k++) prevOrig[k - k0] = sf; }
-                }
-                if (!eng->pushFrame(fb, idx)) { if (err.empty()) err = std::wstring(eng->err.begin(), eng->err.end()); failed = true; return false; }
-                return true;
-            };
-            const bool ok = mfDecodeRun(rd, mdec, vids, feedFrom, feedTo, ps, lenSize, onFrame, cancel, err, [&](size_t) { report(progress, std::chrono::duration<double>(std::chrono::steady_clock::now() - total.s).count()); });
-            if (!ok || failed || !err.empty()) { if (err.empty()) err = L"Decode error."; return false; }
-        } else {
-        if (!decodeNv(progress, total.s)) return false;
-        }
+        if (turbo) { closeEnc(); if (host) { me.reset(); for (auto& o : outBufs) if (o) { be()->release(o); o = 0; } } if (!turboWork(*turbo)) return false; }   // (every part has an encoder of its own)
+        else if (!(host || winDec ? decodeWin(progress, total.s) : decodeNv(progress, total.s))) return false;
         if (!turbo && !eng->finish()) { if (err.empty()) err = std::wstring(eng->err.begin(), eng->err.end()); return false; }
         if (!turbo) report(progress, std::chrono::duration<double>(std::chrono::steady_clock::now() - total.s).count(), true);
         if (prev) {                                                    // preview: pair each blurred frame with the original at its moment
@@ -3234,7 +3239,7 @@ struct BlendRun {
             return n > 0 || (err = L"Nothing to preview in that range.", false);
         }
         if (host) {                                                    // the frames still in Windows' encoder
-            if (!me->finish(hpk) || !writeHostPkts()) { if (err.empty()) err = me->err; return false; }
+            if (!turbo && (!me->finish(hpk) || !writeHostPkts())) { if (err.empty()) err = me->err; return false; }
             if (!begun) { err = L"Nothing was encoded."; return false; }
         }
         if (!turbo && !flushEnc()) return false;

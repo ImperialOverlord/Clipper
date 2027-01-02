@@ -874,7 +874,7 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		if wp == 0x73 && mods()&4 != 0 { // Alt+F4: let Windows close it
 			break
 		}
-		push(event{k: evKey, vk: wp, mods: mods()})
+		push(event{k: evKey, vk: wp, mods: mods(), held: lp&(1<<30) != 0})
 		if msg == 0x0104 && wp != 0x12 {
 			return 0
 		}

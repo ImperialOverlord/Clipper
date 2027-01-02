@@ -2,8 +2,8 @@
 1 ICON "app.ico"
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
 1 VERSIONINFO
-FILEVERSION 1,80,0,0
-PRODUCTVERSION 1,80,0,0
+FILEVERSION 1,85,0,0
+PRODUCTVERSION 1,85,0,0
 FILEOS 0x40004
 FILETYPE 1
 FILESUBTYPE 0
@@ -14,12 +14,12 @@ BEGIN
    BEGIN
      VALUE "CompanyName", "Clipper"
      VALUE "FileDescription", "Clipper - game clip recorder and frame-blending editor"
-     VALUE "FileVersion", "1.8"
+     VALUE "FileVersion", "1.85"
      VALUE "InternalName", "Clipper"
      VALUE "LegalCopyright", "Clipper"
      VALUE "OriginalFilename", "Clipper.exe"
      VALUE "ProductName", "Clipper"
-     VALUE "ProductVersion", "1.8"
+     VALUE "ProductVersion", "1.85"
      VALUE "Comments", "Records and edits gameplay clips. https://github.com/ImperialOverlord/Clipper"
    END
  END

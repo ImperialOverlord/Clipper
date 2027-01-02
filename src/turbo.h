@@ -1,10 +1,11 @@
 // turbo.h - Turbo: a clip blurred in several stretches at once, each by a run of its own (BlendRun) on a queue of its own in one CUDA context, so their
 // kernels overlap where one run alone leaves the GPU waiting. The frames are the same ones: every part keeps the whole clip's numbering, looks at the
 // recorded frames before its first one (the HUD, the camera, the pointer: known by then as they would be), and starts with a keyframe as the encoder makes
-// them every two seconds anyway. How many there are works itself out: one more as long as that made it faster, as many as leave Windows and everything
-// else their memory. Nothing is set on the PC: priorities are the blur process's own and gone with it (blurproc.h).
+// them every two seconds anyway. How many there are works itself out (turbo_pace.h): one more as long as that made it faster, as many as leave Windows and everything
+// else their memory. Every way of blurring can do it: NVIDIA, AMD and Intel graphics, the processor alone, clips Windows decodes, frames made in between first. Nothing is set on the PC: priorities are the blur process's own and gone with it (blurproc.h).
 #pragma once
 #include <condition_variable>
+#include "turbo_pace.h"
 
 inline std::atomic<int> g_turboEase{0};                               // 1: Clipper is recording or holds a replay buffer: two parts at most, behind it in every queue (blurproc.h)
 inline int g_turboBest[3] = {0, 0, 0};                                // how many parts were worth it last, by Smart Blur Quality (0: not known yet)
@@ -15,7 +16,7 @@ struct TurboPart {                                                    // one str
     int64_t a = 0, from = 0; std::atomic<int64_t> b{INT64_MAX}, at{0};   // output frames [a, b), the next to come; the first recorded frame it looks at
     std::atomic<bool> hold{false}, front{false}; std::atomic<bool> shown{false}; std::atomic<int> state{STARTING};   // shown: the live view is of this one
     std::mutex m; std::deque<TurboPkt> pk; std::atomic<size_t> bytes{0}; std::condition_variable* more = nullptr; std::condition_variable go;   // what it has encoded, until its turn to be written; go: held or not, first in line now
-    std::wstring err; std::thread th;
+    std::wstring err; std::thread th; std::vector<uint8_t> head;   // head: how its codec is set up (the encoder behind Windows says so with its first picture)
     void wait(bool h, bool first = false) { if (h == hold && first == front) return; { std::lock_guard<std::mutex> l(m); hold = h; front = first; } go.notify_all(); }
     void put(int64_t t, bool key, std::vector<uint8_t>& d) { { std::lock_guard<std::mutex> l(m); bytes += d.size(); pk.push_back({t, key, d}); } if (more) more->notify_one(); }
 };
@@ -26,6 +27,7 @@ static int turboTake(TurboPart* t, int64_t k, const std::atomic<bool>* stop) {
     if (k < t->a) return 0; if (k >= t->b) return 2; t->at = k + 1; return 1;
 }
 static void turboPut(TurboPart* t, int64_t ms, bool key, std::vector<uint8_t>& d) { t->put(ms, key, d); }
+static void turboHead(TurboPart* t, const std::vector<uint8_t>& h) { std::lock_guard<std::mutex> l(t->m); t->head = h; }
 
 struct TurboMem { uint64_t ramFree = 0, ramAll = 0, commit = 0, vramFree = 0, vramAll = 0; };
 // what stays free whatever is gained by using it: a few GB of memory, a tenth of the graphics memory
@@ -39,15 +41,13 @@ static inline int turboCores() {
 // another part: may it start? (cost: the graphics memory one takes; host: the memory)
 static inline bool turboRoom(const TurboMem& m, uint64_t cost, uint64_t host, int parts, int cores, bool recording) {
     const int most = recording ? 2 : 6; if (parts >= most) return false;
-    if (cores - 2 * (parts + 1) < (recording ? 4 : 2)) return false;    // (a part keeps a thread and a bit busy)
+    if (parts > 1 || recording) if (cores - 2 * (parts + 1) < (recording ? 4 : 2)) return false;   // (a part keeps a thread and a bit busy; a second one is tried on any PC, and goes if it's no use)
     return m.ramFree >= turboRamKeep(m.ramAll) + host && m.commit >= (1ull << 30) + host && m.vramFree >= turboVramKeep(m.vramAll) + cost + cost / 6;
 }
 // how much may be made ahead of what's written: that's all that grows while the parts run. What they work in is theirs from the start, and a part that
 // waits gives none of it back - with little memory left in Windows they waited for nothing, and the clip was made one part after the other
 static inline uint64_t turboAhead(const TurboMem& m, bool low) {
     uint64_t most = std::min<uint64_t>(1ull << 30, m.ramAll / 16); if (m.ramFree < turboRamKeep(m.ramAll) / 2) most = std::min<uint64_t>(most, std::max<uint64_t>(64ull << 20, m.ramFree / 4)); return low ? most / 2 : most; }
-// was the last part worth it? before, after: how fast the parts that were there already went, without it and with it; n: how many there are now
-static inline bool turboWorth(double before, double after, int n) { return before > 0 && after / before * n / (n - 1) > 1.05; }
 
 #ifdef CLIPPER_DEV
 #define TURBO_SAY(...) do { if (getenv("TURBO_SAY")) { fprintf(stderr, "turbo %.2f: ", now()); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } } while (0)
@@ -68,9 +68,13 @@ struct TurboRun {
     TurboMem mem() const {
         TurboMem m; MEMORYSTATUSEX ms{}; ms.dwLength = sizeof ms; if (GlobalMemoryStatusEx(&ms)) { m.ramFree = ms.ullAvailPhys; m.ramAll = ms.ullTotalPhys; m.commit = ms.ullAvailPageFile; }
         typedef CUresult(CUDAAPI * PInfo)(size_t*, size_t*); static PInfo info = [] { HMODULE d = GetModuleHandleW(L"nvcuda.dll"); return d ? (PInfo)(void*)GetProcAddress(d, "cuMemGetInfo_v2") : nullptr; }();
+        if (w.gpuHip) {                                                // (OpenCL doesn't say what's free: all of it but what we hold, and a graphics card in the processor has the PC's)
+            uint64_t all = 0, ours = 0; bool shared = false; w.vram(all, ours, shared); m.vramAll = all; m.vramFree = all > ours ? all - ours : 0; if (shared) m.vramFree = std::min(m.vramFree, m.ramFree); return m; }
+        if (w.host) { m.vramAll = m.ramAll; m.vramFree = m.ramFree; return m; }
         size_t f = 0, a = 0; if (info && info(&f, &a) == CUDA_SUCCESS) { m.vramFree = f; m.vramAll = a; } return m; }
     // does the driver give n more encoder sessions? (consumer cards allow a few in all; asked by opening them)
     bool encoders(int n) const {
+        if (w.host) return true;                                       // (Windows' encoder: a part that gets none gives its stretch back)
         HMODULE d = GetModuleHandleW(L"nvEncodeAPI64.dll"); typedef NVENCSTATUS(NVENCAPI * PCreate)(NV_ENCODE_API_FUNCTION_LIST*); auto create = d ? (PCreate)(void*)GetProcAddress(d, "NvEncodeAPICreateInstance") : nullptr;
         NV_ENCODE_API_FUNCTION_LIST f{}; f.version = NV_ENCODE_API_FUNCTION_LIST_VER; if (!create || create(&f) != NV_ENC_SUCCESS) return false;
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS op{}; op.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER; op.deviceType = NV_ENC_DEVICE_TYPE_CUDA; op.device = w.ctx; op.apiVersion = NVENCAPI_VERSION;
@@ -94,21 +98,23 @@ struct TurboRun {
             for (size_t i = 0; i < r.vids.size(); i++) { if (r.vids[i]->t > r.accA) break; if (r.vids[i]->key && i >= r.feedFrom) r.feedFrom = i; }
             BlendCfg cc = c; cc.av1 = w.av1; cc.careful = 0;
             if (!r.loadGpu(cc)) break;
-            if (r.cu->cuStreamCreate(&r.cb->mq, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS) { r.cb->mq = nullptr; r.err = L"Out of GPU memory."; break; }
-            for (int k = 0; k < 4; k++) if (g_kernelRace[k].pick < 0) r.cb->fRace[k][1] = nullptr;   // (with others at work which build is faster can't be told)
-            r.winDec = false; if (!r.initEncoder(cc)) break;
-            if (r.av1 != w.av1) { r.err = L"NVENC session failed."; break; }   // (one file, one codec)
+            if (r.host != w.host || r.gpuHip != w.gpuHip) { r.err = L"internal: part"; break; }   // (all of it on the same card)
+            CudaFunctions* const F = r.host ? r.hf : r.cu;
+            if (r.cb && F->cuStreamCreate(&r.cb->mq, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS) { r.cb->mq = nullptr; r.err = L"Out of GPU memory."; break; }
+            if (r.cb) for (int k = 0; k < 4; k++) if (g_kernelRace[k].pick < 0) r.cb->fRace[k][1] = nullptr;   // (with others at work which build is faster can't be told)
+            r.winDec = w.winDec; if (!(r.host ? r.initEncoderMf(cc) : r.initEncoder(cc))) break;
+            if (!r.host && r.av1 != w.av1) { r.err = L"NVENC session failed."; break; }   // (one file, one codec)
             if (!w.is.overlay) r.is.overlay = false;
             if (!r.initEngine(cc)) break;
-            if (t->from > 0) r.eng->post->startAt(std::max<int64_t>(0, t->a - warm));
+            if (t->from > 0) { r.eng->post->startAt(std::max<int64_t>(0, t->a - warm)); if (r.eng->pre) r.eng->pre->startAt((int64_t)std::ceil((double)t->from * r.preFps / r.srcFps)); }
             t->state = TurboPart::MAKING;
-            if (!r.decodeNv(nullptr, began)) break;
+            if (!(r.host || r.winDec ? r.decodeWin(nullptr, began) : r.decodeNv(nullptr, began))) break;
             if (!r.rangeDone || r.stoppedEarly) if (!r.eng->finish()) { if (r.err.empty()) r.err = std::wstring(r.eng->err.begin(), r.eng->err.end()); break; }   // (the clip's end; else another part goes on from here)
-            if (!r.flushEnc()) break;
+            if (r.host ? !r.me->finish(r.hpk) || !r.writeHostPkts() : !r.flushEnc()) { if (r.err.empty() && r.me) r.err = r.me->err; break; }
             ok = true;
         } while (false);
         if (ok) { std::lock_guard<std::mutex> l(tm); w.times.enc += r.times.enc; w.times.gpu += r.times.gpu; w.tally(r); }
-        t->err = r.err; if (r.cu && r.ctx) { if (r.cb) r.cu->cuStreamSynchronize(r.cb->mq); } CUstream mq = r.cb ? r.cb->mq : nullptr; CudaFunctions* cu = w.cu; rp.reset(); if (mq) cu->cuStreamDestroy(mq);
+        t->err = r.err; CudaFunctions* cu = w.host ? w.hf : w.cu; CUstream mq = r.cb ? r.cb->mq : nullptr; if (mq) cu->cuStreamSynchronize(mq); rp.reset(); if (mq) cu->cuStreamDestroy(mq);
         t->state = ok ? TurboPart::DONE : TurboPart::FAILED; more.notify_one();
     }
     void begin(TurboPart* t) { t->more = &more; t->from = t->a == K0 ? 0 : firstFrame(t->a); t->at = t->a; t->th = std::thread([this, t] { work(t); }); }
@@ -147,18 +153,16 @@ struct TurboRun {
         w.nOut = 0; best = std::max(1, g_turboBest[std::max(0, std::min(2, c.smartQuality))]); const int cores = turboCores();
         const uint64_t frame = (uint64_t)w.P * w.H * 3 / 2; cost = 64 * frame;   // (until the first one shows what it takes)
         vramAt = mem().vramFree; { std::unique_ptr<TurboPart> p(new TurboPart()); p->a = K0; p->front = true; p->shown = true; parts.push_back(std::move(p)); begin(parts[0].get()); }
-        double lastSay = -1, tick = -1; std::deque<std::pair<double, int64_t>> hist; bool low = false; int washeld = 0;
-        // finding out: how fast the parts there are go; then one more; then how fast those same parts go with it at work
-        int mode = 0; double t0 = 0, before = 0, wait = .35, look = 1.1; std::vector<std::pair<TurboPart*, int64_t>> seen; TurboPart* added = nullptr;
+        double lastSay = -1, tick = -1; std::deque<std::pair<double, int64_t>> hist; bool low = false, costKnown = false; int washeld = 0, peak = 1;
+        TurboPace pace;
         auto made = [&] { int64_t n = 0; for (auto& p : parts) n += std::max<int64_t>(0, std::min(p->at.load(), p->b.load()) - p->a); return n; };
-        auto mark = [&](TurboPart* not_) { seen.clear(); for (size_t i = wr; i < parts.size(); i++) if (parts[i].get() != not_ && parts[i]->state == TurboPart::MAKING && !parts[i]->hold) seen.push_back({parts[i].get(), parts[i]->at.load()}); };
-        auto rate = [&](double dt) { int64_t n = 0; int k = 0; for (auto& q : seen) { bool there = false; for (auto& p : parts) there = there || p.get() == q.first; if (!there || q.first->state != TurboPart::MAKING) return 0.; n += q.first->at - q.second; k++; } return k && dt > 0 ? (double)n / dt : 0.; };
         for (;;) {
             { std::unique_lock<std::mutex> l(mm); more.wait_for(l, std::chrono::milliseconds(15)); }
             const double t = now(); if (w.cancel && *w.cancel) { w.err = L"cancelled"; return false; }
             // --- what's finished goes into the file, in order
             while (wr < parts.size()) {
                 TurboPart& p = *parts[wr]; p.wait(false, true); std::deque<TurboPkt> got; const int st = p.state; { std::lock_guard<std::mutex> l(p.m); got.swap(p.pk); }
+                if (!w.begun && !got.empty()) { { std::lock_guard<std::mutex> l(p.m); w.hvcc = p.head; } if (w.hvcc.empty() || !w.beginOut()) { if (w.err.empty()) w.err = L"Couldn't write the output file."; return false; } w.begun = true; }
                 for (auto& k : got) { p.bytes -= k.d.size(); if (!w.writeAudioUpTo(k.t) || !w.mw.block(1, k.t, k.key, k.key, k.d.data(), k.d.size())) { w.err = L"Couldn't write the output file (disk full?)."; return false; } w.nOut++; }
                 if (st == TurboPart::FAILED) { w.err = p.err.empty() ? L"Blur failed." : p.err; return false; }
                 if (st != TurboPart::DONE) break;
@@ -167,7 +171,6 @@ struct TurboRun {
             }
             if (wr >= parts.size()) break;
             for (size_t i = wr + 1; i < parts.size(); i++) if (parts[i]->state == TurboPart::FAILED) { const std::wstring e = parts[i]->err;
-                if (parts[i].get() == added) { added = nullptr; mode = 3; }
                 most = (int)(parts.size() - wr) - 1; if (!giveBack(i)) { w.err = e.empty() ? L"Blur failed." : e; return false; } break; }
             // --- progress
             hist.emplace_back(t, made()); while (hist.size() > 2 && t - hist[1].first >= 3.0) hist.pop_front();
@@ -175,50 +178,28 @@ struct TurboRun {
             show();
             if (t - tick < .1) continue; tick = t;
             // --- memory: parts wait their turn when it runs low (never the one being written), or when what they've made ahead piles up
-            const TurboMem m = mem(); const int ease = g_turboEase; size_t ahead = 0; int going = 0, held = 0; for (size_t i = wr + 1; i < parts.size(); i++) ahead += parts[i]->bytes;
-            for (size_t i = wr; i < parts.size(); i++) if (parts[i]->state <= TurboPart::MAKING) { going++; held += parts[i]->hold; }
+            const TurboMem m = mem(); const int ease = g_turboEase; size_t ahead = 0; for (size_t i = wr + 1; i < parts.size(); i++) ahead += parts[i]->bytes;
             const bool waslow = low; low = ahead > turboAhead(m, low);
             if (low != waslow) TURBO_SAY("memory %s: %.1f GB free of %.1f, %.0f MB ahead", low ? "low" : "fine", m.ramFree / 1e9, m.ramAll / 1e9, ahead / 1e6);
-            { const double d = lastTick < 0 ? 0 : t - lastTick; lastTick = t; int at = 0; for (size_t i = wr; i < parts.size(); i++) at += parts[i]->state == TurboPart::MAKING && parts[i]->at > parts[i]->a && !(parts[i]->hold && !parts[i]->front); if (at > 1) together += d; else if (at == 1) alone += d; if (low) piled += d; }
-            if (low) { for (size_t i = wr + 1; i < parts.size(); i++) parts[i]->wait(true); mode = 3; continue; }
-            const int want = ease ? std::min(2, best) : best;         // (a recording started meanwhile: the others wait until it's over)
-            if (ease && going - held > want) { mode = 3; added = nullptr; }
-            if (mode == 3 && (held || (ease && going > want))) { held = 0; int on = 1; for (size_t i = wr + 1; i < parts.size(); i++) if (parts[i]->state <= TurboPart::MAKING) { parts[i]->wait(++on > std::max(1, want)); held += parts[i]->hold; } if (held != washeld) TURBO_SAY("%s: %d at work, %d wait", ease ? "recording" : "on", going - held, held); washeld = held; }
+            { const double d = lastTick < 0 ? 0 : t - lastTick; lastTick = t; int at = 0; for (size_t i = wr; i < parts.size(); i++) at += parts[i]->state == TurboPart::MAKING && parts[i]->at > parts[i]->a && !(parts[i]->hold && !parts[i]->front); peak = std::max(peak, at); if (at > 1) together += d; else if (at == 1) alone += d; if (low) piled += d; }
+            if (low) { for (size_t i = wr + 1; i < parts.size(); i++) parts[i]->wait(true); continue; }
             if (g_blendStopEarly) continue;
-            // --- how many
-            TurboPart& f = *parts[wr];
-            TurboMem left = m; for (size_t i = wr + 1; i < parts.size(); i++) if (parts[i]->state <= TurboPart::MAKING && parts[i]->at <= parts[i]->a) {   // (what those just started haven't taken yet)
-                const uint64_t v = cost + cost / 6, r = 400ull << 20; left.vramFree -= std::min(left.vramFree, v); left.ramFree -= std::min(left.ramFree, r); left.commit -= std::min(left.commit, r); }
-            const bool room = turboRoom(left, cost, 400ull << 20, going, cores, ease > 0) && going < most;
-            if (mode == 0) {                                          // the first one: how fast alone
-                if (f.state != TurboPart::MAKING || f.at < K0 + 4) continue;
-                if (vramAt > m.vramFree) cost = std::max<uint64_t>(cost, vramAt - m.vramFree);
-                if (best > 1) { mode = 3; continue; }                 // (known from the last clip)
-                if (!t0) { t0 = t; continue; } if (t - t0 < wait) continue;
-                mark(nullptr); t0 = t; mode = 1;
-            } else if (mode == 1) {
-                if (t - t0 < look || seen.empty()) continue; before = rate(t - t0); if (before <= 0) { mark(nullptr); t0 = t; continue; }
-                added = room ? split() : nullptr; mode = added ? 2 : 3; t0 = 0;
-            } else if (mode == 2) {
-                if (added->state == TurboPart::STARTING || (added->state == TurboPart::MAKING && added->at <= added->a)) continue;   // (it's still looking at the frames before its first)
-                if (!t0) { t0 = t; mark(added); continue; } if (t - t0 < look) continue;
-                const double after = rate(t - t0); going = 0; for (size_t i = wr; i < parts.size(); i++) going += parts[i]->state <= TurboPart::MAKING;
-                TURBO_SAY("%d at once: %.1f -> %.1f frames/s for those there before", going, before, after);
-                if (after <= 0) { mode = 3; continue; }
-                if (turboWorth(before, after, going)) { best = going; mark(nullptr); t0 = t; mode = 1; }
-                else { best = std::max(1, going - 1); if (after / before * going / (going - 1) < .97) added->wait(true); mode = 3; }   // (no faster: it waits for the ones before it)
-                added = nullptr;
-            } else {                                                  // settled: as many as were worth it, for as long as there's a stretch worth halving
-                if (going - held < want && room) split();
-            }
+            // --- how many (a recording started meanwhile: two at most until it's over)
+            TurboMem left = m; int there = 0; std::vector<TurboPace::Seen> at; for (size_t i = wr; i < parts.size(); i++) if (parts[i]->state <= TurboPart::MAKING) { there++;
+                if (parts[i]->at > parts[i]->a) { if (!(parts[i]->hold && !parts[i]->front)) at.push_back({parts[i].get(), parts[i]->at - parts[i]->a}); }
+                else if (i > wr) { const uint64_t v = cost + cost / 6, r = 400ull << 20; left.vramFree -= std::min(left.vramFree, v); left.ramFree -= std::min(left.ramFree, r); left.commit -= std::min(left.commit, r); } }   // (what those just started haven't taken yet)
+            if (parts[0]->at > K0 && vramAt > m.vramFree && !costKnown) { cost = std::max<uint64_t>(cost, vramAt - m.vramFree); costKnown = true; }   // (what the first one took)
+            const int want = pace.tick(t, at, there >= pace.want, (there > pace.want || turboRoom(left, cost, 400ull << 20, there, cores, ease > 0)) && there <= most, std::min(ease ? 2 : 6, most), best);
+            int on = 1; for (size_t i = wr + 1; i < parts.size(); i++) if (parts[i]->state <= TurboPart::MAKING) parts[i]->wait(++on > want); if (on - 1 != washeld) TURBO_SAY("%d there, %d to be at work (look %d: %.2fx)", on, want, pace.done, pace.gain); washeld = on - 1;
+            if (there < want && there < most && turboRoom(left, cost, 400ull << 20, there, cores, ease > 0)) split();
         }
-        g_turboBest[std::max(0, std::min(2, c.smartQuality))] = best; return true;
+        best = std::min(pace.want, std::max(1, peak)); g_turboBest[std::max(0, std::min(2, c.smartQuality))] = best; return true;
     }
 };
 // whether a clip is long enough to be cut up, and nothing in its way: its frames numbered then, as the parts will count them
 static std::shared_ptr<TurboRun> turboPlan(BlendRun& w, const BlendCfg& c, const std::wstring& in, const std::function<void(double, double)>& progress, std::chrono::steady_clock::time_point began) {
     std::shared_ptr<TurboRun> r(new TurboRun(w, c, in, progress, began)); TurboRun& t = *r;
-    if (w.host || w.winDec || w.prev || w.preFps > 0 || turboCores() < 4) return nullptr;
+    if (w.prev || turboCores() < 2) return nullptr;
     std::vector<int64_t> tv; for (size_t i = w.feedFrom; i < w.feedTo; i++) if (w.vids[i]->t >= w.accA && w.vids[i]->t <= w.accB) tv.push_back(w.vids[i]->t); std::sort(tv.begin(), tv.end()); tv.erase(std::unique(tv.begin(), tv.end()), tv.end()); if (tv.size() < 60) return nullptr;
     int64_t last = -1; for (int64_t x : tv) { last = w.slotOf(x, tv[0], last, nullptr); t.fr.push_back({x, last}); }
     w.rangeStart(tv[0]); t.sf = w.srcFps / w.outFps; t.K0 = w.k0; t.K1 = std::min<int64_t>(w.kEnd, std::max<int64_t>(1, (int64_t)std::floor((double)(last + 1) * w.outFps / w.srcFps + 1e-9)));

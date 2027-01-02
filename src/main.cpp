@@ -191,7 +191,7 @@ static std::wstring fmt(const wchar_t* f, ...) {
 }
 
 // ---------------------------------------------------------------- settings
-#define CLIPPER_VERSION "1.8"                                         // (the same as the app's: release488.go)
+#define CLIPPER_VERSION "1.85"                                         // (the same as the app's: release488.go)
 struct Settings {
     int monitor = 0, outW = 0, outH = 0, fps = 60, mbps = 50, preset = 1, clipSec = 30;
     WORD hotkey = MAKEWORD(VK_F10, HOTKEYF_ALT);

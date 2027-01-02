@@ -1,4 +1,4 @@
-# Clipper 1.8
+# Clipper 1.85
 
 Clipper records your Windows desktop or a single game, keeps a replay buffer for instant clips, and lets you trim, blend
 (motion blur), export and share videos. It runs without an installer: one executable holds the Go interface and the C++
@@ -55,7 +55,7 @@ capture, encoding and rendering engine.
     2015 on. The first blur prepares the GPU's own version of the kernels once. Before a blur uses the GPU, a small scene is blurred on both the GPU and the
     CPU, and the GPU is only used if they agree. Otherwise the CPU does the blur, which takes much longer, and the result's comment says why.
   - These paths follow Microsoft's, AMD's, Intel's and Khronos' documentation and were checked in software. They haven't been tested on AMD or Intel hardware.
-  - Only on NVIDIA: Turbo, AV1 exports, 4:4:4 recording and constant quality (CQ).
+  - Only on NVIDIA: AV1 exports, 4:4:4 recording and constant quality (CQ).
 - **Laptops with two GPUs:** Clipper records with the GPU the screen is wired to and blurs on the NVIDIA GPU if there is one. Not tested on such a laptop.
 
 ## The window
@@ -491,7 +491,7 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
 - **Smart Blur** uses motion estimates from neighbouring frames to tell camera movement, moving objects and stationary
   interface apart. In a fast moment it can't follow, it smooths the motion field to avoid visible block edges; a fast moment
   it follows well keeps every edge. With Smart Blur on and Auto config off, a config with interpolation off still blends continuously.
-  - **Smart Blur Quality** (it slides out while Smart Blur is on)**:** three stops, **Fast**, **Middle** and **Perfect** (the default). They set how much work goes into each
+  - **Smart Blur Quality** (it slides out while Smart Blur is on)**:** three stops, **Fast**, **Middle** and **Perfect** (the default). On graphics that are part of the processor (most Intel PCs) Fast is the one to use: Perfect takes many times longer there. They set how much work goes into each
     frame: how finely motion is searched and cleaned up, how closely streaks are sampled, how carefully edges and the HUD are
     told apart. **Fast** draws the blur a lighter way of its own, much quicker: a little softer, and where motion can't be told
     it smooths rather than guesses. **Middle** and **Perfect** draw every streak pixel by pixel and smooth only
@@ -500,9 +500,9 @@ Clipper blends high-frame-rate clips into smooth motion blur on the GPU, configu
     apart from the three blur configs.
   - **Turbo** (off by default, under Smart Blur) uses as much of the PC as it safely can, at any stop, for when little else is
     open. The clip is blurred in several stretches at once and put together in order; each stretch first looks at the frames before
-    it, so that it knows the HUD and the view by its first picture. The settings and the quality are the same as without. How many run at once is found by trying: one more is
-    added while that makes the blur faster and leaves at least 2 GB of memory (or an eighth), 768 MB of graphics memory (or a tenth), two processor threads and an
-    encoder free, and dropped again when it doesn't. When what they've made ahead piles up, or a recording or the replay buffer starts (two at most then), the others wait. What was best is remembered for the next time. The comment in the finished video says how long the stretches ran together, how long the start took and how much work the processor had. Nothing is changed that outlasts the
+    it, so that it knows the HUD and the view by its first picture. The settings and the quality are the same as without. It works with every graphics card and without one, at every setting. Two stretches run at once from the start; how many
+    are best is found by counting finished frames: one more is added while that makes the blur faster and leaves at least 2 GB of memory (or an eighth), 768 MB of graphics memory (or a tenth),
+    processor threads and an encoder free, and dropped again when it doesn't. When what they've made ahead piles up, or a recording or the replay buffer starts (two at most then), the others wait. What was best is remembered for the next time. The comment in the finished video says how long the stretches ran together, how long the start took and how much work the processor had. Nothing is changed that outlasts the
     blur. If anything goes wrong the clip starts again without Turbo.
   - **Your mouse:** clips recorded by Clipper carry the mouse's movement. Where the view turns with the mouse, the turn's
     direction and speed come from it, corrected on the picture. How far a count of the mouse turns the view is learnt from the clip,
@@ -658,6 +658,11 @@ through the current Library results. The clip's thumbnail grows into the player 
 close it. Space plays or pauses, M mutes, and Escape returns to the grid. Click the large title
 above the video or press F2 to rename the file; Enter or clicking away saves and Escape cancels. The extension and saved
 overlays follow the file. Remove files from the Clips queue before renaming them.
+
+**Delete**, at the top right, or the Delete key moves the clip you're watching to the Recycle Bin, and the next one slides in
+(after the last clip, the one before it). It only ever takes the clip on screen, whatever is selected in the grid. A double-click or
+a held key deletes one clip. A clip that's being blurred or exported can't be deleted until that's done, and one that another
+app has open stays where it was.
 
 The timeline's thumbnails come in at once: all ten are made in one pass over the clip's keyframes, as soon as it opens,
 and kept in a small cache (`%LOCALAPPDATA%\Clipper\strips`, the 300 most recently opened clips), so a clip seen before
@@ -939,7 +944,7 @@ then write its bytes into `src/hook48_dll.h` as `hook48_dll[]` and `hook48_dll_l
 **Checks** (`test/`): each file's first lines say what it proves and how to build it. `blend_regress.cpp` blurs a synthetic scene on
 the CPU copy of the kernels and prints a fingerprint and the PSNR of every mode against the ideal blur; `lowfps_objects.cpp` does it for a square, a turning
 bar, a bullet and a silhouette at 15 to 60 fps, with a score for ghost copies; `clip_blur.cpp` blurs frames of a real clip and
-compares them with an earlier result; `blur_weights.cpp` checks every frame weighting against its definition; `sequence_mix.cpp` covers sequences; `blur_process.cpp`
+compares them with an earlier result; `blur_weights.cpp` checks every frame weighting against its definition; `sequence_mix.cpp` covers sequences; `turbo_pace.cpp` runs Turbo's choice of how many stretches against made-up PCs; `blur_process.cpp`
 (Windows) crashes, hangs and cancels a blur's process on purpose; `fidelity_check.cpp`
 covers banding and 4:4:4 colour, `sound_check.cpp` and `mix_check.cpp` the audio path, `mux_check.cpp` and `open_check.cpp`
 clip files, `ringtest.cpp` the replay buffer, `keepbuf.cpp` (Windows) kills and crashes an engine and checks that the next one has its

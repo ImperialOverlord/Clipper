@@ -23,6 +23,7 @@ type appUI struct {
 	lastScreen     *Frame // 1.48: the screen view's last picture - held through a capture restart (a game switch)
 	lastScreenAt   time.Time
 	watch          watch482
+	bin            binWatch
 	trim           *trimJob482
 	layers         sceneEditor
 	scr            screen488 // 1.48: Show screen on the GPU
@@ -2815,6 +2816,9 @@ func (a *appUI) key(e event) {
 	}
 	e, ok := u.translateKey(e)
 	if !ok {
+		return
+	}
+	if u.page == pageLibrary && e.vk == 46 && e.held { // (held down while the player closed: the grid's own question isn't meant)
 		return
 	}
 	if u.page == pageClips && !u.set.ClipOnly && e.mods == 1 && (e.vk == 'Z' || e.vk == 'Y') {

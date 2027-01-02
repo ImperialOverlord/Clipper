@@ -78,6 +78,7 @@ type event struct {
 	vk   uintptr
 	mods uintptr // 1 ctrl, 2 shift, 4 alt
 	r    rune
+	held bool // (a key: still down, Windows repeats it)
 }
 
 type hit struct {
